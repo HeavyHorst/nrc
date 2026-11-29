@@ -56,6 +56,7 @@ RESPONSE_OPCODES_WITHOUT_ODIN_PARSER := [?]pr.Opcode {
 	.S_GraphRankResult,
 	.S_Chronicle,
 	.S_Review,
+	.S_PortalAccount,
 }
 
 @(test)
