@@ -344,6 +344,60 @@ when NRC_SIMULATION {
 	}
 
 	@(test)
+	test_presence_terminal_ack_allocation_failure_closes_requester :: proc(t: ^testing.T) {
+		for scenario in ([4]struct {op: pr.Opcode, resumed: bool}{
+			{.C_SubscribeConvsV2, false}, {.C_UnsubscribeConvs, false},
+			{.C_SubscribeConvsV2, true}, {.C_UnsubscribeConvs, true},
+		}) {
+			op := scenario.op
+			ctx: Sim_Test_Context
+			simulation_test_begin(&ctx)
+			defer simulation_test_end(&ctx)
+			c := dm_sim_install(&ctx, 1, "ack-oom", "alice")
+			handle := c.handle
+			peer := dm_sim_install(&ctx, 2, "ack-oom", "bob")
+			length := pr.getSizeSubscriptionReady({})
+			if op == .C_UnsubscribeConvs {
+				subscribe_to_conversation(c, 51)
+				length = pr.getSizeAckUnsubscribeConvs({})
+			}
+			if scenario.resumed {
+				if op == .C_UnsubscribeConvs {
+					subscribe_to_conversation(c, 52)
+					subscribe_to_conversation(peer, 51) // The first leave must publish presence.
+				}
+				nrc_sim_run_all_send_completions(&ctx.sim)
+				begin_presence_batch_wave()
+				presence_start_cursor(c, op, {51, 52}, 72)
+				joining := op == .C_SubscribeConvsV2
+				if !testing.expect(t, c.presence_input.queued && c.rooms[51] == joining && c.rooms[52] != joining) do continue
+				if !testing.expect(t, !presence_input_wake()) do continue
+				_ = presence_run_slice()
+			}
+			{
+				context.logger = {} // The frame allocator logs the injected failure.
+				backing := td.spool.backing_allocator
+				fail := HTTP_Upgrade_Fail_Size_Allocator{backing, size_of(byte_pool.Alloc_Header) + get_ws_header_size(length) + length}
+				td.spool.backing_allocator = {procedure = http_upgrade_fail_size_allocator_proc, data = &fail}
+				defer td.spool.backing_allocator = backing
+				if scenario.resumed {
+					testing.expect(t, presence_input_wake())
+				} else {
+					presence_start_cursor(c, op, {51}, 72)
+				}
+			}
+			if !testing.expect(t, c.state >= .Will_Close) do continue
+			nrc_sim_run_all_send_completions(&ctx.sim)
+			nrc_sim_run_all_close_completions(&ctx.sim)
+			if testing.expect(t, connection_get_by_handle(handle) == nil) {
+				ctx.conns[1] = nil
+				connection_test_live_count -= 1
+			}
+			testing.expect(t, peer.state < .Will_Close)
+		}
+	}
+
+	@(test)
 	test_presence_cursor_overflow_close_on_final_ready_send :: proc(t: ^testing.T) {
 		ctx: Sim_Test_Context
 		simulation_test_begin(&ctx)

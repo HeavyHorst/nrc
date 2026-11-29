@@ -1650,7 +1650,10 @@ process_subscribe_conversations_v2 :: proc(c: ^NRC_Connection, req: pr.Subscribe
 send_subscription_ready :: proc(c: ^NRC_Connection, ready: pr.SubscriptionReady) {
 	protocol_size := pr.getSizeSubscriptionReady(ready)
 	buf, header_len := allocate_websocket_frame_buffer(protocol_size, "subscription ready")
-	if buf == nil do return
+	if buf == nil {
+		connection_close(c, false)
+		return
+	}
 	written := pr.serializeSubscriptionReady(ready, buf[header_len:]); if written <= 0 {byte_pool.release(td.spool, buf); return}
 	_ = send_pooled_buffer_priority(c, buf[:header_len + written])
 }
