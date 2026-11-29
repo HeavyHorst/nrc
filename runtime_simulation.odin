@@ -7,6 +7,7 @@
 //
 package main
 
+import "core:container/queue"
 import "core:mem"
 import "core:net"
 import "core:os"
@@ -19,6 +20,10 @@ import nbio "nbio/poly"
 import "persistence"
 import "storage_io"
 import ws "websocket"
+
+when !NRC_SIMULATION {
+	_ :: queue.len
+}
 
 when !NRC_SIMULATION {
 	_ :: mem.ptr_to_bytes
@@ -1056,10 +1061,15 @@ when NRC_SIMULATION {
 	}
 
 	nrc_sim_schedule_input_turn :: proc(world: ^Sim_World) {
-		for event in world.events {
-			if event.domain == .Input_Turn && event.worker_index == td.thread_index && event.process_incarnation == world.process_incarnation do return
+		due := world.now
+		if td.presence.retry_at != {} && queue.len(td.deferred_input_handles) == 0 && deferred_outbox_pump_count() == 0 do due += max(time.Duration(0), time.diff(nrc_time_now_monotonic(), td.presence.retry_at))
+		for &event in world.events {
+			if event.domain == .Input_Turn && event.worker_index == td.thread_index && event.process_incarnation == world.process_incarnation {
+				event.ready_at = min(event.ready_at, due)
+				return
+			}
 		}
-		_ = sim_world_enqueue_event(world, world.now, {kind = .Worker}, .Input_Turn, Sim_Event_Payload(Sim_Input_Turn_Event{}))
+		_ = sim_world_enqueue_event(world, due, {kind = .Worker}, .Input_Turn, Sim_Event_Payload(Sim_Input_Turn_Event{}))
 	}
 
 	nrc_sim_enqueue_receive :: proc(

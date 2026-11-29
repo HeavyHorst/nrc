@@ -1033,6 +1033,7 @@ NRC_Connection :: struct #align (64) {
 	server:                                   ^NRC_Server,
 	thread_index:                             int, // Ownership validation on close/handoff
 	close_frame_buf:                          [127]byte, // Maximum 2-byte control header plus 125-byte close payload
+	presence_input:                           Presence_Input_State,
 }
 
 #assert(align_of(NRC_Connection) == 64)
@@ -1114,6 +1115,7 @@ on_connection_close_complete :: proc(ctx: Connection_IO_Context, shutdown: bool,
 connection_try_reclaim :: proc(conn: ^NRC_Connection) {
 	if conn == nil || !conn.close_completed || conn.pending_io != 0 do return
 	assert(conn.send_watchdog_slot == 0, "reclaiming connection still indexed by send watchdog")
+	presence_input_reset(conn)
 	reset_deferred_input(conn)
 	if conn.receive_accumulator.buf != nil {
 		byte_pool.release(td.spool, conn.receive_accumulator.buf)
@@ -1140,8 +1142,8 @@ connection_run_logical_cleanup :: proc(c: ^NRC_Connection, shutdown: bool) {
 	// Note: Order matters for race condition prevention. Run this before the
 	// connection handle is removed so presence cleanup can still resolve the
 	// closing socket's identity.
-	cleanup_connection_subscriptions(c)
-	cleanup_connection_presence_notifications(c)
+	presence_input_reset(c)
+	presence_close_memberships(c)
 	cleanup_dm_on_disconnect(c)
 	remove_all_rooms(c)
 }
@@ -1242,17 +1244,6 @@ check_idle_connections :: proc(now: time.Time) {
 }
 
 // Helper procedures for connection cleanup
-
-cleanup_connection_presence_notifications :: proc(c: ^NRC_Connection) {
-	// Send presence notifications for all rooms this user was in
-	username := get_socket_username(c.workspace_id, c.sock)
-	if username != "" {
-		ws := get_connection_workspace(c)
-		for conv_id in c.rooms {
-			send_or_defer_user_left(ws, c.workspace_id, conv_id, username, c.authenticated, c.user_type)
-		}
-	}
-}
 
 cleanup_connection_subscriptions :: proc(c: ^NRC_Connection) {
 	// SINGLE OWNER PATTERN: Clean up subscriptions using connection's room membership

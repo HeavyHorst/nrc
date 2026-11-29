@@ -229,7 +229,14 @@ worker_db_defer_dm_access :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: [
 	return true
 }
 
-worker_db_apply_dm_state :: proc(ws: ^Workspace_State, state: db.DM_State) {
+worker_db_apply_dm_state :: proc(ws: ^Workspace_State, state: db.DM_State) -> bool {
+	needed := 0
+	for name, bit in ([2]string{state.user_a, state.user_b}) {
+		if state.members & (u8(1) << uint(bit)) != 0 && name not_in ws.user_dms {
+			needed += 1
+		}
+	}
+	if !presence_dm_probe_slots(needed) do return false
 	conv := get_or_create_conversation(ws, state.id)
 	if conv.dm_participants == nil {
 		conv.dm_participants = new(DM_Participants)
@@ -241,8 +248,14 @@ worker_db_apply_dm_state :: proc(ws: ^Workspace_State, state: db.DM_State) {
 	worker_db_mark_dm(ws, state.id)
 	pair.persistent = true
 	for name, bit in ([2]string{pair.user_a, pair.user_b}) {
-		if state.members & (u8(1) << uint(bit)) != 0 {add_user_dm(ws, name, state.id)} else {remove_user_dm(ws, name, state.id)}
+		if state.members & (u8(1) << uint(bit)) != 0 {
+			admitted := add_user_dm(ws, name, state.id)
+			assert(admitted)
+		} else {
+			remove_user_dm(ws, name, state.id)
+		}
 	}
+	return true
 }
 
 worker_db_complete_dm_access :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completion) {
@@ -252,7 +265,12 @@ worker_db_complete_dm_access :: proc(c: ^NRC_Connection, correlation: u32, job: 
 	if job.result.command.count != 0 {worker_db_complete_command(c, correlation, job); return}
 	ws := get_or_create_connection_workspace(c)
 	for state in job.result.command.dm_states {
-		if state.user_a == "" {remove_user_dm(ws, job.request.actor, state.id)} else {worker_db_apply_dm_state(ws, state)}
+		if state.user_a == "" {
+			remove_user_dm(ws, job.request.actor, state.id)
+		} else if !worker_db_apply_dm_state(ws, state) {
+			sqlite_dm_conflict_close(c)
+			return
+		}
 	}
 	packet := make([]byte, 2 + len(job.request.body)); defer delete(packet)
 	endian.put_u16(packet, .Big, u16(job.request.opcode)); copy(packet[2:], job.request.body)
@@ -270,10 +288,31 @@ worker_db_submit_dm :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: []byte,
 		dm_target_online = find_user_in_workspace(ws, target),
 	}
 	admission_error: string
-	if !worker_db_submit(c, request, correlation, worker_db_complete_dm, &admission_error) do send_dm_error(c, .DM_Not_Found, target, admission_error, correlation)
+	previous := td.database.next_request
+	if !worker_db_submit(c, request, correlation, worker_db_complete_dm, &admission_error) {
+		send_dm_error(c, .DM_Not_Found, target, admission_error, correlation)
+		return
+	}
+	if td.database.next_request != previous && presence_queue_input(c) {
+		c.presence_input.request_id = td.database.next_request
+	}
 }
 
 worker_db_complete_dm :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completion) {
+	handle: Connection_Handle
+	if c != nil do handle = c.handle
+	worker_db_complete_dm_inner(c, correlation, job)
+	if handle != {} {
+		if live := connection_get_by_handle(handle); live != nil && live.state < .Will_Close && live.presence_input.request_id == job.request.request_id {
+			live.presence_input.request_id = 0
+			if live.presence_input.frame == nil && live.presence_input.cursor == nil && live.deferred_input == nil && !live.presence_input.rearm_recv {
+				presence_input_reset(live)
+			}
+		}
+	}
+}
+
+worker_db_complete_dm_inner :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completion) {
 	if job.result.status != sql.OK {
 		if c != nil do send_dm_error(c, .DM_Not_Found, "", job.result.status == sql.TOOBIG ? "DM list exceeds response limit" : "Failed to access DMs", correlation)
 		return
@@ -315,4 +354,9 @@ worker_db_complete_dm :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Com
 		}
 	}
 	if job.request.opcode == .C_ListDMs do send_dm_list(c, entries, correlation)
+}
+
+sqlite_dm_conflict_close :: proc(c: ^NRC_Connection) {
+	td.presence.dm_conflict_closes += 1
+	send_websocket_close_frame_and_close(c, 1013, "Server too busy")
 }

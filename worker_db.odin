@@ -276,6 +276,7 @@ worker_db_evict_idle_dms :: proc() -> bool {
 	for key in td.database.idle_dms {
 		conv := get_conversation(key.workspace, key.id)
 		if conv == nil || conv.dm_participants == nil || !conv.dm_participants.owned_names || subscriber_count(conv) != 0 do continue
+		if presence_cursor_needs_dm(key) do continue
 		remove_user_dm(key.workspace, conv.dm_participants.user_a, key.id)
 		remove_user_dm(key.workspace, conv.dm_participants.user_b, key.id)
 		delete_key(&key.workspace.conversations, key.id)

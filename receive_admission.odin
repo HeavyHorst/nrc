@@ -10,6 +10,7 @@ INPUT_FRAME_BUDGET :: #config(NRC_INPUT_FRAME_BUDGET, 64)
 #assert(INPUT_FRAME_BUDGET > 0)
 
 begin_input_turn :: proc() {
+	presence_begin_turn()
 	td.input_budget_active = true
 	td.input_frames_remaining = INPUT_FRAME_BUDGET
 	// Carry server-side durability pressure across turns. Transport backlog is
@@ -20,6 +21,22 @@ begin_input_turn :: proc() {
 		td.input_frames_remaining = 1
 	} else {
 		td.input_pressure_handle = {}
+	}
+	// Reserve a bounded share of the turn's input budget for ready parked
+	// presence waiters so continuously saturated I/O cannot starve them.
+	td.presence_parked.reserved_budget = 0
+	if presence_waiters_ready() {
+		if td.input_frames_remaining > 1 {
+			reserve := min(td.presence_parked.count, max(1, td.input_frames_remaining / 4))
+			td.input_frames_remaining -= reserve
+			td.presence_parked.reserved_budget = reserve
+		} else if td.input_frames_remaining == 1 {
+			td.presence_parked.turn_parity = !td.presence_parked.turn_parity
+			if td.presence_parked.turn_parity {
+				td.input_frames_remaining = 0
+				td.presence_parked.reserved_budget = 1
+			}
+		}
 	}
 }
 
@@ -60,7 +77,7 @@ queue_deferred_input :: proc(c: ^NRC_Connection) {
 	c.input_queued = true
 }
 
-defer_received_input :: proc(c: ^NRC_Connection, data: []byte) {
+defer_received_input :: proc(c: ^NRC_Connection, data: []byte, enqueue := true) {
 	assert(c.deferred_input == nil && len(data) > 0)
 	owned, err := byte_pool.alloc(td.spool, uint(len(data)))
 	if err != .None {
@@ -74,7 +91,7 @@ defer_received_input :: proc(c: ^NRC_Connection, data: []byte) {
 	when NRC_SIMULATION {
 		if nrc_sim_runtime != nil do nrc_sim_runtime.world.blocked_input[{td.thread_index, c.handle}] = true
 	}
-	queue_deferred_input(c)
+	if enqueue do queue_deferred_input(c)
 }
 
 // Caller pins c while parsing: handlers may close it. Returned bytes have either
@@ -117,9 +134,9 @@ consume_websocket_input :: proc(c: ^NRC_Connection, data: []byte) -> (consumed: 
 			fresh = fresh[n:]
 			if acc.used == acc.target {
 				_, closed = process_websocket_frames(c, acc.buf[:acc.target], &yielded)
-				assert(!yielded, "accumulator's single frame must fit remaining budget")
 				reset_receive_accumulator(c)
 				if closed do return len(data), true, false
+				if yielded do return len(data) - len(fresh), false, true
 			}
 		}
 		if c.receive_accumulator.buf != nil do return len(data), false, false
@@ -142,6 +159,15 @@ receive_websocket_input :: proc(c: ^NRC_Connection, data: []byte) {
 	}
 	consumed, closed, yielded := consume_websocket_input(c, data)
 	if closed do return
+	if c.presence_input.queued {
+		c.presence_input.rearm_recv = true
+		suffix := data[consumed:]
+		if len(suffix) > 0 {
+			if !presence_admit_suffix(c, len(suffix)) do return
+			defer_received_input(c, suffix, false)
+		}
+		return
+	}
 	if yielded {
 		defer_received_input(c, data[consumed:])
 	} else {
@@ -172,7 +198,17 @@ drain_deferred_input :: proc() -> bool {
 			reset_deferred_input(c)
 		} else if yielded {
 			c.deferred_input_offset += consumed
-			queue_deferred_input(c)
+			if c.presence_input.queued {
+				c.presence_input.rearm_recv = true
+				// Keep the existing raw allocation (and charge its whole size),
+				// not a second copy of its unconsumed suffix.
+				if c.deferred_input_offset == len(c.deferred_input) || !presence_admit_suffix(c, len(c.deferred_input)) {
+					reset_deferred_input(c)
+					when NRC_SIMULATION {
+						if nrc_sim_runtime != nil && c.presence_input.queued do nrc_sim_runtime.world.blocked_input[{td.thread_index, c.handle}] = true
+					}
+				}
+			} else {queue_deferred_input(c)}
 		} else {
 			reset_deferred_input(c)
 			schedule_next_recv(c)

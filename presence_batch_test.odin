@@ -213,7 +213,7 @@ when !NRC_SIMULATION {
 		subscribe_to_dm_internal(mobile, conv_id)
 		begin_presence_batch_wave()
 		connection_close(desktop, false)
-		testing.expect_value(t, td.presence_batch_count, 1)
+		testing.expect(t, presence_gate_closed())
 		states := [1]db.DM_State{{id = conv_id, user_a = "alice", user_b = "bob", previous_members = 2, members = 0}}
 		job := db.Completion {
 			request = {workspace = mobile.workspace_id, actor = "bob", opcode = .C_LeaveDM},
@@ -226,13 +226,16 @@ when !NRC_SIMULATION {
 		_, ok := worker_finish_callback_wave()
 		testing.expect(t, ok)
 		nrc_sim_run_all_send_completions(&ctx.sim)
+		nrc_sim_run_all_shutdown_sends(&ctx.sim)
+		nrc_sim_run_all_timers(&ctx.sim)
 		nrc_sim_run_all_close_completions(&ctx.sim)
 		ctx.conns[1] = nil
 		connection_test_live_count -= 1
-		events := presence_test_events(t, &ctx.sim, mobile.sock)
-		if !testing.expect_value(t, len(events), 1) do return
-		testing.expect_value(t, events[0].event_type, pr.PresenceEventType.UserLeft)
-		testing.expect_value(t, string(events[0].username), "bob")
+		testing.expect_value(t, td.presence.dm_conflict_closes, u64(1))
+		testing.expect(t, nrc_sim_client_has_close_frame(&ctx.sim, mobile.sock, 1013, "Server too busy"))
+		testing.expect_value(t, td.presence.live, u32(0))
+		ctx.conns[2] = nil
+		connection_test_live_count -= 1
 		testing.expect_value(t, td.spool.used, u64(0))
 	}
 

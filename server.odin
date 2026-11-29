@@ -206,9 +206,8 @@ Server_Thread :: struct {
 
 	// Thread-local cache for batch writev metadata (reduces heap churn)
 	batch_state_pool:          Batch_State_Pool,
-	shared_fanout_depth:       int,
-	draining_presence_updates: bool,
-	deferred_presence_updates: [dynamic]Deferred_Presence_Update,
+	presence:                  Presence_Work,
+	presence_parked:           Presence_Parked_State,
 	collect_presence_updates:  bool,
 	presence_batches:          [PRESENCE_BATCH_ROOMS]Presence_Batch,
 	presence_batch_count:      int,

@@ -267,11 +267,13 @@ worker_decay_activity :: #force_inline proc() {
 }
 
 worker_tick_timeout :: #force_inline proc() -> time.Duration {
+	if presence_gate_closed() && td.presence.retry_at == {} || presence_waiters_ready() || deferred_outbox_pump_count() > 0 do return 0
 	if queue.len(td.deferred_input_handles) > 0 do return 0
 	timeout := WORKER_TICK_IDLE_TIMEOUT
 	if worker_fast_tick_budget > 0 {
 		timeout = WORKER_TICK_ACTIVE_TIMEOUT
 	}
+	if td.presence.retry_at != {} do timeout = min(timeout, max(time.Duration(0), time.diff(nrc_time_now_monotonic(), td.presence.retry_at)))
 	for &store in td.message_stores.stores {
 		if store.commit_pending && !store.fsync_in_flight && store.wal.pending_bytes > 0 {
 			remaining := RETAINED_COMMIT_WINDOW - time.diff(store.commit_started, store.wal.get_time())
@@ -352,6 +354,7 @@ worker_finish_callback_wave :: proc() -> (did_work, ok: bool) {
 	ok = true
 	if !td.collect_presence_updates do begin_presence_batch_wave()
 	if worker_db_drain() do did_work = true
+	if presence_input_wake_wave() do did_work = true
 	if drain_deferred_input() do did_work = true
 	defer {td.input_budget_active = false}
 	message_writes, message_writes_ok := flush_pending_retained_message_writes(&td.message_stores)
@@ -366,7 +369,18 @@ worker_finish_callback_wave :: proc() -> (did_work, ok: bool) {
 	}
 	// Publication can itself reject slow peers. Keep their departures batched
 	// until both retained-message fanout and deferred outbox pumping are done.
-	if finish_presence_batch_wave() do did_work = true
+	if presence_gate_closed() {
+		when !NRC_SIMULATION {
+			if td.server != nil {
+				if err := nbio.submit_pending(&td.io); err != .NONE {
+					log.errorf("[T%d] Failed to publish control before presence: %v", td.thread_index, err)
+					ok = false
+				}
+			}
+		}
+		if presence_run_slice() do did_work = true
+	}
+	td.collect_presence_updates = false
 	if worker_db_evict_idle_dms() do did_work = true
 	when !NRC_SIMULATION {
 		if did_work {
@@ -377,7 +391,9 @@ worker_finish_callback_wave :: proc() -> (did_work, ok: bool) {
 		}
 	}
 	when NRC_SIMULATION {
-		if nrc_sim_runtime != nil && queue.len(td.deferred_input_handles) > 0 {
+		more := queue.len(td.deferred_input_handles) > 0
+		more = more || presence_gate_closed() || presence_waiters_ready() || deferred_outbox_pump_count() > 0
+		if nrc_sim_runtime != nil && more {
 			nrc_sim_schedule_input_turn(&nrc_sim_runtime.world)
 		}
 	}
@@ -552,10 +568,8 @@ destroy_dm_participants :: proc(pair: ^DM_Participants) {
 // use this to boot handler/runtime state without starting nbio.
 worker_state_destroy_core_for_test :: proc() {
 	worker_db_detach()
+	presence_discard()
 	discard_deferred_input()
-	assert(td.shared_fanout_depth == 0, "test teardown with active shared fanout")
-	assert(!td.draining_presence_updates, "test teardown while draining deferred presence")
-	assert(len(td.deferred_presence_updates) == 0, "test teardown with deferred presence updates")
 	assert(!td.collect_presence_updates && td.presence_batch_count == 0, "test teardown with pending presence batches")
 	assert(td.defer_normal_outbox_pumps == 0, "test teardown while collecting deferred outboxes")
 	assert(deferred_outbox_pump_count() == 0, "test teardown with deferred outboxes")
@@ -567,16 +581,12 @@ worker_state_destroy_core_for_test :: proc() {
 		delete(td.active_sockets)
 		td.active_sockets = nil
 	}
-	delete(td.deferred_presence_updates)
-	td.deferred_presence_updates = nil
 	queue.destroy(&td.deferred_outbox_handles)
 	td.deferred_outbox_handles = {}
 	queue.destroy(&td.deferred_input_handles)
 	td.deferred_input_handles = {}
 	delete(td.inflight_send_handles)
 	td.inflight_send_handles = nil
-	td.shared_fanout_depth = 0
-	td.draining_presence_updates = false
 	td.defer_normal_outbox_pumps = 0
 	td.idle_scan_cursor = 0
 	td.next_send_watchdog_at = {}
@@ -598,6 +608,7 @@ _server_thread_shutdown :: proc(s: ^NRC_Server, loc := #caller_location) {
 	log.infof("[T%d] Shutting down worker thread...", td.thread_index)
 	td.state = .Closing
 	worker_db_begin_shutdown()
+	presence_input_discard()
 	discard_deferred_input()
 	discard_deferred_outbox_pumps()
 	cancel_message_seals(&td.message_stores)
@@ -693,14 +704,10 @@ _server_thread_shutdown :: proc(s: ^NRC_Server, loc := #caller_location) {
 		err := nbio.tick(&td.io, time.Millisecond)
 		assert(err == .NONE, "I/O failed while closing cached read descriptors")
 	}
-	assert(td.shared_fanout_depth == 0, "worker shutdown with active shared fanout")
-	assert(!td.draining_presence_updates, "worker shutdown while draining deferred presence")
-	assert(len(td.deferred_presence_updates) == 0, "worker shutdown with deferred presence updates")
 	assert(td.defer_normal_outbox_pumps == 0, "worker shutdown while collecting deferred outboxes")
 	assert(deferred_outbox_pump_count() == 0, "worker shutdown with deferred outboxes")
 	assert(len(td.inflight_send_handles) == 0, "worker shutdown with indexed in-flight sends")
-	delete(td.deferred_presence_updates)
-	td.deferred_presence_updates = nil
+	presence_discard()
 	queue.destroy(&td.deferred_outbox_handles)
 	td.deferred_outbox_handles = {}
 	queue.destroy(&td.deferred_input_handles)

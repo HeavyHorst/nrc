@@ -103,6 +103,7 @@ connection_test_uninstall :: proc(conn: ^NRC_Connection) {
 	if conn == nil {
 		return
 	}
+	presence_input_reset(conn)
 	untrack_user_connection(conn)
 	// A submitted operation owns the handle allocation. Model a completed close
 	// without violating that ownership; its final completion will reclaim it.
