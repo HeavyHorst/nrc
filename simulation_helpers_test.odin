@@ -120,7 +120,7 @@ when NRC_SIMULATION {
 	}
 
 	sim_worker_transport_quiescence_reason :: proc(handles: []Connection_Handle, baseline: Sim_Quiescence_Baseline) -> string {
-		if td.shared_fanout_depth != 0 || td.draining_presence_updates || len(td.deferred_presence_updates) != 0 {
+		if presence_gate_closed() || td.presence_parked.count != 0 {
 			return "worker fanout or presence work remains"
 		}
 		if len(td.inflight_send_handles) != 0 do return "worker send watchdog handles remain indexed"
@@ -268,15 +268,9 @@ when NRC_SIMULATION {
 		conn.fragment_len = 1
 		testing.expect_value(t, sim_worker_quiescence_reason(handles[:], baseline), "connection fragment accumulator remains")
 		conn.fragment_len = 0
-		td.shared_fanout_depth = 1
+		td.presence_parked.count = 1
 		testing.expect_value(t, sim_worker_quiescence_reason(handles[:], baseline), "worker fanout or presence work remains")
-		td.shared_fanout_depth = 0
-		td.draining_presence_updates = true
-		testing.expect_value(t, sim_worker_quiescence_reason(handles[:], baseline), "worker fanout or presence work remains")
-		td.draining_presence_updates = false
-		append(&td.deferred_presence_updates, Deferred_Presence_Update{})
-		testing.expect_value(t, sim_worker_quiescence_reason(handles[:], baseline), "worker fanout or presence work remains")
-		clear(&td.deferred_presence_updates)
+		td.presence_parked.count = 0
 
 		mismatch := baseline
 		mismatch.pool_live += 1
@@ -337,6 +331,10 @@ when NRC_SIMULATION {
 			_, ok := worker_finish_callback_wave()
 			if !ok do return false
 			nrc_sim_run_all_send_completions(sim)
+			for sim_world_run_runnable_rank(&sim.world, 0, .Input_Turn) {
+				nrc_sim_run_all_send_completions(sim)
+			}
+			if presence_gate_closed() || presence_waiters_ready() do continue
 			if deferred_outbox_pump_count() == 0 do return true
 		}
 	}
@@ -452,6 +450,7 @@ when NRC_SIMULATION {
 		if conn == nil {
 			return
 		}
+		presence_input_reset(conn)
 		if conn.rooms != nil {
 			cleanup_connection_subscriptions(conn)
 			remove_all_rooms(conn)

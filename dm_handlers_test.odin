@@ -1,7 +1,9 @@
 package main
 
+import "byte_pool"
 import "core:encoding/endian"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -458,4 +460,200 @@ test_dm_auth_index_lifecycle_integration :: proc(t: ^testing.T) {
 	on_user_disconnect(ws, username, false)
 	testing.expect(t, !is_user_online(ws, username), "user should be offline after all connections disconnect")
 	testing.expect(t, !find_user_in_workspace(ws, username), "user should no longer exist in workspace when fully disconnected")
+}
+
+when NRC_SIMULATION {
+	@(test)
+	test_dm_partner_status_zero_alloc_over_64_sockets_and_reentrant_close :: proc(t: ^testing.T) {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		workspace :: "dm-status-oom-64"
+		alice := simulation_test_install_client(&ctx.sim, 0, workspace, "alice", true)
+		ctx.conns[0] = alice
+		ws := get_or_create_connection_workspace(alice)
+		on_user_connect(ws, intern_username("alice"), true); track_user_connection(alice)
+
+		dm_id := pr.ConversationID(pr.DM_CONV_FLAG | 777)
+		conv := get_or_create_conversation(ws, dm_id)
+		conv.dm_participants = new(DM_Participants)
+		conv.dm_participants.user_a = intern_username("alice")
+		conv.dm_participants.user_b = intern_username("bob")
+		add_user_dm(ws, "alice", dm_id)
+		add_user_dm(ws, "bob", dm_id)
+		subscribe_to_dm_internal(alice, dm_id)
+
+		// Install 70 partner sockets (> 64) for bob so subscriber_entries exceeds
+		// SUBSCRIBER_SORT_THRESHOLD. Overflow 2 of them mid-broadcast to exercise
+		// reentrant removal + crossing/shrinking near the sort threshold under OOM.
+		PARTNER_COUNT :: 70
+		partners: [PARTNER_COUNT]^NRC_Connection
+		for i in 0 ..< PARTNER_COUNT {
+			p := simulation_test_install_client(&ctx.sim, i + 1, workspace, "bob", true)
+			if !testing.expect(t, p != nil) do return
+			partners[i] = p
+			on_user_connect(ws, intern_username("bob"), true); track_user_connection(p)
+			subscribe_to_dm_internal(p, dm_id)
+		}
+		defer {
+			for p in partners {
+				if p == nil do continue
+				if connection_get_by_handle(p.handle) == p {
+					connection_close(p, false)
+					connection_test_live_count -= 1
+				}
+			}
+			_ = simulation_test_publish_output(&ctx.sim)
+			nrc_sim_run_all_shutdown_sends(&ctx.sim)
+			nrc_sim_run_all_timers(&ctx.sim)
+			nrc_sim_run_all_close_completions(&ctx.sim)
+		}
+		testing.expect(t, simulation_test_publish_output(&ctx.sim))
+		nrc_sim_clear_inboxes(&ctx.sim)
+
+		// Hold transport sends in flight on all 70 partners so send_dm_partner_status
+		// queues frames on td.spool without calling the simulated transport's inbox
+		// allocator, while partners[5] and partners[65] are full and overflow-close
+		// synchronously mid-iteration.
+		for p, i in partners {
+			p.is_sending = true
+			if i == 5 || i == 65 {
+				for _ in 0 ..< Max_Queue_Size {
+					b, err := byte_pool.alloc(td.spool, 2)
+					if !testing.expect_value(t, err, mem.Allocator_Error.None) do return
+					b[0], b[1] = 0x8a, 0
+					testing.expect(t, send_pooled_buffer(p, b))
+				}
+			}
+		}
+
+		// Force all context.allocator heap allocations to fail while notifying bob's
+		// 70 partner sockets. Zero heap allocations may occur and zero healthy
+		// sockets may be dropped.
+		saved_alloc := context.allocator
+		context.allocator = mem.Allocator {
+			procedure = json_metadata_failing_allocator,
+		}
+		notify_dm_partners_status(ws, "alice", false, 4242)
+		// Pre-reserved DM-status slots require zero heap allocations under OOM
+		// for both queueing and bounded slice delivery.
+		if presence_dm_status_pending() {
+			begin_input_turn()
+			begin_presence_batch_wave()
+			_ = presence_run_slice()
+			td.collect_presence_updates = false
+		}
+		context.allocator = saved_alloc
+
+		testing.expect(t, partners[5].state >= .Will_Close && partners[65].state >= .Will_Close)
+		for p in partners {
+			p.is_sending = false
+			pump_outbox(p)
+		}
+		testing.expect(t, simulation_test_publish_output(&ctx.sim))
+		nrc_sim_run_all_shutdown_sends(&ctx.sim)
+		nrc_sim_run_all_timers(&ctx.sim)
+		nrc_sim_run_all_close_completions(&ctx.sim)
+
+		delivered := 0
+		for p, i in partners {
+			if i == 5 || i == 65 {
+				partners[i] = nil
+				connection_test_live_count -= 1
+				continue
+			}
+			testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, p.sock, .S_DMPartnerStatus), 1)
+			if nrc_sim_client_opcode_count(&ctx.sim, p.sock, .S_DMPartnerStatus) == 1 do delivered += 1
+		}
+		testing.expect_value(t, delivered, PARTNER_COUNT - 2)
+	}
+} else {
+	_ :: byte_pool.alloc
+	_ :: mem.Allocator_Error
+}
+
+when NRC_SIMULATION {
+	@(test)
+	test_presence_async_dm_commit_orders_subsequent_frame :: proc(t: ^testing.T) {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		workspace :: "dm-async-order"
+		dir, dir_err := os.make_directory_temp("", "nrc-dm-order-", context.allocator)
+		if !testing.expect_value(t, dir_err, nil) do return
+		defer {
+			_ = os.remove_all(dir)
+			delete(dir)
+		}
+		path_str := fmt.aprintf("%s/shard.db", dir); defer delete(path_str)
+		path := strings.clone_to_cstring(path_str); defer delete(path)
+		paths: [LOGICAL_SHARD_COUNT]cstring
+		paths[shard_for_workspace(transmute([]byte)string(workspace))] = path
+		executor, start_err := db.start_executor(
+			paths[:],
+			1,
+			8,
+			mem.Megabyte,
+			4096,
+			ctx.backing,
+			create_databases = true,
+			command_handler = sqlite_execute_task_command,
+		)
+		if !testing.expect_value(t, start_err, .None) do return
+		defer db.destroy_executor(executor)
+		worker_db_attach(&executor.ports[0])
+		defer {
+			worker_db_begin_shutdown()
+			for len(td.database.pending) > 0 do _ = worker_db_drain()
+			db.join_executor(executor)
+			worker_db_detach()
+		}
+		alice := simulation_test_install_client(&ctx.sim, 0, workspace, "alice", true)
+		bob := simulation_test_install_client(&ctx.sim, 1, workspace, "bob", true)
+		ctx.conns[0], ctx.conns[1] = alice, bob
+		ws := get_or_create_connection_workspace(alice)
+		on_user_connect(ws, intern_username("alice"), true); track_user_connection(alice)
+		on_user_connect(ws, intern_username("bob"), true); track_user_connection(bob)
+		nrc_sim_clear_inboxes(&ctx.sim)
+
+		// Coalesce [C_StartDM("bob"), C_SubscribeConvs(99)] in one TCP chunk.
+		dm_buf: [64]byte
+		endian.put_u16(dm_buf[:], .Big, u16(pr.Opcode.C_StartDM))
+		endian.put_u16(dm_buf[2:], .Big, u16(len("bob")))
+		copy(dm_buf[4:], "bob")
+		endian.put_u32(dm_buf[7:], .Big, 301)
+		f1 := make_test_ws_frame(dm_buf[:11], .opBinary, true); defer delete(f1)
+
+		sub_buf: [64]byte
+		sub_n := pr.serializeSubscribeConvsRequest({99}, sub_buf[:])
+		f2 := make_test_ws_frame(sub_buf[:sub_n], .opBinary, true); defer delete(f2)
+
+		raw := make([]byte, len(f1) + len(f2)); defer delete(raw)
+		copy(raw, f1); copy(raw[len(f1):], f2)
+
+		begin_input_turn()
+		begin_presence_batch_wave()
+		receive_websocket_input(alice, raw)
+		td.collect_presence_updates = false
+		// While C_StartDM is still executing on the DB thread, C_SubscribeConvs(99)
+		// must wait behind it on the same connection.
+		testing.expect(t, alice.presence_input.queued && alice.presence_input.request_id != 0, "async StartDM must hold per-connection barrier")
+		testing.expect(t, !alice.rooms[99], "subsequent SubscribeConvs must not overtake in-flight StartDM")
+
+		// Wait for SQLite executor completion and let the worker wake and drain.
+		deadline := time.time_add(time.now(), 5 * time.Second)
+		for len(td.database.pending) > 0 {
+			begin_input_turn()
+			begin_presence_batch_wave()
+			_, ok := worker_finish_callback_wave(); testing.expect(t, ok)
+			if len(td.database.pending) > 0 do time.sleep(time.Millisecond)
+			if time.diff(time.now(), deadline) <= 0 do testing.fail_now(t, "timed out waiting for StartDM completion")
+		}
+		testing.expect(t, simulation_test_publish_output(&ctx.sim))
+		dm_id := pr.make_dm_conversation_id("alice", "bob")
+		testing.expect(t, alice.rooms[dm_id], "StartDM must have subscribed alice to DM")
+		testing.expect(t, alice.rooms[99], "deferred SubscribeConvs(99) must execute after StartDM completes")
+		testing.expect(t, !alice.presence_input.queued && td.presence_parked.bytes == 0)
+		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, alice.sock, .S_DMStarted), 1)
+	}
 }

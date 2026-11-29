@@ -1644,24 +1644,13 @@ process_subscribe_conversations_v2 :: proc(c: ^NRC_Connection, req: pr.Subscribe
 			return
 		}
 	}
-	store := message_store_for_workspace(&td.message_stores, transmute([]byte)c.workspace_id)
-	entries: [pr.MAX_SUBSCRIBE_CONVS]pr.SubscriptionReadyEntry
-	count := 0
-	for conv_id in req.conv_ids {
-		subscribe_to_conversation(c, conv_id)
-		ws := get_connection_workspace(c); conv := get_conversation(ws, conv_id)
-		if store != nil && conv != nil && conversation_has_subscriber(conv, c.sock) {high, _, _ := message_store_high_water_cutoff(store); entries[count] = {
-				conv_id        = conv_id,
-				high_water_seq = pr.MessageSeq(high),
-			}; count += 1}
-	}
-	ready := pr.SubscriptionReady {
-		correlation_id = req.correlation_id,
-		entries        = entries[:count],
-	}
-	protocol_size := pr.getSizeSubscriptionReady(
-		ready,
-	); buf, header_len := allocate_websocket_frame_buffer(protocol_size, "subscription ready"); if buf == nil do return
+	presence_start_cursor(c, .C_SubscribeConvsV2, req.conv_ids, req.correlation_id)
+}
+
+send_subscription_ready :: proc(c: ^NRC_Connection, ready: pr.SubscriptionReady) {
+	protocol_size := pr.getSizeSubscriptionReady(ready)
+	buf, header_len := allocate_websocket_frame_buffer(protocol_size, "subscription ready")
+	if buf == nil do return
 	written := pr.serializeSubscriptionReady(ready, buf[header_len:]); if written <= 0 {byte_pool.release(td.spool, buf); return}
 	_ = send_pooled_buffer_priority(c, buf[:header_len + written])
 }

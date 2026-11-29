@@ -182,6 +182,7 @@ validate_nrc_jwt :: proc(
 	if username == "" {
 		return {}, false, "missing username"
 	}
+	if len(username) > pr.MAX_USERNAME_LENGTH do return {}, false, "username exceeds presence protocol limit"
 
 	context.allocator = parent_allocator
 	username = strings.clone(username)

@@ -1668,10 +1668,10 @@ test_simulation_shared_fanout_drains_rejection_cleanup_iteratively :: proc(t: ^t
 
 		room_a := pr.ConversationID(8_001)
 		room_b := pr.ConversationID(8_002)
+		room_count :: 8
 		clients := [?]^NRC_Connection{slow_a, slow_b, fast_a, fast_b}
 		for client in clients {
-			subscribe_to_conversation(client, room_a)
-			subscribe_to_conversation(client, room_b)
+			for i in 0 ..< room_count do subscribe_to_conversation(client, room_a + pr.ConversationID(i))
 		}
 		ws := get_connection_workspace(slow_a)
 		conv_a := get_conversation(ws, room_a)
@@ -1679,6 +1679,9 @@ test_simulation_shared_fanout_drains_rejection_cleanup_iteratively :: proc(t: ^t
 		testing.expect(t, conv_a != nil && conv_b != nil, "expected fanout conversations")
 		if conv_a == nil || conv_b == nil do return
 
+		probe := simulation_test_install_client(&ctx.sim, 5, "other-workspace", "probe", true)
+		ctx.conns[5] = probe
+		testing.expect(t, simulation_test_publish_output(&ctx.sim))
 		nrc_sim_clear_inboxes(&ctx.sim)
 		slow_a.is_sending = true
 		for _ in 0 ..< Max_Queue_Size {
@@ -1697,12 +1700,23 @@ test_simulation_shared_fanout_drains_rejection_cleanup_iteratively :: proc(t: ^t
 			content_type    = .PlainText,
 			content         = transmute([]byte)string("snapshot"),
 		}
+		buf: [16]byte
+		n := pr.serializePingRequest(37, buf[:])
+		ping := make_test_ws_frame(buf[:n], .opBinary, true)
+		defer delete(ping)
+		if !testing.expect(t, nrc_sim_enqueue_receive(&ctx.sim, probe, ping)) do return
+		ping_event := ctx.sim.world.events[len(ctx.sim.world.events) - 1].id
 		shared := create_shared_broadcast_buffer(msg)
-		testing.expect(t, shared != nil, "expected shared fanout frame")
-		if shared == nil do return
-
+		if !testing.expect(t, shared != nil) do return
 		sent := send_shared_to_subscribers_except(conv_a, net.TCP_Socket(0), shared)
+		td.presence.sim_units = 1
+		testing.expect(t, conversation_has_subscriber(conv_b, slow_b.sock))
+		if !testing.expect(t, sim_world_dispatch_callback_wave(&ctx.sim.world, {ping_event})) do return
+		nrc_sim_run_all_send_completions(&ctx.sim)
+		testing.expect(t, presence_gate_closed())
+		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, probe.sock, .S_Pong), 1)
 		testing.expect(t, simulation_test_publish_output(&ctx.sim))
+		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, probe.sock, .S_Pong), 1)
 
 		testing.expect_value(t, sent, 3)
 		testing.expect(t, !conversation_has_subscriber(conv_a, slow_a.sock), "first rejected subscriber should leave room A")
@@ -1715,11 +1729,16 @@ test_simulation_shared_fanout_drains_rejection_cleanup_iteratively :: proc(t: ^t
 		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, slow_b.sock, .S_NewMessage), 0)
 		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, fast_a.sock, .S_NewMessage), 1)
 		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, fast_b.sock, .S_NewMessage), 1)
-		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, fast_a.sock, .S_RoomPresenceUpdate), 4)
-		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, fast_b.sock, .S_RoomPresenceUpdate), 4)
-		testing.expect_value(t, td.shared_fanout_depth, 0)
-		testing.expect_value(t, len(td.deferred_presence_updates), 0)
-		testing.expect(t, !td.draining_presence_updates, "outer fanout should drain deferred presence iteratively")
+		for client in clients[2:] {
+			seen: [room_count][2]int
+			for update in presence_test_events(t, &ctx.sim, client.sock) {
+				if !testing.expect(t, update.event_type == .UserLeft && update.conv_id >= room_a && update.conv_id < room_a + room_count) do return
+				name := string(update.username)
+				if !testing.expect(t, name == "slow-a" || name == "slow-b") do return
+				seen[update.conv_id - room_a][name == "slow-a" ? 0 : 1] += 1
+			}
+			for counts in seen do testing.expect_value(t, counts, [2]int{1, 1})
+		}
 	}
 }
 

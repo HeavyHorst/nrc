@@ -185,18 +185,37 @@ on_user_disconnect :: proc(ws: ^Workspace_State, username: string, authenticated
 	}
 }
 
-// Notify all DM partners about a user's online/offline status change
-notify_dm_partners_status :: proc(ws: ^Workspace_State, username: string, online: bool, timestamp: u64) {
+// Find the next DM conversation ID strictly greater than last_id (or the first
+// ID when has_last is false). Relies on add_user_dm/remove_user_dm keeping
+// ws.user_dms[username].ids strictly sorted ascending.
+next_user_dm_id :: proc(ws: ^Workspace_State, username: string, has_last: bool, last_id: pr.ConversationID) -> (pr.ConversationID, bool) {
 	dms, ok := ws.user_dms[username]
-	if !ok {
-		return
-	}
-
-	for conv_id in dms.ids {
-		conv := get_conversation(ws, conv_id)
-		if conv == nil || conv.dm_participants == nil {
-			continue
+	if !ok || len(dms.ids) == 0 do return 0, false
+	ids := dms.ids[:]
+	if !has_last do return ids[0], true
+	lo, hi := 0, len(ids)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if ids[mid] <= last_id {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
+	}
+	if lo >= len(ids) do return 0, false
+	return ids[lo], true
+}
+
+// Send a DM partner status update to every live partner socket subscribed to
+// conv_id in ascending handle.idx order without heap allocations or a fixed cap.
+// Reentrant send-overflow closes can only remove subscribers or destroy conv.
+send_dm_partner_status_for_conv :: proc(ws: ^Workspace_State, conv_id: pr.ConversationID, username: string, online: bool, timestamp: u64) -> int {
+	sent := 0
+	has_last := false
+	last_idx: u32
+	for {
+		conv := get_conversation(ws, conv_id)
+		if conv == nil || conv.dm_participants == nil do return sent
 
 		partner := conv.dm_participants.user_a
 		if partner == username {
@@ -204,31 +223,82 @@ notify_dm_partners_status :: proc(ws: ^Workspace_State, username: string, online
 		}
 
 		sort_subscribers_by_handle_index_if_dirty(conv)
-		for entry in conv.subscriber_entries {
-			conn := connection_get_by_handle(entry.handle)
-			if conn == nil || conn.sock != entry.sock || conn.state >= .Will_Close {
-				continue
+		entries := conv.subscriber_entries[:]
+		target_handle: Connection_Handle
+		if !conv.subscribers_dirty {
+			lo, hi := 0, len(entries)
+			if has_last {
+				for lo < hi {
+					mid := lo + (hi - lo) / 2
+					if entries[mid].handle.idx <= last_idx {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
 			}
-			if get_connection_username(conn) == partner {
-				send_dm_partner_status(conn, conv_id, online, username, timestamp)
+			for i in lo ..< len(entries) {
+				entry := entries[i]
+				conn := connection_get_by_handle(entry.handle)
+				if conn == nil || conn.sock != entry.sock || conn.state >= .Will_Close do continue
+				if get_connection_username(conn) == partner {
+					target_handle = entry.handle
+					break
+				}
 			}
+		} else {
+			// Fewer than SUBSCRIBER_SORT_THRESHOLD (64) entries: pick the lowest
+			// matching handle.idx strictly above last_idx.
+			for entry in entries {
+				if has_last && entry.handle.idx <= last_idx do continue
+				if target_handle != {} && entry.handle.idx >= target_handle.idx do continue
+				conn := connection_get_by_handle(entry.handle)
+				if conn == nil || conn.sock != entry.sock || conn.state >= .Will_Close do continue
+				if get_connection_username(conn) == partner {
+					target_handle = entry.handle
+				}
+			}
+		}
+		if target_handle == {} do return sent
+		has_last = true
+		last_idx = target_handle.idx
+		if conn := connection_get_by_handle(target_handle); conn != nil && conn.state < .Will_Close {
+			send_dm_partner_status(conn, conv_id, online, username, timestamp)
+			sent += 1
 		}
 	}
 }
 
-// Add a DM to a user's list (idempotent)
-add_user_dm :: proc(ws: ^Workspace_State, username: string, conv_id: pr.ConversationID) {
+// Add a DM to a user's list (idempotent, kept sorted ascending by conv_id).
+// Returns false when the bounded worker DM-status
+// pool cannot admit a brand-new DM user.
+add_user_dm :: proc(ws: ^Workspace_State, username: string, conv_id: pr.ConversationID) -> bool {
 	if username not_in ws.user_dms {
 		owned := strings.clone(username)
-		ws.user_dms[owned] = {owned, make([dynamic]pr.ConversationID, 0, 4)}
-	}
-	dms := &ws.user_dms[username]
-	for existing in dms.ids {
-		if existing == conv_id {
-			return
+		if !presence_dm_user_admit(ws, owned) {
+			delete(owned)
+			return false
+		}
+		ws.user_dms[owned] = {
+			username = owned,
+			ids      = make([dynamic]pr.ConversationID, 0, 4),
 		}
 	}
-	append(&dms.ids, conv_id)
+	dms := &ws.user_dms[username]
+	lo, hi := 0, len(dms.ids)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if dms.ids[mid] < conv_id {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(dms.ids) && dms.ids[lo] == conv_id {
+		return true
+	}
+	inject_at(&dms.ids, lo, conv_id)
+	return true
 }
 
 // Remove a DM from a user's list
@@ -244,6 +314,7 @@ remove_user_dm :: proc(ws: ^Workspace_State, username: string, conv_id: pr.Conve
 		}
 	}
 	if len(dms.ids) == 0 {
+		presence_dm_user_release(ws, username)
 		owned := dms.username
 		delete(dms.ids)
 		delete_key(&ws.user_dms, username)
@@ -293,7 +364,7 @@ subscribe_to_dm_internal :: proc(c: ^NRC_Connection, conv_id: pr.ConversationID)
 	ws := get_or_create_connection_workspace(c)
 	conv := get_or_create_conversation(ws, conv_id)
 
-	if conversation_add_subscriber(conv, c) {
+	if conversation_add_subscriber(conv, c, conv_id) {
 		add_socket_room(c, conv_id)
 	}
 }

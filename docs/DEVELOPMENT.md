@@ -1263,6 +1263,12 @@ inactive pairs and revocations remain in SQLite. Established DMs survive restart
 be reopened with an offline partner; starting an unknown pair still requires the
 partner online. Presence and unread counters remain session-scoped.
 
+Each worker budgets 250 µs of active presence work per turn. It yields between
+room fanouts, not inside one: a single room can exceed the budget. A disconnect
+removes the socket immediately; pending notifications can delay a new join on
+the same worker, even in a different workspace. Each worker has 65,536 slots
+shared by live presence memberships and departures awaiting publication.
+
 Leaving revokes membership on every device, not message storage. Starting the
 same pair again re-adds both participants, as before, and restores access to its
 unexpired history. Leave is not Block or an invitation/consent mechanism.

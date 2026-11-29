@@ -29,7 +29,7 @@ Presence_Batch :: struct {
 }
 
 begin_presence_batch_wave :: proc() {
-	assert(!td.collect_presence_updates && td.presence_batch_count == 0)
+	assert(!td.collect_presence_updates)
 	td.collect_presence_updates = true
 }
 
@@ -60,8 +60,8 @@ finish_presence_batch_wave :: proc() -> bool {
 	return did_work
 }
 
-// Takes ownership of frame. The enclosing shared-fanout scope postpones any
-// reentrant UserLeft until this earlier event has been appended or sent.
+// Takes ownership of frame. Departures triggered by its fanout enter the
+// worker's presence FIFO rather than interrupting this publication.
 enqueue_presence_frame :: proc(conv: ^Conversation_State, frame: ^Broadcast_Buffer) {
 	if !td.collect_presence_updates || len(frame.data) > PRESENCE_BATCH_BYTES {
 		flush_presence_batch(conv)
@@ -97,62 +97,6 @@ enqueue_presence_frame :: proc(conv: ^Conversation_State, frame: ^Broadcast_Buff
 	}
 	td.presence_batches[td.presence_batch_count] = {conv, frame, len(frame.data)}
 	td.presence_batch_count += 1
-}
-
-Deferred_Presence_Update :: struct {
-	ws:               ^Workspace_State,
-	workspace_id:     string,
-	conv_id:          pr.ConversationID,
-	username:         string,
-	is_authenticated: bool,
-	user_type:        pr.User_Type,
-}
-
-shared_fanout_begin :: #force_inline proc() {
-	td.shared_fanout_depth += 1
-}
-
-shared_fanout_end :: proc() {
-	assert(td.shared_fanout_depth > 0, "shared fanout depth underflow")
-	td.shared_fanout_depth -= 1
-	if td.shared_fanout_depth != 0 || td.draining_presence_updates {
-		return
-	}
-
-	td.draining_presence_updates = true
-	defer td.draining_presence_updates = false
-	update_index := 0
-	for update_index < len(td.deferred_presence_updates) {
-		update := td.deferred_presence_updates[update_index]
-		update_index += 1
-		broadcast_presence_update(update.ws, update.workspace_id, update.conv_id, .UserLeft, update.username, "", update.is_authenticated, update.user_type)
-	}
-	resize(&td.deferred_presence_updates, 0)
-}
-
-send_or_defer_user_left :: proc(
-	ws: ^Workspace_State,
-	workspace_id: string,
-	conv_id: pr.ConversationID,
-	username: string,
-	is_authenticated: bool,
-	user_type: pr.User_Type,
-) {
-	if td.shared_fanout_depth > 0 {
-		append(
-			&td.deferred_presence_updates,
-			Deferred_Presence_Update {
-				ws = ws,
-				workspace_id = workspace_id,
-				conv_id = conv_id,
-				username = username,
-				is_authenticated = is_authenticated,
-				user_type = user_type,
-			},
-		)
-		return
-	}
-	broadcast_presence_update(ws, workspace_id, conv_id, .UserLeft, username, "", is_authenticated, user_type)
 }
 
 // =============================================================================
@@ -337,15 +281,7 @@ broadcast_presence_update_with_workspace :: proc(
 	// Send to all subscribers
 	send_presence_update_to_subscribers(conv, presence_update)
 
-	when ODIN_DEBUG do debug_log(
-		"[T%d] Broadcast presence update: workspace='%s' conv_id=%v type=%v username='%s' subscriber_count=%d",
-		td.thread_index,
-		workspace_id,
-		conv_id,
-		event_type,
-		username,
-		subscriber_count(conv),
-	)
+	when ODIN_DEBUG do debug_log("[T%d] Broadcast presence update: workspace='%s' conv_id=%v type=%v username='%s' subscriber_count=%d", td.thread_index, workspace_id, conv_id, event_type, username, subscriber_count(conv))
 }
 
 broadcast_presence_update :: proc {
@@ -370,7 +306,11 @@ create_shared_presence_broadcast_buffer :: proc(update: pr.RoomPresenceUpdate) -
 	}
 
 	// Create shared buffer wrapper (allocated from same pool as data)
-	shared := new(Broadcast_Buffer, byte_pool.allocator(td.spool))
+	shared, err := new(Broadcast_Buffer, byte_pool.allocator(td.spool))
+	if err != nil {
+		byte_pool.release(td.spool, buf)
+		return nil
+	}
 	shared.data = buf[:header_len + protocol_len]
 	shared.ref_count = 1
 	shared.pool = td.spool
@@ -383,8 +323,6 @@ send_presence_update_to_single :: proc(conn: ^NRC_Connection, update: pr.RoomPre
 	if conn == nil || conn.state >= .Will_Close {
 		return
 	}
-	shared_fanout_begin()
-	defer shared_fanout_end()
 	if workspace := get_connection_workspace(conn); workspace != nil {
 		flush_presence_batch(get_conversation(workspace, update.conv_id))
 	}
@@ -406,8 +344,6 @@ send_presence_update_to_single :: proc(conn: ^NRC_Connection, update: pr.RoomPre
 // Send presence update message to subscribers using shared buffer
 send_presence_update_to_subscribers :: proc(conv: ^Conversation_State, update: pr.RoomPresenceUpdate) {
 	if subscriber_count(conv) == 0 do return
-	shared_fanout_begin()
-	defer shared_fanout_end()
 	shared_buf := create_shared_presence_broadcast_buffer(update)
 	if shared_buf == nil {
 		log.errorf("[T%d] Failed to create shared buffer for presence update", td.thread_index)
@@ -423,7 +359,10 @@ send_presence_update_to_subscribers :: proc(conv: ^Conversation_State, update: p
 }
 
 send_shared_presence_to_subscribers_conv :: proc(conv: ^Conversation_State, shared_buf: ^Broadcast_Buffer) -> int {
-	return send_shared_to_subscriber_entries(conv, net.TCP_Socket(0), shared_buf)
+	presence_work_enter()
+	sent := send_shared_to_subscriber_entries(conv, net.TCP_Socket(0), shared_buf)
+	presence_work_exit()
+	return sent
 }
 
 send_shared_presence_to_subscribers :: send_shared_presence_to_subscribers_conv
@@ -486,14 +425,7 @@ send_user_list_sync_with_workspace :: proc(conn: ^NRC_Connection, ws: ^Workspace
 	// Send directly to this connection
 	send_presence_update_to_single(conn, update)
 
-	when ODIN_DEBUG do debug_log(
-		"[T%d] Sent user list sync to %v for workspace='%s' conv_id=%v (%d users)",
-		td.thread_index,
-		conn.sock,
-		workspace_id,
-		conv_id,
-		scan_state.user_idx,
-	)
+	when ODIN_DEBUG do debug_log("[T%d] Sent user list sync to %v for workspace='%s' conv_id=%v (%d users)", td.thread_index, conn.sock, workspace_id, conv_id, scan_state.user_idx)
 }
 
 send_user_list_sync :: proc {

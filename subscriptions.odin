@@ -62,7 +62,7 @@ conversation_has_subscriber :: #force_inline proc(conv: ^Conversation_State, soc
 
 // conversation_add_subscriber inserts a generational connection identity into
 // the conversation subscriber indexes.
-conversation_add_subscriber :: proc(conv: ^Conversation_State, c: ^NRC_Connection) -> bool {
+conversation_add_subscriber :: proc(conv: ^Conversation_State, c: ^NRC_Connection, room := pr.WORKSPACE_DATA_ID) -> bool {
 	if c == nil || c.handle == {} do return false
 	// Existing pending events belong only to the old subscriber population.
 	handle := c.handle
@@ -72,6 +72,8 @@ conversation_add_subscriber :: proc(conv: ^Conversation_State, c: ^NRC_Connectio
 	sock := c.sock
 	if idx, ok := conv.subscriber_index[sock]; ok {
 		if conv.subscriber_entries[idx].handle != c.handle {
+			if presence_gate_closed() do return false
+			if id := presence_detach(conv, conv.subscriber_entries[idx].handle); id != 0 do presence_bind(conv, c.handle, id)
 			conv.subscriber_entries[idx].handle = c.handle
 			conv.subscribers_dirty = true
 			return true
@@ -83,19 +85,30 @@ conversation_add_subscriber :: proc(conv: ^Conversation_State, c: ^NRC_Connectio
 	if idx > 0 && c.handle.idx < conv.subscriber_entries[idx - 1].handle.idx {
 		conv.subscribers_dirty = true
 	}
-	append(&conv.subscriber_entries, Subscriber_Entry{sock = sock, handle = c.handle})
+	if room != pr.WORKSPACE_DATA_ID {
+		if presence_gate_closed() do return false
+		id := presence_take_reserved(c, room)
+		if id == 0 do id = presence_reserve()
+		if id == 0 do return false
+		presence_bind(conv, c.handle, id)
+	}
+	if _, err := append(&conv.subscriber_entries, Subscriber_Entry{sock = sock, handle = c.handle}); err != nil {
+		presence_release(presence_detach(conv, c.handle))
+		return false
+	}
 	conv.subscriber_index[sock] = idx
 
 	return true
 }
 
 // conversation_remove_subscriber removes a socket from the conversation subscriber indexes.
-conversation_remove_subscriber :: proc(conv: ^Conversation_State, sock: net.TCP_Socket) -> bool {
+conversation_remove_subscriber :: proc(conv: ^Conversation_State, sock: net.TCP_Socket, detached := false) -> bool {
 	idx, ok := conv.subscriber_index[sock]
 	if !ok {
 		return false
 	}
 
+	if !detached do presence_release(presence_detach(conv, conv.subscriber_entries[idx].handle))
 	last_idx := len(conv.subscriber_entries) - 1
 	if idx != last_idx {
 		moved := conv.subscriber_entries[last_idx]
@@ -120,8 +133,6 @@ send_shared_to_subscriber_entries :: proc(
 	// subscriber sets do not monopolize send submission ahead of input and ACKs.
 	defer_normal_outbox_pumps_begin()
 	defer defer_normal_outbox_pumps_end()
-	shared_fanout_begin()
-	defer shared_fanout_end()
 	sort_subscribers_by_handle_index_if_dirty(conv)
 	stack_handles: [MAX_ROOM_USERS]Connection_Handle
 	handles := stack_handles[:]
@@ -212,7 +223,7 @@ subscribe_to_conversation :: proc(c: ^NRC_Connection, conv_id: pr.ConversationID
 			return
 		}
 
-		if !conversation_add_subscriber(conv, c) do return
+		if !conversation_add_subscriber(conv, c, conv_id) do return
 		when ODIN_DEBUG do debug_log("[T%d] Socket %v subscribed to workspace '%s' conv_id %v", td.thread_index, c.sock, workspace_id, conv_id)
 
 		// Update connection's room membership
@@ -220,6 +231,7 @@ subscribe_to_conversation :: proc(c: ^NRC_Connection, conv_id: pr.ConversationID
 
 		// Send full user list to the new subscriber (now includes themselves)
 		send_user_list_sync(c, ws, workspace_id, conv_id)
+		if c.state >= .Will_Close do return
 
 		// Notify other subscribers that someone joined the room
 		username := get_socket_username(workspace_id, c.sock)
@@ -227,7 +239,7 @@ subscribe_to_conversation :: proc(c: ^NRC_Connection, conv_id: pr.ConversationID
 			broadcast_presence_update(ws, workspace_id, conv_id, .UserJoined, username, "", c.authenticated, c.user_type)
 		}
 	} else {
-		if conversation_add_subscriber(conv, c) {
+		if conversation_add_subscriber(conv, c, conv_id) {
 			add_socket_room(c, conv_id)
 		}
 

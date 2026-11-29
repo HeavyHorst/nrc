@@ -247,7 +247,21 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 		send_error_response(c, opcode, "Chronicle service connection is restricted")
 		return
 	}
-	if !dm_authorized && worker_db_defer_dm_access(c, opcode, frame_data[2:]) do return
+	if presence_ordered_opcode(opcode) {
+		if presence_gate_closed() || presence_fresh_input_must_yield(c) {
+			presence_park_payload(c, frame_data)
+			return
+		}
+		if !dm_authorized {
+			previous := td.database.next_request
+			if worker_db_defer_dm_access(c, opcode, frame_data[2:]) {
+				if td.database.next_request != previous && presence_queue_input(c) {
+					c.presence_input.request_id = td.database.next_request
+				}
+				return
+			}
+		}
+	} else if !dm_authorized && worker_db_defer_dm_access(c, opcode, frame_data[2:]) do return
 	if opcode != .C_ListHistory && is_workspace_data_opcode(opcode) && !workspace_data_scope_valid(frame_data[2:]) {
 		send_error_response(c, opcode, "Workspace data requires scope 0; update your client")
 		return
@@ -297,9 +311,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 	case .C_SubscribeConvs:
 		req, parse_err := pr.parseSubscribeConvsRequest(frame_data[2:])
 		if parse_err == nil {
-			for conv_id in req.conv_ids {
-				subscribe_to_conversation(c, conv_id)
-			}
+			presence_start_cursor(c, opcode, req.conv_ids, 0)
 		} else {
 			log.errorf("[T%d] Failed to parse SubscribeConvsRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_SubscribeConvs, "Failed to parse request")
@@ -321,10 +333,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 	case .C_UnsubscribeConvs:
 		req, parse_err := pr.parseUnsubscribeConvsRequest(frame_data[2:])
 		if parse_err == nil {
-			for conv_id in req.conv_ids {
-				unsubscribe_from_conversation(c, conv_id)
-			}
-			send_ack_unsubscribe_convs(c, req.correlation_id)
+			presence_start_cursor(c, opcode, req.conv_ids, req.correlation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse UnsubscribeConvsRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_UnsubscribeConvs, "Failed to parse request")
@@ -867,6 +876,10 @@ process_websocket_frames :: proc(c: ^NRC_Connection, buf: []byte, yielded: ^bool
 			return len(buf), true
 		}
 		if c.state >= .Will_Close do return len(buf), true
+		if c.presence_input.queued {
+			if yielded != nil do yielded^ = true
+			return len(buf) - len(data), false
+		}
 	}
 	return len(buf) - len(data), false
 }
