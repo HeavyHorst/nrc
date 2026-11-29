@@ -294,7 +294,10 @@ send_ack_unsubscribe_convs :: proc(c: ^NRC_Connection, correlation_id: u32) {
 	}
 	protocol_len := pr.getSizeAckUnsubscribeConvs(ack)
 	buf, header_len := allocate_websocket_frame_buffer(protocol_len, "unsubscribe acknowledgment")
-	if buf == nil do return
+	if buf == nil {
+		connection_close(c, false)
+		return
+	}
 
 	written := pr.serializeAckUnsubscribeConvs(ack, buf[header_len:])
 	if written < 0 {
