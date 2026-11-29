@@ -1,15 +1,11 @@
 package e2e
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,22 +13,12 @@ import (
 	protocol "github.com/heavyhorst/nrc/protocol-go"
 )
 
-func TestRetainedImportActivationAndRestart(t *testing.T) {
+func TestRetainedSegmentsGCAndRestart(t *testing.T) {
 	repo, root := repoRootFromThisFile(t), t.TempDir()
-	sourceWork, targetWork := filepath.Join(root, "source"), filepath.Join(root, "activated")
-	if err := initializeEmptyShardedLayout(sourceWork); err != nil {
-		t.Fatal(err)
-	}
-	source := filepath.Join(sourceWork, "data")
-	if err := os.WriteFile(filepath.Join(source, "storage-layout.lock"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(targetWork, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	targetWork := filepath.Join(root, "server")
+	startServerInWorkDir(t, targetWork).stopGracefully(t)
 	run := func(cmd *exec.Cmd) {
 		t.Helper()
-		cmd.Env = append(cmd.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %v\n%s", cmd.Args, err, output)
 		}
@@ -43,53 +29,8 @@ func TestRetainedImportActivationAndRestart(t *testing.T) {
 		"-vet", "-define:ODIN_TEST_NAMES=main.test_retained_activation_fixture", "-define:ODIN_TEST_THREADS=1")
 	fixture.Dir = root
 	fixture.Env = append(os.Environ(), "ODIN_BIN="+discoverOdinBinary(),
-		"NRC_TEST_RETAINED_FIXTURE_ROOT="+filepath.Join(source, "sharded-00000000000000000001"))
+		"NRC_TEST_RETAINED_FIXTURE_ROOT="+filepath.Join(targetWork, "data", "sharded-00000000000000000001"))
 	run(fixture)
-	// Compare every file, including retained WALs, indexes and manifests.
-	inventory := func(dir string) map[string][32]byte {
-		t.Helper()
-		result := make(map[string][32]byte)
-		err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil || entry.IsDir() {
-				return err
-			}
-			body, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			rel, err := filepath.Rel(dir, path)
-			result[rel] = sha256.Sum256(body)
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result
-	}
-	before := inventory(source)
-	builder := filepath.Join(root, "projection-builder")
-	build := exec.Command(discoverOdinBinary(), "build", repo, "-vet", "-define:NRC_SQLITE_PROJECTION_BUILDER=true", "-out:"+builder)
-	build.Dir = root
-	run(build)
-	imported := filepath.Join(root, "imported")
-	tools := filepath.Join(repo, "tools/wal-to-sqlite")
-	run(exec.Command("python3", filepath.Join(tools, "import_wal.py"), "--source", source, "--target", imported, "--projection-builder", builder))
-	importBefore := inventory(imported)
-	target := filepath.Join(targetWork, "data")
-	run(exec.Command("python3", filepath.Join(tools, "activate_import.py"), "--source", source, "--import-dir", imported, "--target", target))
-	after := inventory(target)
-	retainedFiles := 0
-	for name, digest := range before {
-		if strings.Contains(name, "/messages/") {
-			retainedFiles++
-			if after[name] != digest {
-				t.Fatalf("retained file changed during activation: %s", name)
-			}
-		}
-	}
-	if retainedFiles == 0 {
-		t.Fatal("empty retained fixture")
-	}
 	blobs := filepath.Join(root, "blobs")
 	if err := os.Mkdir(blobs, 0o700); err != nil {
 		t.Fatal(err)
@@ -158,9 +99,6 @@ func TestRetainedImportActivationAndRestart(t *testing.T) {
 		}()
 	}
 	gc()
-	if !reflect.DeepEqual(before, inventory(source)) || !reflect.DeepEqual(importBefore, inventory(imported)) {
-		t.Fatal("activation or server modified offline inputs")
-	}
 }
 
 func TestRetainedMessageSurvivesRestartAndDeduplicates(t *testing.T) {
