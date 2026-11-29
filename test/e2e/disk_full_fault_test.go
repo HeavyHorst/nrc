@@ -106,7 +106,7 @@ func startServerIgnoringFileSizeSignal(t *testing.T, workDir string, extraEnv ma
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitForServerReady(proc.cmd, 10*time.Second); err != nil {
+	if err := waitForServerReady(proc.cmd); err != nil {
 		stopServerProcess(proc)
 		t.Fatalf("fault-test server did not become ready: %v\n%s", err, proc.logs.String())
 	}
