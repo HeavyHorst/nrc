@@ -1733,21 +1733,25 @@ test_submit_all_pending_publishes_small_ring_overflow_without_callbacks :: proc(
 	expect(t, ierr == .NONE, fmt.tprintf("nbio.init small ring error: %v", ierr))
 	defer destroy(&io)
 
-	ctx: Timeout_Burst_Context
 	count :: 32
-	for _ in 0 ..< count {
-		timeout(&io, time.Millisecond * 50, &ctx, on_timeout_burst)
+	waves: [2][count]Timeout_Burst_Context
+	first_wave := make(map[^Completion]bool)
+	defer delete(first_wave)
+	for &contexts, wave in waves {
+		for &ctx in contexts {
+			c := timeout(&io, time.Millisecond * 50, &ctx, on_timeout_burst)
+			if wave == 0 {first_wave[c] = true} else {expect(t, first_wave[c], "second wave should reuse first-wave completions")}
+		}
+		expect(t, queue.len(io.unqueued) > 0, "timeout burst should overflow the small SQ ring")
+		err := submit_all_pending(&io)
+		expect(t, err == .NONE, fmt.tprintf("submit_all_pending error: %v", err))
+		expect(t, queue.len(io.unqueued) == 0, "submit_all_pending should publish every deferred operation")
+		expect(t, io.ios_queued == 0, "submit_all_pending should submit every prepared SQE")
+		for ctx in contexts do expect(t, ctx.callback_count == 0, "submission must not invoke callbacks")
+		drain_and_expect_empty(t, &io, time.Second)
+		if num_waiting(&io) != 0 || io.ios_queued != 0 || io.ios_in_kernel != 0 || has_userspace_work(&io) do return
+		for ctx in contexts do expect(t, ctx.callback_count == 1, "each operation should complete once")
 	}
-	expect(t, queue.len(io.unqueued) > 0, "timeout burst should overflow the small SQ ring")
-
-	err := submit_all_pending(&io)
-	expect(t, err == .NONE, fmt.tprintf("submit_all_pending error: %v", err))
-	expect(t, queue.len(io.unqueued) == 0, "submit_all_pending should publish every deferred operation")
-	expect(t, io.ios_queued == 0, "submit_all_pending should submit every prepared SQE")
-	expect(t, ctx.callback_count == 0, "submit_all_pending must not run completion callbacks")
-
-	drain_and_expect_empty(t, &io, time.Second)
-	expect(t, ctx.callback_count == count, "all published operations should complete")
 }
 
 // A timed send and its linked timeout are one submission unit. If only one SQE
