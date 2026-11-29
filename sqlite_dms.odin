@@ -321,42 +321,148 @@ worker_db_complete_dm_inner :: proc(c: ^NRC_Connection, correlation: u32, job: ^
 	if td.database.stopping do return
 	if job.request.opcode == .C_ListDMs && c == nil do return
 	ws := get_or_create_workspace(job.request.workspace)
-	actor := job.request.actor
-	entries := make([]pr.DMEntry, len(job.result.command.dm_states)); defer delete(entries)
-	for state, i in job.result.command.dm_states {
-		worker_db_apply_dm_state(ws, state)
-		partner := actor == state.user_a ? state.user_b : state.user_a
-		if job.request.opcode == .C_ListDMs {
-			subscribe_to_dm_internal(c, state.id)
-			entries[i] = {state.id, partner, is_user_authenticated(ws, partner), is_user_online(ws, partner), ws.user_last_seen[partner]}
-			continue
+	worker_db_publish_dm_memberships(ws, c, correlation, job)
+}
+
+// Snapshot generations, not file descriptors: closing one participant can
+// synchronously retire other connections while this completion is running.
+sqlite_dm_user_handles :: proc(ws: ^Workspace_State, actor, partner: string, adding: bool) -> ([]Connection_Handle, bool) {
+	heads := [2]Connection_Handle{ws.user_connection_head[actor], {}}
+	if adding do heads[1] = ws.user_connection_head[partner]
+	count := 0
+	for head in heads {for h := head; h != {}; h = ws.user_connection_next[h] do count += 1}
+	handles, err := make([]Connection_Handle, count)
+	if err != nil do return nil, false
+	i := 0
+	for head in heads {
+		for h := head; h != {}; h = ws.user_connection_next[h] {handles[i] = h; i += 1}
+	}
+	return handles, true
+}
+
+sqlite_dm_recipient :: proc(h: Connection_Handle, ws: ^Workspace_State, actor, partner: string, adding: bool) -> ^NRC_Connection {
+	if h == {} do return nil
+	c := connection_get_by_handle(h)
+	if c == nil || c.state >= .Will_Close || connection_get(c.sock) != c || get_connection_workspace(c) != ws do return nil
+	name := get_connection_username(c)
+	return name == actor || (adding && name == partner) ? c : nil
+}
+
+sqlite_dm_subscribed :: proc(ws: ^Workspace_State, c: ^NRC_Connection, id: u64) -> bool {
+	conv := get_conversation(ws, id)
+	if conv == nil do return false
+	i, ok := conv.subscriber_index[c.sock]
+	return ok && i >= 0 && i < len(conv.subscriber_entries) && conv.subscriber_entries[i].handle == c.handle
+}
+
+// Probe before any visible mutation. Reservations live only on this worker,
+// and only across this loop (no sends, callbacks, or intervening commands).
+sqlite_dm_conflict :: proc(changes: int, adding: bool) -> bool {
+	if changes == 0 do return false
+	if presence_gate_closed() do return true
+	if adding {
+		// Each reserved slot owns its next link until released. No allocation
+		// is needed to remember a reservation, even when the slab is full.
+		head: u32
+		defer {
+			for head != 0 {id := head; head = presence_slot(id).next; presence_release(id)}
 		}
-		my_sockets := get_user_sockets(ws, actor); defer delete(my_sockets)
-		for sock in my_sockets {
-			conn := connection_get(sock); if conn == nil do continue
-			corr := c != nil && conn == c ? correlation : u32(0)
-			if job.request.opcode == .C_LeaveDM {
-				unsubscribe_from_dm_internal(conn, state.id)
-				send_dm_left(conn, state.id, corr)
-			} else {
-				subscribe_to_dm_internal(conn, state.id)
-				send_dm_started(conn, state.id, partner, is_user_authenticated(ws, partner), is_user_online(ws, partner), true, corr)
-			}
-		}
-		if job.request.opcode == .C_StartDM {
-			partner_sockets := get_user_sockets(ws, partner); defer delete(partner_sockets)
-			already := state.previous_members & (partner == state.user_a ? u8(1) : u8(2)) != 0
-			for sock in partner_sockets {
-				conn := connection_get(sock); if conn == nil do continue
-				subscribe_to_dm_internal(conn, state.id)
-				if !already do send_dm_started(conn, state.id, actor, is_user_authenticated(ws, actor), is_user_online(ws, actor), false)
-			}
+		for _ in 0 ..< changes {
+			slot := presence_reserve()
+			if slot == 0 do return true
+			presence_slot(slot).next = head
+			head = slot
 		}
 	}
-	if job.request.opcode == .C_ListDMs do send_dm_list(c, entries, correlation)
+	return false
 }
 
 sqlite_dm_conflict_close :: proc(c: ^NRC_Connection) {
 	td.presence.dm_conflict_closes += 1
 	send_websocket_close_frame_and_close(c, 1013, "Server too busy")
+}
+
+worker_db_publish_dm_memberships :: proc(ws: ^Workspace_State, c: ^NRC_Connection, correlation: u32, job: ^db.Completion) {
+	actor := job.request.actor
+	states := job.result.command.dm_states
+	dm_state_conflict := false
+	for state in states {
+		if !worker_db_apply_dm_state(ws, state) {
+			dm_state_conflict = true
+			break
+		}
+	}
+	if job.request.opcode == .C_ListDMs {
+		if dm_state_conflict {sqlite_dm_conflict_close(c); return}
+		handle := c.handle
+		changes := 0
+		for state in states {if !sqlite_dm_subscribed(ws, c, state.id) do changes += 1}
+		if sqlite_dm_conflict(changes, true) {sqlite_dm_conflict_close(c); return}
+		entries, err := make([]pr.DMEntry, len(states))
+		if err != nil {
+			if changes != 0 {sqlite_dm_conflict_close(c)} else {send_dm_error(c, .DM_Not_Found, "", "Failed to list DMs", correlation)}
+			return
+		}
+		defer delete(entries)
+		for state, i in states {
+			partner := actor == state.user_a ? state.user_b : state.user_a
+			if !sqlite_dm_subscribed(ws, c, state.id) {
+				subscribe_to_dm_internal(c, state.id)
+				if connection_get_by_handle(handle) != c || c.state >= .Will_Close do return
+				if !sqlite_dm_subscribed(ws, c, state.id) {sqlite_dm_conflict_close(c); return}
+			}
+			entries[i] = {state.id, partner, is_user_authenticated(ws, partner), is_user_online(ws, partner), ws.user_last_seen[partner]}
+		}
+		send_dm_list(c, entries, correlation)
+		return
+	}
+	requester: Connection_Handle
+	if c != nil do requester = c.handle
+	for state in states {
+		partner := actor == state.user_a ? state.user_b : state.user_a
+		adding := job.request.opcode == .C_StartDM
+		snapshot, ok := sqlite_dm_user_handles(ws, actor, partner, adding); defer delete(snapshot)
+		handles := snapshot
+		conflict := dm_state_conflict || !ok
+		if !conflict {
+			changes := 0
+			for h in handles {
+				conn := sqlite_dm_recipient(h, ws, actor, partner, adding)
+				if conn != nil && sqlite_dm_subscribed(ws, conn, state.id) != adding do changes += 1
+			}
+			conflict = sqlite_dm_conflict(changes, adding)
+		} else if !ok {
+			// No snapshot under memory pressure. Close can remove entries but
+			// cannot accept a new connection within this worker callback.
+			handles = td.connection_handles[:]
+		}
+		if dm_state_conflict {
+			for h in handles {
+				conn := sqlite_dm_recipient(h, ws, actor, partner, adding)
+				if conn != nil do sqlite_dm_conflict_close(conn)
+			}
+			continue
+		}
+		for h in handles {
+			conn := sqlite_dm_recipient(h, ws, actor, partner, adding); if conn == nil do continue
+			if sqlite_dm_subscribed(ws, conn, state.id) != adding {
+				if conflict {sqlite_dm_conflict_close(conn); continue}
+				if adding {subscribe_to_dm_internal(conn, state.id)} else {unsubscribe_from_dm_internal(conn, state.id)}
+				if connection_get_by_handle(h) != conn || conn.state >= .Will_Close do continue
+				if sqlite_dm_subscribed(ws, conn, state.id) != adding {sqlite_dm_conflict_close(conn); continue}
+			}
+		}
+		// A send can close an overflowing recipient and raise the worker gate.
+		// Finish the membership pass before issuing the first success frame.
+		for h in handles {
+			conn := sqlite_dm_recipient(h, ws, actor, partner, adding); if conn == nil do continue
+			corr := h == requester ? correlation : u32(0)
+			if !adding {send_dm_left(conn, state.id, corr); continue}
+			if get_connection_username(conn) == actor {
+				send_dm_started(conn, state.id, partner, is_user_authenticated(ws, partner), is_user_online(ws, partner), true, corr)
+			} else if state.previous_members & (partner == state.user_a ? u8(1) : u8(2)) == 0 {
+				send_dm_started(conn, state.id, actor, is_user_authenticated(ws, actor), is_user_online(ws, actor), false)
+			}
+		}
+	}
 }

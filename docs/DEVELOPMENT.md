@@ -1269,6 +1269,11 @@ removes the socket immediately; pending notifications can delay a new join on
 the same worker, even in a different workspace. Each worker has 65,536 slots
 shared by live presence memberships and departures awaiting publication.
 
+If a committed DM change cannot update a socket's live subscription, the
+server closes the affected socket with 1013 rather than acknowledging a
+subscription it did not install. Reconnect and use `C_ListDMs` to read the
+committed state; do not repeat the write just because its acknowledgement was lost.
+
 Leaving revokes membership on every device, not message storage. Starting the
 same pair again re-adds both participants, as before, and restores access to its
 unexpired history. Leave is not Block or an invitation/consent mechanism.
