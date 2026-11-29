@@ -49,7 +49,7 @@ function isPortFree(port) {
   });
 }
 
-function waitForTcp(port, timeoutMs = 10_000) {
+function waitForTcp(port, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     const attempt = () => {
@@ -182,6 +182,7 @@ async function main() {
       cwd: tmpDir,
       env: {
         ...process.env,
+        NRC_PORT: String(wsPort),
         NRC_JWT_SECRET: e2eJWTSecret,
         NRC_THREAD_COUNT: "1",
         NRC_LOG_LEVEL: "error",
@@ -448,7 +449,7 @@ async function main() {
     await page.keyboard.press("Enter");
     await page.locator("#taskListBody").getByText(taskTitle).waitFor({ timeout: 5_000 });
 
-    await page.locator('#roomList [data-room="2"]').click();
+    await executePaletteCommand("Switch room", "ENGINEERING");
 
     await page.keyboard.press("Control+P");
     await page.fill("#paletteInput", "mark task done");
