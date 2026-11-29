@@ -4,7 +4,9 @@ import "byte_pool"
 import "core:bytes"
 import "core:mem"
 import "core:testing"
+import "core:time"
 import pr "protocol"
+import "storage_io"
 import db "workspace_db"
 
 when !NRC_SIMULATION {
@@ -12,11 +14,83 @@ when !NRC_SIMULATION {
 	_ :: bytes.equal
 	_ :: mem.Allocator_Error
 	_ :: testing.expect
+	_ :: time.Hour
+	_ :: storage_io.make_directory
 	_ :: pr.ConversationID
 	_ :: db.Worker_Port
 }
 
 when NRC_SIMULATION {
+	@(test)
+	test_subscribe_ready_after_another_device_leaves_dm :: proc(t: ^testing.T) {
+		for rejoin in ([2]bool{false, true}) do presence_test_ready_after_leave(t, rejoin)
+	}
+
+	presence_test_ready_after_leave :: proc(t: ^testing.T, rejoin: bool) {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		workspace :: "ready-after-leave"
+		storage := sim_world_storage_context(&ctx.sim.world)
+		shard := int(shard_for_workspace(transmute([]byte)string(workspace)))
+		testing.expect(t, storage_io.make_directory(storage, "/ready") == nil)
+		append(&td.message_stores.stores, Message_Store{})
+		store := &td.message_stores.stores[0]
+		if !testing.expect(t, init_message_store_with_storage(store, storage, "/ready", shard, time.Hour, 0)) do return
+		td.message_stores.enabled = true
+		td.message_stores.store_index[shard] = 0
+		defer shutdown_message_store_registry(&td.message_stores)
+		reader := dm_sim_install(&ctx, 1, workspace, "alice")
+		other_device := dm_sim_install(&ctx, 2, workspace, "alice")
+		send_queue_init(reader)
+		send_queue_init(other_device)
+		ws := get_connection_workspace(reader)
+		id := pr.make_dm_conversation_id("alice", "bob")
+		state := db.DM_State{id = id, user_a = "alice", user_b = "bob", members = 3}
+		worker_db_apply_dm_state(ws, state)
+		begin_presence_batch_wave()
+		process_subscribe_conversations_v2(reader, {conv_ids = {id, 31}, correlation_id = 18})
+		if !testing.expect(t, reader.rooms[id] && !reader.rooms[31] && reader.presence_input.cursor != nil) do return
+		_ = presence_run_slice()
+		state.previous_members, state.members = 3, 2
+		job := db.Completion{request = {workspace = workspace, actor = "alice", opcode = .C_LeaveDM}}
+		states := [1]db.DM_State{state}
+		job.result.command.dm_states = states[:]
+		worker_db_complete_dm(other_device, 19, &job)
+		if !testing.expect(t, !reader.rooms[id] && !validate_dm_access(reader, id) && reader.state < .Will_Close) do return
+		if rejoin {
+			gap := test_retained_message(workspace, id, 1, nrc_time_unix_nanos())
+			gap.sender_name, gap.sender_principal = "bob", "bob-principal"
+			result, seq := append_or_deduplicate_message(store, &gap)
+			if !testing.expect(t, result == .Appended && seq == 1) do return
+			states[0].previous_members, states[0].members = 2, 3
+			job.request.opcode = .C_StartDM
+			worker_db_complete_dm(other_device, 20, &job)
+			if !testing.expect(t, reader.rooms[id] && validate_dm_access(reader, id)) do return
+		}
+		_ = presence_run_slice()
+		_ = drain_deferred_outbox_pumps()
+		nrc_sim_run_all_send_completions(&ctx.sim)
+		testing.expect(t, presence_input_wake())
+		_ = drain_deferred_outbox_pumps()
+		nrc_sim_run_all_send_completions(&ctx.sim)
+		if rejoin {
+			if !testing.expect(t, simulation_test_commit_messages(&ctx.sim)) do return
+			payload, found := dm_sim_find_payload(&ctx, reader, .S_SubscriptionReady)
+			if !testing.expect(t, found) do return
+			ready, err := pr.parseSubscriptionReady(payload[2:])
+			if !testing.expect(t, err == nil && ready.correlation_id == 18 && len(ready.entries) == 2) do return
+			testing.expect(t, ready.entries[0].conv_id == id && ready.entries[0].high_water_seq == 1)
+			return
+		}
+		testing.expect_value(t, dm_sim_opcode_count(&ctx, reader, .S_SubscriptionReady), 0)
+		if testing.expect(t, reader.state >= .Will_Close) {
+			nrc_sim_run_all_close_completions(&ctx.sim)
+			ctx.conns[1] = nil
+			connection_test_live_count -= 1
+		}
+	}
+
 	@(test)
 	test_presence_cursor_holds_cold_dm_until_resume_or_reset :: proc(t: ^testing.T) {
 		for cancel in ([2]bool{false, true}) {
