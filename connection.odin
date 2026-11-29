@@ -627,7 +627,7 @@ send_queue_priority_len :: #force_inline proc(c: ^NRC_Connection) -> int {
 
 // Push an item to the send queue (inline first, spill to heap if full)
 // IMPORTANT: If spill queue has items, we must push to spill to maintain FIFO order
-send_queue_push :: proc(c: ^NRC_Connection, item: Send_Item) {
+send_queue_push :: proc(c: ^NRC_Connection, item: Send_Item) -> bool {
 	if c.inline_len < Inline_Queue_Size && queue.len(c.spill_queue) == 0 {
 		// Space in inline queue AND no spill items - safe to push inline
 		tail := (c.inline_head + c.inline_len) % Inline_Queue_Size
@@ -635,17 +635,19 @@ send_queue_push :: proc(c: ^NRC_Connection, item: Send_Item) {
 		c.inline_len += 1
 	} else {
 		// Either inline full OR spill has items - must push to spill for FIFO
-		queue.push_back(&c.spill_queue, item)
+		if ok, _ := queue.push_back(&c.spill_queue, item); !ok do return false
 	}
 	c.queued_count += 1
+	return true
 }
 
 // Push an item to the priority control queue.
 // Priority items preserve FIFO order among themselves but are drained before
 // normal queued fanout frames once the current in-flight send completes.
-send_queue_push_priority :: proc(c: ^NRC_Connection, item: Send_Item) {
-	queue.push_back(&c.priority_queue, item)
+send_queue_push_priority :: proc(c: ^NRC_Connection, item: Send_Item) -> bool {
+	if ok, _ := queue.push_back(&c.priority_queue, item); !ok do return false
 	c.queued_count += 1
+	return true
 }
 
 // Pop an item from the front of the send queue

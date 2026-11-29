@@ -893,22 +893,29 @@ schedule_next_recv :: proc(c: ^NRC_Connection) {
 
 // Submit one item to the connection-owned outbox. Every outbound frame,
 // including an idle connection's first frame, crosses this ownership boundary.
-outbox_enqueue :: proc(c: ^NRC_Connection, item: Send_Item, priority: bool = false) {
+outbox_enqueue :: proc(c: ^NRC_Connection, item: Send_Item, priority: bool = false) -> bool {
 	frame_lease_validate_owner(item.lease, item.handle)
-	if priority {
-		send_queue_push_priority(c, item)
-	} else {
-		send_queue_push(c, item)
+	queued := priority ? send_queue_push_priority(c, item) : send_queue_push(c, item)
+	if !queued {
+		lease := item.lease
+		frame_lease_dispose(&lease)
+		// Even a terminal close frame may fail to enqueue. The transport
+		// disconnect still forces a resync; never count an unowned queue item.
+		connection_close(c, false)
+		return false
+	}
+	if !priority {
 		if td.defer_normal_outbox_pumps > 0 {
 			if !c.outbox_pump_deferred {
 				deferred_outbox_enqueue(c)
 			}
 		}
-		if c.outbox_pump_deferred do return
+		if c.outbox_pump_deferred do return true
 	}
 	if !c.is_sending {
 		pump_outbox(c)
 	}
+	return true
 }
 
 // SQLite completions are already committed; retained responses still wait for
@@ -1227,8 +1234,7 @@ websocket_send_all_with_priority :: proc(
 			item.message_record = record
 		}
 	}
-	outbox_enqueue(c, item, priority)
-	return true
+	return outbox_enqueue(c, item, priority)
 }
 
 // Send helper for pooled buffers (ctx=nil) that must be released if enqueue/send fails.
@@ -1246,7 +1252,8 @@ Graceful_Close_Context :: struct {
 }
 
 graceful_close_context_new :: proc(conn: ^NRC_Connection) -> ^Graceful_Close_Context {
-	ctx := new(Graceful_Close_Context)
+	ctx, err := new(Graceful_Close_Context)
+	if err != nil do return nil
 	ctx.sock = conn.sock
 	ctx.handle = conn.handle
 	return ctx
