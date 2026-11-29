@@ -1,11 +1,17 @@
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,10 +41,47 @@ func mustChronicle(t *testing.T, conn *websocket.Conn, request protocol.Chronicl
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.WriteMessage(websocket.BinaryMessage, wire); err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	msg, err := protocol.RetryDatabaseRequest(ctx, protocol.C_Chronicle, 817, func(ctx context.Context) (*protocol.Message, error) {
+		deadline, _ := ctx.Deadline()
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			return nil, err
+		}
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			return nil, err
+		}
+		if err := conn.WriteMessage(websocket.BinaryMessage, wire); err != nil {
+			return nil, err
+		}
+		// ErrorResponse is the terminal reply for a refused request. Waiting
+		// for S_Chronicle after it would block until the socket deadline.
+		for range 32 {
+			kind, data, err := conn.ReadMessage()
+			if err != nil {
+				return nil, err
+			}
+			if kind != websocket.BinaryMessage {
+				return nil, fmt.Errorf("unexpected frame type %d", kind)
+			}
+			msg, err := protocol.ReadMessage(data)
+			if err != nil || msg.Opcode == protocol.S_Chronicle || msg.Opcode == protocol.S_ErrorResponse {
+				return msg, err
+			}
+		}
+		return nil, fmt.Errorf("no Chronicle reply within 32 frames")
+	})
+	if err != nil {
+		t.Fatalf("chronicle %s exchange: %v", request.Op, err)
 	}
-	payload := mustReadUntilOpcode(t, conn, protocol.S_Chronicle, 32)
+	if msg.Opcode == protocol.S_ErrorResponse {
+		rejection, err := protocol.DecodeErrorResponse(msg.Data)
+		if err != nil {
+			t.Fatalf("chronicle %s: invalid error response: %v", request.Op, err)
+		}
+		t.Fatalf("chronicle %s rejected: %+v", request.Op, rejection)
+	}
+	payload := msg.Data
 	response, err := protocol.DecodeChronicleResponse(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +101,48 @@ func mustChronicle(t *testing.T, conn *websocket.Conn, request protocol.Chronicl
 		t.Fatalf("chronicle %s: %+v, want %s", request.Op, response, status)
 	}
 	return response
+}
+
+// A refused request gets no S_Chronicle until the client sends it again.
+func TestChronicleStatusAfterAdmissionRefusal(t *testing.T) {
+	q := protocol.ChronicleRequest{Op: "status"}
+	want, err := protocol.EncodeChronicleRequest(q, 817)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var upgrader websocket.Upgrader
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		code := protocol.DBWorkerOverloaded
+		refusal := binary.BigEndian.AppendUint16(nil, protocol.C_Chronicle)
+		refusal = binary.BigEndian.AppendUint16(refusal, uint16(len(code)))
+		refusal = binary.BigEndian.AppendUint32(append(refusal, code...), 817)
+		ok := append(binary.BigEndian.AppendUint32(nil, 817), `{"status":"ok","sources":[],"inputs":[],"entries":[],"gaps":[]}`...)
+		for _, reply := range []protocol.Message{{Opcode: protocol.S_ErrorResponse, Data: refusal}, {Opcode: protocol.S_Chronicle, Data: ok}} {
+			kind, wire, err := conn.ReadMessage()
+			if err != nil || kind != websocket.BinaryMessage || !bytes.Equal(wire, want) {
+				t.Errorf("expected identical status request: type=%d err=%v", kind, err)
+				return
+			}
+			if err := sendProtocolMessage(conn, reply.Opcode, reply.Data); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	mustSetReadDeadline(t, conn, 2*time.Second)
+	mustChronicle(t, conn, q, "ok")
 }
 
 func TestChronicleServiceAuthorizationAndResultLifecycle(t *testing.T) {

@@ -32,6 +32,14 @@ func TestChronicleTerraWorkerProcess(t *testing.T) {
 func chronicleWorkerProcess(t *testing.T, mode, keyFile string) {
 	t.Helper()
 	const workspace = "chronicle-fake-process"
+	dir := t.TempDir()
+	binaryPath := filepath.Join(dir, "nrc-ai")
+	build := exec.Command("go", "build", "-o", binaryPath, ".")
+	build.Dir = filepath.Join(repoRootFromThisFile(t), "services", "bots", "nrc-ai")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build worker: %v\n%s", err, out)
+	}
+
 	workDir := t.TempDir()
 	server := startServerInWorkDirWithEnv(t, workDir, map[string]string{
 		"NRC_CHRONICLE_WORKSPACES":       workspace,
@@ -74,13 +82,6 @@ func chronicleWorkerProcess(t *testing.T, mode, keyFile string) {
 		t.Fatalf("capture setup: %+v", initial)
 	}
 
-	dir := t.TempDir()
-	binaryPath := filepath.Join(dir, "nrc-ai")
-	build := exec.Command("go", "build", "-o", binaryPath, ".")
-	build.Dir = filepath.Join(repoRootFromThisFile(t), "services", "bots", "nrc-ai")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build fake worker: %v\n%s", err, out)
-	}
 	tokenFile := filepath.Join(dir, "tokens.json")
 	serviceToken := chronicleJWTHeader(t, "worker", workspace, "bot", "chronicle")["X-NRC-Auth"][0]
 	tokens, _ := json.Marshal(map[string]string{workspace: serviceToken})
@@ -172,6 +173,7 @@ func chronicleWorkerProcess(t *testing.T, mode, keyFile string) {
 		t.Fatalf("fake result missing marker: %+v", page)
 	}
 	t.Logf("persisted provider result: %+v", page.Entries[0])
+	reader.Close() // Client acceptance can outlast the server's idle timeout.
 	chronicleCheckRealClients(t, workspace, page.Entries[0].Summary)
 	// Restarting the actual sidecar must not reserve or publish terminal inputs
 	// again. Waiting one poll is a negative control, not the success assertion.
@@ -179,6 +181,7 @@ func chronicleWorkerProcess(t *testing.T, mode, keyFile string) {
 	stopAgain := startWorker()
 	time.Sleep(6 * time.Second)
 	stopAgain()
+	reader = connect("bot", "chronicle")
 	after := mustChronicle(t, reader, protocol.ChronicleRequest{Op: "status"}, "ok")
 	page = mustChronicle(t, reader, protocol.ChronicleRequest{Op: "history", Limit: 16}, "ok")
 	if after.Calls != 1 || after.Pending != 0 || len(page.Entries) != 1 || after.InputTokens != completed.InputTokens || after.OutputTokens != completed.OutputTokens {
