@@ -19,6 +19,7 @@ Worker_DB_Pending :: struct {
 	chronicle_access:  u8,
 	correlation:       u32,
 	callback:          Worker_DB_Callback,
+	resync_started:    bool,
 }
 Worker_DB_DM_Key :: struct {
 	workspace: ^Workspace_State,
@@ -124,21 +125,21 @@ worker_db_drain :: proc() -> (did_work: bool) {
 				c = nil
 			}
 		}
-		if job.result.delivery_failed {
-			// The transaction already committed. Force a fresh snapshot rather
-			// than reporting rollback or leaving subscribers with partial events.
-			handles := make([dynamic]Connection_Handle)
-			defer delete(handles)
-			for sock in td.active_sockets {
-				client := connection_get(sock)
-				if client != nil && client.workspace_id == job.request.workspace do append(&handles, client.handle)
-			}
-			for handle in handles {
-				client := connection_get_by_handle(handle)
-				if client != nil do send_websocket_close_frame_and_close(client, 1011, "Storage result unavailable; reconnect")
-			}
-		} else {
+		if !pending.resync_started && !job.result.delivery_failed {
 			pending.callback(c, pending.correlation, job)
+		}
+		if !pending.resync_started && job.result.delivery_failed {
+			// Spool read or worker delivery failed after commit. Consume any
+			// remaining chunks for accounting, without publishing a broken suffix.
+			pending.resync_started = true
+			state.pending[job.request.request_id] = pending
+			if db.read_eligible(job.request) {
+				// No other client missed a mutation. The callback may have
+				// disconnected its requester, so resolve the generation again.
+				if c != nil do worker_db_resync_client(connection_get_by_handle(pending.handle))
+			} else {
+				worker_db_resync_workspace(job.request.workspace)
+			}
 		}
 		if !job.result.command.more {
 			delete_key(&state.pending, job.request.request_id)
@@ -150,6 +151,20 @@ worker_db_drain :: proc() -> (did_work: bool) {
 	// Also re-signal a remaining batch so a budget yield never sleeps on work.
 	db.rearm_completions(port)
 	return
+}
+
+worker_db_resync_client :: proc(client: ^NRC_Connection) {
+	if client != nil && client.state < .Will_Close do send_websocket_close_frame_and_close(client, 1011, "Storage result unavailable; reconnect")
+}
+
+worker_db_resync_workspace :: proc(workspace: string) {
+	// A close can mutate active_sockets. On this exceptional OOM path
+	// walk the fixed FD index instead of allocating a second snapshot.
+	for handle in td.connection_handles[:] {
+		if handle == {} do continue
+		client := connection_get_by_handle(handle)
+		if client != nil && client.workspace_id == workspace do worker_db_resync_client(client)
+	}
 }
 
 worker_db_wake_fd :: proc() -> linux.Fd {

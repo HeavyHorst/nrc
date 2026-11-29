@@ -127,7 +127,13 @@ send_shared_to_subscriber_entries :: proc(
 	handles := stack_handles[:]
 	heap_snapshot := len(conv.subscriber_entries) > len(stack_handles)
 	if heap_snapshot {
-		handles = make([]Connection_Handle, len(conv.subscriber_entries))
+		snapshot, err := make([]Connection_Handle, len(conv.subscriber_entries))
+		if err != nil {
+			shared_frame_release(shared_buf)
+			log.error("Failed to snapshot broadcast recipients")
+			return -1 // No frame was enqueued; distinct from an empty audience.
+		}
+		handles = snapshot
 	}
 	defer if heap_snapshot do delete(handles)
 	count := 0
