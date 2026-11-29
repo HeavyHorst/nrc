@@ -319,6 +319,13 @@ exercise :: proc(input: []byte) -> pr.ProtocolParseError {
 		defer virtual.arena_destroy(&arena)
 		_, _, err := pr.parseReviewRequest(data, virtual.arena_allocator(&arena))
 		return err
+	case .C_PortalAccount:
+		arena: virtual.Arena
+		if virtual.arena_init_growing(&arena) != nil do return .InvalidValue
+		defer virtual.arena_destroy(&arena)
+		context.allocator = virtual.arena_allocator(&arena)
+		_, _, err := pr.parsePortalAccountRequest(data)
+		return err
 	case .C_Chronicle:
 		// Chronicle decodes JSON into caller-owned memory, unlike the borrowed
 		// binary request parsers. Bound its lifetime to this one fuzz input.
