@@ -18,6 +18,7 @@ async function signIn(page, path) {
   await page.getByLabel('Benutzername').fill('anna');
   await page.getByLabel('Passwort').fill('fixture-password-only');
   await page.getByRole('button', { name: 'Anmelden' }).click();
+  await page.waitForURL(`${base}${path}`);
   await page.getByRole('button', { name: 'Abmelden' }).waitFor();
 }
 const artifacts = process.env.TICKETS_SCREENSHOTS;
@@ -44,8 +45,11 @@ try {
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   const shot = async (p, name) => { if (artifacts) await p.screenshot({ path: resolve(artifacts, `${name}.png`), fullPage: true }); };
   await signIn(page, '/abnahmen');
-  await page.getByRole('link', { name: 'Zweite Seite · Nachtest' }).waitFor();
-  await page.getByRole('link', { name: 'Release-Abnahme · Technikteam' }).click();
+  // Both upstream cursor pages appear in the same table. Only the title is linked.
+  const rows = page.getByRole('table').getByRole('row');
+  const second = rows.filter({ has: page.getByText('Nachtest', { exact: true }) });
+  assert.equal(await second.getByRole('link', { name: 'Zweite Seite', exact: true }).getAttribute('href'), '/abnahmen/72');
+  await rows.filter({ has: page.getByText('Technikteam', { exact: true }) }).getByRole('link', { name: 'Release-Abnahme', exact: true }).click();
   assert.equal(await page.getByRole('navigation', { name: 'Abschnitte' }).count(), 0);
   const points = page.getByRole('navigation', { name: 'Prüfpunkte' });
   assert.equal(await points.getByRole('link').count(), 2);
@@ -54,13 +58,14 @@ try {
   await point.getByRole('radio', { name: 'Bestanden', exact: true }).check();
   await point.getByLabel('Mein Kommentar').fill('Export geprüft, funktioniert.');
   await point.getByRole('button', { name: 'Speichern und weiter' }).click();
+  await page.waitForURL(`${base}/abnahmen/71?point=2#point-2`);
   assert.equal(await page.locator('input[name=point_id]').inputValue(), '2');
   await page.evaluate(() => scrollTo(0, 0));
   await shot(page, 'review-account');
   await points.getByRole('link', { name: /Export/ }).click();
   assert.equal(await point.getByLabel('Mein Kommentar').inputValue(), 'Export geprüft, funktioniert.');
   await page.getByText('Widersprüchliche Teamantworten', { exact: true }).waitFor();
-  assert.match(await page.locator('main').textContent(), /1 \/ 2/);
+  assert.equal(await page.getByRole('progressbar', { name: 'Eigener Fortschritt' }).getAttribute('aria-valuetext'), '1 von 2 beantwortet');
   await page.locator('.review-finish > summary').click();
   await page.getByLabel('Entscheidung', { exact: true }).selectOption('conditional');
   await page.getByLabel('Abschlusskommentar').fill('Bitte Export im Nachtest vergleichen.');
@@ -93,6 +98,7 @@ try {
   await guestPoint.getByRole('radio', { name: 'Nicht prüfbar', exact: true }).check();
   await guestPoint.getByLabel('Mein Kommentar').fill('Kein Zugriff auf die Hilfe.');
   await guestPoint.getByRole('button', { name: 'Eigene Antwort speichern' }).click();
+  await guestPoint.getByText('Gespeichert: Nicht prüfbar').waitFor();
   await gp.reload();
   assert.equal(await guestPoint.getByLabel('Mein Kommentar').inputValue(), 'Kein Zugriff auf die Hilfe.');
   await gp.locator('.review-team > summary').click();
@@ -126,7 +132,8 @@ try {
   await signIn(lp, '/abnahmen/73');
   assert.equal(await lp.locator('form[action$="/answer"]').count(), 1);
   assert.equal(await lp.locator('input[name=point_id]').inputValue(), '19');
-  assert.match(await lp.locator('main').textContent(), /18 \/ 48/);
+  const progress = lp.getByRole('progressbar', { name: 'Eigener Fortschritt' });
+  assert.equal(await progress.getAttribute('aria-valuetext'), '18 von 48 beantwortet');
   assert.match(await lp.locator('.review-team').textContent(), /NRC-Konto · Nein/);
   assert.doesNotMatch(await lp.locator('.review-team').textContent(), /01\.01\.1970/);
   assert.equal(await lp.getByRole('navigation', { name: 'Abschnitte' }).getByRole('link').count(), 6);
@@ -137,7 +144,7 @@ try {
   await lp.getByLabel('Mein Kommentar').fill('Steuerbetrag mit Rechnung verglichen.');
   await lp.getByRole('button', { name: 'Speichern und weiter' }).click();
   assert.equal(await lp.locator('input[name=point_id]').inputValue(), '20');
-  assert.match(await lp.locator('main').textContent(), /19 \/ 48/);
+  assert.equal(await progress.getAttribute('aria-valuetext'), '19 von 48 beantwortet');
   await lp.goto(`${base}/abnahmen/73?point=19`);
   assert.equal(await lp.getByLabel('Mein Kommentar').inputValue(), 'Steuerbetrag mit Rechnung verglichen.');
   await lp.getByText('Widersprüchliche Teamantworten', { exact: true }).waitFor();
