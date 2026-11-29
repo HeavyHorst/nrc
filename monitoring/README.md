@@ -115,7 +115,6 @@ ID is allocated once. State and episode open/recovery records commit together.
 Each monitor/identity pair may appear only once per batch; duplicates are rejected
 before any writes, including exact duplicate observations.
 Floating-point last values are stored as eight-byte IEEE bits, without text conversion.
-The explicit schema-4-to-5 migration and the offline WAL importer use the same SQL.
 
 One fixed-size receipt per instance preserves the latest evaluation (including its
 policy) and transition result. Exact retries return `replayed=true`; callers must

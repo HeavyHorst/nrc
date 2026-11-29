@@ -2,7 +2,6 @@ package e2e
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -22,10 +21,6 @@ import (
 )
 
 const serverHost = "127.0.0.1"
-
-// Fixed generation-1 Sharded_V1 manifest. Keeping startup strict while seeding
-// disposable test installations exercises the same layout gate as production.
-const emptyShardedManifestBase64 = "TlJDTAABAAAAAAAAAAAAAQIBAAAAAAAAAAABAAABAACsNnTeRP92XA=="
 
 var serverPort int
 
@@ -150,33 +145,6 @@ func startServerProcessWithEnv(binPath, workDir string, extraEnv map[string]stri
 	}
 
 	return proc, nil
-}
-
-func initializeEmptyShardedLayout(workDir string) error {
-	dataDir := filepath.Join(workDir, "data")
-	manifestPath := filepath.Join(dataDir, "storage-layout.manifest")
-	if _, err := os.Stat(manifestPath); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-
-	generationDir := filepath.Join(dataDir, "sharded-00000000000000000001")
-	for shard := 0; shard < 256; shard++ {
-		shardDir := filepath.Join(generationDir, fmt.Sprintf("shard_%03d", shard))
-		if err := os.MkdirAll(shardDir, 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(shardDir, "active.wal"), nil, 0o644); err != nil {
-			return err
-		}
-	}
-
-	manifest, err := base64.StdEncoding.DecodeString(emptyShardedManifestBase64)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(manifestPath, manifest, 0o644)
 }
 
 func buildServerBinaryOnce(t *testing.T) string {

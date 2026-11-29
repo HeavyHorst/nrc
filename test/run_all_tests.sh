@@ -25,27 +25,6 @@ run env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_
 run "$odin_tests" . "${odin_common[@]}" "${odin_hegel[@]}"
 run "$odin_tests" . "${odin_common[@]}" -define:NRC_SIMULATION=true "${odin_hegel[@]}"
 
-# Frozen offline importer against the current schema and real Odin parsers.
-# The builder is an explicit-file tool; these tests use synthetic sources only.
-(
-	builder_dir="$(mktemp -d)"
-	trap 'rm -rf "$builder_dir"' EXIT
-	run cmp workspace_db/schema.sql tools/wal-to-sqlite/schema.sql
-	run cmp workspace_db/slice_summaries.sql tools/wal-to-sqlite/slice_summaries.sql
-	run cmp workspace_db/slice_incremental.sql tools/wal-to-sqlite/slice_incremental.sql
-	run cmp workspace_db/slice_pagination.sql tools/wal-to-sqlite/slice_pagination.sql
-	run cmp workspace_db/monitoring.sql tools/wal-to-sqlite/monitoring.sql
-	run cmp workspace_db/chronicle.sql tools/wal-to-sqlite/chronicle.sql
-	run cmp workspace_db/chronicle_input_budget.sql tools/wal-to-sqlite/chronicle_input_budget.sql
-	run cmp workspace_db/ticket_trigram.sql tools/wal-to-sqlite/ticket_trigram.sql
-	run cmp workspace_db/reviews.sql tools/wal-to-sqlite/reviews.sql
-	run cmp workspace_db/portal_accounts.sql tools/wal-to-sqlite/portal_accounts.sql
-	run cmp workspace_db/slice_groups.sql tools/wal-to-sqlite/slice_groups.sql
-	run "$odin_bin" build . -vet -o:speed -define:NRC_SQLITE_PROJECTION_BUILDER=true -out:"$builder_dir/projection-builder"
-	run env NRC_TEST_PROJECTION_BUILDER="$builder_dir/projection-builder" PYTHONDONTWRITEBYTECODE=1 \
-		python3 -W error::ResourceWarning -m unittest discover -s tools/wal-to-sqlite -v
-)
-
 # Odin subpackages containing tests. Persistence has simulation-specific coverage.
 run "$odin_tests" websocket/ "${odin_common[@]}" "${odin_hegel[@]}"
 run "$odin_tests" protocol/ "${odin_common[@]}" "${odin_hegel[@]}"

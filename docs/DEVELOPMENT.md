@@ -340,8 +340,7 @@ The migration requires the NRC application ID and exactly schema 5; foreign
 versions and repeated upgrades fail. With `-bail`, an error exits before commit
 and the transaction rolls back. Check the exit status and `PRAGMA user_version`
 for every shard before starting the schema-6 server. Canonical records and
-Retained files are unchanged. The new chronicle tables start empty; neither this
-migration nor the frozen legacy importer invents inputs or opts workspaces in.
+Retained files are unchanged. The migration creates empty Chronicle tables and does not opt workspaces in.
 
 For schema 4, run `monitoring.sql` before `chronicle.sql`. For schema 3, run
 `slice_finalize.sql` then `slice_pagination.sql` before those two migrations
@@ -593,15 +592,11 @@ Startup bootstraps SQLite only in an empty data directory and rejects existing
 WAL layouts; no existing data is automatically migrated. The base schema defines canonical tasks, assets, edges,
 ordered attachments, history with immutable ACL/endpoint columns, DM membership
 and persistent ID floors. Derived tables cover notes/tags, reminders, appointments,
-customers, tickets, slices and room mappings. Server and importer use
-[schema 10](#sqlite-schema-10), including the Slice migrations, monitoring, chronicle capture and ticket search tables.
+customers, tickets, slices and room mappings. `workspace_db.SCHEMA_VERSION` identifies the schema the server accepts.
 Recreate test databases after schema
 changes during development; there is no automatic migration. Workspace tables and their projections use workspace/ID
 keys without a scope column. Protocol scope fields must still be zero; storage
 entry points reject nonzero scopes rather than alias them to public records.
-The offline importer merges legacy public scopes with origin-conflict checks
-and refuses DM-scoped tasks/assets/edges. DM membership and retained-message
-conversation identities remain unchanged.
 
 All SQLite calls are synchronous and belong on DB executors, never
 on network workers. The store opens only an explicitly supplied path; creation
@@ -617,13 +612,8 @@ holds workspace records; retained-message files keep their existing names and
 format in the same shard directory. Fresh startup creates no workspace `active.wal`.
 The manifest is published only after the databases and directory entries are synced.
 A partial bootstrap, missing shard, unsupported schema or invalid database blocks
-startup rather than triggering repair. Existing WAL layout mode 2 remains readable
-by offline tooling but is refused by normal server startup. Imported flat shard
-files are **not activated automatically**. The offline `tools/wal-to-sqlite/activate_import.py`
-command assembles a new data directory from a verified import and its unchanged WAL
-source. It preserves the original generation and copies retained files unchanged;
-it never replaces an existing data directory. External attachment blobs must remain
-available separately. See the importer's README before using this development cutover.
+startup rather than triggering repair. The server refuses legacy WAL layouts
+(mode 2). This checkout does not include a WAL-to-SQLite importer.
 
 Attachment GC requires exclusive storage access and a valid SQLite layout. It opens
 each shard read-only, validates integrity and foreign keys, and streams attachment
@@ -1059,8 +1049,7 @@ than truncate. Incident pages seek `edges_source_page` and `edges_target_page`,
 each limited to one page plus lookahead. Only these bounded candidate sets are
 merged; legacy self-links appear once. Counts share the page transaction but still
 visit matching edges. These paging indexes supplement the relation-first indexes
-used for relation filters. Server and importer use the same schema and migrations;
-see [SQLite schema 6](#sqlite-schema-6).
+used for relation filters. See [SQLite schema 6](#sqlite-schema-6).
 Membership preflight uses two explicitly indexed endpoint seeks rather than a
 workspace-wide `OR` scan. The unique normalized membership index still enforces
 the invariant. `room_mapping_asset` is unique on workspace/asset: one mapping asset
@@ -1125,22 +1114,12 @@ reorders now record `order_index` in history, including reorder-only moves; repe
 no-op moves create no extra history. Legacy RAM handlers and indexes have been
 removed; tests exercise the SQLite path with disposable databases.
 
-The standalone [offline importer](../tools/wal-to-sqlite/README.md) reads frozen
-Sharded-V1 formats and publishes a new, verified but **not activated** directory.
-It requires an explicitly supplied Odin projection builder, built with
+Build the SQLite projection builder with
 `odin build . -define:NRC_SQLITE_PROJECTION_BUILDER=true -out:projection-builder`.
 The builder takes one existing SQLite shard path and rebuilds projections in
-one transaction using the server parsers. The importer also validates deleted
-and overwritten Appointment/Ticket/TicketEntry postimages through that builder.
-Retained message files remain in their original generation. The separate
-`activate_import.py` command copies them into a new SQLite data directory; it
-never replaces the source installation. The full test matrix compares the frozen
-schema and runs all importer tests with a freshly built real builder; this
-requires Python 3.11+, Python SQLite 3.37+ and `libxxhash.so.0`.
-The real-process `TestRetainedImportActivationAndRestart` test generates active,
-sealed and frozen retained data with the Odin writer, imports and activates an
-offline layout, reads messages over WebSocket before and after restart, and runs
-attachment GC before startup and after restart. All inputs and blobs are disposable.
+one transaction using the server parsers. `TestRetainedSegmentsGCAndRestart`
+writes active, sealed and frozen message segments into a disposable SQLite layout,
+reads them over WebSocket after restart and checks that attachment GC preserves their blobs.
 
 Pre-tick and post-I/O phases drain at most 64 completions per invocation and
 rearm the wake even when more work remains. Worker shutdown closes admission,
@@ -1204,8 +1183,7 @@ throughput, queue age, latency and RSS rather than assuming linear scaling.
 Workspace bytes hash to one of 256 logical shards; the shard maps to a worker.
 Changing worker count changes ownership, not storage identity. Task, asset and
 edge mutations share atomic SQLite transactions. The server no longer contains
-workspace WAL writers, replay, compaction, or full-record RAM indexes. The offline
-importer's frozen readers handle old workspace WALs, manifests and checkpoints.
+workspace WAL writers, replay, compaction, or full-record RAM indexes.
 Retained message files and lifecycle are unchanged.
 
 Transient asynchronous send buffers
