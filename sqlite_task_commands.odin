@@ -417,28 +417,41 @@ worker_db_complete_command :: proc(c: ^NRC_Connection, correlation: u32, job: ^d
 		}
 		return
 	}
+	// A send may synchronously close the requester. Never carry its pointer
+	// across sends or exclude a replacement connection that reuses its FD.
+	requester: Connection_Handle
+	if c != nil do requester = c.handle
 	for frame in job.result.command.frames[:job.result.command.count] {
 		if frame.audience == .Requester {
-			if c == nil do continue
+			if requester == {} do continue
+			client := connection_get_by_handle(requester)
+			if client == nil || client.state >= .Will_Close do continue
 			buf, header := allocate_websocket_frame_buffer(len(frame.payload), "DB response")
-			if buf == nil do continue
+			if buf == nil {job.result.delivery_failed = true; return}
 			copy(buf[header:], frame.payload)
-			_ = send_pooled_buffer(c, buf)
+			_ = send_pooled_buffer(client, buf)
 		} else {
 			conv := get_conversation(get_workspace(job.request.workspace), frame.scope)
 			if conv == nil || subscriber_count(conv) == 0 do continue
 			buf, header := allocate_websocket_frame_buffer(len(frame.payload), "DB event")
-			if buf == nil do continue
+			if buf == nil {job.result.delivery_failed = true; return}
 			copy(buf[header:], frame.payload)
-			shared := new(Broadcast_Buffer, byte_pool.allocator(td.spool))
+			shared, err := new(Broadcast_Buffer, byte_pool.allocator(td.spool))
+			if err != nil {
+				byte_pool.release(td.spool, buf)
+				job.result.delivery_failed = true
+				return
+			}
 			shared^ = {
 				data      = buf,
 				ref_count = 1,
 				pool      = td.spool,
 			}
-			excluded := net.TCP_Socket(-1)
-			if frame.audience == .Other_Subscribers && c != nil do excluded = c.sock
-			_ = send_shared_to_subscriber_entries(conv, excluded, shared, personal_owner = frame.private_owner)
+			excluded := frame.audience == .Other_Subscribers ? requester : Connection_Handle{}
+			if send_shared_to_subscriber_entries(conv, net.TCP_Socket(-1), shared, excluded, frame.private_owner) < 0 {
+				job.result.delivery_failed = true
+				return
+			}
 		}
 	}
 }

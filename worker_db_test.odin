@@ -1,7 +1,9 @@
 package main
 
 import "clock"
+import "byte_pool"
 import "core:c"
+import "core:container/queue"
 import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
@@ -61,7 +63,9 @@ worker_db_test_pump :: proc(t: ^testing.T) {
 	}
 }
 
-worker_db_test_fixture :: proc(t: ^testing.T, budget_case: bool, task_handler_case := false, spool_failure_case := false) {
+Worker_DB_Test_Fault :: enum {None, Spool, Requester, Event, Shared, Snapshot, Read_Only}
+
+worker_db_test_fixture :: proc(t: ^testing.T, budget_case: bool, task_handler_case := false, fault := Worker_DB_Test_Fault.None) {
 	// Real io_uring + DB executor, with a worker-local TLSF heap and thread-safe
 	// backing allocations. No persistence initialization/replay is invoked.
 	backing := context.allocator
@@ -137,7 +141,7 @@ worker_db_test_fixture :: proc(t: ^testing.T, budget_case: bool, task_handler_ca
 		4096,
 		backing,
 		create_databases = true,
-		command_handler = spool_failure_case ? worker_db_test_spool_command : sqlite_execute_task_command,
+		command_handler = fault != .None ? worker_db_test_spool_command : sqlite_execute_task_command,
 	)
 	if !testing.expect_value(t, start_err, .None) do return
 	defer db.destroy_executor(executor)
@@ -157,8 +161,8 @@ worker_db_test_fixture :: proc(t: ^testing.T, budget_case: bool, task_handler_ca
 	assert(c != nil)
 	defer if c != nil do connection_test_uninstall(c)
 	c.verified_subject = "subject-a"
-	if spool_failure_case {
-		worker_db_test_spool_failure(t, c, path)
+	if fault != .None {
+		worker_db_test_spool_failure(t, c, path, fault)
 		return
 	}
 	if task_handler_case {
@@ -293,12 +297,15 @@ worker_db_test_spool_command :: proc(store: ^db.Store, request: ^db.Request, out
 		id    = 77,
 		title = transmute([]byte)string("committed"),
 	}
-	if rc := db.put_task(store, request.workspace, &task); rc != sql.OK do return rc
+	if request.opcode != .C_QueryTasks {
+		if rc := db.put_task(store, request.workspace, &task); rc != sql.OK do return rc
+	}
 	for i in 0 ..< 200 {
 		msg := pr.AssetDeletedMessage {
 			asset_id = u64(i + 1),
 		}
-		body, rc := db.command_frame(output, pr.getSizeAssetDeletedMessage(msg), .Subscribers)
+		audience: db.Command_Audience = request.opcode == .C_QueryTasks || Worker_DB_Test_Fault(request.task_id) == .Requester ? .Requester : .Subscribers
+		body, rc := db.command_frame(output, pr.getSizeAssetDeletedMessage(msg), audience)
 		if rc != sql.OK do return rc
 		pr.serializeAssetDeletedMessage(msg, body)
 	}
@@ -308,6 +315,26 @@ worker_db_test_spool_command :: proc(store: ^db.Store, request: ^db.Request, out
 worker_db_test_spool_callback :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completion) {
 	worker_db_test_count += 1
 	assert(job.result.status == sql.OK && job.result.command.more)
+	fault := Worker_DB_Test_Fault(job.request.task_id)
+	if fault != .Spool {
+		// The frame allocator logs the injected failure as an error.
+		context.logger = {}
+		frame_len := len(job.result.command.frames[0].payload)
+		backing := td.spool.backing_allocator
+		defer td.spool.backing_allocator = backing
+		fail := HTTP_Upgrade_Fail_Size_Allocator{backing = backing, fail_size = size_of(byte_pool.Alloc_Header) + frame_len + get_ws_header_size(frame_len)}
+		if fault == .Shared do fail.fail_size = size_of(byte_pool.Alloc_Header) + size_of(Broadcast_Buffer)
+		if fault == .Snapshot {
+			fail.backing = context.allocator
+			fail.fail_size = (MAX_ROOM_USERS + 1) * size_of(Connection_Handle)
+			context.allocator = {procedure = http_upgrade_fail_size_allocator_proc, data = &fail}
+			worker_db_complete_command(c, correlation, job)
+			return
+		}
+		td.spool.backing_allocator = {procedure = http_upgrade_fail_size_allocator_proc, data = &fail}
+		worker_db_complete_command(c, correlation, job)
+		return
+	}
 	worker_db_complete_command(c, correlation, job)
 	assert(job.result.command.count > 0 && job.result.command.count < 200)
 	for sock in td.active_sockets {
@@ -321,7 +348,7 @@ worker_db_test_spool_callback :: proc(c: ^NRC_Connection, correlation: u32, job:
 	assert(linux.ftruncate(job.result.command.spool.fd, 0) == .NONE)
 }
 
-worker_db_test_spool_failure :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) {
+worker_db_test_spool_failure :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring, fault: Worker_DB_Test_Fault) {
 	observer := connection_test_install_fake(
 		{
 			sock = connection_test_fake_socket(5),
@@ -351,10 +378,24 @@ worker_db_test_spool_failure :: proc(t: ^testing.T, c: ^NRC_Connection, path: cs
 		client.is_sending = true
 		subscribe_to_conversation(client, 0)
 	}
-	testing.expect(t, worker_db_submit(c, {operation = .Command}, 91, worker_db_test_spool_callback))
+	if fault == .Snapshot {
+		// Include stale entries beyond the two live clients. Snapshot sizing
+		// must tolerate allocation failure before resolving any of the handles.
+		conv := get_conversation(get_workspace(c.workspace_id), 0)
+		resize(&conv.subscriber_entries, MAX_ROOM_USERS + 1)
+	}
+	baseline := td.spool.live_allocs
+	request := db.Request{operation = .Command, task_id = u64(fault)}
+	if fault == .Read_Only do request.opcode = .C_QueryTasks
+	testing.expect(t, worker_db_submit(c, request, 91, worker_db_test_spool_callback))
 	worker_db_test_pump(t)
 	testing.expect(t, worker_db_test_count == 1, "postcommit failure must not invoke the normal error callback")
 	for client in ([2]^NRC_Connection{c, observer}) {
+		if client == observer && fault == .Read_Only {
+			testing.expect_value(t, observer.state, .New)
+			testing.expect_value(t, send_queue_len(observer), 0)
+			continue
+		}
 		testing.expect(t, client.state >= .Will_Close)
 		events := 0; closes := 0
 		for send_queue_len(client) > 0 {
@@ -375,7 +416,9 @@ worker_db_test_spool_failure :: proc(t: ^testing.T, c: ^NRC_Connection, path: cs
 	}
 	testing.expect_value(t, unaffected.state, .New)
 	testing.expect_value(t, send_queue_len(unaffected), 0)
+	testing.expect_value(t, td.spool.live_allocs, baseline)
 	testing.expect(t, len(td.database.pending) == 0 && td.database.port.in_flight == 0 && td.database.port.charged_bytes == 0)
+	if fault == .Read_Only do return
 	store, rc := db.open(path); if !testing.expect_value(t, rc, sql.OK) do return
 	defer db.close(&store)
 	task, found, read_rc := db.get_task(&store, c.workspace_id, 0, 77)
@@ -385,7 +428,55 @@ worker_db_test_spool_failure :: proc(t: ^testing.T, c: ^NRC_Connection, path: cs
 }
 
 @(test)
-test_worker_db_spool_failure_resync :: proc(t: ^testing.T) {worker_db_test_fixture(t, false, spool_failure_case = true)}
+test_worker_db_spool_failure_resync :: proc(t: ^testing.T) {worker_db_test_fixture(t, false, fault = .Spool)}
+
+@(test)
+test_worker_db_requester_payload_oom_resync :: proc(t: ^testing.T) {worker_db_test_fixture(t, false, fault = .Requester)}
+
+@(test)
+test_worker_db_query_oom_resync_only_requester :: proc(t: ^testing.T) {worker_db_test_fixture(t, false, fault = .Read_Only)}
+
+@(test)
+test_worker_db_event_payload_oom_resync :: proc(t: ^testing.T) {worker_db_test_fixture(t, false, fault = .Event)}
+
+@(test)
+test_worker_db_shared_frame_oom_resync :: proc(t: ^testing.T) {worker_db_test_fixture(t, false, fault = .Shared)}
+
+@(test)
+test_worker_db_recipient_snapshot_oom_resync :: proc(t: ^testing.T) {worker_db_test_fixture(t, false, fault = .Snapshot)}
+
+@(test)
+test_worker_db_resync_disconnects_on_close_oom :: proc(t: ^testing.T) {
+	when NRC_SIMULATION {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		a := dm_sim_install(&ctx, 1, "ws", "alice")
+		b := dm_sim_install(&ctx, 2, "ws", "bob")
+		other := dm_sim_install(&ctx, 3, "other", "carol")
+		a_handle, b_handle := a.handle, b.handle
+		// No space for A's close frame. Immediate detach mutates the active
+		// socket index in the middle of recovery; B must still receive 1011.
+		queue.destroy(&a.priority_queue)
+		queue.init_from_slice(&a.priority_queue, nil)
+		worker_db_resync_workspace("ws")
+		testing.expect_value(t, a.state, .Closing)
+		testing.expect(t, nrc_sim_client_has_close_frame(&ctx.sim, b.sock, 1011, "Storage result unavailable; reconnect"))
+		{
+			fail := HTTP_Upgrade_Fail_Size_Allocator{backing = context.allocator, fail_size = size_of(Graceful_Close_Context)}
+			context.allocator = {procedure = http_upgrade_fail_size_allocator_proc, data = &fail}
+			nrc_sim_run_all_send_completions(&ctx.sim)
+		}
+		testing.expect_value(t, b.state, .Closing)
+		nrc_sim_run_all_close_completions(&ctx.sim)
+		testing.expect(t, connection_get_by_handle(a_handle) == nil && connection_get_by_handle(b_handle) == nil)
+		connection_test_live_count -= 2
+		ctx.conns[1], ctx.conns[2] = nil, nil
+		testing.expect(t, other.state < .Will_Close)
+	} else {
+		_ :: queue.DEFAULT_CAPACITY
+	}
+}
 
 // Feed serialized requests through the real dispatcher and inspect the queued
 // WebSocket response, after the normal worker loop consumes the DB completion.

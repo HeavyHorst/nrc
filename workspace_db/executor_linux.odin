@@ -797,7 +797,6 @@ chronicle_request_allowed :: proc(request: Request) -> bool {
 
 // Explicit whitelist: a new opcode stays on the writer until its handler has
 // been audited. Read-only SQLite handles also reject accidental main-DB writes.
-@(private)
 read_eligible :: proc(request: Request) -> bool {
 	if request.operation != .Command do return request.operation == .Get_Task
 	#partial switch request.opcode {
