@@ -139,7 +139,7 @@ func startServerProcessWithEnv(binPath, workDir string, extraEnv map[string]stri
 		return nil, fmt.Errorf("failed to start server process: %w", err)
 	}
 
-	if err := waitForServerReady(proc.cmd, 30*time.Second); err != nil {
+	if err := waitForServerReady(proc.cmd); err != nil {
 		stopServerProcess(proc)
 		return nil, fmt.Errorf("server did not become ready: %v\nserver logs:\n%s", err, proc.logs.String())
 	}
@@ -269,7 +269,8 @@ func cleanupSharedServer() {
 	stopSharedServerIfRunning()
 }
 
-func waitForServerReady(cmd *exec.Cmd, timeout time.Duration) error {
+func waitForServerReady(cmd *exec.Cmd) error {
+	const timeout = 30 * time.Second
 	deadline := time.Now().Add(timeout)
 	lastErr := error(nil)
 

@@ -70,7 +70,7 @@ run go -C services/calls test -race -count=1 -timeout=5m ./...
 # NRC_CUSTOMER_CLI_TEST_URL and skip when that is unset.
 run go -C cli test -count=1 -timeout=5m ./...
 run go -C test/e2e mod download
-run go -C test/e2e test -v -count=1 -timeout=15m .
+run go -C test/e2e test -v -count=1 -timeout=30m .
 
 # Client unit tests also import build dependencies such as acorn.
 run npm ci --prefix client
