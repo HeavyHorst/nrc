@@ -716,6 +716,56 @@ test_send_queue_destroy_releases_queued_shared_broadcast_refs :: proc(t: ^testin
 }
 
 @(test)
+test_outbox_payload_bytes_at_equal_depth :: proc(t: ^testing.T) {
+	worker_state_init_core(nil, 95)
+	defer worker_state_destroy_core_for_test()
+	frames :: 24
+	c := connection_test_install_fake({sock = net.TCP_Socket(492_003), state = .Idle, init_send_queue = true})
+	if !testing.expect(t, c != nil) do return
+	defer connection_test_uninstall(c)
+	c.is_sending = true
+	baseline := td.spool.used
+	allocs := td.spool.live_allocs
+	used: [3]u64
+	for scenario in 0 ..< 3 {
+		size := scenario == 0 ? 64 : 8192
+		shared: ^Broadcast_Buffer
+		if scenario == 2 {
+			shared = new(Broadcast_Buffer, byte_pool.allocator(td.spool))
+			if !testing.expect(t, shared != nil) do return
+			data, err := byte_pool.alloc(td.spool, uint(size))
+			if !testing.expect_value(t, err, runtime.Allocator_Error.None) {
+				free(shared, byte_pool.allocator(td.spool))
+				return
+			}
+			shared.data = data
+			shared.pool = td.spool
+			shared.ref_count = 1
+		}
+		for _ in 0 ..< frames {
+			if shared != nil {
+				shared_frame_retain(shared)
+				testing.expect(t, nrc_send_frame(c, Frame_Lease(Shared_Frame_Lease{buffer = shared})))
+			} else {
+				buf, err := byte_pool.alloc(td.spool, uint(size))
+				if !testing.expect_value(t, err, runtime.Allocator_Error.None) do return
+				testing.expect(t, send_pooled_buffer(c, buf))
+			}
+		}
+		if shared != nil do shared_frame_release(shared)
+		testing.expect_value(t, send_queue_len(c), frames)
+		used[scenario] = td.spool.used - baseline
+		testing.expect_value(t, td.spool.live_allocs - allocs, uint(shared == nil ? frames : 2))
+		send_queue_drain(c)
+		testing.expect_value(t, td.spool.used, baseline)
+		testing.expect_value(t, td.spool.live_allocs, allocs)
+	}
+	testing.expect(t, used[1] >= frames * 8192 && used[1] > used[0])
+	testing.expect(t, used[2] >= 8192 && used[2] < used[1])
+	fmt.printfln("Outbox pool bytes at %d frames: small=%d large=%d shared=%d", frames, used[0], used[1], used[2])
+}
+
+@(test)
 test_simulation_process_send_queue_batch_path_captures_writev_and_releases_buffers :: proc(t: ^testing.T) {
 	when !NRC_SIMULATION {
 		return
