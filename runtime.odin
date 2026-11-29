@@ -235,7 +235,13 @@ nrc_io_send_all :: #force_inline proc(c: ^NRC_Connection, buf: []byte, item: Sen
 			return
 		}
 	}
-	completion := new(Queued_Send_Completion)
+	completion, err := new(Queued_Send_Completion)
+	if err != nil {
+		// No transport operation owns the item. Use the normal terminal path
+		// to release the lease and pin and disconnect rather than lose a frame.
+		on_queued_send_complete(c.sock, submitted_item, 0, net.TCP_Send_Error(.Not_Connected))
+		return
+	}
 	completion.sock = c.sock
 	completion.item = submitted_item
 	nbio.send_all(&td.io, c.sock, buf, completion, on_queued_send_complete_context)

@@ -187,9 +187,16 @@ handle_outbox_result :: proc(c: ^NRC_Connection, action: Send_Completion_Action,
 	if action == .Peer_Close_After_Send {
 		connection_close(c, false)
 	} else if action == .Close_After_Send && connection_io_pin(c) {
+		io_ctx := Connection_IO_Context{sock = c.sock, handle = c.handle, pinned = true}
+		ctx := graceful_close_context_new(c)
+		if ctx == nil {
+			connection_close(c, false)
+			connection_io_unpin(io_ctx)
+			return
+		}
 		nrc_io_shutdown_send(
-			Connection_IO_Context{sock = c.sock, handle = c.handle, pinned = true},
-			graceful_close_context_new(c),
+			io_ctx,
+			ctx,
 			on_graceful_close_shutdown_complete,
 			graceful_close_context_discard,
 		)
