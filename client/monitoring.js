@@ -227,12 +227,14 @@ window.NRCMonitoring = (() => {
     } while (true);
   }
   async function incidentQuery(cursor = null) {
-    const view = new DataView(new ArrayBuffer(23));
+    const view = new DataView(new ArrayBuffer(24));
     view.setUint16(0, 79); view.setBigInt64(6, BigInt(cursor?.cursor_opened_at || '0'));
     view.setBigUint64(14, BigInt(cursor?.cursor_id || '0')); view.setUint8(22, 16);
+    view.setUint8(23, cursor?.cursor_priority || 0);
     const next = await rpc(view.buffer, 184);
     if (next.has_more && (!next.rows.length || BigInt(next.cursor_opened_at) <= 0n || BigInt(next.cursor_id) <= 0n || cursor &&
-      (BigInt(next.cursor_opened_at) > BigInt(cursor.cursor_opened_at) || next.cursor_opened_at === cursor.cursor_opened_at && BigInt(next.cursor_id) >= BigInt(cursor.cursor_id)))) throw new Error('Incident cursor did not advance.');
+      (next.cursor_priority > cursor.cursor_priority || next.cursor_priority === cursor.cursor_priority &&
+      (BigInt(next.cursor_opened_at) > BigInt(cursor.cursor_opened_at) || next.cursor_opened_at === cursor.cursor_opened_at && BigInt(next.cursor_id) >= BigInt(cursor.cursor_id))))) throw new Error('Incident cursor did not advance.');
     return next;
   }
   function statusQuery(id = '0', cursor = null, retired = false) {
@@ -431,7 +433,15 @@ window.NRCMonitoring = (() => {
         const next = await incidentQuery(more ? page : null);
         if (token !== generation) return;
         const replacement = next.rows.map(row => ({ assetId: BigInt(row.id), assetType: 16, preview: row.preview, payload: row.payload }));
-        rows = more ? [...rows, ...replacement] : replacement;
+        // Recovery can move an already loaded incident into a later page.
+        // Replace its stale state without changing the server's saved cursor.
+        rows = [...new Map((more ? [...rows, ...replacement] : replacement).map(row => [row.assetId, row])).values()];
+        rows.sort((a, b) => {
+          const left = metadata(a), right = metadata(b);
+          const priority = Number(right.status === 'firing') - Number(left.status === 'firing');
+          const opened = BigInt(left.opened_at), other = BigInt(right.opened_at);
+          return priority || (opened > other ? -1 : opened < other ? 1 : a.assetId > b.assetId ? -1 : a.assetId < b.assetId ? 1 : 0);
+        });
         page = next;
       }
       el('monitorStatus').textContent = `${rows.length} LOADED${page?.has_more ? ' · MORE AVAILABLE' : ''} · ${new Date().toLocaleTimeString()}`;

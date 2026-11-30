@@ -45,12 +45,11 @@ try {
   assert.deepEqual(await defaultIncident.locator('..').locator('.customer-meta').allTextContents(), ['#52 · MONITOR #12']);
   assert.deepEqual(await page.locator('#monitorList th').allTextContents(), ['INCIDENT', 'STATE', 'TIMING', 'ACKNOWLEDGED', 'ASSIGNEE']);
   const incidentOrder = () => page.locator('#monitorList [data-incident]').evaluateAll(elements => elements.map(element => element.dataset.incident));
-  assert.deepEqual(await incidentOrder(), ['51', '52'], 'Opening time takes precedence over incident ID');
+  assert.deepEqual(await incidentOrder(), ['51', '52'], 'Firing incidents precede recovered incidents');
   await page.evaluate(() => { monitorFixture.incidentOverrides = { '52': { opened_at: String(BigInt(Date.now()) * 1000000n) } }; });
   await page.click('#monitorRefresh');
-  await page.waitForFunction(() => document.querySelector('#monitorList [data-incident]')?.dataset.incident === '52');
-  assert.deepEqual(await incidentOrder(), ['52', '51'], 'A newer recovered incident precedes an older firing incident');
-  await page.evaluate(() => { monitorFixture.incidentOverrides = { '51': { opened_at: '1000000000000000000' }, '52': { opened_at: '1000000000000000000' } }; });
+  assert.deepEqual(await incidentOrder(), ['51', '52'], 'Even a newer recovered incident stays below an older firing incident');
+  await page.evaluate(() => { monitorFixture.incidentOverrides = { '51': { status: 'recovered', opened_at: '1000000000000000000' }, '52': { opened_at: '1000000000000000000' } }; });
   await page.click('#monitorRefresh');
   assert.deepEqual(await incidentOrder(), ['52', '51'], 'Equal opening times use descending incident IDs');
   await page.evaluate(() => { delete monitorFixture.incidentOverrides; });
@@ -60,19 +59,27 @@ try {
   await page.evaluate(() => {
     monitorFixture.incidentRequests = [];
     monitorFixture.incidentRows = Array.from({ length: 35 }, (_, i) => ({
-      assetId: BigInt(100 + i), payload: '{}', preview: JSON.stringify({ version: 1, title: `Incident ${100 + i}`, status: 'recovered', monitor_id: '12', opened_at: String(1700000000000000000n + BigInt(i) * 60000000000n), closed_at: String(1700000100000000000n + BigInt(i) * 60000000000n) }),
+      assetId: BigInt(100 + i), payload: '{}', preview: JSON.stringify({ version: 1, title: `Incident ${100 + i}`, status: i < 18 ? 'firing' : 'recovered', monitor_id: '12', opened_at: String(1700000000000000000n + BigInt(i) * 60000000000n), closed_at: i < 18 ? '' : String(1700000100000000000n + BigInt(i) * 60000000000n) }),
     }));
   });
   await page.click('#monitorRefresh');
-  await page.waitForSelector('[data-incident="134"]');
+  await page.waitForSelector('[data-incident="117"]');
   assert.equal(await page.locator('#monitorList [data-incident]').count(), 16, 'Initial incident load is one bounded page');
   assert.equal(await page.evaluate(() => monitorFixture.incidentRequests.length), 1, 'Does not eagerly request all incident pages');
   assert.match(await page.locator('#monitorSummary').textContent(), /MORE INCIDENTS AVAILABLE/);
+  await page.evaluate(() => {
+    // Recover both an already seen incident and the saved firing cursor.
+    for (const row of monitorFixture.incidentRows) if ([117n, 102n].includes(row.assetId)) {
+      const preview = JSON.parse(row.preview);
+      row.preview = JSON.stringify({ ...preview, status: 'recovered', closed_at: preview.opened_at });
+    }
+  });
   for (const count of [32, 35]) {
     await page.evaluate(() => { const scroller = document.querySelector('#monitorRegisterScroll'); scroller.scrollTop = scroller.scrollHeight; scroller.dispatchEvent(new Event('scroll')); });
     await page.waitForFunction(count => document.querySelectorAll('#monitorList [data-incident]').length === count, count);
   }
-  assert.deepEqual(await incidentOrder(), Array.from({ length: 35 }, (_, i) => String(134 - i)), 'Scrolling preserves newest-first order without gaps or duplicates');
+  assert.deepEqual(await incidentOrder(), [...Array.from({ length: 18 }, (_, i) => 117 - i).filter(id => id !== 117 && id !== 102).map(String), ...Array.from({ length: 18 }, (_, i) => String(134 - i)), '102'], 'Recovery during paging replaces stale identities and keeps firing first across the saved cursor boundary');
+  assert.match(await page.locator('#monitorSummary').textContent(), /16 FIRING/);
   assert.equal(await page.evaluate(() => monitorFixture.incidentRequests.length), 3);
   assert.doesNotMatch(await page.locator('#monitorSummary').textContent(), /MORE INCIDENTS AVAILABLE/);
   await page.evaluate(() => { delete monitorFixture.incidentRows; });

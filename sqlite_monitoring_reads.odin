@@ -17,6 +17,7 @@ Incident_Row :: struct {
 Incident_Page :: struct {
 	version:                     int,
 	cursor_opened_at, cursor_id: string,
+	cursor_priority:             u8,
 	has_more:                    bool,
 	rows:                        [dynamic]Incident_Row,
 }
@@ -30,10 +31,10 @@ sqlite_list_incidents :: proc(store: ^db.Store, request: ^db.Request, output: ^d
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
 	query := fmt.aprintf(
-		`SELECT id,incident_opened_at
+		`SELECT id,incident_opened_at,incident_priority
  FROM assets INDEXED BY incident_opened_page WHERE workspace=?1 AND asset_type=16%s
- ORDER BY incident_opened_at DESC,id DESC LIMIT ?4`,
-		r.cursor_id == 0 ? "" : " AND (incident_opened_at,id)<(?2,?3)",
+ ORDER BY incident_priority DESC,incident_opened_at DESC,id DESC LIMIT ?4`,
+		r.cursor_id == 0 ? "" : " AND (incident_priority,incident_opened_at,id)<(?5,?2,?3)",
 	)
 	s: ^sql.Statement
 	rc := sql.prepare_v2(store.db, strings.clone_to_cstring(query), -1, &s, nil)
@@ -43,12 +44,14 @@ sqlite_list_incidents :: proc(store: ^db.Store, request: ^db.Request, output: ^d
 	if r.cursor_id != 0 {
 		if rc = sql.bind_int64(s, 2, r.cursor_opened_at); rc != sql.OK do return rc
 		if rc = sql.bind_id(s, 3, r.cursor_id); rc != sql.OK do return rc
+		if rc = sql.bind_int64(s, 5, i64(r.cursor_priority)); rc != sql.OK do return rc
 	}
 	if rc = sql.bind_int64(s, 4, i64(r.limit) + 1); rc != sql.OK do return rc
 	page := Incident_Page {
 		version          = 1,
 		cursor_opened_at = fmt.aprintf("%d", r.cursor_opened_at),
 		cursor_id        = fmt.aprintf("%d", r.cursor_id),
+		cursor_priority  = r.cursor_priority,
 	}
 	page.rows = make([dynamic]Incident_Row, 0, int(r.limit))
 	size := 512
@@ -70,6 +73,7 @@ sqlite_list_incidents :: proc(store: ^db.Store, request: ^db.Request, output: ^d
 		size += len(encoded) + 1
 		append(&page.rows, row)
 		page.cursor_id = row.id; page.cursor_opened_at = fmt.aprintf("%d", opened)
+		page.cursor_priority = u8(sql.column_int64(s, 2))
 	}
 	encoded, encode_err := json.marshal(page); if encode_err != nil do return sql.CONSTRAINT
 	context.allocator = backing

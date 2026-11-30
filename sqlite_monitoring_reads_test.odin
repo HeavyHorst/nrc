@@ -35,6 +35,7 @@ prop_sqlite_incident_pages :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 	model: [24]struct {
 		id:     u64,
 		opened: i64,
+		firing: bool,
 		seen:   bool,
 	}
 	if db.begin(&store) != sql.OK do return hgl.interesting("begin incident fixture")
@@ -44,15 +45,16 @@ prop_sqlite_incident_pages :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 		if e1 == .Stop_Test || e2 == .Stop_Test do return hgl.abort()
 		if e1 != nil || e2 != nil do return hgl.interesting("draw incident model")
 		row.id = (id & ~u64(255)) | u64(i + 1); row.opened = opened
+		row.firing = i % 3 == 0
 		preview, encode_err := json.marshal(
 			Incident_Record {
 				version = 1,
 				title = "Disk",
 				monitor_id = "1",
 				instance_id = "1",
-				status = "recovered",
+				status = row.firing ? "firing" : "recovered",
 				opened_at = fmt.aprintf("%d", opened),
-				closed_at = "5",
+				closed_at = row.firing ? "" : "5",
 			},
 		)
 		if encode_err != nil do return hgl.interesting("encode incident fixture")
@@ -83,8 +85,8 @@ prop_sqlite_incident_pages :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 		if e == .Stop_Test do return hgl.abort()
 		if e != nil do return hgl.interesting("draw incident page size")
 		cursor.limit = u8(limit)
-		wire: [23]byte
-		if pr.serializeListIncidentsRequest(cursor, wire[:]) != 23 do return hgl.interesting("encode model cursor")
+		wire: [24]byte
+		if pr.serializeListIncidentsRequest(cursor, wire[:]) != 24 do return hgl.interesting("encode model cursor")
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
 		request := db.Request {
 			operation = .Command,
@@ -103,13 +105,19 @@ prop_sqlite_incident_pages :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 			best := -1
 			for candidate, i in model {
 				if candidate.seen do continue
-				if best < 0 || candidate.opened > model[best].opened || candidate.opened == model[best].opened && candidate.id > model[best].id do best = i
+				if best < 0 ||
+				   candidate.firing && !model[best].firing ||
+				   candidate.firing == model[best].firing &&
+					   (candidate.opened > model[best].opened || candidate.opened == model[best].opened && candidate.id > model[best].id) {
+					best = i
+				}
 			}
 			if best < 0 || row.id != fmt.aprintf("%d", model[best].id) do return hgl.interesting("incident order, duplicates or workspace leakage")
 			model[best].seen = true; consumed += 1
 			cursor.cursor_opened_at = model[best].opened; cursor.cursor_id = model[best].id
+			cursor.cursor_priority = model[best].firing ? 1 : 0
 		}
-		if page.cursor_id != fmt.aprintf("%d", cursor.cursor_id) || page.cursor_opened_at != fmt.aprintf("%d", cursor.cursor_opened_at) do return hgl.interesting("incident cursor progress")
+		if page.cursor_priority != cursor.cursor_priority || page.cursor_id != fmt.aprintf("%d", cursor.cursor_id) || page.cursor_opened_at != fmt.aprintf("%d", cursor.cursor_opened_at) do return hgl.interesting("incident cursor progress")
 		if len(page.rows) == 0 do return consumed == len(model) ? hgl.valid() : hgl.interesting("incident rows lost")
 	}
 	return hgl.interesting("incident pagination did not terminate")
@@ -131,15 +139,15 @@ test_sqlite_incident_history_pages :: proc(t: ^testing.T) {
 		limit = 1024 * 1024,
 	}
 	defer db.destroy_command_output(&output)
-	put :: proc(store: ^db.Store, id: u64, opened, updated: i64, workspace := "w", payload := `{"instance":"disk"}`) -> c.int {
+	put :: proc(store: ^db.Store, id: u64, opened, updated: i64, workspace := "w", payload := `{"instance":"disk"}`, firing := false) -> c.int {
 		record := Incident_Record {
 			version     = 1,
 			title       = "Disk",
 			monitor_id  = "1",
 			instance_id = "1",
-			status      = "recovered",
+			status      = firing ? "firing" : "recovered",
 			opened_at   = fmt.aprintf("%d", opened),
-			closed_at   = fmt.aprintf("%d", opened + 1),
+			closed_at   = firing ? "" : fmt.aprintf("%d", opened + 1),
 		}
 		preview, err := json.marshal(record); if err != nil do return sql.ERROR
 		asset := pr.Asset {
@@ -162,12 +170,24 @@ test_sqlite_incident_history_pages :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, put(&store, 1, 900, 900, "foreign"), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
-	query :: proc(store: ^db.Store, output: ^db.Command_Output, opened: i64 = 0, id: u64 = 0, workspace := "w", limit: u8 = 2) -> (Incident_Page, c.int) {
+	query :: proc(
+		store: ^db.Store,
+		output: ^db.Command_Output,
+		opened: i64 = 0,
+		id: u64 = 0,
+		workspace := "w",
+		limit: u8 = 2,
+		priority: u8 = 0,
+	) -> (
+		Incident_Page,
+		c.int,
+	) {
 		db.destroy_command_output(output); output.limit = 1024 * 1024
-		wire: [21]byte
+		wire: [22]byte
 		endian.put_u32(wire[:], .Big, 123)
 		endian.put_i64(wire[4:], .Big, opened)
 		endian.put_u64(wire[12:], .Big, id); wire[20] = limit
+		wire[21] = priority
 		request := db.Request {
 			operation = .Command,
 			opcode    = .C_ListIncidents,
@@ -245,6 +265,33 @@ test_sqlite_incident_history_pages :: proc(t: ^testing.T) {
 		testing.expect_value(t, row.id, fmt.aprintf("%d", 18 - first_count - i))
 		testing.expect_value(t, row.payload, identity)
 	}
+	// Saved priority is a boundary even if the firing cursor vanishes or recovers.
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	testing.expect_value(t, put(&store, 2, 10, 1, "moving", firing = true), sql.OK)
+	testing.expect_value(t, put(&store, 3, 5, 1, "moving", firing = true), sql.OK)
+	testing.expect_value(t, put(&store, 9, 30, 1, "moving"), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	moving, moving_rc := query(&store, &output, workspace = "moving", limit = 1)
+	if !testing.expect(t, moving_rc == sql.OK && len(moving.rows) == 1 && moving.rows[0].id == "2" && moving.cursor_priority == 1) do return
+	testing.expect_value(t, sql.exec(store.db, "DELETE FROM assets WHERE workspace=CAST('moving' AS BLOB) AND id=x'0000000000000002'", nil, nil, nil), sql.OK)
+	moving, moving_rc = query(&store, &output, 10, 2, "moving", 1, 1)
+	if !testing.expect(t, moving_rc == sql.OK && len(moving.rows) == 1 && moving.rows[0].id == "3" && moving.cursor_priority == 1) do return
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	testing.expect_value(
+		t,
+		sql.exec(
+			store.db,
+			"UPDATE assets SET preview=CAST(json_set(CAST(preview AS TEXT),'$.status','recovered','$.closed_at','6') AS BLOB) WHERE workspace=CAST('moving' AS BLOB) AND id=x'0000000000000003'",
+			nil,
+			nil,
+			nil,
+		),
+		sql.OK,
+	)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	moving, moving_rc = query(&store, &output, 5, 3, "moving", 2, 1)
+	testing.expect(t, moving_rc == sql.OK && len(moving.rows) == 2 && !moving.has_more && moving.cursor_priority == 0)
+	if len(moving.rows) == 2 do testing.expect(t, moving.rows[0].id == "9" && moving.rows[1].id == "3")
 }
 
 @(test)

@@ -121,7 +121,28 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 14
+## SQLite schema 15
+
+Incident pages put firing episodes before other lifecycle states, with newest
+opening time and descending unsigned ID within each group. The index is
+`incident_opened_page(workspace, incident_priority DESC, incident_opened_at DESC, id DESC)`
+with `WHERE asset_type=16`. Both virtual columns read canonical preview fields;
+recovery updates priority automatically, while acknowledgment and assignment do
+not. The continuation includes the priority as well as opening time and ID, so
+crossing from firing into history remains an indexed seek, even after deletion
+of the cursor record. Concurrent lifecycle changes are live data, not a frozen
+snapshot; refresh to reconcile incidents that move between groups.
+
+Use the stopped-backup/rehearsal procedure below for each schema-14 shard, but
+run `.read workspace_db/incident_priority.sql` and require schema 15. The normal
+deployment does not migrate databases. A rollback needs the schema-14 stopped
+backup before starting an older binary; restore loses subsequent writes.
+Client and server must be updated together: opcode 79 now requires a 22-byte
+body including the final priority byte (0=history, 1=firing). Existing open browser
+tabs must reload; old 21-byte requests are rejected rather than losing rows at
+the group boundary. Responses add `cursor_priority` to the existing page JSON.
+
+## Historical SQLite schema 14 migration
 
 Incident history uses a partial index on `(workspace, incident_opened_at DESC, id DESC)`.
 The virtual `incident_opened_at` column reads the canonical preview's `opened_at`;

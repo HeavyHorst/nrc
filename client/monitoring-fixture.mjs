@@ -31,17 +31,19 @@ export function installMonitoringFixture() {
     const v = new DataView(buffer), op = v.getUint16(0);
     if (op === 79) {
       const opened = v.getBigInt64(6), cursor = v.getBigUint64(14), limit = v.getUint8(22);
-      f.incidentRequests.push({ opened: String(opened), cursor: String(cursor), limit });
+      const priority = v.getUint8(23);
+      const rank = a => Number(JSON.parse(a.preview).status === 'firing');
+      f.incidentRequests.push({ opened: String(opened), cursor: String(cursor), limit, priority });
       const assets = f.empty ? [] : f.incidentRows || ['51', '52'].map(asset);
       const matching = assets.filter(a => {
         const at = BigInt(JSON.parse(a.preview).opened_at);
-        return !cursor || at < opened || at === opened && a.assetId < cursor;
+        return !cursor || rank(a) < priority || rank(a) === priority && (at < opened || at === opened && a.assetId < cursor);
       }).sort((a, b) => {
         const at = BigInt(JSON.parse(a.preview).opened_at), bt = BigInt(JSON.parse(b.preview).opened_at);
-        return at > bt ? -1 : at < bt ? 1 : a.assetId > b.assetId ? -1 : a.assetId < b.assetId ? 1 : 0;
+        return rank(b) - rank(a) || (at > bt ? -1 : at < bt ? 1 : a.assetId > b.assetId ? -1 : a.assetId < b.assetId ? 1 : 0);
       });
       const selected = matching.slice(0, limit), last = selected.at(-1);
-      const page = { version: 1, cursor_id: String(last?.assetId || cursor), cursor_opened_at: last ? JSON.parse(last.preview).opened_at : String(opened), has_more: matching.length > limit,
+      const page = { version: 1, cursor_priority: last ? rank(last) : priority, cursor_id: String(last?.assetId || cursor), cursor_opened_at: last ? JSON.parse(last.preview).opened_at : String(opened), has_more: matching.length > limit,
         rows: selected.map(a => ({ id: String(a.assetId), preview: a.preview, payload: a.payload })) };
       const body = new TextEncoder().encode(JSON.stringify(page)), response = new DataView(new ArrayBuffer(6 + body.length));
       response.setUint16(0, 184); response.setUint32(2, v.getUint32(2)); new Uint8Array(response.buffer, 6).set(body);

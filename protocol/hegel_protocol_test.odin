@@ -262,24 +262,28 @@ prop_incident_page_request :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 	limit, e3 := hgl.draw_i64(tc, 1, 16)
 	correlation, e4 := hgl.draw_u32(tc, 0, max(u32))
 	cut, e5 := hgl.draw_i64(tc, 0, 20)
-	for err in ([?]hgl.Draw_Error{e1, e2, e3, e4, e5}) {
+	priority, e6 := hgl.draw_i64(tc, 0, 1)
+	for err in ([?]hgl.Draw_Error{e1, e2, e3, e4, e5, e6}) {
 		if err == .Stop_Test do return hgl.abort()
 		if err != nil do return hgl.interesting("draw incident page input")
 	}
-	request := ListIncidentsRequest{correlation, id == 0 ? 0 : opened, id, u8(limit)}
-	buf: [24]byte
-	if serializeListIncidentsRequest(request, buf[:]) != 23 || get_opcode(buf[:23]) != .C_ListIncidents do return hgl.interesting("incident serialization")
-	parsed, err := parseListIncidentsRequest(buf[2:23])
+	request := ListIncidentsRequest{correlation, id == 0 ? 0 : opened, id, u8(limit), u8(priority)}
+	buf: [25]byte
+	if serializeListIncidentsRequest(request, buf[:]) != 24 || get_opcode(buf[:24]) != .C_ListIncidents do return hgl.interesting("incident serialization")
+	parsed, err := parseListIncidentsRequest(buf[2:24])
 	if err != nil || parsed != request do return hgl.interesting("incident cursor roundtrip")
 	if _, err = parseListIncidentsRequest(buf[2:2 + int(cut)]); err == nil do return hgl.interesting("truncated incident request accepted")
-	if _, err = parseListIncidentsRequest(buf[2:24]); err == nil do return hgl.interesting("extended incident request accepted")
+	if _, err = parseListIncidentsRequest(buf[2:25]); err == nil do return hgl.interesting("extended incident request accepted")
+	buf[23] = 2
+	if _, err = parseListIncidentsRequest(buf[2:24]); err == nil do return hgl.interesting("invalid incident priority accepted")
+	buf[23] = u8(priority)
 	buf[22] = u8(limit) + 16
-	if _, err = parseListIncidentsRequest(buf[2:23]); err == nil do return hgl.interesting("unbounded incident page accepted")
+	if _, err = parseListIncidentsRequest(buf[2:24]); err == nil do return hgl.interesting("unbounded incident page accepted")
 	buf[22] = u8(limit)
 	endian.put_i64(buf[6:], .Big, -opened)
-	if _, err = parseListIncidentsRequest(buf[2:23]); err == nil do return hgl.interesting("negative incident cursor accepted")
+	if _, err = parseListIncidentsRequest(buf[2:24]); err == nil do return hgl.interesting("negative incident cursor accepted")
 	endian.put_i64(buf[6:], .Big, id == 0 ? opened : 0)
-	if _, err = parseListIncidentsRequest(buf[2:23]); err == nil do return hgl.interesting("partial incident cursor accepted")
+	if _, err = parseListIncidentsRequest(buf[2:24]); err == nil do return hgl.interesting("partial incident cursor accepted")
 	return hgl.valid()
 }
 

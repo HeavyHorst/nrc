@@ -1375,6 +1375,7 @@ function decodeServerFrame(view) {
       catch { throw new ProtocolError('Invalid incident history JSON'); }
       const integer = value => typeof value === 'string' && /^\d+$/.test(value);
       if (!page || page.version !== 1 || !Array.isArray(page.rows) || page.rows.length > 16 ||
+          ![0, 1].includes(page.cursor_priority) ||
           typeof page.has_more !== 'boolean' || !integer(page.cursor_id) || !integer(page.cursor_opened_at) ||
           page.rows.some(row => !row || !integer(row.id) || BigInt(row.id) === 0n || typeof row.preview !== 'string' || typeof row.payload !== 'string')) {
         throw new ProtocolError('Invalid incident history page');
