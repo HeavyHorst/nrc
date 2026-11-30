@@ -114,6 +114,8 @@ const Opcode = {
   C_QueryMonitorStatus: 73,
   C_ListOpenIncidents: 76,
   S_OpenIncidentPage: 181,
+  C_ListIncidents: 79,
+  S_IncidentPage: 184,
   C_Review: 77,
   S_Review: 182,
   C_ActOnIncident: 70,
@@ -1957,6 +1959,7 @@ function handleBinaryMessage(arrayBuffer) {
         break;
       case Opcode.S_MonitorStatusPage:
       case Opcode.S_OpenIncidentPage:
+      case Opcode.S_IncidentPage:
       case Opcode.S_IncidentActionApplied:
         window.NRCMonitoring?.handlePage(dataView);
         break;

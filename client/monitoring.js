@@ -191,10 +191,11 @@ window.NRCMonitoring = (() => {
         if (view.byteLength !== 23 || String(view.getBigUint64(6)) !== request.subject || view.getBigInt64(14) <= 0n || view.getUint8(22) > 1) throw new Error('Invalid incident receipt.');
         request.resolve(null);
       } else {
-        const page = JSON.parse(new TextDecoder().decode(new Uint8Array(view.buffer, view.byteOffset + 6, view.byteLength - 6)));
+        const page = request.response === 184 ? NRCFrames.decodeServerFrame(view).page : JSON.parse(new TextDecoder().decode(new Uint8Array(view.buffer, view.byteOffset + 6, view.byteLength - 6)));
         if (page.version !== 1 || !Array.isArray(page.rows) || page.rows.length > 16) throw new Error('Invalid status page.');
-        if (request.response === 181) {
+        if (request.response === 181 || request.response === 184) {
           if (typeof page.has_more !== 'boolean' || !/^\d+$/.test(page.cursor_id) || page.rows.some(row => !/^[1-9]\d*$/.test(row.id) || typeof row.preview !== 'string')) throw new Error('Invalid open incident page.');
+          if (request.response === 184 && (!/^\d+$/.test(page.cursor_opened_at) || page.rows.some(row => typeof row.payload !== 'string'))) throw new Error('Invalid incident history page.');
         } else if (page.monitor_id !== request.subject) throw new Error('Status scope mismatch.');
         request.resolve(page);
       }
@@ -224,6 +225,15 @@ window.NRCMonitoring = (() => {
       if (next <= cursor) throw new Error('Incident cursor did not advance.');
       cursor = next;
     } while (true);
+  }
+  async function incidentQuery(cursor = null) {
+    const view = new DataView(new ArrayBuffer(23));
+    view.setUint16(0, 79); view.setBigInt64(6, BigInt(cursor?.cursor_opened_at || '0'));
+    view.setBigUint64(14, BigInt(cursor?.cursor_id || '0')); view.setUint8(22, 16);
+    const next = await rpc(view.buffer, 184);
+    if (next.has_more && (!next.rows.length || BigInt(next.cursor_opened_at) <= 0n || BigInt(next.cursor_id) <= 0n || cursor &&
+      (BigInt(next.cursor_opened_at) > BigInt(cursor.cursor_opened_at) || next.cursor_opened_at === cursor.cursor_opened_at && BigInt(next.cursor_id) >= BigInt(cursor.cursor_id)))) throw new Error('Incident cursor did not advance.');
+    return next;
   }
   function statusQuery(id = '0', cursor = null, retired = false) {
     const search = new TextEncoder().encode(id === '0' ? el('monitorSearch').value.trim() : '');
@@ -309,7 +319,7 @@ window.NRCMonitoring = (() => {
   function table(headers, body, extraClass = '') { return `<table class="task-table monitor-table${extraClass}"><thead><tr>${headers.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>`; }
   function loadMoreNearEnd() {
     const scroller = el('monitorRegisterScroll');
-    if (!active() || tab !== 'status' || loading || pageError || !ready() || !page?.has_more || !scroller?.clientHeight) return;
+    if (!active() || loading || pageError || !ready() || !page?.has_more || !scroller?.clientHeight) return;
     if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 400) void refresh(true);
   }
   function render() {
@@ -341,7 +351,7 @@ window.NRCMonitoring = (() => {
     el('monitorFilterScope').textContent = tab === 'status' ? 'ALL WORKSPACE MONITORS · COUNTS: LOADED MATCHES · PROBLEMS FIRST' : 'SEARCH & COUNTS: LOADED INCIDENTS';
     const counts = tab === 'status' ? visible.reduce((s, row) => s.map((n, i) => n + row.counts[i]), Array(9).fill(0)) : null;
     const firing = tab === 'status' ? counts[0] : visible.filter(a => metadata(a).status === 'firing').length;
-    el('monitorSummary').innerHTML = `<span class="monitor-summary-counts"><span>${visible.length} / ${rows.length} LOADED ${tab === 'status' ? 'MONITORS' : 'INCIDENTS'}</span>${tab === 'status' ? `<span>· ${counts.reduce((a, b) => a + b, 0)} INSTANCES</span>` : ''}<span class="monitor-state"${firing ? ' data-state="firing"' : ''}>· ${firing} FIRING</span>${tab === 'status' ? `<span>· ${counts[1]} PENDING</span>` : ''}</span>${tab === 'status' && page?.has_more ? '<span class="monitor-summary-more">MORE MONITORS AVAILABLE →</span>' : ''}`;
+    el('monitorSummary').innerHTML = `<span class="monitor-summary-counts"><span>${visible.length} / ${rows.length} LOADED ${tab === 'status' ? 'MONITORS' : 'INCIDENTS'}</span>${tab === 'status' ? `<span>· ${counts.reduce((a, b) => a + b, 0)} INSTANCES</span>` : ''}<span class="monitor-state"${firing ? ' data-state="firing"' : ''}>· ${firing} FIRING</span>${tab === 'status' ? `<span>· ${counts[1]} PENDING</span>` : ''}</span>${page?.has_more ? `<span class="monitor-summary-more">MORE ${tab === 'status' ? 'MONITORS' : 'INCIDENTS'} AVAILABLE →</span>` : ''}`;
     const renderRow = row => {
       const node = document.createElement('tr');
       if (tab === 'status') node.innerHTML = `<td><button class="task-row-open" data-monitor="${esc(row.id)}">${esc(row.name)}</button><span class="customer-meta">#${esc(row.id)} · ${row.counts.reduce((a, b) => a + b, 0)} instances · ${row.counts[0]} firing</span></td><td>${badge(row.status)}<span class="customer-meta">${esc(stamp(row.evaluated_at))}</span></td><td class="monitor-history-cell" data-history-monitor="${esc(row.id)}" data-history-part="trail">${historyDisplay(row, 'trail')}</td><td data-history-monitor="${esc(row.id)}" data-history-part="metrics">${historyDisplay(row, 'metrics')}</td>`;
@@ -418,13 +428,11 @@ window.NRCMonitoring = (() => {
         const ids = new Set(rows.map(row => row.id));
         for (const id of registerHistory.keys()) if (!ids.has(id)) registerHistory.delete(id);
       } else {
-        const result = await window.NRCAssets.requestAllAssets(0n, 16, { fullContent: true, isCancelled: () => token !== generation });
+        const next = await incidentQuery(more ? page : null);
         if (token !== generation) return;
-        rows = result.assets.sort((a, b) => {
-          const am = metadata(a), bm = metadata(b);
-          const rank = m => m.status === 'firing' ? (m.acknowledged_by ? 1 : 0) : 2;
-          return rank(am) - rank(bm) || (a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0);
-        }); page = null;
+        const replacement = next.rows.map(row => ({ assetId: BigInt(row.id), assetType: 16, preview: row.preview, payload: row.payload }));
+        rows = more ? [...rows, ...replacement] : replacement;
+        page = next;
       }
       el('monitorStatus').textContent = `${rows.length} LOADED${page?.has_more ? ' · MORE AVAILABLE' : ''} · ${new Date().toLocaleTimeString()}`;
     } catch (error) { if (token === generation) { pageError = true; el('monitorStatus').textContent = `${error.message} · DISPLAYED ROWS MAY BE STALE`; } }

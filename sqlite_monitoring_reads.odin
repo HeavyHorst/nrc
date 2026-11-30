@@ -11,6 +11,75 @@ import pr "protocol"
 import sql "sqlite"
 import db "workspace_db"
 
+Incident_Row :: struct {
+	id, preview, payload: string,
+}
+Incident_Page :: struct {
+	version:                     int,
+	cursor_opened_at, cursor_id: string,
+	has_more:                    bool,
+	rows:                        [dynamic]Incident_Row,
+}
+
+sqlite_list_incidents :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
+	r, err := pr.parseListIncidentsRequest(request.body)
+	if err != nil do return sql.CONSTRAINT
+	backing := context.allocator
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil do return sql.NOMEM
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	query := fmt.aprintf(
+		`SELECT id,incident_opened_at
+ FROM assets INDEXED BY incident_opened_page WHERE workspace=?1 AND asset_type=16%s
+ ORDER BY incident_opened_at DESC,id DESC LIMIT ?4`,
+		r.cursor_id == 0 ? "" : " AND (incident_opened_at,id)<(?2,?3)",
+	)
+	s: ^sql.Statement
+	rc := sql.prepare_v2(store.db, strings.clone_to_cstring(query), -1, &s, nil)
+	if rc != sql.OK do return rc
+	defer sql.finalize(s)
+	if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
+	if r.cursor_id != 0 {
+		if rc = sql.bind_int64(s, 2, r.cursor_opened_at); rc != sql.OK do return rc
+		if rc = sql.bind_id(s, 3, r.cursor_id); rc != sql.OK do return rc
+	}
+	if rc = sql.bind_int64(s, 4, i64(r.limit) + 1); rc != sql.OK do return rc
+	page := Incident_Page {
+		version          = 1,
+		cursor_opened_at = fmt.aprintf("%d", r.cursor_opened_at),
+		cursor_id        = fmt.aprintf("%d", r.cursor_id),
+	}
+	page.rows = make([dynamic]Incident_Row, 0, int(r.limit))
+	size := 512
+	for {
+		rc = sql.step(s); if rc == sql.DONE do break
+		if rc != sql.ROW do return rc
+		if len(page.rows) == int(r.limit) {page.has_more = true; break}
+		id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
+		opened := sql.column_int64(s, 1)
+		asset, found, read_rc := sqlite_read_asset(store, request.workspace, request.actor, id, true)
+		if read_rc != sql.OK do return read_rc
+		if !found || asset.asset_type != .Incident || opened <= 0 do return sql.CORRUPT
+		row := Incident_Row{fmt.aprintf("%d", id), string(asset.preview), string(asset.payload)}
+		encoded, encode_err := json.marshal(row); if encode_err != nil do return sql.CONSTRAINT
+		if size + len(encoded) + 1 > 120000 {
+			if len(page.rows) == 0 do return sql.TOOBIG
+			page.has_more = true; break
+		}
+		size += len(encoded) + 1
+		append(&page.rows, row)
+		page.cursor_id = row.id; page.cursor_opened_at = fmt.aprintf("%d", opened)
+	}
+	encoded, encode_err := json.marshal(page); if encode_err != nil do return sql.CONSTRAINT
+	context.allocator = backing
+	buf, frame_rc := db.command_frame(output, 6 + len(encoded)); if frame_rc != sql.OK do return frame_rc
+	endian.put_u16(buf, .Big, u16(pr.Opcode.S_IncidentPage))
+	endian.put_u32(buf[2:], .Big, r.correlation_id)
+	copy(buf[6:], encoded)
+	return sql.OK
+}
+
 Open_Incident_Row :: struct {
 	id, preview: string,
 }

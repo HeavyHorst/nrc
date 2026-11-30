@@ -34,8 +34,10 @@ let copied = 0;
 
 for (const sourceDir of sourceDirs) {
   for (const name of fs.readdirSync(sourceDir).sort()) {
-    if (!name.endsWith(".bin")) continue;
-    const bytes = fs.readFileSync(path.join(sourceDir, name));
+    if (!name.endsWith(".bin") && !name.endsWith(".hex")) continue;
+    const bytes = name.endsWith(".hex")
+      ? Buffer.from(fs.readFileSync(path.join(sourceDir, name), "utf8").trim(), "hex")
+      : fs.readFileSync(path.join(sourceDir, name));
     if (bytes.length < 2) continue;
     const opcode = bytes.readUInt16BE(0);
     if (!supported.has(opcode)) continue;
@@ -51,7 +53,7 @@ for (const sourceDir of sourceDirs) {
       throw error;
     }
 
-    fs.copyFileSync(path.join(sourceDir, name), path.join(targetDir, name));
+    fs.writeFileSync(path.join(targetDir, name.replace(/\.hex$/, ".bin")), bytes);
     seen.set(opcode, name);
     copied += 1;
   }

@@ -1,6 +1,6 @@
 // Disposable browser fixture. It replaces transport only; production renders/actions run unchanged.
 export function installMonitoringFixture() {
-  window.monitorFixture = { old: false, fail: false, empty: false, actions: [], requests: [], pendingStatus: [], pendingHistory: [], pendingRegister: [], historyRequests: [], inspectorRequests: [] };
+  window.monitorFixture = { old: false, fail: false, empty: false, actions: [], requests: [], incidentRequests: [], pendingStatus: [], pendingHistory: [], pendingRegister: [], historyRequests: [], inspectorRequests: [] };
   const f = window.monitorFixture;
   const now = BigInt(Date.now()) * 1000000n, rev = String(now - 3456000000000000n);
   const config = { version: 1, name: 'Marketplace / API', enabled: true, interval_ns: 60000000000, failures: 5, recoveries: 5, missing: 5, webhooks: ['42'] };
@@ -19,7 +19,7 @@ export function installMonitoringFixture() {
       opened_at: String(BigInt(Date.parse('2026-11-17T23:28:00Z')) * 1000000n),
       closed_at: String(BigInt(Date.parse('2026-11-18T00:04:00Z')) * 1000000n),
     } : {};
-    return { assetId: BigInt(id), assetType: 16, updatedAt: incidentRevision, preview: JSON.stringify({ ...incident, ...lifecycle, title }), payload };
+    return { assetId: BigInt(id), assetType: 16, updatedAt: incidentRevision, preview: JSON.stringify({ ...incident, ...lifecycle, title, ...f.incidentOverrides?.[id] }), payload };
   };
   NRCAssets.sendGetAsset = (_room, id, callbacks) => { queueMicrotask(() => callbacks.onSuccess({ asset: asset(String(id)) })); return 1; };
   NRCAssets.requestAllAssets = async (_room, _type, { fullContent } = {}) => ({ assets: f.empty ? [] : ['51', '52'].map(id => {
@@ -29,6 +29,24 @@ export function installMonitoringFixture() {
   serverReady = true; currentWorkspaceId = 'fixture';
   ws = { readyState: WebSocket.OPEN, send(buffer) {
     const v = new DataView(buffer), op = v.getUint16(0);
+    if (op === 79) {
+      const opened = v.getBigInt64(6), cursor = v.getBigUint64(14), limit = v.getUint8(22);
+      f.incidentRequests.push({ opened: String(opened), cursor: String(cursor), limit });
+      const assets = f.empty ? [] : f.incidentRows || ['51', '52'].map(asset);
+      const matching = assets.filter(a => {
+        const at = BigInt(JSON.parse(a.preview).opened_at);
+        return !cursor || at < opened || at === opened && a.assetId < cursor;
+      }).sort((a, b) => {
+        const at = BigInt(JSON.parse(a.preview).opened_at), bt = BigInt(JSON.parse(b.preview).opened_at);
+        return at > bt ? -1 : at < bt ? 1 : a.assetId > b.assetId ? -1 : a.assetId < b.assetId ? 1 : 0;
+      });
+      const selected = matching.slice(0, limit), last = selected.at(-1);
+      const page = { version: 1, cursor_id: String(last?.assetId || cursor), cursor_opened_at: last ? JSON.parse(last.preview).opened_at : String(opened), has_more: matching.length > limit,
+        rows: selected.map(a => ({ id: String(a.assetId), preview: a.preview, payload: a.payload })) };
+      const body = new TextEncoder().encode(JSON.stringify(page)), response = new DataView(new ArrayBuffer(6 + body.length));
+      response.setUint16(0, 184); response.setUint32(2, v.getUint32(2)); new Uint8Array(response.buffer, 6).set(body);
+      queueMicrotask(() => handleBinaryMessage(response.buffer)); return;
+    }
     if (op !== 73 && op !== 70) return;
     const correlation = v.getUint32(2);
     const statusSequence = f.statusSequence || '17';

@@ -10,9 +10,11 @@ import "base:runtime"
 
 import "core:bytes"
 import "core:encoding/endian"
+import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:mem"
+import "core:mem/virtual"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -25,14 +27,18 @@ import "byte_pool"
 import hgl "hegel"
 import nbio "nbio/poly"
 import pr "protocol"
+import sql "sqlite"
 import ws "websocket"
 import db "workspace_db"
 
 when !NRC_SIMULATION {
 	_ :: bytes.equal
 	_ :: endian.put_u16
+	_ :: json.unmarshal
 	_ :: mem.Megabyte
+	_ :: virtual.arena_init_growing
 	_ :: os.make_directory_temp
+	_ :: sql.OK
 	_ :: db.start_executor
 }
 
@@ -135,6 +141,8 @@ when NRC_SIMULATION {
 		Assets,
 		Edges,
 		Graph,
+		Incidents,
+		Incident_Continuation,
 	}
 
 	websocket_dispatch_test_request :: proc(family: Websocket_Dispatch_Family, correlation_id: u32, buf: []byte) -> int {
@@ -155,6 +163,10 @@ when NRC_SIMULATION {
 			return pr.serializeListAllEdgesRequest(pr.ListAllEdgesRequest{conv_id = conv_id, correlation_id = correlation_id}, buf)
 		case .Graph:
 			return pr.serializeGraphDegreeRequest(pr.GraphDegreeRequest{conv_id = conv_id, top_n = 5, correlation_id = correlation_id}, buf)
+		case .Incidents:
+			return pr.serializeListIncidentsRequest({correlation_id = correlation_id, limit = 2}, buf)
+		case .Incident_Continuation:
+			return pr.serializeListIncidentsRequest({correlation_id = correlation_id, cursor_opened_at = 300, cursor_id = max(u64) - 1, limit = 2}, buf)
 		}
 		return -1
 	}
@@ -184,6 +196,10 @@ when NRC_SIMULATION {
 			entries: [1]pr.GraphDegreeEntry
 			msg, err := pr.parseGraphDegreeResult(payload, entries[:])
 			return msg.correlation_id, err
+		case .S_IncidentPage:
+			if len(payload) < 6 do return 0, .TooShort
+			correlation, _ := endian.get_u32(payload[2:], .Big)
+			return correlation, nil
 		}
 		return 0, .InvalidOpcode
 	}
@@ -519,6 +535,35 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 		path := strings.clone_to_cstring(name); defer delete(path)
 		paths: [LOGICAL_SHARD_COUNT]cstring
 		paths[shard_for_workspace(transmute([]byte)string("websocket_dispatch"))] = path
+		{
+			store, rc := db.open(path, true)
+			if !testing.expect_value(t, rc, sql.OK) do return
+			defer db.close(&store)
+			testing.expect_value(t, db.begin(&store), sql.OK)
+			for id, i in ([4]u64{max(u64), max(u64) - 1, 1, 7}) {
+				opened := fmt.aprintf("%d", i == 2 ? 200 : 300); defer delete(opened)
+				preview, encode_err := json.marshal(
+					Incident_Record {
+						version = 1,
+						title = "Disk",
+						monitor_id = "1",
+						instance_id = "1",
+						status = "recovered",
+						opened_at = opened,
+						closed_at = "999",
+					},
+				)
+				if !testing.expect(t, encode_err == nil) do return
+				defer delete(preview)
+				asset := pr.Asset {
+					asset_id   = id,
+					asset_type = .Incident,
+					preview    = preview,
+				}
+				testing.expect_value(t, sqlite_put_asset(&store, i == 3 ? "foreign" : "websocket_dispatch", &asset, true), sql.OK)
+			}
+			testing.expect_value(t, db.commit(&store), sql.OK)
+		}
 		executor, start_err := db.start_executor(
 			paths[:],
 			1,
@@ -555,6 +600,8 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 			{name = "assets", family = .Assets, expected_opcode = .S_AssetList},
 			{name = "edges", family = .Edges, expected_opcode = .S_AllEdgeList},
 			{name = "graph", family = .Graph, expected_opcode = .S_GraphDegreeResult},
+			{name = "incidents", family = .Incidents, expected_opcode = .S_IncidentPage},
+			{name = "incident continuation", family = .Incident_Continuation, expected_opcode = .S_IncidentPage},
 		}
 
 		for test_case, case_index in cases {
@@ -598,6 +645,21 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 			response_correlation, parse_err := websocket_dispatch_test_response_correlation(payload, test_case.expected_opcode)
 			testing.expectf(t, parse_err == nil, "case %d (%s) response should parse", case_index, test_case.name)
 			testing.expectf(t, response_correlation == correlation_id, "case %d (%s) should preserve request correlation", case_index, test_case.name)
+			if test_case.expected_opcode == .S_IncidentPage {
+				arena: virtual.Arena
+				if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
+				defer virtual.arena_destroy(&arena)
+				context.allocator = virtual.arena_allocator(&arena)
+				page: Incident_Page
+				if !testing.expect(t, json.unmarshal(payload[6:], &page) == nil) do return
+				if test_case.family == .Incidents {
+					testing.expect(t, len(page.rows) == 2 && page.has_more && page.cursor_opened_at == "300" && page.cursor_id == "18446744073709551614")
+					if len(page.rows) == 2 do testing.expect(t, page.rows[0].id == "18446744073709551615" && page.rows[1].id == "18446744073709551614")
+				} else {
+					testing.expect(t, len(page.rows) == 1 && !page.has_more && page.cursor_id == "1" && page.cursor_opened_at == "200")
+					if len(page.rows) == 1 do testing.expect_value(t, page.rows[0].id, "1")
+				}
+			}
 		}
 
 		ping_buf: [16]byte

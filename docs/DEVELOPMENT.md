@@ -121,6 +121,35 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
+## SQLite schema 14
+
+Incident history uses a partial index on `(workspace, incident_opened_at DESC, id DESC)`.
+The virtual `incident_opened_at` column reads the canonical preview's `opened_at`;
+the index stores the computed value. Recovery, acknowledgment and assignment do
+not change the opening-time cursor. `C_ListIncidents` (79) returns `S_IncidentPage`
+(184), at most 16 rows plus a continuation flag, without counting all incidents.
+The browser loads older pages near the end of the register. Search and counts
+still describe loaded incidents only.
+
+Stop all writers, back up the complete stopped data directory and rehearse on a
+disposable copy. For every schema-13 shard in the active generation, run from
+the repository root using `sqlite3 -bail "$SHARD"`:
+
+```sql
+PRAGMA foreign_keys=ON;
+BEGIN IMMEDIATE;
+.read workspace_db/incident_pagination.sql
+COMMIT;
+PRAGMA user_version;
+PRAGMA integrity_check;
+PRAGMA foreign_key_check;
+```
+
+Require version 14, `ok`, and no foreign-key violations before starting the new
+binary. Startup does not migrate existing files. Restore the stopped backup to
+roll back to schema 13. The migration adds an index and a virtual column; it does
+not rewrite canonical Incident previews or payloads.
+
 ## SQLite schema 13
 
 Slice groups add an indexed group key to the existing Slice projection. Existing

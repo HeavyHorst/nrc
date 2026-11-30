@@ -581,6 +581,36 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect(t, execute(&store, #load("slice_groups.sql", string)) != sql.OK)
 	testing.expect_value(t, rollback(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 13)
+	// Index creation failure after ALTER TABLE must roll back the entire migration.
+	testing.expect_value(
+		t,
+		execute(
+			&store,
+			"INSERT INTO assets VALUES(x'77',x'ffffffffffffffff',16,0,zeroblob(8),x'',1,9,0,0,CAST('{\"opened_at\":\"123\"}' AS BLOB),x''); CREATE INDEX incident_opened_page ON assets(workspace);",
+		),
+		sql.OK,
+	)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect(t, execute(&store, #load("incident_pagination.sql", string)) != sql.OK)
+	testing.expect_value(t, rollback(&store), sql.OK)
+	columns, columns_rc := scalar(&store, "SELECT count(*) FROM pragma_table_xinfo('assets') WHERE name='incident_opened_at'")
+	testing.expect(t, columns_rc == sql.OK && columns == 0)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 13)
+	testing.expect_value(t, execute(&store, "DROP INDEX incident_opened_page"), sql.OK)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, execute(&store, #load("incident_pagination.sql", string)), sql.OK)
+	testing.expect_value(t, execute(&store, "COMMIT"), sql.OK)
+	indexed, indexed_rc := scalar(
+		&store,
+		"SELECT incident_opened_at FROM assets INDEXED BY incident_opened_page WHERE workspace=x'77' AND asset_type=16 ORDER BY incident_opened_at DESC,id DESC LIMIT 1",
+	)
+	testing.expect(t, indexed_rc == sql.OK && indexed == 123)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect(t, execute(&store, #load("incident_pagination.sql", string)) != sql.OK)
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")
 	testing.expect(t, integrity_rc == sql.OK && integrity == 0)

@@ -852,6 +852,7 @@ const SUPPORTED_OPCODES = Object.freeze([
   158, 159, // retained messages
   161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, // pages and lists
   182, // review commands
+  184, // incident history page
 ]);
 
 function decodeServerFrame(view) {
@@ -1366,6 +1367,19 @@ function decodeServerFrame(view) {
       catch { throw new ProtocolError('Invalid review JSON'); }
       if (!page || !['ok', 'changed', 'invalid', 'conflict', 'released', 'forbidden', 'closed', 'not_found', 'has_runs', 'archived'].includes(page.status)) throw new ProtocolError('Invalid review status');
       return { opcode, kind: 'review', correlationId, page };
+    }
+    case 184: { // S_IncidentPage: bounded history, integer cursors stay strings
+      const correlationId = u32(view, 2);
+      let page;
+      try { page = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes(view, 6, view.byteLength - 6))); }
+      catch { throw new ProtocolError('Invalid incident history JSON'); }
+      const integer = value => typeof value === 'string' && /^\d+$/.test(value);
+      if (!page || page.version !== 1 || !Array.isArray(page.rows) || page.rows.length > 16 ||
+          typeof page.has_more !== 'boolean' || !integer(page.cursor_id) || !integer(page.cursor_opened_at) ||
+          page.rows.some(row => !row || !integer(row.id) || BigInt(row.id) === 0n || typeof row.preview !== 'string' || typeof row.payload !== 'string')) {
+        throw new ProtocolError('Invalid incident history page');
+      }
+      return { opcode, kind: 'incident_page', correlationId, page };
     }
     case 169: // S_TicketPage
       return { opcode, kind: "ticket_page", ...decodeTicketPage(view) };
