@@ -258,6 +258,36 @@ window.NRCMonitoring = (() => {
     } catch {}
     return esc(identity);
   }
+  function incidentIdentity(title, payload) {
+    const identity = String(payload ?? '').trim();
+    if (identity) {
+      // Stored titles append history_short_label: at most 256 UTF-8 bytes,
+      // without splitting a code point. The payload retains the full identity.
+      const prefix = new Uint8Array(256);
+      const { written } = new TextEncoder().encodeInto(identity, prefix);
+      const suffix = ` · ${new TextDecoder().decode(prefix.subarray(0, written))}`;
+      if (title.endsWith(suffix)) title = title.slice(0, -suffix.length);
+    } else {
+      // A preview-only cache entry may still carry a truncated JSON suffix.
+      title = title.replace(/ · (?:\{|\[)[\s\S]*$/, '');
+    }
+
+    let labels = [];
+    try {
+      const value = JSON.parse(identity);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        labels = Object.entries(value).filter(([, label]) => ['string', 'number', 'boolean'].includes(typeof label));
+      } else if (typeof value === 'string') labels = [['identity', value]];
+    } catch {
+      if (identity && !/^[\[{]/.test(identity)) labels = [['identity', identity]];
+    }
+    return { title, labels };
+  }
+  const incidentLabelName = key => key === 'instance' ? 'Instance endpoint' : key.charAt(0).toUpperCase() + key.slice(1);
+  function incidentContext(labels) {
+    if (labels.length === 1 && labels[0][0] === 'target' && labels[0][1] === 'default') return '';
+    return labels.map(([key, value]) => ['instance', 'identity'].includes(key) ? value : `${incidentLabelName(key)} ${value}`).join(' · ');
+  }
   function section(title, content) { return `<section class="customer-section"><header class="panel-header"><div><span>${title}</span></div></header>${content}</section>`; }
   function facts(entries) { return `<dl class="customer-facts">${entries.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`; }
   function table(headers, body) { return `<table class="task-table monitor-table"><thead><tr>${headers.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>`; }
@@ -289,7 +319,8 @@ window.NRCMonitoring = (() => {
     const visible = rows.filter(row => {
       if (tab === 'status') return true; // Server filters before pagination.
       const m = metadata(row);
-      return `${m.title} #${row.assetId} #${m.monitor_id}`.toLowerCase().includes(query);
+      if (`${m.title} #${row.assetId} #${m.monitor_id}`.toLowerCase().includes(query)) return true;
+      return incidentContext(incidentIdentity(m.title, row.payload).labels).toLowerCase().includes(query);
     });
     el('monitorFilterScope').textContent = tab === 'status' ? 'ALL WORKSPACE MONITORS · COUNTS: LOADED MATCHES · PROBLEMS FIRST' : 'SEARCH & COUNTS: LOADED INCIDENTS';
     const counts = tab === 'status' ? visible.reduce((s, row) => s.map((n, i) => n + row.counts[i]), Array(9).fill(0)) : null;
@@ -300,7 +331,9 @@ window.NRCMonitoring = (() => {
       if (tab === 'status') node.innerHTML = `<td><button class="task-row-open" data-monitor="${esc(row.id)}">${esc(row.name)}</button><span class="customer-meta">#${esc(row.id)} · ${row.counts.reduce((a, b) => a + b, 0)} instances · ${row.counts[0]} firing</span></td><td>${badge(row.status)}<span class="customer-meta">${esc(stamp(row.evaluated_at))}</span></td><td class="monitor-history-cell" data-history-monitor="${esc(row.id)}" data-history-part="trail">${historyDisplay(row, 'trail')}</td><td data-history-monitor="${esc(row.id)}" data-history-part="metrics">${historyDisplay(row, 'metrics')}</td>`;
       else {
         const m = metadata(row);
-        node.innerHTML = `<td><button class="task-row-open" data-incident="${row.assetId}">${esc(m.title)}</button><span class="customer-meta">#${row.assetId} · MONITOR #${esc(m.monitor_id)}</span></td><td>${badge(m.status)}</td><td>${esc(m.acknowledged_by || 'NOT ACKNOWLEDGED')}</td><td>${esc(m.assigned_to || 'UNASSIGNED')}</td>`;
+        const { title, labels } = incidentIdentity(m.title, row.payload);
+        const context = incidentContext(labels);
+        node.innerHTML = `<td><button class="task-row-open" data-incident="${row.assetId}">${esc(title)}</button>${context ? `<span class="customer-meta">${esc(context)}</span>` : ''}<span class="customer-meta">#${row.assetId} · MONITOR #${esc(m.monitor_id)}</span></td><td>${badge(m.status)}</td><td>${esc(m.acknowledged_by || 'NOT ACKNOWLEDGED')}</td><td>${esc(m.assigned_to || 'UNASSIGNED')}</td>`;
       }
       return node;
     };
@@ -368,7 +401,7 @@ window.NRCMonitoring = (() => {
         const ids = new Set(rows.map(row => row.id));
         for (const id of registerHistory.keys()) if (!ids.has(id)) registerHistory.delete(id);
       } else {
-        const result = await window.NRCAssets.requestAllAssets(0n, 16, { isCancelled: () => token !== generation });
+        const result = await window.NRCAssets.requestAllAssets(0n, 16, { fullContent: true, isCancelled: () => token !== generation });
         if (token !== generation) return;
         rows = result.assets.sort((a, b) => {
           const am = metadata(a), bm = metadata(b);
@@ -589,7 +622,9 @@ window.NRCMonitoring = (() => {
       if (asset.assetType !== (ref.type === 'monitor' ? 15 : 16)) throw new Error('Record type changed.');
       const config = metadata(asset);
       if (ref.type === 'incident') {
-        record.innerHTML = `<h2>${esc(config.title)}</h2>${badge(config.status)}${facts([['MONITOR', `#${config.monitor_id}`], ['INSTANCE', `#${config.instance_id}`], ['OPENED', stamp(config.opened_at)], ['CLOSED', stamp(config.closed_at)], ['ACKNOWLEDGED BY', config.acknowledged_by || '—'], ['ACKNOWLEDGED AT', stamp(config.acknowledged_at)], ['ASSIGNED TO', config.assigned_to || 'UNASSIGNED']])}
+        const { title, labels } = incidentIdentity(config.title, asset.payload);
+        record.innerHTML = `<h2>${esc(title)}</h2>${badge(config.status)}${facts([['MONITOR', `#${config.monitor_id}`], ['INSTANCE', `#${config.instance_id}`], ['OPENED', stamp(config.opened_at)], ['CLOSED', stamp(config.closed_at)], ['ACKNOWLEDGED BY', config.acknowledged_by || '—'], ['ACKNOWLEDGED AT', stamp(config.acknowledged_at)], ['ASSIGNED TO', config.assigned_to || 'UNASSIGNED']])}
+          ${labels.length ? section('INSTANCE LABELS', facts(labels.map(([key, value]) => [incidentLabelName(key).toUpperCase(), value]))) : ''}
           <p>Acknowledging confirms ownership, not recovery. The monitor lifecycle determines when this incident closes.</p>
           <div class="customer-actions"><button class="btn" id="incidentAck" ${config.acknowledged_by ? 'disabled' : ''}>ACKNOWLEDGE</button><button class="btn" id="incidentMonitor">OPEN MONITOR</button></div>
           <form id="incidentAssignment" class="customer-fields"><label class="detail-edit-field">ASSIGNEE<input class="task-detail-input" name="assignee" value="${esc(config.assigned_to)}" placeholder="Exact identity; empty clears assignment"></label><button class="btn" type="submit">ASSIGN</button></form><p id="incidentResult" role="status"></p>`;
