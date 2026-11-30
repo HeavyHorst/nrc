@@ -994,7 +994,7 @@ NRC_Connection :: struct #align (64) {
 	// connection closes, avoiding a worker-wide connection scan.
 	send_watchdog_slot:                       u32,
 
-	// Marks the connection as already listed in td.deferred_outbox_handles. This
+	// Marks the connection as already listed in its workspace's deferred FIFO. This
 	// deduplicates fanout recipients and prevents normal sends from being pumped
 	// until the current callback wave has submitted its priority ACKs.
 	outbox_pump_deferred:                     bool,
