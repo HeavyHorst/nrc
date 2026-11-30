@@ -43,6 +43,7 @@ try {
   const defaultIncident = page.locator('[data-incident="52"]');
   assert.equal(await defaultIncident.textContent(), 'Marketplace / API');
   assert.deepEqual(await defaultIncident.locator('..').locator('.customer-meta').allTextContents(), ['#52 · MONITOR #12']);
+  assert.deepEqual(await page.locator('#monitorList th').allTextContents(), ['INCIDENT', 'STATE', 'TIMING', 'ACKNOWLEDGED', 'ASSIGNEE']);
   await page.fill('#monitorSearch', 'Mountpoint /');
   assert.equal(await defaultIncident.count(), 0);
   assert.equal(await incident.count(), 1);
@@ -953,8 +954,18 @@ try {
   await page.waitForFunction(() => !document.getElementById('monitorList').textContent.includes('HISTORY UPDATING'));
   assert.equal(await page.locator('#monitorList .monitor-history-bars').count(), 16, 'Oversized batches split without losing rows');
   await page.click('#monitorIncidentsTab');
+  const openTiming = page.locator('#monitorList tr').filter({ has: incident }).locator('.monitor-incident-timing');
+  const closedTiming = page.locator('#monitorList tr').filter({ has: defaultIncident }).locator('.monitor-incident-timing');
+  assert.deepEqual(await openTiming.locator('dt').allTextContents(), ['OPENED', 'CLOSED']);
+  assert.equal(await openTiming.locator('time').getAttribute('datetime'), '2026-11-18T10:26:00.000Z');
+  assert.equal(await openTiming.locator('dd').last().textContent(), '—');
+  assert.match(await openTiming.textContent(), /10mONGOING$/);
+  assert.deepEqual(await closedTiming.locator('time').evaluateAll(times => times.map(time => time.dateTime)), ['2026-11-17T23:28:00.000Z', '2026-11-18T00:04:00.000Z']);
+  assert.match(await closedTiming.textContent(), /36mTOTAL$/);
   const inactiveRequests = await page.evaluate(() => monitorFixture.requests.length);
   await page.clock.runFor(60000);
+  assert.match(await openTiming.textContent(), /11mONGOING$/);
+  assert.match(await closedTiming.textContent(), /36mTOTAL$/);
   assert.equal(await page.evaluate(() => monitorFixture.requests.length), inactiveRequests, 'No status polling in Incidents');
   await page.click('#monitorStatusTab');
   await page.waitForFunction(() => document.getElementById('monitorList').getAttribute('aria-busy') === 'false');

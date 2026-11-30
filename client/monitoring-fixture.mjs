@@ -14,7 +14,12 @@ export function installMonitoringFixture() {
     const payload = id === '51' ? f.incidentIdentity ?? '{"instance":"cluster01c:9100","mountpoint":"/"}' : '{"target":"default"}';
     const name = id === '51' ? 'Storage · Disk usage' : 'Marketplace / API';
     const title = `${name} · ${(id === '51' && f.incidentSuffix) || payload}`;
-    return { assetId: BigInt(id), assetType: 16, updatedAt: incidentRevision, preview: JSON.stringify({ ...incident, title }), payload };
+    const lifecycle = id === '52' ? {
+      status: 'recovered',
+      opened_at: String(BigInt(Date.parse('2026-11-17T23:28:00Z')) * 1000000n),
+      closed_at: String(BigInt(Date.parse('2026-11-18T00:04:00Z')) * 1000000n),
+    } : {};
+    return { assetId: BigInt(id), assetType: 16, updatedAt: incidentRevision, preview: JSON.stringify({ ...incident, ...lifecycle, title }), payload };
   };
   NRCAssets.sendGetAsset = (_room, id, callbacks) => { queueMicrotask(() => callbacks.onSuccess({ asset: asset(String(id)) })); return 1; };
   NRCAssets.requestAllAssets = async (_room, _type, { fullContent } = {}) => ({ assets: f.empty ? [] : ['51', '52'].map(id => {

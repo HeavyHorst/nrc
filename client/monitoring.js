@@ -288,9 +288,25 @@ window.NRCMonitoring = (() => {
     if (labels.length === 1 && labels[0][0] === 'target' && labels[0][1] === 'default') return '';
     return labels.map(([key, value]) => ['instance', 'identity'].includes(key) ? value : `${incidentLabelName(key)} ${value}`).join(' · ');
   }
+  const incidentStamp = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  function incidentDuration(opened, end) {
+    if (opened <= 0 || end < opened) return '—';
+    const minutes = Math.floor((end - opened) / 60000);
+    const hours = Math.floor(minutes / 60);
+    if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+    if (hours) return `${hours}h ${String(minutes % 60).padStart(2, '0')}m`;
+    return minutes ? `${minutes}m` : '<1m';
+  }
+  function incidentTiming(incident) {
+    const opened = Number(BigInt(incident.opened_at || '0') / 1000000n);
+    const closed = Number(BigInt(incident.closed_at || '0') / 1000000n);
+    const ongoing = incident.status === 'firing' && !closed;
+    const timestamp = at => at ? `<time datetime="${new Date(at).toISOString()}">${esc(incidentStamp.format(at))}</time>` : '<span>—</span>';
+    return `<div class="monitor-incident-timing"><dl><div><dt>OPENED</dt><dd>${timestamp(opened)}</dd></div><div><dt>CLOSED</dt><dd>${timestamp(closed)}</dd></div></dl><div class="monitor-incident-duration"><strong${ongoing && opened > 0 ? ` data-incident-opened="${opened}"` : ''}>${esc(incidentDuration(opened, ongoing ? Date.now() : closed))}</strong><span>${ongoing ? 'ONGOING' : 'TOTAL'}</span></div></div>`;
+  }
   function section(title, content) { return `<section class="customer-section"><header class="panel-header"><div><span>${title}</span></div></header>${content}</section>`; }
   function facts(entries) { return `<dl class="customer-facts">${entries.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`; }
-  function table(headers, body) { return `<table class="task-table monitor-table"><thead><tr>${headers.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>`; }
+  function table(headers, body, extraClass = '') { return `<table class="task-table monitor-table${extraClass}"><thead><tr>${headers.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>`; }
   function loadMoreNearEnd() {
     const scroller = el('monitorRegisterScroll');
     if (!active() || tab !== 'status' || loading || pageError || !ready() || !page?.has_more || !scroller?.clientHeight) return;
@@ -333,13 +349,14 @@ window.NRCMonitoring = (() => {
         const m = metadata(row);
         const { title, labels } = incidentIdentity(m.title, row.payload);
         const context = incidentContext(labels);
-        node.innerHTML = `<td><button class="task-row-open" data-incident="${row.assetId}">${esc(title)}</button>${context ? `<span class="customer-meta">${esc(context)}</span>` : ''}<span class="customer-meta">#${row.assetId} · MONITOR #${esc(m.monitor_id)}</span></td><td>${badge(m.status)}</td><td>${esc(m.acknowledged_by || 'NOT ACKNOWLEDGED')}</td><td>${esc(m.assigned_to || 'UNASSIGNED')}</td>`;
+        node.innerHTML = `<td><button class="task-row-open" data-incident="${row.assetId}">${esc(title)}</button>${context ? `<span class="customer-meta">${esc(context)}</span>` : ''}<span class="customer-meta">#${row.assetId} · MONITOR #${esc(m.monitor_id)}</span></td><td>${badge(m.status)}</td><td>${incidentTiming(m)}</td><td>${esc(m.acknowledged_by || 'NOT ACKNOWLEDGED')}</td><td>${esc(m.assigned_to || 'UNASSIGNED')}</td>`;
       }
       return node;
     };
-    el('monitorList').innerHTML = visible.length ? table(tab === 'status'
+    const headers = tab === 'status'
       ? ['MONITOR / INSTANCES', 'CURRENT STATE', `HISTORY · ${period === 1 ? '24H' : `${period}D`}`, 'CONDITIONS MET']
-      : ['INCIDENT', 'STATE', 'ACKNOWLEDGED', 'ASSIGNEE'], '') :
+      : ['INCIDENT', 'STATE', 'TIMING', 'ACKNOWLEDGED', 'ASSIGNEE'];
+    el('monitorList').innerHTML = visible.length ? table(headers, '', tab === 'incidents' ? ' monitor-incidents-table' : '') :
       `<p class="customer-empty">${loading ? 'Reading NRC…' : tab === 'status' && page && (query || filter !== 'all') ? 'No matching monitors in this workspace.' : rows.length ? 'No matching loaded records.' : 'No records loaded.'}</p>`;
     const body = el('monitorList').querySelector('tbody');
     if (body) {
@@ -347,7 +364,7 @@ window.NRCMonitoring = (() => {
       if (visible.length > 100) {
         // Render only the viewport; measured spacers keep the full loaded height.
         registerWindow = window.NRCVirtualList.create({
-          host: body, scroller, items: visible, columns: 4,
+          host: body, scroller, items: visible, columns: headers.length,
           estimate: scroller.clientWidth <= 700 ? 240 : 100,
           key: row => String(row.id ?? row.assetId),
           render: renderRow,
@@ -834,7 +851,15 @@ window.NRCMonitoring = (() => {
   }
   function init() {
     clearInterval(refreshTimer);
-    refreshTimer = setInterval(() => void refresh(false, true), 30000);
+    refreshTimer = setInterval(() => {
+      if (tab === 'status') { void refresh(false, true); return; }
+      if (!active() || document.hidden) return;
+      const now = Date.now();
+      for (const duration of el('monitorList').querySelectorAll('[data-incident-opened]')) {
+        const text = incidentDuration(Number(duration.dataset.incidentOpened), now);
+        if (duration.textContent !== text) duration.textContent = text;
+      }
+    }, 30000);
     el('monitoringBtn').onclick = () => window.NRCViewManager.setActiveView('monitoring');
     for (const [id, value] of [['monitorStatusTab', 'status'], ['monitorIncidentsTab', 'incidents']]) el(id).onclick = () => { tab = value; rows = []; page = null; refresh(); };
     el('monitorRefresh').onclick = () => refresh();
