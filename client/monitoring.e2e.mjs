@@ -35,13 +35,50 @@ try {
   await page.evaluate(() => { monitorFixture.empty = false; });
   await page.click('#monitorRefresh');
   await page.waitForSelector('[data-monitor="12"]');
+  await page.click('#monitorIncidentsTab');
+  const incident = page.locator('[data-incident="51"]');
+  await incident.waitFor();
+  assert.equal(await incident.textContent(), 'Storage · Disk usage');
+  assert.deepEqual(await incident.locator('..').locator('.customer-meta').allTextContents(), ['cluster01c:9100 · Mountpoint /', '#51 · MONITOR #12']);
+  const defaultIncident = page.locator('[data-incident="52"]');
+  assert.equal(await defaultIncident.textContent(), 'Marketplace / API');
+  assert.deepEqual(await defaultIncident.locator('..').locator('.customer-meta').allTextContents(), ['#52 · MONITOR #12']);
+  await page.fill('#monitorSearch', 'Mountpoint /');
+  assert.equal(await defaultIncident.count(), 0);
+  assert.equal(await incident.count(), 1);
+  await page.fill('#monitorSearch', '');
+  await incident.click();
+  await page.waitForSelector('#incidentAck');
+  assert.equal(await page.locator('.monitor-record h2').textContent(), 'Storage · Disk usage');
+  const labels = page.locator('.monitor-record .customer-section');
+  assert.deepEqual(await labels.locator('dt').allTextContents(), ['INSTANCE ENDPOINT', 'MOUNTPOINT']);
+  assert.deepEqual(await labels.locator('dd').allTextContents(), ['cluster01c:9100', '/']);
+  await page.click('#monitorClose');
+
+  // The stored suffix stops before a multibyte character that would cross byte 256.
+  const prefix = '{"instance":"' + 'x'.repeat(242);
+  const endpoint = 'x'.repeat(242) + '🐈<&>';
+  await page.evaluate(([prefix, endpoint]) => {
+    monitorFixture.incidentSuffix = prefix;
+    monitorFixture.incidentIdentity = JSON.stringify({ instance: endpoint, mountpoint: '/var/lib' });
+  }, [prefix, endpoint]);
+  await page.click('#monitorRefresh');
+  await page.waitForFunction(() => document.querySelector('[data-incident="51"]')?.parentElement.textContent.includes('/var/lib'));
+  assert.equal(await incident.textContent(), 'Storage · Disk usage');
+  await incident.click();
+  await page.waitForSelector('#incidentAck');
+  assert.equal(await page.locator('.monitor-record h2').textContent(), 'Storage · Disk usage');
+  assert.deepEqual(await labels.locator('dd').allTextContents(), [endpoint, '/var/lib']);
+  await page.click('#monitorClose');
+  await page.evaluate(() => { delete monitorFixture.incidentSuffix; delete monitorFixture.incidentIdentity; });
+
   // The whole register row opens its record, including nested text and empty cell space.
   for (const width of [1600, 390]) {
     await page.setViewportSize({ width, height: 1000 });
     for (const tab of ['Status', 'Incidents']) {
       await page.click(`#monitor${tab}Tab`);
       const marker = tab === 'Status' ? '#monitorDetailRefresh' : '#incidentAck';
-      for (const selector of ['td:first-child .customer-meta', 'td:nth-child(2)', 'td:last-child']) {
+      for (const selector of ['td:first-child .customer-meta:last-child', 'td:nth-child(2)', 'td:last-child']) {
         await page.locator(`#monitorList tbody tr:first-child ${selector}`).click({ position: { x: 3, y: 3 } });
         await page.waitForSelector(marker);
         const controls = await page.locator('#inspectorHeader button').evaluateAll(buttons => buttons.map(button => {

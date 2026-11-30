@@ -7,11 +7,20 @@ export function installMonitoringFixture() {
   f.config = config;
   const definition = { kind: 'http', url: 'https://marketplace.example/health', conditions: [{ field: 'status', op: '==', value: 200 }, { field: 'json', path: '/healthy', op: '==', value: true }] };
   f.definition = definition;
-  const incident = { version: 1, title: 'Marketplace / API unavailable', status: 'firing', monitor_id: '12', instance_id: '31', opened_at: String(now - 300000000000n), closed_at: '', acknowledged_by: '', acknowledged_at: '', assigned_to: '' };
+  const incident = { version: 1, status: 'firing', monitor_id: '12', instance_id: '31', opened_at: String(now - 300000000000n), closed_at: '', acknowledged_by: '', acknowledged_at: '', assigned_to: '' };
   let incidentRevision = BigInt(rev);
-  const asset = id => ({ assetId: BigInt(id), assetType: id !== '51' ? 15 : 16, updatedAt: id !== '51' ? BigInt(f.assetRevision || rev) : incidentRevision, preview: JSON.stringify(id !== '51' ? config : incident), payload: window.monitorFixture?.rawDefinition ?? JSON.stringify(definition) });
+  const asset = id => {
+    if (id !== '51' && id !== '52') return { assetId: BigInt(id), assetType: 15, updatedAt: BigInt(f.assetRevision || rev), preview: JSON.stringify(config), payload: f.rawDefinition ?? JSON.stringify(definition) };
+    const payload = id === '51' ? f.incidentIdentity ?? '{"instance":"cluster01c:9100","mountpoint":"/"}' : '{"target":"default"}';
+    const name = id === '51' ? 'Storage · Disk usage' : 'Marketplace / API';
+    const title = `${name} · ${(id === '51' && f.incidentSuffix) || payload}`;
+    return { assetId: BigInt(id), assetType: 16, updatedAt: incidentRevision, preview: JSON.stringify({ ...incident, title }), payload };
+  };
   NRCAssets.sendGetAsset = (_room, id, callbacks) => { queueMicrotask(() => callbacks.onSuccess({ asset: asset(String(id)) })); return 1; };
-  NRCAssets.requestAllAssets = async () => ({ assets: f.empty ? [] : [asset('51')] });
+  NRCAssets.requestAllAssets = async (_room, _type, { fullContent } = {}) => ({ assets: f.empty ? [] : ['51', '52'].map(id => {
+    const record = asset(id);
+    return fullContent ? record : { ...record, payload: null };
+  }) });
   serverReady = true; currentWorkspaceId = 'fixture';
   ws = { readyState: WebSocket.OPEN, send(buffer) {
     const v = new DataView(buffer), op = v.getUint16(0);
