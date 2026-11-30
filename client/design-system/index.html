@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>NRC Design System / UI-Katalog</title>
     <link rel="icon" type="image/svg+xml" href="../favicon.svg">
-    <link rel="stylesheet" href="../css/main.css?v=20261127sliceactions1">
+    <link rel="stylesheet" href="../css/main.css?v=20261130incidenttiming1">
     <link rel="stylesheet" href="../css/custom-select.css?v=20261019compact1">
     <link rel="stylesheet" href="../css/voice.css?v=20261105voice12">
     <link rel="stylesheet" href="../css/reviews.css?v=20261126guestlinks2">
@@ -1717,14 +1717,23 @@ Danach informiert das Projektteam alle Beteiligten.</blockquote>
                         <p class="catalog-usage">Victoria history uses all returned numeric samples of the current revision on a fixed last-hour time axis. Missing values, revision changes, unconfirmed values and intervals longer than 1.5 check periods break the line. Routine markers stay hidden; isolated samples and the last sample remain visible. Hover shows time and value; tap or click pins the selection, tapping again clears it. Arrow keys, Home/End and Escape provide keyboard access. Hollow diamonds distinguish unconfirmed observations. HTTP/TCP history shows up to 20 checks, oldest to newest, with pass/fail symbols and neutral unknown or previous-configuration checks. Hover or focus shows details; tap pins them, another tap or Escape clears them. Counts refer only to shown checks, not uptime. Duration and diagnostics come from the same retained run ID.</p>
                     </section>
                 </div>
+                <div class="catalog-example">
+                    <section id="monitorList" class="monitor-register-example task-list-view" aria-label="Incident timing example">
+                        <table class="task-table monitor-table monitor-incidents-table"><thead><tr><th scope="col">INCIDENT</th><th scope="col">STATE</th><th scope="col">TIMING</th><th scope="col">ACKNOWLEDGED</th><th scope="col">ASSIGNEE</th></tr></thead><tbody>
+                            <tr><td>Storage · Disk usage<span class="customer-meta">#51 · MONITOR #12</span></td><td><span class="monitor-state" data-state="firing">FIRING</span></td><td><div class="monitor-incident-timing"><dl><div><dt>OPENED</dt><dd><time datetime="2026-11-30T07:28:00Z">30.11.2026, 08:28</time></dd></div><div><dt>CLOSED</dt><dd><span>—</span></dd></div></dl><div class="monitor-incident-duration"><strong>2h 07m</strong><span>ONGOING</span></div></div></td><td>NOT ACKNOWLEDGED</td><td>UNASSIGNED</td></tr>
+                            <tr><td>Marketplace / API<span class="customer-meta">#52 · MONITOR #12</span></td><td><span class="monitor-state" data-state="recovered">RECOVERED</span></td><td><div class="monitor-incident-timing"><dl><div><dt>OPENED</dt><dd><time datetime="2026-11-29T15:42:00Z">29.11.2026, 16:42</time></dd></div><div><dt>CLOSED</dt><dd><time datetime="2026-11-29T16:18:00Z">29.11.2026, 17:18</time></dd></div></dl><div class="monitor-incident-duration"><strong>36m</strong><span>TOTAL</span></div></div></td><td>NOT ACKNOWLEDGED</td><td>UNASSIGNED</td></tr>
+                        </tbody></table>
+                    </section>
+                </div>
                 <div class="catalog-inventory-tools">
                     <label><span class="filter-label">FILTER INVENTORY</span><input class="filter-input" id="inventoryFilter" type="search" placeholder="NAME, CLASS OR SOURCE..."></label>
-                    <span id="inventoryCount">37 / 37 VISIBLE</span>
+                    <span id="inventoryCount">38 / 38 VISIBLE</span>
                 </div>
                 <div class="catalog-overflow">
                     <table class="catalog-inventory-table">
                         <thead><tr><th>FAMILY</th><th>ELEMENTS</th><th>PRODUCTION HOOK</th><th>SOURCE</th><th>SCOPE</th></tr></thead>
                         <tbody id="inventoryBody">
+                            <tr><td>MONITORING / INCIDENT TIMING</td><td>Opened and closed timestamps use local time. Open incidents show elapsed time and no closing timestamp; closed incidents show their fixed total duration. The timing block spans the full card on narrow registers.</td><td><code>.monitor-incidents-table</code>, <code>.monitor-incident-timing</code>, <code>.monitor-incident-duration</code></td><td>monitoring.js / css/main.css</td><td><b>FEATURE</b></td></tr>
                             <tr><td>REVIEW / ACCEPTANCE</td><td>Shared Inspector header; compact released facts and definitions disclosure; run selector and access management; guest links default to active, with status counts and compact row actions; narrow guest-link rows put permission and expiry on the second line; aligned check, result and answer-count columns; one keyboard-operable detail row with instructions, expected outcome and contributions; answer editor for assigned staff; independent ticket-prefilled drafts; stable IDs; searchable team comparison with explicit snapshot refresh; finding excerpts and exact-answer backlinks; close rights, editable finding edges and retest predecessor</td><td><code>.task-table</code>, <code>.panel-header</code>, <code>.review-release</code>, <code>.review-runs</code>, <code>.review-guest-links</code>, <code>.review-results-table</code>, <code>.review-check-detail</code>, <code>.review-answer-form</code>, <code>.review-answer-selected</code>, <code>.review-comparison-dialog</code>, <code>nrc-link-picker</code></td><td>reviews.js / css/reviews.css / tickets.js / inspector.js</td><td><b>COMPOSITE</b></td></tr>
                             <tr><td>SULLIVAN MEMORY</td><td>Direct temporary toggle; durable preferences in existing Settings commands; deletion confirmation; inert history and receipts</td><td><code>.header-register-control</code>, <code>.sullivan-history</code>, <code>NRCDialog.confirm</code></td><td>personal-memory.js / app.js / ai.js / voice.js / css/entities.css</td><td><b>COMPOSITE</b></td></tr>
                             <tr><td>SULLIVAN VOICE</td><td>Sidebar/mobile-footer controls, temporary Inspector approval with history return and editor guards, explicit microphone start, mute versus end, duration status, revision-bound selected-action approval, partial/unknown results; no visible transcript or spoken approval</td><td><code>.voice-panel</code>, <code>.voice-review</code>, <code>.ai-action-plan</code></td><td>voice.js / css/voice.css / inspector.js</td><td><b>COMPOSITE</b></td></tr>
