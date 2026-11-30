@@ -118,7 +118,6 @@ connection_test_uninstall :: proc(conn: ^NRC_Connection) {
 			}
 		}
 		conn.state = .Closed
-		conn.close_completed = true
 		if connection_test_live_count > 0 do connection_test_live_count -= 1
 		return
 	}

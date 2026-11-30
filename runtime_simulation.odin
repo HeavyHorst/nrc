@@ -186,7 +186,7 @@ when NRC_SIMULATION {
 		// Callers retain these pointers through stale-event and subsystem cleanup.
 		// A completed close may be reclaimed by the final context unpin, so that
 		// lifecycle must be handled by its close/reuse campaign instead.
-		for conn in conns do if conn == nil || conn.close_completed do return false
+		for conn in conns do if conn == nil || conn.state == .Closed do return false
 		if !world_already_crashed {
 			sim_world_crash(&sim.world)
 		} else {

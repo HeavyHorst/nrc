@@ -134,10 +134,13 @@
     const audio = body.querySelector("audio");
     audio.autoplay = true;
     let id = "", peer, events, microphone, pollTimer, clockTimer, closeTimer;
-    let started = 0, ended = false, ready = false, applying = false, closeOnly = false;
-    let reconciling = false, reconcileDeadline = 0, approvalRevision = -1, completedApprovalRevision = -1;
-    let revision = -1, planKey = "", lastApply = "", localSpeech = false;
-    let approvedActions = [];
+    let started = 0, ended = false, ready = false, closeOnly = false;
+    // A consumed proposal can reconcile after the audio ends. The outstanding
+    // HTTP request is independent: polling can settle the receipt first.
+    let approval = null;
+    const awaitingReceipt = () => approval?.phase === "reconciling";
+    const approvalPending = () => approval?.requestPending || awaitingReceipt();
+    let revision = -1, planKey = "", localSpeech = false;
     let forgotten = false;
     let collapsed = false, hasProposal = false, dismissed = false;
     let elapsed = "00:00";
@@ -152,13 +155,13 @@
     mute.setAttribute("aria-pressed", "false");
     mute.disabled = true;
     const stop = button("BEENDEN", () => {
-      if (applying || reconciling) end();
+      if (approvalPending()) end();
       else dismissPanel();
     }, "btn--danger");
     stop.setAttribute("aria-label", "BEENDEN");
     stop.title = "Gespräch beenden";
     function dismissPanel() {
-      if (applying || reconciling) return;
+      if (approvalPending()) return;
       dismissed = true;
       window.NRCInspector.removeTemporary("sullivan-voice");
       end(); panel.remove(); dock.remove();
@@ -213,7 +216,7 @@
           const mode = document.createElement("div"); mode.className = "inspector-mode-row";
           mode.innerHTML = window.NRCDetailUI.renderCloseControl("voiceReviewClose");
           mode.querySelector("button").onclick = () => {
-            if (ended && !applying && !reconciling) dismissPanel();
+            if (ended && !approvalPending()) dismissPanel();
             else setCollapsed(true);
           };
           inspectorHeader.replaceChildren(identity, mode);
@@ -237,11 +240,11 @@
       panel.setAttribute("role", "region");
       panel.classList.add("voice-panel--collapsed");
       toggle.setAttribute("aria-expanded", String(!collapsed));
-      const label = collapsed ? (applying || reconciling ? "BESTÄTIGUNG AUSSTEHEND" : hasProposal ? "VORSCHLÄGE PRÜFEN" : "ÖFFNEN") : "MINIMIEREN";
+      const label = collapsed ? (approvalPending() ? "BESTÄTIGUNG AUSSTEHEND" : hasProposal ? "VORSCHLÄGE PRÜFEN" : "ÖFFNEN") : "MINIMIEREN";
       toggle.setAttribute("aria-label", label);
       toggle.title = `${label} · ${workspace} · ${status.textContent}`;
       compactTime.textContent = elapsed;
-      compactNotice.textContent = applying || reconciling ? "PRÜFT …" : hasProposal ? "1 FREIGABE" : displayedError ? "FEHLER" : "";
+      compactNotice.textContent = approvalPending() ? "PRÜFT …" : hasProposal ? "1 FREIGABE" : displayedError ? "FEHLER" : "";
       compactNotice.hidden = !compactNotice.textContent;
       toggle.replaceChildren(compactName, compactTime, compactNotice, compactArrow);
       const muted = mute.getAttribute("aria-pressed") === "true";
@@ -271,8 +274,8 @@
     }
 
     function cleanup() {
-      if (!lastApply) setCollapsed(false);
-      if (!reconciling) clearTimeout(pollTimer);
+      if (!approval?.receiptVisible) setCollapsed(false);
+      if (!awaitingReceipt()) clearTimeout(pollTimer);
       clearInterval(clockTimer); clearTimeout(closeTimer);
       microphone?.getTracks().forEach(track => track.stop());
       events?.close(); peer?.close(); audio.srcObject = null;
@@ -285,7 +288,7 @@
       if (ended) return;
       ended = true;
       status.textContent = message;
-      if (!lastApply) setCollapsed(false);
+      if (!approval?.receiptVisible) setCollapsed(false);
       disablePlan(); stop.disabled = true; mute.disabled = true;
       // Stop capture immediately, but preserve transport for the final usage event.
       microphone?.getTracks().forEach(track => { track.enabled = false; });
@@ -300,14 +303,16 @@
     function forget() {
       forgotten = true;
       end();
-      approvedActions = [];
-      lastApply = "";
+      if (approval) {
+        approval.actions = [];
+        approval.receiptVisible = false;
+      }
       hasProposal = false;
       displayedError = "";
       body.querySelector("[data-voice-answer]").replaceChildren();
       body.querySelector("[data-voice-plan]").replaceChildren();
       body.querySelector("[data-voice-result]").replaceChildren();
-      status.textContent = reconciling ? "Verlauf gelöscht. Bestätigungsergebnis wird noch geprüft …" : "Verlauf gelöscht.";
+      status.textContent = awaitingReceipt() ? "Verlauf gelöscht. Bestätigungsergebnis wird noch geprüft …" : "Verlauf gelöscht.";
       updatePanel();
     }
     function onPageHide() { end(); }
@@ -346,7 +351,7 @@
           }
           if (event.type === "session.closed") {
             ended = true;
-            status.textContent = reconciling ? "Gespräch beendet. Bestätigungsergebnis wird noch geprüft …" : "GESPRÄCH BEENDET";
+            status.textContent = awaitingReceipt() ? "Gespräch beendet. Bestätigungsergebnis wird noch geprüft …" : "GESPRÄCH BEENDET";
             const seconds = Number(event.usage?.seconds);
             usage.textContent = Number.isFinite(seconds)
               ? `${workspace}${memoryLabel} · ${(seconds / 60).toFixed(1)} Minuten`
@@ -394,18 +399,16 @@
     }
 
     function showResult(data, receiptRevision) {
-      if (receiptRevision !== approvalRevision || receiptRevision === completedApprovalRevision) return;
-      completedApprovalRevision = receiptRevision;
-      reconciling = false;
+      if (!approval || receiptRevision !== approval.revision || approval.phase === "settled") return;
+      approval.phase = "settled";
+      approval.receiptVisible = true;
       if (forgotten) {
-        lastApply = "receipt";
         status.textContent = "Verlauf gelöscht. Ergebnis der Bestätigung siehe unten.";
         const ids = (data.applied || []).map(entry => entry.entity?.id ?? entry.created_entity?.id ?? entry.deleted_entity?.id ?? entry.action_id);
         body.querySelector("[data-voice-result]").textContent = `${ids.length} Aktionen erfolgreich (IDs: ${ids.join(", ") || "—"}). ${data.failed?.length || 0} mit Fehler oder unbestätigtem Ausgang. Nicht erneut ausführen.`;
         updatePanel();
         return;
       }
-      lastApply = JSON.stringify(data);
       hasProposal = false;
       disablePlan();
       const root = body.querySelector("[data-voice-result]");
@@ -417,7 +420,7 @@
       root.append(summary);
       for (const [entries, failed] of [[data.applied || [], false], [data.failed || [], true]]) {
         for (const entry of entries) {
-          const action = approvedActions.find(action => action.id === entry.action_id) || entry;
+          const action = approval.actions.find(action => action.id === entry.action_id) || entry;
           const card = document.createElement("section"); card.className = "ai-action-plan";
           const title = document.createElement("div"); title.className = "ai-action-plan-header";
           title.textContent = `${actionName(action)}${action.title ? ` · ${action.title}` : ""}`;
@@ -434,7 +437,7 @@
               deleted.textContent = `Gelöscht: ${label}`; content.append(deleted);
             } else {
               content.append(button(`${label} ↗`, () => {
-                if (applying || reconciling) return;
+                if (approvalPending()) return;
                 setCollapsed(true);
                 NRCAI.navigateToSource(entity, 0n);
               }, "btn--ghost"));
@@ -454,7 +457,7 @@
     }
 
     async function poll() {
-      if (ended && !reconciling) return;
+      if (ended && !awaitingReceipt()) return;
       try {
         const data = await request("status");
         const states = Object.values(data.context_delivery || {}).map(item => item.state);
@@ -468,8 +471,8 @@
         if (data.apply_result) {
           showResult(data.apply_result, data.apply_revision);
         }
-        if (data.error && !data.applying && reconciling && data.apply_revision === approvalRevision) {
-          reconciling = false;
+        if (data.error && !data.applying && awaitingReceipt() && data.apply_revision === approval.revision) {
+          approval.phase = "outcomeUnknown";
           hasProposal = false;
           const error = forgotten ? "Ausgang unbestätigt. Datensätze prüfen; nicht erneut ausführen." : data.error;
           body.querySelector("[data-voice-result]").textContent = error;
@@ -479,7 +482,7 @@
         }
         if (data.closed) end(data.error || "Gespräch beendet. Ergebnis der Bestätigung siehe unten.");
         if (ended) {
-          if (!reconciling) { cleanup(); return; }
+          if (!awaitingReceipt()) { cleanup(); return; }
         } else {
           if (data.revision !== revision) { revision = data.revision; localSpeech = false; }
           if (data.error) {
@@ -493,14 +496,14 @@
             planKey = key;
             render(data);
           }
-          if (localSpeech || applying || reconciling) disablePlan();
+          if (localSpeech || approvalPending()) disablePlan();
         }
       } catch (error) {
         end(`Status nicht erreichbar: ${error.message}`);
-        if (!reconciling) return;
+        if (!awaitingReceipt()) return;
       }
-      if (reconciling && Date.now() >= reconcileDeadline) {
-        reconciling = false;
+      if (awaitingReceipt() && Date.now() >= approval.deadline) {
+        approval.phase = "outcomeUnknown";
         hasProposal = false;
         displayedError = "Ausgang unbestätigt";
         body.querySelector("[data-voice-result]").textContent = "Ausgang weiterhin unbestätigt. Datensätze prüfen; Bestätigung nicht wiederholen.";
@@ -523,7 +526,7 @@
       answer.append(text);
       for (const source of result.sources || []) {
         answer.append(button(`${source.title || source.type} · ${source.id} ↗`, () => {
-          if (applying || reconciling) return;
+          if (approvalPending()) return;
           setCollapsed(true);
           NRCAI.navigateToSource(source, 0n);
         }, "btn--ghost"));
@@ -552,27 +555,30 @@
       hint.textContent = "Alle Felder prüfen und Aktionen auswählen. Neue Sprache macht diesen Vorschlag ungültig. Gesprochenes Ja führt nichts aus.";
       const confirm = button("AUSWAHL BESTÄTIGEN", async () => {
         const ids = checks.filter(el => el.checked && !el.disabled).map(el => el.value);
-        if (!ids.length || applying || reconciling || ended || localSpeech) return;
-        applying = true; reconciling = true; reconcileDeadline = Date.now() + 60000;
-        approvedActions = result.proposed_actions.filter(action => ids.includes(action.id));
-        lastApply = "";
+        if (!ids.length || approvalPending() || ended || localSpeech || data.revision <= (approval?.revision ?? -1)) return;
+        approval = {
+          revision: data.revision,
+          phase: "reconciling",
+          deadline: Date.now() + 60000,
+          requestPending: true,
+          actions: result.proposed_actions.filter(action => ids.includes(action.id)),
+        };
         body.querySelector("[data-voice-result]").replaceChildren();
-        approvalRevision = data.revision;
         disablePlan();
         body.querySelectorAll("[data-voice-answer] button").forEach(el => { el.disabled = true; });
         status.textContent = "BESTÄTIGUNG WIRD AUSGEFÜHRT …";
         try { showResult(await request("apply", { revision: data.revision, plan_id: result.plan_id, action_ids: ids }), data.revision); }
         catch (error) {
-          if (reconciling) status.textContent = forgotten
+          if (awaitingReceipt()) status.textContent = forgotten
             ? "Ausgang unbestätigt. Datensätze prüfen; nicht erneut ausführen."
             : `Nicht erneut bestätigen. Status prüfen: ${error.message}`;
         }
-        finally { applying = false; planKey = ""; updatePanel(); }
+        finally { approval.requestPending = false; planKey = ""; updatePanel(); }
       }, "btn--primary");
       confirm.disabled = true;
-      checks.forEach(check => check.onchange = () => { confirm.disabled = !checks.some(el => el.checked) || localSpeech || applying || reconciling || ended; });
+      checks.forEach(check => check.onchange = () => { confirm.disabled = !checks.some(el => el.checked) || localSpeech || approvalPending() || ended; });
       card.append(hint, confirm); plan.append(card);
-      if (data.busy || data.applying || localSpeech) disablePlan();
+      if (data.busy || data.applying || localSpeech || data.revision <= (approval?.revision ?? -1)) disablePlan();
       else setCollapsed(false);
     }
     // The voice entry is the explicit start gesture; no setup dialog is needed.

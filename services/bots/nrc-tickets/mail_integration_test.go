@@ -29,7 +29,7 @@ func TestMailNRCIntegration(t *testing.T) {
 	}
 	defer c.db.Close()
 	var sent []mailMessage
-	c.send = func(_ context.Context, _ smtpMailConfig, recipient string, raw []byte) (string, error) {
+	c.send = func(_ context.Context, _ smtpMailConfig, recipient string, raw []byte) (mailJobState, error) {
 		m, e := parseMail(raw)
 		if e != nil {
 			t.Fatal(e)

@@ -357,7 +357,7 @@ when NRC_SIMULATION {
 		if !retained_message_flush_store(store) ||
 		   !simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Roll) ||
 		   store.frozen == nil ||
-		   !store.seal_in_flight {
+		   store.seal_phase != .Sealing {
 			return "retained lifecycle rollover did not enter sealing"
 		}
 
@@ -380,7 +380,7 @@ when NRC_SIMULATION {
 		_, flush_ok := flush_pending_retained_message_writes(&td.message_stores)
 		if !simulation_test_flush_message_writes(&ctx.sim) do return "retained lifecycle seal publication write failed"
 		if !simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Seal) do return "retained lifecycle seal publication dispatch failed"
-		if !flush_ok || len(store.segments) != 1 || (cancel_after_publish && (store.frozen == nil || !store.frozen_published)) {
+		if !flush_ok || len(store.segments) != 1 || (cancel_after_publish && (store.frozen == nil || store.seal_phase != .Published)) {
 			return "retained lifecycle seal publication failed"
 		}
 		if cancel_after_publish {

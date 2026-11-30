@@ -631,7 +631,7 @@ _server_thread_shutdown :: proc(s: ^NRC_Server, loc := #caller_location) {
 			#partial switch conn.state {
 			case .Active, .New, .Idle, .Pending, .Will_Close:
 				append(&sockets_to_close, sock)
-			case .Closing:
+			case .Closing, .Close_Submitted:
 				when ODIN_DEBUG do if i % 10_000 == 0 do debug_log("shutdown: connection is closing")
 			case .Closed:
 				log.warn("closed connection in connections array, maybe a race or logic error")

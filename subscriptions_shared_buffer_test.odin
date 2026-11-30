@@ -1118,7 +1118,7 @@ test_simulation_bootstrap_send_error_closes_without_websocket_output :: proc(t: 
 		conn = connection_get_by_handle(handle)
 		testing.expect(t, conn != nil, "failed bootstrap should retain connection until close completion")
 		if conn == nil do return
-		testing.expect_value(t, conn.state, Connection_State.Closing)
+		testing.expect_value(t, conn.state, Connection_State.Close_Submitted)
 		testing.expect_value(t, nrc_sim_client_frame_count(&ctx.sim, sock), 0)
 		testing.expect_value(t, nrc_sim_send_completion_count(&ctx.sim), 0)
 		testing.expect_value(t, nrc_sim_close_completion_count(&ctx.sim), 1)
@@ -1790,7 +1790,7 @@ test_simulation_graceful_close_drains_after_in_flight_send :: proc(t: ^testing.T
 		testing.expect_value(t, nrc_sim_timer_event_count(&ctx.sim), 1)
 		handle := conn.handle
 		nrc_sim_run_all_timers(&ctx.sim)
-		testing.expect_value(t, conn.state, Connection_State.Closing)
+		testing.expect_value(t, conn.state, Connection_State.Close_Submitted)
 		nrc_sim_run_all_close_completions(&ctx.sim)
 		testing.expect(t, connection_get_by_handle(handle) == nil)
 		connection_test_live_count -= 1
@@ -1874,7 +1874,7 @@ test_simulation_dm_presence_graceful_close_cleans_up_immediately :: proc(t: ^tes
 
 		nrc_sim_clear_inboxes(&ctx.sim)
 		nrc_sim_run_all_timers(&ctx.sim)
-		testing.expect_value(t, alice.state, Connection_State.Closing)
+		testing.expect_value(t, alice.state, Connection_State.Close_Submitted)
 		nrc_sim_run_all_close_completions(&ctx.sim)
 		testing.expect(t, connection_get_by_handle(alice_handle) == nil, "alice should be reclaimed after physical close completion")
 		connection_test_live_count -= 1
@@ -1960,7 +1960,7 @@ test_simulation_idle_timeout_graceful_close_cleans_up_dm_presence :: proc(t: ^te
 		testing.expect(t, !nrc_sim_client_has_opcode(&ctx.sim, bob.sock, .S_DMPartnerStatus), "second idle check should not double-send DM offline status")
 
 		nrc_sim_run_all_timers(&ctx.sim)
-		testing.expect_value(t, alice.state, Connection_State.Closing)
+		testing.expect_value(t, alice.state, Connection_State.Close_Submitted)
 		nrc_sim_run_all_close_completions(&ctx.sim)
 		testing.expect(t, connection_get_by_handle(alice_handle) == nil, "idle alice should be reclaimed after physical close completion")
 		connection_test_live_count -= 1

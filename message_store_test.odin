@@ -1763,13 +1763,14 @@ when NRC_SIMULATION {
 
 		connections := [?]^NRC_Connection{conn}
 		incarnation_before_rejected_crash := ctx.sim.world.process_incarnation
-		conn.close_completed = true
+		state_before_rejected_crash := conn.state
+		conn.state = .Closed
 		testing.expect(t, !nrc_sim_process_crash_discard_connections(&ctx.sim, connections[:]))
 		testing.expect_value(t, ctx.sim.world.process_incarnation, incarnation_before_rejected_crash)
 		testing.expect_value(t, len(store.pending_appends), 2)
 		testing.expect_value(t, len(store.deferred_appends), 1)
 		testing.expect_value(t, conn.pending_io, u32(3))
-		conn.close_completed = false
+		conn.state = state_before_rejected_crash
 		testing.expect(t, nrc_sim_process_crash_discard_connections(&ctx.sim, connections[:]))
 		testing.expect_value(t, len(store.pending_appends), 0)
 		testing.expect_value(t, len(store.deferred_appends), 0)
@@ -2802,7 +2803,7 @@ when NRC_SIMULATION {
 		store.rotation_pending = true
 		testing.expect(t, retained_message_flush_store(store))
 		testing.expect(t, simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Roll))
-		testing.expect(t, store.frozen != nil && store.seal_in_flight)
+		testing.expect(t, store.frozen != nil && store.seal_phase == .Sealing)
 		b_cached_bytes, b_valid := message_record_size(&messages[2])
 		if !testing.expect(t, b_valid) do return
 		budget.limit_bytes = budget.used_bytes + u64(b_cached_bytes)
@@ -2828,7 +2829,7 @@ when NRC_SIMULATION {
 		testing.expect(t, sim_world_run_runnable_rank(&ctx.sim.world, 0, .Storage_Result))
 		_, ok := flush_pending_retained_message_writes(&td.message_stores)
 		testing.expect(t, simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Seal))
-		testing.expect(t, ok && store.frozen_published)
+		testing.expect(t, ok && store.seal_phase == .Published)
 
 		// A reader created after publication sees only the published segment plus
 		// B. Cursor 2 proves that it does not pin or borrow frozen A itself.

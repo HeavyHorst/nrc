@@ -24,21 +24,38 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+type mailJobState string
+
+const (
+	mailQueued   mailJobState = "queued"
+	mailInflight mailJobState = "inflight"
+	mailSent     mailJobState = "sent"
+	mailFailed   mailJobState = "failed"
+	mailUnknown  mailJobState = "unknown"
+)
+
 // NRC remains authoritative for tickets. This private journal holds transport
 // state, including quarantined originals and uncertain acknowledgements.
 type mailJob struct {
-	ID, Direction, State, Reason, Sender, Recipient string
-	Raw                                             []byte `json:",omitempty"`
-	Ticket, Asset                                   uint64
-	StatusSynced                                    bool
+	ID, Direction, Reason, Sender, Recipient string
+	State                                    mailJobState
+	Raw                                      []byte `json:",omitempty"`
+	Ticket, Asset                            uint64
+	StatusSynced                             bool // Only relevant to terminal outbound jobs.
 }
+
+func (j mailJob) needsStatusSync() bool {
+	return j.Direction == "out" && !j.StatusSynced && (j.State == mailSent || j.State == mailFailed || j.State == mailUnknown)
+}
+
 type mailChannel struct {
 	mu                sync.Mutex
 	db                *bolt.DB
 	portal            *portal
 	secret, workspace string
 	smtp              smtpMailConfig
-	send              func(context.Context, smtpMailConfig, string, []byte) (string, error)
+	send              func(context.Context, smtpMailConfig, string, []byte) (mailJobState, error)
+	pendingOutcome    *mailJob // Known SMTP result awaiting a journal write; protected by mu.
 }
 
 func mailHash(value string) string {
@@ -96,7 +113,7 @@ func openMailChannel(path, workspace, secret string, portal *portal, smtp smtpMa
 			if err := json.Unmarshal(v, &job); err != nil {
 				return err
 			}
-			if job.State == "inflight" || job.State == "processing" || job.Raw != nil {
+			if job.State == mailInflight || job.State == "processing" || job.Raw != nil {
 				recoverIDs = append(recoverIDs, job.ID)
 			}
 			return nil
@@ -111,8 +128,9 @@ func openMailChannel(path, workspace, secret string, portal *portal, smtp smtpMa
 	for _, id := range recoverIDs {
 		j, err := c.job(id)
 		if err == nil {
-			if j.State == "inflight" || j.State == "processing" {
-				j.State, j.Reason = "unknown", "interrupted operation; inspect NRC or mail relay before any further action"
+			if j.State == mailInflight || j.State == "processing" {
+				j.State, j.Reason = mailUnknown, "interrupted operation; inspect NRC or mail relay before any further action"
+				j.StatusSynced = false
 			}
 			err = c.put(j)
 		}
@@ -288,7 +306,7 @@ func (c *mailChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(status)
-		json.NewEncoder(w).Encode(map[string]string{"id": j.ID, "state": j.State})
+		json.NewEncoder(w).Encode(map[string]string{"id": j.ID, "state": string(j.State)})
 		return
 	}
 	jobs, err := c.jobs()
@@ -314,11 +332,15 @@ func (c *mailChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.URL.Path == "/jobs/"+j.ID+"/retry" && r.Method == "POST" {
-			if j.Direction != "out" || j.State != "failed" {
+			if c.pendingOutcome != nil && c.pendingOutcome.ID == j.ID {
+				http.Error(w, "Delivery outcome is awaiting journal confirmation", 503)
+				return
+			}
+			if j.Direction != "out" || j.State != mailFailed {
 				http.Error(w, "Only definite outbound failures may be retried", 409)
 				return
 			}
-			j.State, j.Reason = "queued", ""
+			j.State, j.Reason = mailQueued, ""
 			j.StatusSynced = false
 			if c.put(j) != nil {
 				http.Error(w, "Journal unavailable", 503)
@@ -608,7 +630,7 @@ func (c *mailChannel) scan(ctx context.Context) error {
 		if known[id] {
 			continue
 		}
-		job := mailJob{ID: id, Direction: "out", State: "queued", Ticket: entry.ParentID, Asset: entry.AssetID, Recipient: mailString(mailFields(entry), "recipient")}
+		job := mailJob{ID: id, Direction: "out", State: mailQueued, Ticket: entry.ParentID, Asset: entry.AssetID, Recipient: mailString(mailFields(entry), "recipient")}
 		if !primed || entry.CreatedAt <= cutoff {
 			job.State, job.Reason = "ignored", "predates mail-channel activation"
 		}
@@ -625,7 +647,7 @@ func (c *mailChannel) outbound(ctx context.Context, j *mailJob) error {
 	}
 	meta := mailFields(ticket)
 	if ticket.AssetType != ticketType || mailAddress(j.Recipient) == "" || mailString(meta, "requester") != j.Recipient {
-		j.State, j.Reason = "failed", "recipient missing or changed; inspect before retry"
+		j.State, j.Reason = mailFailed, "recipient missing or changed; inspect before retry"
 		return c.put(*j)
 	}
 	body := "Ihre Anfrage wurde aufgenommen. Antworten Sie auf diese E-Mail, um weitere Informationen hinzuzufügen."
@@ -637,7 +659,7 @@ func (c *mailChannel) outbound(ctx context.Context, j *mailJob) error {
 			return err
 		}
 		if a.AssetType != entryType || a.ParentType != 2 || a.ParentID != j.Ticket || mailString(mailFields(a), "kind") != "public_reply" || mailString(mailFields(a), "recipient") != j.Recipient {
-			j.State, j.Reason = "failed", "public reply or recipient changed"
+			j.State, j.Reason = mailFailed, "public reply or recipient changed"
 			return c.put(*j)
 		}
 		body, err = p.DecodeAssetPayload(a)
@@ -682,7 +704,7 @@ func (c *mailChannel) outbound(ctx context.Context, j *mailJob) error {
 		return err
 	}
 	if mailJSON(current) != mailJSON(ticket) {
-		j.State, j.Reason = "failed", "ticket changed while preparing mail"
+		j.State, j.Reason = mailFailed, "ticket changed while preparing mail"
 		return c.put(*j)
 	}
 	if prepared.AssetID != 0 {
@@ -691,7 +713,7 @@ func (c *mailChannel) outbound(ctx context.Context, j *mailJob) error {
 			return err
 		}
 		if mailJSON(current) != mailJSON(prepared) {
-			j.State, j.Reason = "failed", "reply changed while preparing mail"
+			j.State, j.Reason = mailFailed, "reply changed while preparing mail"
 			return c.put(*j)
 		}
 	}
@@ -710,7 +732,7 @@ func (c *mailChannel) outbound(ctx context.Context, j *mailJob) error {
 	if err := statusSource.patchPreview(ctx, current, mailJSON(status), guards...); err != nil {
 		return err
 	}
-	j.State = "inflight"
+	j.State = mailInflight
 	if err := c.put(*j); err != nil {
 		return err
 	}
@@ -719,25 +741,39 @@ func (c *mailChannel) outbound(ctx context.Context, j *mailJob) error {
 	j.StatusSynced = false
 	j.Reason = ""
 	if sendErr != nil {
-		j.Reason = "SMTP " + state + "; inspect relay before retrying an uncertain send"
+		j.Reason = "SMTP " + string(state) + "; inspect relay before retrying an uncertain send"
 	}
 	if err := c.put(*j); err != nil {
+		c.pendingOutcome = j
 		return err
 	}
-	return c.syncStatus(ctx, j)
+	return nil
 }
 
-func (c *mailChannel) syncStatus(ctx context.Context, j *mailJob) error {
-	if err := c.patchStatus(ctx, j.Asset, j.State); err != nil {
+// Publish only an already journaled outcome. This never changes delivery state
+// or calls SMTP, even when the NRC patch or its acknowledgement fails.
+func (c *mailChannel) syncStatus(ctx context.Context, j mailJob) error {
+	if !j.needsStatusSync() {
+		return nil
+	}
+	if err := c.patchStatus(ctx, j.Asset, string(j.State)); err != nil {
 		return err
 	}
 	j.StatusSynced = true
-	return c.put(*j)
+	return c.put(j)
 }
 
 func (c *mailChannel) tick(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if j := c.pendingOutcome; j != nil {
+		// Finish the journal write before admitting another delivery. A process
+		// restart still recovers the on-disk inflight marker as unknown.
+		if err := c.put(*j); err != nil {
+			return err
+		}
+		c.pendingOutcome = nil
+	}
 	if err := c.scan(ctx); err != nil {
 		return err
 	}
@@ -759,7 +795,7 @@ func (c *mailChannel) tick(ctx context.Context) error {
 			return err
 		}
 		job := jobs[(start+i)%len(jobs)]
-		if job.State != "queued" {
+		if job.State != mailQueued {
 			continue
 		}
 		// Advance before processing so a job that consumes the pass budget
@@ -769,31 +805,37 @@ func (c *mailChannel) tick(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
-		var err error
-		if job.Direction == "in" {
-			err = c.inbound(ctx, &job)
-		} else {
-			err = c.outbound(ctx, &job)
+		if job.Direction == "out" {
+			if err := c.outbound(ctx, &job); err != nil {
+				if job.State != mailQueued {
+					// A journal write failed. Do not publish an outcome that may
+					// not be durable or reclassify a possibly completed send.
+					return err
+				}
+				job.State, job.Reason = mailFailed, "processing failed; inspect journal and NRC before retry"
+				if err := c.put(job); err != nil {
+					return err
+				}
+			}
+			_ = c.syncStatus(ctx, job)
+			continue
 		}
-		if err != nil {
-			if job.Direction == "in" && job.State == "queued" {
+		if err := c.inbound(ctx, &job); err != nil {
+			if job.State == mailQueued {
 				// No NRC mutation has begun: retry transient reads/uploads next pass.
 				continue
 			}
-			if job.State == "sent" || job.State == "done" {
+			if job.State == "done" {
 				continue
 			}
-			if job.State == "inflight" || job.State == "unknown" {
-				job.State = "unknown"
+			if job.State == mailInflight || job.State == mailUnknown {
+				job.State = mailUnknown
 			} else {
-				job.State = "failed"
+				job.State = mailFailed
 			}
 			job.Reason = "processing failed; inspect journal and NRC before retry"
 			if e := c.put(job); e != nil {
 				return e
-			}
-			if job.Direction == "out" {
-				_ = c.syncStatus(ctx, &job)
 			}
 		}
 	}
@@ -813,7 +855,7 @@ func (c *mailChannel) tick(ctx context.Context) error {
 	}
 	var pending []mailJob
 	for _, j := range jobs {
-		if j.Direction == "out" && !j.StatusSynced && (j.State == "sent" || j.State == "unknown" || j.State == "failed") {
+		if j.needsStatusSync() {
 			pending = append(pending, j)
 		}
 	}
@@ -830,7 +872,7 @@ func (c *mailChannel) tick(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
-		_ = c.syncStatus(ctx, &job)
+		_ = c.syncStatus(ctx, job)
 	}
 	return nil
 }

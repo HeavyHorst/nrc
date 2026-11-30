@@ -444,6 +444,14 @@ if (process.argv.includes("--serve")) {
       await page.waitForFunction(() => fixture.applies.length === 2 && document.querySelector('[data-voice-result]').textContent.includes('81'));
       assert.deepEqual(await page.evaluate(() => fixture.applies[1].action_ids), ['task']);
       assert.equal(await page.evaluate(() => fixture.applies[1].revision), 2);
+      // A consumed proposal in a late status must not become eligible again.
+      await page.evaluate(() => {
+        fixture.propose();
+        fixture.state.result.answer = 'Delayed status for consumed revision';
+      });
+      await page.waitForFunction(() => document.querySelector('[data-voice-answer]').textContent.includes('Delayed status for consumed revision'));
+      assert.equal(await page.locator('[data-voice-plan] input:not(:disabled)').count(), 0);
+      assert.equal(await page.evaluate(() => fixture.applies.length), 2);
     }
 
     // Existing record history is shared with voice, not a second dialog stack.

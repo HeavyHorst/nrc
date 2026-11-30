@@ -18,12 +18,14 @@ import (
 	"time"
 
 	p "github.com/heavyhorst/nrc/protocol-go"
+	bolt "go.etcd.io/bbolt"
 )
 
 type mailTestSource struct {
 	*fakeSource
-	failStatus  bool
-	beforeClaim func()
+	failStatus    bool
+	loseStatusAck func()
+	beforeClaim   func()
 }
 
 type changingMailFiles struct {
@@ -86,6 +88,10 @@ func (s *mailTestSource) patchPreview(_ context.Context, a p.Asset, preview stri
 		current.UpdatedAt++
 		s.assets[guard.AssetID] = current
 	}
+	if s.loseStatusAck != nil && mailString(mailFields(current), "mail_delivery") == "sent" {
+		s.loseStatusAck()
+		return errors.New("status applied but reply lost")
+	}
 	return nil
 }
 func mailFixture(t *testing.T) (*mailChannel, *mailTestSource, *[]mailMessage) {
@@ -98,7 +104,7 @@ func mailFixture(t *testing.T) (*mailChannel, *mailTestSource, *[]mailMessage) {
 	}
 	t.Cleanup(func() { c.db.Close() })
 	var sent []mailMessage
-	c.send = func(_ context.Context, _ smtpMailConfig, to string, raw []byte) (string, error) {
+	c.send = func(_ context.Context, _ smtpMailConfig, to string, raw []byte) (mailJobState, error) {
 		m, e := parseMail(raw)
 		if e != nil {
 			t.Fatal(e)
@@ -166,11 +172,6 @@ func TestMailChannelRoundTrip(t *testing.T) {
 	if len(*sent) != 2 || (*sent)[1].Body != "Try resetting your password" {
 		t.Fatalf("wrong outbound replies %+v", *sent)
 	}
-	s.failStatus = false
-	mailTick(t, c)
-	if mailString(mailFields(s.assets[public.AssetID]), "mail_delivery") != "sent" || len(*sent) != 2 {
-		t.Fatal("lost status patch resent mail")
-	}
 	if (*sent)[0].ReplyTo == "" || (*sent)[0].ReplyTo != (*sent)[1].ReplyTo {
 		t.Fatal("missing or unstable ticket reply address")
 	}
@@ -181,6 +182,11 @@ func TestMailChannelRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.db = reopened.db
+	s.failStatus = false
+	mailTick(t, c)
+	if mailString(mailFields(s.assets[public.AssetID]), "mail_delivery") != "sent" || len(*sent) != 2 {
+		t.Fatal("status repair after restart did not converge without resending")
+	}
 	followup := "From: Anna <anna@customer.test>\r\nTo: " + (*sent)[1].ReplyTo + "\r\nMessage-ID: <reply@customer.test>\r\nSubject: Completely changed subject\r\n\r\nThat worked"
 	if w := mailHTTP(c, "/inbound", followup); w.Code != 202 {
 		t.Fatal(w.Code)
@@ -692,10 +698,112 @@ func TestMailQueuedReplyProgressesPastMappingTimeouts(t *testing.T) {
 	})
 }
 
+func TestMailJournalRetriesOutcomeWithoutRepeatingSMTP(t *testing.T) {
+	for _, outcome := range []mailJobState{mailSent, mailFailed} {
+		t.Run(string(outcome), func(t *testing.T) {
+			c, s, _ := mailFixture(t)
+			ctx := t.Context()
+			mailHTTP(c, "/inbound", "From: anna@customer.test\r\n\r\nHelp")
+			mailTick(t, c)
+			path := c.db.Path()
+			calls := 0
+			c.send = func(context.Context, smtpMailConfig, string, []byte) (mailJobState, error) {
+				calls++
+				if calls != 1 {
+					t.Fatal("journal retry called SMTP again")
+				}
+				if err := c.db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				readOnly, err := bolt.Open(path, 0600, &bolt.Options{ReadOnly: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.db = readOnly
+				if outcome == mailFailed {
+					return outcome, errors.New("550 rejected")
+				}
+				return outcome, nil
+			}
+			if err := c.tick(ctx); !errors.Is(err, bolt.ErrDatabaseReadOnly) {
+				t.Fatalf("wanted journal write failure, got %v", err)
+			}
+			if err := c.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			writable, err := bolt.Open(path, 0600, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.db = writable // Same process: do not run the startup recovery path.
+			mailTick(t, c)
+			jobs, err := c.jobs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, job := range jobs {
+				if job.Direction != "out" {
+					continue
+				}
+				a, err := s.get(ctx, job.Asset)
+				if err != nil || calls != 1 || job.State != outcome || !job.StatusSynced || mailString(mailFields(a), "mail_delivery") != string(outcome) {
+					t.Fatalf("outcome did not converge: calls=%d, job=%+v, preview=%s, err=%v", calls, job, a.Preview, err)
+				}
+				return
+			}
+			t.Fatal("missing outbound job")
+		})
+	}
+}
+
+func TestMailStatusRepairReadsBackLostAcknowledgment(t *testing.T) {
+	c, s, sent := mailFixture(t)
+	mailHTTP(c, "/inbound", "From: anna@customer.test\r\n\r\nHelp")
+	mailTick(t, c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.loseStatusAck = cancel // Prevent same-pass repair after the lost reply.
+	if err := c.tick(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("fixture did not lose the status acknowledgment")
+	}
+	tickets, err := s.list(t.Context(), ticketType)
+	if err != nil || len(tickets) != 1 {
+		t.Fatal(tickets, err)
+	}
+	a := tickets[0]
+	path := c.db.Path()
+	if err := c.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openMailChannel(path, c.workspace, c.secret, c.portal, c.smtp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.db = reopened.db
+	mailTick(t, c)
+	current, err := s.get(t.Context(), a.AssetID)
+	if err != nil || len(*sent) != 1 || current.UpdatedAt != a.UpdatedAt || mailString(mailFields(current), "mail_delivery") != "sent" {
+		t.Fatalf("repair changed relay count or rewrote status: count=%d, before=%+v, after=%+v, err=%v", len(*sent), a, current, err)
+	}
+	jobs, err := c.jobs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range jobs {
+		if job.Direction == "out" && job.StatusSynced {
+			return
+		}
+	}
+	t.Fatal("matching NRC status was not recorded as synchronized")
+}
+
 func TestMailExplicitRetryOnlyAfterDefiniteRejection(t *testing.T) {
 	c, _, sent := mailFixture(t)
 	accepted := c.send
-	c.send = func(context.Context, smtpMailConfig, string, []byte) (string, error) {
+	c.send = func(context.Context, smtpMailConfig, string, []byte) (mailJobState, error) {
 		return "failed", errors.New("550 rejected")
 	}
 	mailHTTP(c, "/inbound", "From: anna@customer.test\r\n\r\nHelp")
