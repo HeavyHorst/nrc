@@ -313,7 +313,7 @@ const seeds = {
   response_incident_page: w => {
     w.u16(184);
     w.u32(0x01020304);
-    const data = new TextEncoder().encode(JSON.stringify({ version: 1, cursor_id: "18446744073709551615", cursor_opened_at: "1796039400000000000", has_more: true,
+    const data = new TextEncoder().encode(JSON.stringify({ version: 1, cursor_priority: 0, cursor_id: "18446744073709551615", cursor_opened_at: "1796039400000000000", has_more: true,
       rows: [{ id: "18446744073709551615", preview: '{"opened_at":"1796039400000000000","status":"recovered"}', payload: '{"instance":"disk"}' }] }));
     new Uint8Array(w.buffer, w.offset, data.length).set(data);
     w.offset += data.length;

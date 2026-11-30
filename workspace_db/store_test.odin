@@ -127,7 +127,10 @@ test_history_batch_unsigned_boundary_and_rollback :: proc(t: ^testing.T) {
 		_, overflow := begin_history_batch(&store, "w", 3); testing.expect_value(t, overflow, sql.FULL)
 		batch, status := begin_history_batch(&store, "w", 2); testing.expect_value(t, status, sql.OK)
 		if status == sql.OK {
-			for id in ([2]u64{1, 2}) {testing.expect_value(t, append_history_event(&store, "w", {entity_type = "edge", action = "deleted"}, {3, id}, batch = &batch), sql.OK)}
+			for id in ([2]u64 {
+					1,
+					2,
+				}) {testing.expect_value(t, append_history_event(&store, "w", {entity_type = "edge", action = "deleted"}, {3, id}, batch = &batch), sql.OK)}
 			sql.finalize(batch.insert)
 		}
 		if persist {testing.expect_value(t, commit(&store), sql.OK)} else {testing.expect_value(t, rollback(&store), sql.OK)}
@@ -609,6 +612,33 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect(t, indexed_rc == sql.OK && indexed == 123)
 	testing.expect_value(t, begin(&store), sql.OK)
 	testing.expect(t, execute(&store, #load("incident_pagination.sql", string)) != sql.OK)
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 14)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, execute(&store, #load("incident_priority.sql", string)), sql.OK)
+	// Interrupted migration must restore both the old index and virtual columns.
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 14)
+	columns, columns_rc = scalar(&store, "SELECT count(*) FROM pragma_table_xinfo('assets') WHERE name='incident_priority'")
+	testing.expect(t, columns_rc == sql.OK && columns == 0)
+	indexed, indexed_rc = scalar(&store, "SELECT count(*) FROM pragma_index_xinfo('incident_opened_page') WHERE name='incident_opened_at'")
+	testing.expect(t, indexed_rc == sql.OK && indexed == 1)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, execute(&store, #load("incident_priority.sql", string)), sql.OK)
+	testing.expect_value(t, execute(&store, "COMMIT"), sql.OK)
+	priority, priority_rc := scalar(&store, "SELECT incident_priority FROM assets WHERE workspace=x'77' AND id=x'ffffffffffffffff'")
+	testing.expect(t, priority_rc == sql.OK && priority == 0)
+	testing.expect_value(
+		t,
+		execute(&store, "UPDATE assets SET preview=CAST('{\"opened_at\":\"123\",\"status\":\"firing\"}' AS BLOB) WHERE workspace=x'77'"),
+		sql.OK,
+	)
+	priority, priority_rc = scalar(&store, "SELECT incident_priority FROM assets WHERE workspace=x'77' AND id=x'ffffffffffffffff'")
+	testing.expect(t, priority_rc == sql.OK && priority == 1)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect(t, execute(&store, #load("incident_priority.sql", string)) != sql.OK)
 	testing.expect_value(t, rollback(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)

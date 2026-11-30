@@ -5,29 +5,32 @@ import "core:testing"
 
 @(test)
 test_incident_page_wire_contract :: proc(t: ^testing.T) {
-	fixture := transmute([]byte)string("\x00\x4f\x12\x34\x56\x78\x00\x00\x00\x00\x00\x00\x00\x64\x80\x00\x00\x00\x00\x00\x00\x07\x10")
+	fixture := transmute([]byte)string("\x00\x4f\x12\x34\x56\x78\x00\x00\x00\x00\x00\x00\x00\x64\x80\x00\x00\x00\x00\x00\x00\x07\x10\x01")
 	r, err := parseListIncidentsRequest(fixture[2:])
-	testing.expect(t, get_opcode(fixture) == .C_ListIncidents && err == nil && r == ListIncidentsRequest{0x12345678, 100, 0x8000000000000007, 16})
-	buf: [23]byte
+	testing.expect(t, get_opcode(fixture) == .C_ListIncidents && err == nil && r == ListIncidentsRequest{0x12345678, 100, 0x8000000000000007, 16, 1})
+	buf: [24]byte
 	n := serializeListIncidentsRequest(r, buf[:])
 	testing.expect(t, n == len(fixture) && string(buf[:]) == string(fixture))
-	testing.expect_value(t, serializeListIncidentsRequest(r, buf[:22]), -1)
+	testing.expect_value(t, serializeListIncidentsRequest(r, buf[:23]), -1)
 	testing.expect_value(t, get_opcode({0, 184}), .S_IncidentPage)
-	for cut in 0 ..< 21 {_, e := parseListIncidentsRequest(fixture[2:2 + cut]); testing.expect(t, e != nil)}
-	bad: [22]byte
+	for cut in 0 ..< 22 {_, e := parseListIncidentsRequest(fixture[2:2 + cut]); testing.expect(t, e != nil)}
+	bad: [23]byte
 	copy(bad[:], fixture[2:])
 	_, e := parseListIncidentsRequest(bad[:]); testing.expect(t, e != nil)
 	for limit in ([2]u8{0, 17}) {
 		bad[20] = limit
-		_, e = parseListIncidentsRequest(bad[:21]); testing.expect(t, e != nil)
+		_, e = parseListIncidentsRequest(bad[:22]); testing.expect(t, e != nil)
 	}
 	bad[20] = 16
 	endian.put_i64(bad[4:], .Big, 0)
-	_, e = parseListIncidentsRequest(bad[:21]); testing.expect(t, e != nil)
+	_, e = parseListIncidentsRequest(bad[:22]); testing.expect(t, e != nil)
 	endian.put_u64(bad[12:], .Big, 0)
-	_, e = parseListIncidentsRequest(bad[:21]); testing.expect(t, e == nil)
+	_, e = parseListIncidentsRequest(bad[:22]); testing.expect(t, e == nil)
+	bad[21] = 2
+	_, e = parseListIncidentsRequest(bad[:22]); testing.expect(t, e != nil)
+	bad[21] = 1
 	endian.put_i64(bad[4:], .Big, -1)
-	_, e = parseListIncidentsRequest(bad[:21]); testing.expect(t, e != nil)
+	_, e = parseListIncidentsRequest(bad[:22]); testing.expect(t, e != nil)
 }
 
 @(test)

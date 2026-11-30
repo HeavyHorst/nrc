@@ -16,7 +16,7 @@ Store :: struct {
 	slice_statement_count: int,
 }
 
-SCHEMA_VERSION :: 14
+SCHEMA_VERSION :: 15
 APPLICATION_ID :: 0x4e524351
 SCHEMA ::
 	#load("schema.sql", string) +
@@ -32,7 +32,8 @@ SCHEMA ::
 	#load("reviews.sql", string) +
 	#load("portal_accounts.sql", string) +
 	#load("slice_groups.sql", string) +
-	#load("incident_pagination.sql", string)
+	#load("incident_pagination.sql", string) +
+	#load("incident_priority.sql", string)
 
 // create permits initialization of an empty database only. Existing NRC files
 // must match the schema version; other databases are never adopted or migrated.

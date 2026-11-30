@@ -5,33 +5,36 @@ import "core:unicode/utf8"
 
 MAX_MONITOR_INSTANCES :: 1024
 
-// Workspace Incident history, newest opening first, then descending unsigned ID.
+// Workspace Incident history: firing first, newest opening and unsigned ID next.
 ListIncidentsRequest :: struct {
 	correlation_id:   u32,
 	cursor_opened_at: i64,
 	cursor_id:        u64,
 	limit:            u8,
+	cursor_priority:  u8,
 }
 
 parseListIncidentsRequest :: proc(data: []byte) -> (r: ListIncidentsRequest, err: ProtocolParseError) {
 	if len(data) >= 4 do r.correlation_id, _ = endian.get_u32(data, .Big)
-	if len(data) != 21 do return r, .InvalidValue
+	if len(data) != 22 do return r, .InvalidValue
 	r.cursor_opened_at, _ = endian.get_i64(data[4:], .Big)
 	r.cursor_id, _ = endian.get_u64(data[12:], .Big)
 	r.limit = data[20]
-	if r.limit == 0 || r.limit > 16 || r.cursor_opened_at < 0 || (r.cursor_id == 0) != (r.cursor_opened_at == 0) do return r, .InvalidValue
+	r.cursor_priority = data[21]
+	if r.limit == 0 || r.limit > 16 || r.cursor_priority > 1 || r.cursor_opened_at < 0 || (r.cursor_id == 0) != (r.cursor_opened_at == 0) do return r, .InvalidValue
 	return
 }
 
 serializeListIncidentsRequest :: proc(r: ListIncidentsRequest, buf: []byte) -> int {
-	if len(buf) < 23 do return -1
+	if len(buf) < 24 do return -1
 	endian.put_u16(buf, .Big, u16(Opcode.C_ListIncidents))
 	endian.put_u32(buf[2:], .Big, r.correlation_id)
 	endian.put_u64(buf[6:], .Big, u64(r.cursor_opened_at))
 	endian.put_u64(buf[14:], .Big, r.cursor_id)
 	buf[22] = r.limit
-	if _, err := parseListIncidentsRequest(buf[2:23]); err != nil do return -1
-	return 23
+	buf[23] = r.cursor_priority
+	if _, err := parseListIncidentsRequest(buf[2:24]); err != nil do return -1
+	return 24
 }
 
 // Workspace-wide open episodes, ordered by stable instance ID. No history scan.

@@ -166,7 +166,10 @@ when NRC_SIMULATION {
 		case .Incidents:
 			return pr.serializeListIncidentsRequest({correlation_id = correlation_id, limit = 2}, buf)
 		case .Incident_Continuation:
-			return pr.serializeListIncidentsRequest({correlation_id = correlation_id, cursor_opened_at = 300, cursor_id = max(u64) - 1, limit = 2}, buf)
+			return pr.serializeListIncidentsRequest(
+				{correlation_id = correlation_id, cursor_opened_at = 300, cursor_id = max(u64) - 1, limit = 2, cursor_priority = 1},
+				buf,
+			)
 		}
 		return -1
 	}
@@ -548,9 +551,9 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 						title = "Disk",
 						monitor_id = "1",
 						instance_id = "1",
-						status = "recovered",
+						status = i == 2 ? "recovered" : "firing",
 						opened_at = opened,
-						closed_at = "999",
+						closed_at = i == 2 ? "999" : "",
 					},
 				)
 				if !testing.expect(t, encode_err == nil) do return
@@ -653,10 +656,20 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 				page: Incident_Page
 				if !testing.expect(t, json.unmarshal(payload[6:], &page) == nil) do return
 				if test_case.family == .Incidents {
-					testing.expect(t, len(page.rows) == 2 && page.has_more && page.cursor_opened_at == "300" && page.cursor_id == "18446744073709551614")
+					testing.expect(
+						t,
+						len(page.rows) == 2 &&
+						page.has_more &&
+						page.cursor_priority == 1 &&
+						page.cursor_opened_at == "300" &&
+						page.cursor_id == "18446744073709551614",
+					)
 					if len(page.rows) == 2 do testing.expect(t, page.rows[0].id == "18446744073709551615" && page.rows[1].id == "18446744073709551614")
 				} else {
-					testing.expect(t, len(page.rows) == 1 && !page.has_more && page.cursor_id == "1" && page.cursor_opened_at == "200")
+					testing.expect(
+						t,
+						len(page.rows) == 1 && !page.has_more && page.cursor_priority == 0 && page.cursor_id == "1" && page.cursor_opened_at == "200",
+					)
 					if len(page.rows) == 1 do testing.expect_value(t, page.rows[0].id, "1")
 				}
 			}
