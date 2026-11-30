@@ -85,6 +85,7 @@ submit_storage_lifecycle :: proc(plan: ^Storage_Lifecycle, shard: int) -> bool {
 }
 
 enqueue_message_lifecycle :: proc(store: ^Message_Store, kind: Storage_Lifecycle_Kind, now_ns: i64 = 0) -> bool {
+	assert(kind != .Message_Seal || store.seal_phase == .Ready)
 	if store.lifecycle_in_flight || store.write_in_flight || store.fsync_in_flight && kind != .Message_Seal || store.wal.write_offset != 0 || len(store.pending_appends) != 0 do return false
 	if (kind == .Message_Roll || kind == .Message_Retain) && store.async_readers != 0 do return false
 	if kind == .Message_Roll && reserve(&store.segments, len(store.segments) + 1) != nil do return false
@@ -119,6 +120,7 @@ enqueue_message_lifecycle :: proc(store: ^Message_Store, kind: Storage_Lifecycle
 		return false
 	}
 	store.lifecycle_in_flight = true
+	if kind == .Message_Seal do store.seal_phase = .Publishing
 	return true
 }
 
@@ -149,7 +151,6 @@ run_storage_lifecycle :: proc(plan: ^Storage_Lifecycle) {
 				// Build once here; the owner only transfers the resulting metadata.
 				sealed := &store.segments[len(store.segments) - 1]
 				if load_message_segment_index_metadata(&store, sealed, true, plan.index_data) {
-					store.frozen_published = true
 					plan.ok = write_message_manifest(&store)
 				}
 			}
@@ -176,8 +177,10 @@ process_storage_lifecycle_result :: proc(result: ^Storage_Service_Result) -> boo
 	if i < 0 || int(i) >= len(td.message_stores.stores) do return false
 	s := &td.message_stores.stores[i]
 	assert(s.lifecycle_in_flight && s.active_generation == plan.identity)
+	assert(plan.kind != .Message_Seal || s.seal_phase == .Publishing)
 	s.lifecycle_in_flight = false
 	if !plan.ok {
+		if plan.kind == .Message_Seal do s.seal_phase = .Failed
 		s.poisoned = true; s.rotation_pending = false
 		_ = retained_message_finish_staged_batch(s, false)
 		retained_message_fail_deferred(s)
@@ -199,7 +202,7 @@ process_storage_lifecycle_result :: proc(result: ^Storage_Service_Result) -> boo
 		cache_message_segment_index(s, &descriptor, plan.index_data[MESSAGE_INDEX_HEADER_SIZE:dedup_offset])
 		assert(len(s.segments) < cap(s.segments))
 		append(&s.segments, descriptor)
-		s.frozen_published = true; s.seal_in_flight = false; s.seal_ready = false
+		s.seal_phase = .Published
 		if s.frozen.async_readers == 0 do destroy_frozen_message_store(s, true)
 	case .Message_Retain:
 		removed := len(s.segments) - len(plan.store.segments)

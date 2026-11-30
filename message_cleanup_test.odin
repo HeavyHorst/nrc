@@ -39,6 +39,7 @@ test_message_cleanup_queue :: proc(t: ^testing.T) {
 		testing.expect_value(t, result, Message_Store_Result.Appended)
 		bytes, ok := cluster_message_segment_wal(&store, 1, 2)
 		testing.expect(t, ok); store.seal_bytes = bytes
+		store.seal_phase = .Ready
 		store.frozen.async_readers = 1
 		testing.expect(t, publish_frozen_message_seal(&store))
 		testing.expect(t, store.frozen != nil)

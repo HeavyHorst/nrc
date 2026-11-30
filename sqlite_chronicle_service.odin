@@ -55,11 +55,38 @@ SQLite_Chronicle_Workspace :: struct {
 	epoch, disabled, pending, raw_bytes: i64,
 	generation:                          u64,
 }
+// Values are persisted in chronicle_jobs.state. Publication is independent:
+// a terminal outcome may wait behind an earlier unresolved source.
+SQLite_Chronicle_Job_State :: enum i64 {
+	Claimed      = 0,
+	Committed    = 1,
+	Acknowledged = 2,
+	Deleted      = 3,
+	Gap          = 4,
+}
+SQLite_Chronicle_Publication :: enum {
+	Unpublished,
+	Published,
+}
 SQLite_Chronicle_Job :: struct {
-	epoch, lease_until, state, reserved, input_tokens, output_tokens: i64,
-	reservation_day:                                                  i64,
-	owner, consumer, result_hash, summary:                            string,
-	published:                                                        bool,
+	epoch, lease_until, reserved, input_tokens, output_tokens: i64,
+	reservation_day:                                           i64,
+	owner, consumer, result_hash, summary:                     string,
+	state:                                                     SQLite_Chronicle_Job_State,
+	publication:                                               SQLite_Chronicle_Publication,
+}
+
+sqlite_chronicle_receipt_status :: proc(state: SQLite_Chronicle_Job_State, publication: SQLite_Chronicle_Publication) -> string {
+	if publication == .Unpublished do return "staged"
+	#partial switch state {
+	case .Committed:
+		return "committed"
+	case .Acknowledged:
+		return "acknowledged"
+	case .Gap:
+		return "gap"
+	}
+	unreachable()
 }
 
 // Only the authenticated worker can supply Request.chronicle_access. The same
@@ -404,16 +431,16 @@ sqlite_chronicle_job_command :: proc(
 		s,
 		1,
 	); job.owner = strings.clone(string(sql.column_bytes_view(s, 2))); job.consumer = strings.clone(string(sql.column_bytes_view(s, 3)))
-	job.lease_until = sql.column_int64(s, 4); job.state = sql.column_int64(s, 5); job.reserved = sql.column_int64(s, 6)
+	job.lease_until = sql.column_int64(s, 4); job.state = SQLite_Chronicle_Job_State(sql.column_int64(s, 5)); job.reserved = sql.column_int64(s, 6)
 	job.input_tokens = sql.column_int64(s, 7); job.output_tokens = sql.column_int64(s, 8)
 	job.result_hash = strings.clone(string(sql.column_bytes_view(s, 9))); job.summary = strings.clone(string(sql.column_bytes_view(s, 10)))
 	job.reservation_day = sql.column_int64(s, 11)
-	job.published = sql.column_int64(s, 12) != 0
+	job.publication = sql.column_int64(s, 12) != 0 ? .Published : .Unpublished
 	if rc = sql.reset(s); rc != sql.OK do return rc
 	if job.owner != request.subject || job.consumer != q.consumer || job.epoch != epoch {r.status = "forbidden"; return sql.OK}
 	// Deletion wins over fingerprint comparisons and all success replay. No
 	// deleted prose is read by this response, even after disable/re-enable.
-	if job.state == 3 {r.status = "deleted"; return sql.OK}
+	if job.state == .Deleted {r.status = "deleted"; return sql.OK}
 	inputs, input_rc := sqlite_chronicle_statement(
 		store,
 		`SELECT j.source_id,j.before_hash,j.after_hash,i.source_id,i.state,i.expires_at,i.epoch,i.before_hash,i.after_hash,i.attempts
@@ -426,7 +453,7 @@ sqlite_chronicle_job_command :: proc(
 	defer sql.finalize(inputs)
 	ids: [32]u64
 	count, attempts := 0, i64(0)
-	eligible := w.enabled && w.epoch == epoch && job.lease_until > now && job.state == 0
+	eligible := job.state == .Claimed && w.enabled && w.epoch == epoch && job.lease_until > now
 	for {
 		rc = sql.step(inputs); if rc == sql.DONE do break
 		if rc != sql.ROW do return rc
@@ -468,9 +495,9 @@ sqlite_chronicle_job_command :: proc(
 		}{q.outcome, q.summary, q.model, q.prompt_version, q.schema_version, q.reason, q.input_tokens, q.output_tokens})
 		if marshal_err != nil do return sql.ERROR
 		fingerprint = sqlite_chronicle_hash(payload)
-		if job.state != 0 {
+		if job.state != .Claimed {
 			if job.result_hash != string(fingerprint[:]) {r.status = "conflict"; return sql.OK}
-			r.status = !job.published ? "staged" : (job.state == 1 ? "committed" : (job.state == 2 ? "acknowledged" : "gap"))
+			r.status = sqlite_chronicle_receipt_status(job.state, job.publication)
 			r.summary = job.summary; r.generation = q.generation
 			return sql.OK
 		}
@@ -560,9 +587,9 @@ sqlite_chronicle_job_command :: proc(
 			if finish_rc != sql.OK do return finish_rc
 			if !changed do return sql.CONSTRAINT // Roll back the whole result, never a partial Ack.
 		}
-		job_state := q.outcome == "result" ? i64(1) : (q.outcome == "ack" ? i64(2) : i64(4))
+		job_state := q.outcome == "result" ? SQLite_Chronicle_Job_State.Committed : (q.outcome == "ack" ? .Acknowledged : .Gap)
 		if rc = sqlite_chronicle_execute(store, `UPDATE chronicle_jobs SET state=?3,result_hash=?4,summary=?5,model=?6,prompt_version=?7,schema_version=?8,created_at=?9
- WHERE workspace=?1 AND generation=?2`, request.workspace, {generation, job_state, string(fingerprint[:]), q.summary, q.model, q.prompt_version, q.schema_version, now}); rc != sql.OK do return rc
+ WHERE workspace=?1 AND generation=?2`, request.workspace, {generation, i64(job_state), string(fingerprint[:]), q.summary, q.model, q.prompt_version, q.schema_version, now}); rc != sql.OK do return rc
 		if rc = db.publish_chronicle(store, request.workspace); rc != sql.OK do return rc
 		published, published_rc := sqlite_chronicle_statement(
 			store,
@@ -573,8 +600,8 @@ sqlite_chronicle_job_command :: proc(
 		if published_rc != sql.OK do return published_rc
 		defer sql.finalize(published)
 		if rc = sql.step(published); rc != sql.ROW do return rc
-		r.status =
-			sql.column_int64(published, 0) == 0 ? "staged" : (job_state == 1 ? "committed" : (job_state == 2 ? "acknowledged" : "gap")); r.summary = q.summary; r.generation = q.generation
+		publication: SQLite_Chronicle_Publication = sql.column_int64(published, 0) != 0 ? .Published : .Unpublished
+		r.status = sqlite_chronicle_receipt_status(job_state, publication); r.summary = q.summary; r.generation = q.generation
 	}
 	if settle {
 		// This transaction also terminalizes/removes the job. Replays return

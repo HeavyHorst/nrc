@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261130incidenttiming1";
+const CACHE_NAME = "nrc-terminal-20261130retained1";
 
 const APP_SHELL = [
   "./",
@@ -63,10 +63,10 @@ const APP_SHELL = [
   "./task-references.js?v=20260914workspace1",
   "./personal-memory.js?v=20261108memory9",
   "./ai.js?v=20261108memory9",
-  "./voice.js?v=20261108memory8",
+  "./voice.js?v=20261130approval1",
   "./retained-messages.js?v=20261023protocol2",
   "./chat.js?v=20261020composer1",
-  "./app.js?v=20261124personlabels1",
+  "./app.js?v=20261130retained1",
   "./monitoring.js?v=20261130incidenttiming1",
   "./calls.js?v=20261124personlabels1",
   "./newsletter.js?v=20261022cancel1",

@@ -91,6 +91,7 @@ destroy_frozen_message_store :: proc(store: ^Message_Store, remove_source: bool)
 	frozen := store.frozen
 	if frozen == nil do return
 	assert(frozen.async_readers == 0)
+	assert(!remove_source || store.seal_phase == .Published)
 	// Queue the adopted descriptor's close: even if unlink wins the race, the
 	// final inode eviction must not run synchronously on the owning worker.
 	if frozen.active_read_file != nil {nrc_io_discard_read_file(frozen.active_read_file); frozen.active_read_file = nil}
@@ -107,7 +108,8 @@ destroy_frozen_message_store :: proc(store: ^Message_Store, remove_source: bool)
 	destroy_active_message_indexes(frozen)
 	free(frozen)
 	store.frozen = nil
-	store.frozen_published = false
+	store.seal_phase = .None
+	store.seal_bytes = 0
 }
 
 // A remains recoverable until the durable manifest explicitly names both A and
@@ -135,6 +137,7 @@ roll_message_store :: proc(store: ^Message_Store, now_ns: i64) -> bool {
 }
 
 freeze_message_store_active :: proc(store: ^Message_Store, next: u64, now_ns: i64) {
+	assert(store.seal_phase == .None)
 	frozen := new(Message_Store)
 	frozen^ = {
 		directory           = store.directory,
@@ -157,6 +160,7 @@ freeze_message_store_active :: proc(store: ^Message_Store, next: u64, now_ns: i6
 		active_offsets      = store.active_offsets,
 	}
 	store.frozen = frozen
+	store.seal_phase = .Frozen
 	store.active_generation = next
 	store.active_first_seq = 0; store.active_min_time = 0; store.active_max_time = 0; store.active_bytes = 0
 	store.active_read_file = nil
@@ -170,7 +174,7 @@ freeze_message_store_active :: proc(store: ^Message_Store, next: u64, now_ns: i6
 // B's writer and durability state are untouched. Old history snapshots retain
 // the frozen holder until their own borrows end; new snapshots use the index.
 publish_frozen_message_seal :: proc(store: ^Message_Store) -> bool {
-	if !message_store_enabled(store) || store.frozen == nil || store.frozen_published do return false
+	if !message_store_enabled(store) || store.seal_phase != .Ready do return false
 	descriptor := frozen_message_descriptor(store.frozen)
 	descriptor.generation += 1
 	if store.seal_bytes != descriptor.bytes do return false
@@ -178,9 +182,12 @@ publish_frozen_message_seal :: proc(store: ^Message_Store) -> bool {
 	if data == nil || !load_message_segment_index_metadata(store, &descriptor, true, data) do return false
 	assert(len(store.segments) < cap(store.segments))
 	append(&store.segments, descriptor)
-	store.frozen_published = true
-	if !write_message_manifest(store) do return false
-	store.seal_in_flight = false; store.seal_ready = false
+	if !write_message_manifest(store, replace_frozen = true) {
+		destroy_message_segment_metadata(store, store.segments[len(store.segments) - 1:])
+		resize(&store.segments, len(store.segments) - 1)
+		return false
+	}
+	store.seal_phase = .Published
 	if store.frozen.async_readers == 0 do destroy_frozen_message_store(store, true)
 	return true
 }
@@ -188,7 +195,8 @@ publish_frozen_message_seal :: proc(store: ^Message_Store) -> bool {
 // Startup has no readers or admitted writes. Finish a pending immutable source
 // synchronously, but never replay it as active or infer an orphan into the set.
 recover_frozen_message_seal :: proc(store: ^Message_Store) -> bool {
-	if store.frozen == nil do return true
+	if store.seal_phase == .None do return true
+	assert(store.seal_phase == .Frozen)
 	path := message_store_path(store.directory, store.active_generation, "wal"); defer delete(path)
 	exists, err := storage_io.exists(store.storage, path)
 	if err != nil || !exists do return false
@@ -199,8 +207,8 @@ recover_frozen_message_seal :: proc(store: ^Message_Store) -> bool {
 	data := read_validated_message_segment_index(store, descriptor); defer delete(data)
 	if data == nil do return false
 	if _, append_err := append(&store.segments, descriptor); append_err != nil do return false
-	store.frozen_published = true
-	if !write_message_manifest(store) do return false
+	if !write_message_manifest(store, replace_frozen = true) do return false
+	store.seal_phase = .Published
 	destroy_frozen_message_store(store, true)
 	return true
 }
@@ -235,17 +243,23 @@ cancel_message_seals :: proc(registry: ^Message_Store_Registry) {
 
 // One seal per store; queue rejection is retried while B continues appending.
 enqueue_message_seal :: proc(store: ^Message_Store, now_ns: i64) -> bool {
-	if store.seal_in_flight do return true
-	if storage_lifecycle_available() && store.frozen == nil {
-		// A full queue retains A and the rotation gate for maintenance to retry.
-		_ = enqueue_message_lifecycle(store, .Message_Roll, now_ns)
+	switch store.seal_phase {
+	case .None:
+		if storage_lifecycle_available() {
+			// A full queue retains A and the rotation gate for maintenance to retry.
+			_ = enqueue_message_lifecycle(store, .Message_Roll, now_ns)
+			return true
+		}
+		if !roll_message_store(store, now_ns) {
+			store.poisoned = true
+			return false
+		}
+	case .Frozen:
+	case .Sealing, .Ready, .Publishing, .Published:
 		return true
-	}
-	if store.frozen == nil && !roll_message_store(store, now_ns) {
-		store.poisoned = true
+	case .Failed:
 		return false
 	}
-	if store.frozen_published do return true
 	// Only immutable job inputs cross to the service; the frozen store above
 	// remains worker-owned and uses the worker's long-lived allocator.
 	context.allocator = worker_backing_allocator()
@@ -278,7 +292,7 @@ enqueue_message_seal :: proc(store: ^Message_Store, now_ns: i64) -> bool {
 		delete(directory)
 		return true
 	}
-	store.seal_in_flight = true
+	store.seal_phase = .Sealing
 	return true
 }
 
@@ -289,15 +303,16 @@ process_message_seal_result :: proc(result: Storage_Service_Result) -> bool {
 	i := td.message_stores.store_index[result.shard]
 	if i < 0 || int(i) >= len(td.message_stores.stores) do return true
 	store := &td.message_stores.stores[i]
-	if store.shard != result.shard || !store.seal_in_flight || store.seal_ready || store.frozen == nil || store.frozen.active_generation != result.message_source_generation do return true
+	if store.shard != result.shard || store.seal_phase != .Sealing || store.frozen.active_generation != result.message_source_generation do return true
 	if !result.ok {
+		store.seal_phase = .Failed
 		store.poisoned = true
 		retained_message_fail_deferred(store)
 		server_shutdown_after_storage_error(td.server)
 		return false
 	}
 	store.seal_bytes = result.message_sealed_bytes
-	store.seal_ready = true
+	store.seal_phase = .Ready
 	retained_message_schedule_store_flush(store)
 	return true
 }

@@ -756,8 +756,9 @@ Connection_State :: enum {
 	Active, // Servicing request.
 	Idle, // Waiting for next request.
 	Will_Close, // Closing after the current response is sent.
-	Closing, // Going to close, cleaning up.
-	Closed, // Fully closed.
+	Closing, // Worker connection is draining I/O before physical close.
+	Close_Submitted, // Physical close owns the remaining pin.
+	Closed, // Close callback ran; reclaim only after all pins retire.
 }
 
 // Main-to-worker ownership transfer for an HTTP upgrade. The target worker
@@ -970,8 +971,6 @@ NRC_Connection :: struct #align (64) {
 	chronicle_access:                         u8, // Immutable verified JWT capabilities, never legacy headers.
 	portal_account_admin, portal_account_bot: bool, // Immutable upgrade authorization.
 	logical_cleanup_done:                     bool, // 1 byte - subscriptions/presence/DM cleanup ran
-	close_submitted:                          bool,
-	close_completed:                          bool,
 	close_shutdown:                           bool, // Preserve cleanup policy while waiting for I/O.
 	close_frame_reserved:                     bool,
 	user_type:                                pr.User_Type, // 1 byte - user classification (user/bot/system)
@@ -1078,8 +1077,8 @@ connection_close :: proc(c: ^NRC_Connection, shutdown: bool, loc := #caller_loca
 connection_try_submit_close :: proc(c: ^NRC_Connection) {
 	// The remaining reference is reserved for close. Conservatively also wait
 	// for application/storage pins, not just socket I/O.
-	if c.state != .Closing || c.close_submitted || c.pending_io != 1 do return
-	c.close_submitted = true
+	if c.state != .Closing || c.pending_io != 1 do return
+	c.state = .Close_Submitted
 	close_ctx := connection_io_context_make(c)
 	close_ctx.pinned = true
 	nrc_io_close(c, close_ctx, c.close_shutdown, on_connection_close_complete)
@@ -1103,7 +1102,6 @@ on_connection_close_complete :: proc(ctx: Connection_IO_Context, shutdown: bool,
 
 	// Step 3: Mark as closed
 	conn.state = .Closed
-	conn.close_completed = true
 	connection_run_logical_cleanup(conn, shutdown)
 	if ctx.pinned {
 		connection_io_unpin(ctx) // Final action: this may reclaim conn.
@@ -1113,7 +1111,7 @@ on_connection_close_complete :: proc(ctx: Connection_IO_Context, shutdown: bool,
 }
 
 connection_try_reclaim :: proc(conn: ^NRC_Connection) {
-	if conn == nil || !conn.close_completed || conn.pending_io != 0 do return
+	if conn == nil || conn.state != .Closed || conn.pending_io != 0 do return
 	assert(conn.send_watchdog_slot == 0, "reclaiming connection still indexed by send watchdog")
 	presence_input_reset(conn)
 	reset_deferred_input(conn)

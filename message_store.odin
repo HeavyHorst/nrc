@@ -185,6 +185,17 @@ Message_Storage_State :: struct {
 	total_bytes:        u64,
 }
 
+// The frozen source's lifetime is independent of the successor WAL's writes.
+Message_Seal_Phase :: enum u8 {
+	None,
+	Frozen,
+	Sealing,
+	Ready,
+	Publishing,
+	Published, // Durable replacement; old readers or cleanup admission may still hold the source.
+	Failed, // The store is poisoned; leave the source for manifest-driven recovery.
+}
+
 Message_Store :: struct {
 	using state:         Message_Storage_State,
 	wal:                 persistence.WAL_State,
@@ -216,9 +227,7 @@ Message_Store :: struct {
 	lifecycle_in_flight: bool,
 	rotation_pending:    bool,
 	frozen:              ^Message_Store,
-	frozen_published:    bool,
-	seal_in_flight:      bool,
-	seal_ready:          bool,
+	seal_phase:          Message_Seal_Phase,
 	seal_bytes:          u64,
 	fsync_in_flight:     bool,
 	fsync_snapshot:      persistence.WAL_Fsync_Snapshot,

@@ -182,9 +182,7 @@ test("retained retry budget survives disconnect/requeue and expires offline", ()
   c.ws.readyState = 3;
   c.retainedOperations.clear();
   c.retainedOperationQueue = [];
-  pending.timestamp = Infinity;
-  pending.queued = false;
-  pending.attemptCorrelationId = null;
+  pending.attempt = null;
   c.ws.readyState = 1;
   c.requeuePendingRetainedMessages(2n);
   assert.equal(sent.length, 2);
@@ -198,6 +196,19 @@ test("retained retry budget survives disconnect/requeue and expires offline", ()
   assert.equal(c.pendingMessages.size, 0);
   assert.equal(c.retainedSendAttempts.size, 0);
   assert.match(errors.at(-1), /UNCONFIRMED/);
+});
+
+test("a queued send that loses admission can resume without a phantom attempt", () => {
+  const { context: c, sent } = retainedSession();
+  c.queueRetainedOperation(123, "history", new ArrayBuffer(2));
+  const send = c.sendRawProtocolMessage("still pending");
+  c.retainedRoomStates.delete(2n);
+  c.completeRetainedOperation(123);
+  assert.equal(sent.length, 1, "no send while retention is undecided");
+  c.retainedRoomStates.set(2n, "enabled");
+  c.requeuePendingRetainedMessages(2n);
+  assert.equal(sent.length, 2, "a declined queued attempt must not block a later send");
+  assert.equal(new DataView(sent[1]).getUint32(26), send.clientReqId);
 });
 
 test("retained state and attempt aliases are bounded, and storage errors do not retry", () => {
@@ -218,7 +229,7 @@ test("retained state and attempt aliases are bounded, and storage errors do not 
   const pending = session.context.pendingMessages.get(id);
   for (let i = 0; i < 40; i++) {
     session.context.retainedOperations.clear();
-    pending.attemptCorrelationId = null;
+    pending.attempt = null;
     session.context.requeuePendingRetainedMessages(2n);
   }
   assert.equal(session.sent.length, 32);

@@ -33,38 +33,58 @@ type voiceService struct {
 	sessions     map[string]*voiceSession
 }
 
+type voiceApprovalPhase uint8
+
+const (
+	voiceApprovalNone voiceApprovalPhase = iota
+	voiceApprovalSubmitted
+	voiceApprovalSettled
+	voiceApprovalOutcomeUnknown
+)
+
+// The latest consumed revision and its receipt outlive the audio capture.
+type voiceApproval struct {
+	phase    voiceApprovalPhase
+	revision uint64
+	receipt  json.RawMessage
+}
+
 type voiceSession struct {
-	mu, sendMu                      sync.Mutex
-	contextDelivery                 map[string]*voiceContextDelivery
-	id, owner, workspace            string
-	identity                        aiIdentity
-	memory                          *personalMemoryAccess
-	memoryCaptures                  []*personalCapture
-	memoryEvents                    map[string]bool
-	providerSession                 string
-	conn                            *websocket.Conn
-	created, lastPoll               time.Time
-	closed, closing, busy, applying bool
-	blocked                         bool
-	memoryInvalidated               bool
-	revision                        uint64
-	transcript                      string
-	lastRole                        string
-	result                          *askResponse
-	previous                        *askResponse
-	resultRevision                  uint64
-	applyResult                     json.RawMessage
-	applyRevision                   uint64
-	err                             string
-	seconds                         float64
-	finalUsage                      bool
-	captureComplete                 bool
-	delegations                     map[string]bool
-	pending                         string
-	latestDelegation                string
-	delegationOffset                *int64
-	ctx                             context.Context
-	cancel                          context.CancelFunc
+	mu, sendMu            sync.Mutex
+	contextDelivery       map[string]*voiceContextDelivery
+	id, owner, workspace  string
+	identity              aiIdentity
+	memory                *personalMemoryAccess
+	memoryCaptures        []*personalCapture
+	memoryEvents          map[string]bool
+	providerSession       string
+	conn                  *websocket.Conn
+	created, lastPoll     time.Time
+	closed, closing, busy bool
+	memoryBlocked         bool
+	memoryInvalidated     bool
+	revision              uint64
+	transcript            string
+	lastRole              string
+	result                *askResponse
+	previous              *askResponse
+	resultRevision        uint64
+	approval              voiceApproval
+	err                   string
+	seconds               float64
+	finalUsage            bool
+	captureComplete       bool
+	delegations           map[string]bool
+	pending               string
+	latestDelegation      string
+	delegationOffset      *int64
+	ctx                   context.Context
+	cancel                context.CancelFunc
+}
+
+func (s *voiceSession) applying() bool { return s.approval.phase == voiceApprovalSubmitted }
+func (s *voiceSession) blocked() bool {
+	return s.memoryBlocked || s.approval.phase == voiceApprovalOutcomeUnknown
 }
 
 // Provider timeline acknowledgment is not proof of speech or audio playback.
@@ -163,8 +183,8 @@ func (v *voiceService) handle(w http.ResponseWriter, r *http.Request) {
 			s.invalidateMemory()
 			if r.URL.Path == "/voice/status" {
 				defer s.mu.Unlock()
-				voiceJSON(w, map[string]any{"closed": true, "memory_invalidated": true, "applying": s.applying,
-					"apply_revision": s.applyRevision, "apply_result": s.applyResult, "error": s.err})
+				voiceJSON(w, map[string]any{"closed": true, "memory_invalidated": true, "applying": s.applying(),
+					"apply_revision": s.approval.revision, "apply_result": s.approval.receipt, "error": s.err})
 				return
 			}
 			s.mu.Unlock()
@@ -182,9 +202,9 @@ func (v *voiceService) handle(w http.ResponseWriter, r *http.Request) {
 		if s.result != nil && s.resultRevision == s.revision {
 			result = s.result
 		}
-		voiceJSON(w, map[string]any{"id": s.id, "revision": s.revision, "busy": s.busy, "applying": s.applying,
-			"closed": s.closed || s.closing, "memory_invalidated": s.memoryInvalidated, "transcript": s.transcript, "result": result, "apply_result": s.applyResult,
-			"apply_revision": s.applyRevision, "error": s.err, "seconds": s.seconds, "final_usage": s.finalUsage,
+		voiceJSON(w, map[string]any{"id": s.id, "revision": s.revision, "busy": s.busy, "applying": s.applying(),
+			"closed": s.closed || s.closing, "memory_invalidated": s.memoryInvalidated, "transcript": s.transcript, "result": result, "apply_result": s.approval.receipt,
+			"apply_revision": s.approval.revision, "error": s.err, "seconds": s.seconds, "final_usage": s.finalUsage,
 			"context_delivery": s.contextDelivery})
 	case "/voice/close":
 		s.mu.Unlock()
@@ -407,10 +427,10 @@ func (s *voiceSession) appendCommentary(delegation, message string) {
 // Caller holds s.mu. Keep only receipt identifiers after history invalidation,
 // including when cancellation races with completion of an approved write.
 func (s *voiceSession) invalidateMemory() {
-	s.memoryInvalidated, s.blocked = true, true
+	s.memoryInvalidated, s.memoryBlocked = true, true
 	s.transcript, s.pending, s.err = "", "", "Personal memory changed; check approval outcome before retrying."
 	s.previous, s.result, s.memoryCaptures = nil, nil, nil
-	s.applyResult = minimalVoiceReceipt(s.applyResult)
+	s.approval.receipt = minimalVoiceReceipt(s.approval.receipt)
 }
 
 func minimalVoiceReceipt(raw json.RawMessage) json.RawMessage {
@@ -568,7 +588,7 @@ func (v *voiceService) listen(s *voiceSession) {
 				// A delayed fragment recorded before the delegation still belongs to
 				// that task, even after its answer was published. Newer utterances
 				// require a new delegation; never revive an already consumed approval.
-				if s.latestDelegation != "" && s.delegationOffset != nil && event.StartMS != nil && *event.StartMS <= *s.delegationOffset && !s.applying && !s.closing && !s.blocked {
+				if s.latestDelegation != "" && s.delegationOffset != nil && event.StartMS != nil && *event.StartMS <= *s.delegationOffset && !s.applying() && !s.closing && !s.blocked() {
 					s.pending = s.latestDelegation
 					if !s.busy {
 						v.startRun(s)
@@ -612,7 +632,7 @@ func (v *voiceService) listen(s *voiceSession) {
 			}
 		case "session.delegation.created":
 			id := event.Delegation.ID
-			if id != "" && event.Delegation.Target == "client" && !s.delegations[id] && !s.closing && !s.blocked {
+			if id != "" && event.Delegation.Target == "client" && !s.delegations[id] && !s.closing && !s.blocked() {
 				if len(s.delegations) >= 64 {
 					s.mu.Unlock()
 					s.close()
@@ -623,7 +643,7 @@ func (v *voiceService) listen(s *voiceSession) {
 				s.latestDelegation, s.delegationOffset = id, event.OffsetMS
 				s.pending = id
 				s.result = nil
-				if !s.busy && !s.applying {
+				if !s.busy && !s.applying() {
 					v.startRun(s)
 				}
 			}
@@ -715,7 +735,7 @@ func voiceCall(ctx context.Context, identity aiIdentity, handler http.HandlerFun
 
 func (v *voiceService) run(s *voiceSession) {
 	s.mu.Lock()
-	if s.busy || s.applying || s.closing || s.closed || s.blocked || s.pending == "" {
+	if s.busy || s.applying() || s.closing || s.closed || s.blocked() || s.pending == "" {
 		s.mu.Unlock()
 		return
 	}
@@ -730,7 +750,7 @@ func (v *voiceService) run(s *voiceSession) {
 	case <-s.ctx.Done():
 	}
 	s.mu.Lock()
-	if s.closed || s.closing || s.blocked {
+	if s.closed || s.closing || s.blocked() {
 		s.busy = false
 		s.mu.Unlock()
 		return
@@ -787,9 +807,9 @@ func (v *voiceService) run(s *voiceSession) {
 	}
 	s.mu.Lock()
 	s.busy = false
-	current := !s.closed && !s.closing && !s.blocked && revision == s.revision
+	current := !s.closed && !s.closing && !s.blocked() && revision == s.revision
 	if current && err != nil && s.memory != nil {
-		s.blocked = true
+		s.memoryBlocked = true
 	}
 	if current {
 		if err != nil {
@@ -815,7 +835,7 @@ func (v *voiceService) run(s *voiceSession) {
 		s.appendCommentary(delegation, message)
 	}
 	pending := s.pending != ""
-	memoryFailed := s.memory != nil && s.blocked
+	memoryFailed := s.memoryBlocked
 	s.mu.Unlock()
 	if memoryFailed {
 		s.close()
@@ -826,7 +846,7 @@ func (v *voiceService) run(s *voiceSession) {
 }
 
 func (v *voiceService) confirm(w http.ResponseWriter, s *voiceSession, req voiceRequest) {
-	if s.closed || s.closing || s.blocked || s.busy || s.applying || s.pending != "" || s.result == nil || s.revision != req.Revision || s.resultRevision != req.Revision || req.PlanID == "" || req.PlanID != s.result.PlanID || len(req.ActionIDs) == 0 {
+	if s.closed || s.closing || s.blocked() || s.busy || s.applying() || s.pending != "" || s.result == nil || s.revision != req.Revision || s.resultRevision != req.Revision || req.PlanID == "" || req.PlanID != s.result.PlanID || len(req.ActionIDs) == 0 {
 		s.mu.Unlock()
 		http.Error(w, "Plan veraltet, beschäftigt oder keine Auswahl. Erneut prüfen.", 409)
 		return
@@ -846,9 +866,10 @@ func (v *voiceService) confirm(w http.ResponseWriter, s *voiceSession, req voice
 	// Consume the approval before releasing the lock. Never retry even if HTTP
 	// delivery fails; status retains the result for recovery. A new plan is needed
 	// for remaining actions. Spoken corrections cannot cancel committed writes.
-	s.applying, s.result, s.applyResult = true, nil, nil
+	s.approval = voiceApproval{phase: voiceApprovalSubmitted, revision: req.Revision}
+	s.result = nil
 	s.latestDelegation, s.delegationOffset = "", nil
-	s.applyRevision, s.err = req.Revision, ""
+	s.err = ""
 	identity := s.identity
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -860,20 +881,20 @@ func (v *voiceService) confirm(w http.ResponseWriter, s *voiceSession, req voice
 	err := voiceCall(ctx, identity, v.apply, payload, &result)
 	uncertain := err != nil || !result.OK || len(result.Failed) > 0
 	s.mu.Lock()
-	s.applying = false
+	s.approval.phase = voiceApprovalSettled
 	if err == nil {
-		s.applyResult, _ = json.Marshal(result)
+		s.approval.receipt, _ = json.Marshal(result)
 		if s.memoryInvalidated {
-			s.applyResult = minimalVoiceReceipt(s.applyResult)
+			s.approval.receipt = minimalVoiceReceipt(s.approval.receipt)
 		} else {
-			s.transcript += "\nBackend: Ergebnis der Bestätigung (Fehler können unbekannte Schreibausgänge enthalten): " + string(s.applyResult)
+			s.transcript += "\nBackend: Ergebnis der Bestätigung (Fehler können unbekannte Schreibausgänge enthalten): " + string(s.approval.receipt)
 			s.lastRole = "Backend"
 		}
 	}
 	if uncertain {
 		// Existing Apply failures can include writes that committed without an ack.
 		// Conservatively stop on *any* failure, even HTTP 200, until reconciled.
-		s.blocked, s.pending = true, ""
+		s.approval.phase, s.pending = voiceApprovalOutcomeUnknown, ""
 		s.err = "Ausgang mindestens einer Aktion unbestätigt oder abgelehnt. Datensätze prüfen; nichts erneut anwenden."
 	}
 	pending := s.pending != ""

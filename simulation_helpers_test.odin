@@ -1910,6 +1910,7 @@ test_simulation_close_completion_retains_inflight_send_across_socket_reuse :: pr
 		testing.expect_value(t, record.callback_count, 1)
 		testing.expect_value(t, record.nil_count, 0)
 		testing.expect_value(t, record.unexpected_target_count, 0)
+		connection_close(old_conn, false) // A repeated request must not submit another close.
 		testing.expect_value(t, old_conn.pending_io, u32(1))
 		testing.expect_value(t, nrc_sim_close_completion_count(&ctx.sim), 1)
 		testing.expect(t, connection_get_by_handle(old_handle) == old_conn, "close pin must retain the old allocation")
@@ -2495,7 +2496,7 @@ test_simulation_receive_queue_drives_transport_segmentation_eof_and_errors :: pr
 			ctx.conns[eof_id] = eof_conn
 			testing.expect(t, nrc_sim_enqueue_receive(&ctx.sim, eof_conn, nil), "EOF should enqueue")
 			testing.expect(t, nrc_sim_run_next_receive(&ctx.sim), "EOF should run")
-			testing.expect_value(t, eof_conn.state, Connection_State.Closing)
+			testing.expect_value(t, eof_conn.state, Connection_State.Close_Submitted)
 			testing.expect(t, nrc_sim_run_next_close_completion(&ctx.sim), "EOF close completion should run asynchronously")
 			connection_test_live_count -= 1
 			ctx.conns[eof_id] = nil
@@ -2508,7 +2509,7 @@ test_simulation_receive_queue_drives_transport_segmentation_eof_and_errors :: pr
 			ctx.conns[error_id] = error_conn
 			testing.expect(t, nrc_sim_enqueue_receive(&ctx.sim, error_conn, nil, err = net.TCP_Recv_Error(.Not_Connected)), "receive error should enqueue")
 			testing.expect(t, nrc_sim_run_next_receive(&ctx.sim), "receive error should run")
-			testing.expect_value(t, error_conn.state, Connection_State.Closing)
+			testing.expect_value(t, error_conn.state, Connection_State.Close_Submitted)
 			testing.expect(t, nrc_sim_run_next_close_completion(&ctx.sim), "receive-error close completion should run asynchronously")
 			connection_test_live_count -= 1
 			ctx.conns[error_id] = nil
@@ -2575,7 +2576,7 @@ test_split_websocket_header_growth_oom_closes_once_and_releases_accumulator :: p
 		ctx.sim.clients[conn.sock] = sim_client
 
 		testing.expect_value(t, fail_allocator.failure_count, 1)
-		testing.expect_value(t, conn.state, Connection_State.Closing)
+		testing.expect_value(t, conn.state, Connection_State.Close_Submitted)
 		testing.expect_value(t, conn.pending_io, u32(1))
 		testing.expect_value(t, nbio.num_waiting(&td.io), real_io_waiting_baseline)
 		testing.expect(

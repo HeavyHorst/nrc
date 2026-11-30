@@ -76,8 +76,8 @@ maintain_message_store_registry :: proc(registry: ^Message_Store_Registry) -> (d
 		// Unstaged residence expires even while a lifecycle job holds rotation.
 		if retained_message_expire_deferred(&store) do did_work = true
 		if store.lifecycle_in_flight do continue
-		if store.frozen_published && store.frozen.async_readers == 0 do destroy_frozen_message_store(&store, true)
-		if store.frozen != nil && !store.frozen_published && !store.seal_in_flight {
+		if store.seal_phase == .Published && store.frozen.async_readers == 0 do destroy_frozen_message_store(&store, true)
+		if store.seal_phase == .Frozen {
 			if !enqueue_message_seal(&store, now) do return did_work, false
 		}
 		// Use the normal drain/roll/seal path even without another append.
@@ -87,7 +87,7 @@ maintain_message_store_registry :: proc(registry: ^Message_Store_Registry) -> (d
 		   (now / i64(MESSAGE_SEGMENT_INTERVAL) != store.active_started_day || store.active_max_time < max(store.purge_floor_ns, now - i64(store.retention))) {
 			store.rotation_pending = true
 		}
-		if store.seal_ready || store.rotation_pending && store.frozen == nil && store.async_readers == 0 {
+		if store.seal_phase == .Ready || store.rotation_pending && store.frozen == nil && store.async_readers == 0 {
 			retained_message_schedule_store_flush(&store)
 			did_work = true
 		}

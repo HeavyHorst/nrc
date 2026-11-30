@@ -460,14 +460,14 @@ test_worker_db_resync_disconnects_on_close_oom :: proc(t: ^testing.T) {
 		queue.destroy(&a.priority_queue)
 		queue.init_from_slice(&a.priority_queue, nil)
 		worker_db_resync_workspace("ws")
-		testing.expect_value(t, a.state, .Closing)
+		testing.expect_value(t, a.state, .Close_Submitted)
 		testing.expect(t, nrc_sim_client_has_close_frame(&ctx.sim, b.sock, 1011, "Storage result unavailable; reconnect"))
 		{
 			fail := HTTP_Upgrade_Fail_Size_Allocator{backing = context.allocator, fail_size = size_of(Graceful_Close_Context)}
 			context.allocator = {procedure = http_upgrade_fail_size_allocator_proc, data = &fail}
 			nrc_sim_run_all_send_completions(&ctx.sim)
 		}
-		testing.expect_value(t, b.state, .Closing)
+		testing.expect_value(t, b.state, .Close_Submitted)
 		nrc_sim_run_all_close_completions(&ctx.sim)
 		testing.expect(t, connection_get_by_handle(a_handle) == nil && connection_get_by_handle(b_handle) == nil)
 		connection_test_live_count -= 2

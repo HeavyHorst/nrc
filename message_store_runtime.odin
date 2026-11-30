@@ -631,9 +631,9 @@ destroy_message_segment_metadata :: proc(store: ^Message_Store, segments: []Mess
 	}
 }
 
-write_message_manifest :: proc(store: ^Message_Store) -> bool {
+write_message_manifest :: proc(store: ^Message_Store, replace_frozen := false) -> bool {
 	if store == nil || len(store.segments) > MESSAGE_MAX_SEGMENTS do return false
-	frozen_count := store.frozen != nil && !store.frozen_published ? 1 : 0
+	frozen_count := store.frozen != nil && store.seal_phase != .Published && !replace_frozen ? 1 : 0
 	data := make([]byte, MESSAGE_MANIFEST_HEADER_SIZE + (len(store.segments) + frozen_count) * MESSAGE_MANIFEST_SEGMENT_SIZE, context.allocator)
 	defer delete(data)
 	message_put_u32(data, MESSAGE_MANIFEST_MAGIC); message_put_u16(data[4:], MESSAGE_MANIFEST_VERSION)
@@ -707,6 +707,7 @@ load_message_manifest :: proc(store: ^Message_Store) -> (found, ok: bool) {
 				active_max_time   = segment.max_time,
 				active_bytes      = segment.bytes,
 			}
+			store.seal_phase = .Frozen
 		} else {
 			if _, append_err := append(&store.segments, segment); append_err != nil do return true, false
 		}

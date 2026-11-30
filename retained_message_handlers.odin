@@ -294,7 +294,7 @@ retained_message_finish_staged_batch :: proc(store: ^Message_Store, write_ok: bo
 retained_message_flush_store :: proc(store: ^Message_Store) -> bool {
 	if store == nil do return true
 	if store.write_in_flight || store.lifecycle_in_flight do return true
-	if store.seal_ready && storage_lifecycle_available() {
+	if store.seal_phase == .Ready && storage_lifecycle_available() {
 		// Drain any staged B suffix first; the manifest snapshot must describe
 		// completed writes, never bytes still leased to the kernel.
 		if len(store.pending_appends) == 0 {
@@ -302,10 +302,11 @@ retained_message_flush_store :: proc(store: ^Message_Store) -> bool {
 			return true
 		}
 	}
-	if store.seal_ready && !storage_lifecycle_available() && !publish_frozen_message_seal(store) {
+	if store.seal_phase == .Ready && !storage_lifecycle_available() && !publish_frozen_message_seal(store) {
 		// Publication is attempted before the active batch is written. Discard
 		// only that never-written suffix, then complete every staged request so
 		// fatal shutdown cannot strand its context or connection pins.
+		store.seal_phase = .Failed
 		store.poisoned = true
 		persistence.reset_buffered_write_state(&store.wal)
 		_ = retained_message_finish_staged_batch(store, false)
@@ -1601,14 +1602,15 @@ process_message_history :: proc(c: ^NRC_Connection, req: pr.MessageRangeRequest,
 	ctx.high_water, ctx.cutoff_ns, _ = message_store_high_water_cutoff(store)
 	ctx.workspace, _ = strings.clone(c.workspace_id)
 	for segment in store.segments {if segment.max_time >= ctx.cutoff_ns {ctx.cutoff_seq = segment.first_seq; break}}
-	if ctx.cutoff_seq == 0 && store.frozen != nil && !store.frozen_published do ctx.cutoff_seq = store.frozen.active_first_seq
+	borrow_frozen := store.frozen != nil && store.seal_phase != .Published
+	if ctx.cutoff_seq == 0 && borrow_frozen do ctx.cutoff_seq = store.frozen.active_first_seq
 	if ctx.cutoff_seq == 0 do ctx.cutoff_seq = store.active_first_seq
 	if !connection_io_pin(c) {destroy_retained_history_context(ctx); return}; ctx.io_ctx = connection_io_context_make(c); ctx.io_ctx.pinned = true
 	c.retained_io += 1; ctx.counts_connection_io = true
 	store.async_readers += 1; ctx.holds_store_reader = true
 	ctx.sealed_count = len(store.segments)
 	ctx.segment_step = ascending ? 1 : -1; ctx.segment_index = ascending ? -1 : ctx.sealed_count + 1
-	if store.frozen != nil && !store.frozen_published {
+	if borrow_frozen {
 		ctx.frozen = store.frozen
 		ctx.frozen.async_readers += 1
 		retained_history_snapshot_active(ctx, ctx.frozen, &ctx.frozen_specs)

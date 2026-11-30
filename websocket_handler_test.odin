@@ -696,7 +696,7 @@ test_peer_close_echoes_payload_and_closes_without_grace_timer :: proc(t: ^testin
 		testing.expect_value(t, processed, len(frame))
 		testing.expect_value(t, conn.state, Connection_State.Will_Close)
 		nrc_sim_run_all_send_completions(&ctx.sim)
-		testing.expect_value(t, conn.state, Connection_State.Closing)
+		testing.expect_value(t, conn.state, Connection_State.Close_Submitted)
 		testing.expect(t, nrc_sim_client_has_close_frame(&ctx.sim, sock, 1000, "bye"), "peer close payload should be echoed")
 		testing.expect_value(t, nrc_sim_timer_event_count(&ctx.sim), 0)
 		testing.expect_value(t, nrc_sim_close_completion_count(&ctx.sim), 1)
@@ -912,7 +912,13 @@ test_live_recv_parser_state_cleanup_on_error_and_uninstall :: proc(t: ^testing.T
 					websocket_parser_lifetime_apply_completion(conn, test_case.completion)
 					context.logger = previous_logger
 					if test_case.completion != .Uninstall {
-						testing.expectf(t, conn.state == .Closing, "case %d (%s) should await physical close after recv terminal", case_index, test_case.name)
+						testing.expectf(
+							t,
+							conn.state == .Close_Submitted,
+							"case %d (%s) should await physical close after recv terminal",
+							case_index,
+							test_case.name,
+						)
 						testing.expect_value(t, nrc_sim_close_completion_count(&ctx.sim), 1)
 						nrc_sim_run_all_close_completions(&ctx.sim)
 						testing.expectf(
@@ -1090,7 +1096,7 @@ when NRC_SIMULATION {
 
 		websocket_parser_lifetime_apply_completion(conn, completion)
 		if completion != .Uninstall {
-			if conn.state != .Closing || nrc_sim_close_completion_count(&ctx.sim) != 1 {
+			if conn.state != .Close_Submitted || nrc_sim_close_completion_count(&ctx.sim) != 1 {
 				return hgl.interesting("terminal recv did not submit physical close")
 			}
 			nrc_sim_run_all_close_completions(&ctx.sim)
@@ -1296,7 +1302,7 @@ when NRC_SIMULATION {
 			}
 		}
 		if delivered < terminal_size do return hgl.interesting("generated chunks did not reach policy boundary")
-		if conn.state != .Closing || nrc_sim_close_completion_count(&ctx.sim) != 1 {
+		if conn.state != .Close_Submitted || nrc_sim_close_completion_count(&ctx.sim) != 1 {
 			return hgl.interesting(
 				fmt.tprintf(
 					"policy violation did not submit exactly one terminal close: violation=%v state=%v closes=%d delivered=%d/%d acc=%d/%d",

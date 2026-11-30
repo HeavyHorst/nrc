@@ -86,7 +86,7 @@ test_message_seal_channel_lifecycle :: proc(t: ^testing.T) {
 	worker := thread.create_and_start_with_poly_data(&server, proc(s: ^NRC_Server) {_ = service_storage_job(s)}, service_context)
 	thread.join(worker); thread.destroy(worker)
 	testing.expect(t, process_storage_service_results())
-	testing.expect(t, !store.rotation_pending && store.frozen != nil && store.seal_in_flight && !store.poisoned)
+	testing.expect(t, !store.rotation_pending && store.frozen != nil && store.seal_phase == .Sealing && !store.poisoned)
 	second := test_retained_message(workspace, 42, 2, now)
 	result, _ = append_or_deduplicate_message(store, &second)
 	testing.expect_value(t, result, Message_Store_Result.Appended)
@@ -108,7 +108,7 @@ test_message_seal_channel_lifecycle :: proc(t: ^testing.T) {
 	_, maintained := maintain_message_store_registry(&td.message_stores)
 	testing.expect(t, maintained)
 	_, flushed := flush_pending_retained_message_writes(&td.message_stores)
-	testing.expect(t, flushed && store.seal_in_flight)
+	testing.expect(t, flushed && store.seal_phase == .Sealing)
 	testing.expect(t, worker_heap_contains_for_test(&heap, store.frozen))
 	job, queued := chan.try_recv(server.storage_bulk_jobs)
 	assert(queued)
@@ -134,7 +134,14 @@ test_message_seal_channel_lifecycle :: proc(t: ^testing.T) {
 	thread.join(worker)
 	thread.destroy(worker)
 	testing.expect(t, process_storage_service_results())
-	testing.expect(t, store.seal_ready)
+	testing.expect(t, store.seal_phase == .Ready)
+	// A full control lane must leave publication retryable.
+	assert(chan.try_send(server.storage_control_jobs, Storage_Service_Job{}))
+	testing.expect(t, retained_message_flush_store(store))
+	testing.expect(t, store.seal_phase == .Ready && !store.lifecycle_in_flight && len(store.segments) == 0)
+	_, _ = chan.try_recv(server.storage_control_jobs)
+	_, maintained = maintain_message_store_registry(&td.message_stores)
+	testing.expect(t, maintained)
 	// Real publication must admit and execute ahead of a full bulk lane.
 	obsolete_path := message_store_path(store.directory, 99, "wal"); defer delete(obsolete_path)
 	testing.expect(t, os.write_entire_file(obsolete_path, []byte{1}) == nil)
@@ -146,7 +153,8 @@ test_message_seal_channel_lifecycle :: proc(t: ^testing.T) {
 		),
 	)
 	_, flushed = flush_pending_retained_message_writes(&td.message_stores)
-	testing.expect(t, flushed && store.lifecycle_in_flight && !store.frozen_published)
+	testing.expect(t, flushed && store.lifecycle_in_flight && store.seal_phase == .Publishing)
+	testing.expect(t, process_message_seal_result({owner_worker = 0, shard = shard, message_source_generation = 1, ok = false}))
 	worker = thread.create_and_start_with_poly_data(&server, proc(s: ^NRC_Server) {_ = service_storage_job(s)}, service_context)
 	thread.join(worker); thread.destroy(worker)
 	testing.expect(t, os.exists(obsolete_path))
@@ -161,7 +169,7 @@ test_message_seal_channel_lifecycle :: proc(t: ^testing.T) {
 	testing.expect(t, raw_data(store.segments[0].dedup_filter) == raw_data(sealed.dedup_filter))
 	testing.expect(t, raw_data(store.segments[0].conversation_ranges) == raw_data(sealed.conversation_ranges))
 	testing.expect(t, message_dedup_filter_maybe_contains(store.segments[0].dedup_filter, workspace, seed.sender_principal, seed.client_message_id))
-	testing.expect(t, flushed && store.active_generation == 3 && store.frozen_published)
+	testing.expect(t, flushed && store.active_generation == 3 && store.seal_phase == .Published)
 	store.frozen.async_readers -= 1
 	_, maintained = maintain_message_store_registry(&td.message_stores)
 	testing.expect(t, maintained && store.frozen != nil, "full bulk admission must retain the published source for cleanup retry")
@@ -175,7 +183,7 @@ test_message_seal_channel_lifecycle :: proc(t: ^testing.T) {
 	testing.expect(t, maintained && store.frozen == nil)
 	retained_message_release_store_reader(store)
 	_, flushed = flush_pending_retained_message_writes(&td.message_stores)
-	testing.expect(t, flushed && store.active_generation == 3 && !store.seal_in_flight)
+	testing.expect(t, flushed && store.active_generation == 3 && store.seal_phase == .None)
 	testing.expect_value(t, len(store.segments), 1)
 	// Duplicate/stale failures cannot poison or delete a published generation.
 	testing.expect(t, process_message_seal_result({owner_worker = 0, shard = shard, message_source_generation = 1, ok = false}))
@@ -235,7 +243,7 @@ test_message_seal_failure_and_shutdown_keep_source :: proc(t: ^testing.T) {
 		assert(roll_received)
 		rolled := run_storage_service_job(roll_job)
 		testing.expect(t, rolled.ok && process_storage_service_result(rolled))
-		testing.expect(t, retained_message_flush_store(store) && store.seal_in_flight)
+		testing.expect(t, retained_message_flush_store(store) && store.seal_phase == .Sealing)
 		job, received := chan.try_recv(server.storage_bulk_jobs)
 		testing.expect(t, received)
 		second := test_retained_message(workspace, 42, 2, seed.accepted_at_ns)
@@ -483,7 +491,7 @@ when NRC_SIMULATION {
 			testing.expect(t, ok && simulation_test_commit_messages(&ctx.sim))
 			testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, conn.sock, .S_AckSendMessage), 1)
 			nrc_sim_clear_inboxes(&ctx.sim)
-			store.seal_in_flight = true
+			store.seal_phase = .Sealing
 
 			publication_fault_path := fmt.aprintf("%s/manifest.tmp", store.directory)
 			defer delete(publication_fault_path)
@@ -499,8 +507,8 @@ when NRC_SIMULATION {
 				}
 				built := run_storage_service_job(job)
 				testing.expect(t, built.ok && process_message_seal_result(built))
-				testing.expect(t, store.seal_ready)
-				// Fail manifest replacement after metadata mutation, while B's
+				testing.expect(t, store.seal_phase == .Ready)
+				// Fail manifest replacement after loading segment metadata, while B's
 				// next handler request remains staged and owns a connection pin.
 				testing.expect(t, os.make_directory(publication_fault_path) == nil)
 				blocker := fmt.aprintf("%s/block", publication_fault_path)
@@ -545,6 +553,7 @@ when NRC_SIMULATION {
 			testing.expect_value(t, conn.retained_io, 0)
 			testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, conn.sock, .S_AckSendMessage), 0)
 			testing.expect(t, store.poisoned && server.fatal_storage_error && server.closing)
+			testing.expect(t, store.seal_phase == .Failed && store.frozen != nil && len(store.segments) == 0)
 			if !failed_build do testing.expect(t, os.remove_all(publication_fault_path) == nil)
 			testing.expect(t, shutdown_message_store_registry(&td.message_stores))
 
@@ -721,6 +730,7 @@ when NRC_SIMULATION {
 			bytes, built := cluster_message_segment_wal(&store, 1, 2)
 			testing.expect(t, built)
 			store.seal_bytes = bytes
+			store.seal_phase = .Ready
 		}
 		if stage == 4 {
 			// Publish first, but keep the obsolete source pinned until the
@@ -1018,7 +1028,7 @@ when NRC_SIMULATION {
 				store.rotation_pending = true
 				testing.expect(t, retained_message_flush_store(store))
 				testing.expect(t, simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Roll))
-				testing.expect(t, store.frozen != nil && store.seal_in_flight)
+				testing.expect(t, store.frozen != nil && store.seal_phase == .Sealing)
 				store.wal.get_time = group_commit_test_clock
 
 				send := proc(conn: ^NRC_Connection, message: ^Retained_Message, correlation: u32) {
@@ -1080,7 +1090,7 @@ when NRC_SIMULATION {
 				if publication_fails do context.logger = log.nil_logger()
 				compaction_ran := sim_world_run_runnable_rank(&ctx.sim.world, 0, .Storage_Result)
 				_, publication_ok := flush_pending_retained_message_writes(&td.message_stores)
-				testing.expect(t, publication_ok && store.seal_ready)
+				testing.expect(t, publication_ok && store.seal_phase == .Publishing)
 				testing.expect(t, simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Seal))
 				publication_ok = !store.poisoned
 				context.logger = previous_logger
@@ -1225,13 +1235,13 @@ when NRC_SIMULATION {
 		for nrc_sim_run_next_file_write(&ctx.sim) {}
 		testing.expect_value(t, len(store.pending_appends), 1)
 		testing.expect_value(t, len(store.deferred_appends), 1)
-		testing.expect(t, !store.seal_in_flight && !store.rotation_pending)
+		testing.expect(t, store.seal_phase == .None && !store.rotation_pending)
 		testing.expect_value(t, conn.pending_io, u32(2))
 
 		td.state = .Closing
 		handle, sock := conn.handle, conn.sock
 		connection_close(conn, true)
-		testing.expect(t, !conn.close_submitted, "shutdown must wait for retained append pins")
+		testing.expect(t, conn.state == .Closing, "shutdown must wait for retained append pins")
 		testing.expect(t, !conn.logical_cleanup_done && len(conn.rooms) == 1, "shutdown skips logical cleanup; final reclamation owns the room map")
 		server.closing = true
 		cancel_message_seals(&td.message_stores)
@@ -1245,7 +1255,7 @@ when NRC_SIMULATION {
 		testing.expect_value(t, len(store.deferred_appends), 0)
 		testing.expect_value(t, conn.retained_io, 0)
 		testing.expect_value(t, conn.pending_io, u32(1)) // Reserved close pin.
-		testing.expect(t, conn.close_submitted)
+		testing.expect_value(t, conn.state, Connection_State.Close_Submitted)
 		testing.expect(t, nrc_sim_run_next_close_completion(&ctx.sim))
 		testing.expect(t, connection_get_by_handle(handle) == nil)
 		ctx.conns[1] = nil
@@ -1467,10 +1477,10 @@ when NRC_SIMULATION {
 		store.rotation_pending = true
 		testing.expect(t, retained_message_flush_store(store))
 		testing.expect(t, simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Roll))
-		testing.expect(t, store.seal_in_flight)
+		testing.expect(t, store.seal_phase == .Sealing)
 		page, page_ok := retained_history_simulation_page(conn, {conv_id = 42, limit = 10}, true)
 		testing.expect(t, page_ok && len(page.messages) == 2)
-		testing.expect(t, store.seal_in_flight && !store.seal_ready)
+		testing.expect(t, store.seal_phase == .Sealing)
 		// Force an async sealed lookup miss during the frozen-source interval.
 		for &word in store.segments[0].dedup_filter do word = max(u64)
 		req := pr.SendMessageV2Request {
@@ -1486,7 +1496,7 @@ when NRC_SIMULATION {
 		testing.expect(t, ok)
 		testing.expect(t, simulation_test_commit_messages(&ctx.sim))
 		testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, conn.sock, .S_AckSendMessage), 1)
-		testing.expect(t, store.seal_in_flight && !store.seal_ready)
+		testing.expect(t, store.seal_phase == .Sealing)
 		testing.expect_value(t, store.high_water, u64(3))
 		// Hold an A+B snapshot over publication. No store-wide reader drain is
 		// needed, and its lazily opened A file must not resolve to B.
@@ -1497,7 +1507,7 @@ when NRC_SIMULATION {
 		testing.expect(t, sim_world_run_runnable_rank(&ctx.sim.world, 0, .Storage_Result))
 		_, ok = flush_pending_retained_message_writes(&td.message_stores)
 		testing.expect(t, simulation_test_complete_message_lifecycle(&ctx.sim, .Message_Seal))
-		testing.expect(t, ok && store.frozen_published && !store.seal_in_flight && store.active_generation == 5)
+		testing.expect(t, ok && store.seal_phase == .Published && store.active_generation == 5)
 		fourth := test_retained_message(workspace, 42, 4, now)
 		result, _ = append_message_after_sealed_lookup(store, &fourth)
 		testing.expect_value(t, result, Message_Store_Result.Appended)

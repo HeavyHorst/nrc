@@ -126,7 +126,7 @@ func TestSMTPVerifiedRelayOutcomes(t *testing.T) {
 			want = "sent"
 		}
 		state, err := sendSMTP(context.Background(), config, "anna@customer.test", []byte("Subject: Test\r\n\r\nHello"))
-		if state != want || (err == nil) != (want == "sent") {
+		if string(state) != want || (err == nil) != (want == "sent") {
 			t.Fatalf("got %s %v, want %s", state, err, want)
 		}
 		return

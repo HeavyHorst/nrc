@@ -219,7 +219,6 @@ connection_close_barrier_run :: proc(t: ^testing.T, kind: Connection_Close_Barri
 	testing.expect_value(t, conn.state, Connection_State.Closing)
 	testing.expect(t, connection_get(server_sock) == nil, "close must detach active lookup immediately")
 	testing.expect_value(t, conn.pending_io, u32(2))
-	testing.expect(t, !conn.close_submitted, "physical close must wait for the final non-close I/O pin")
 	testing.expect_value(t, ctx.terminal_callbacks, 0)
 	_, fd_err := linux.fcntl_getfd(linux.Fd(server_sock), linux.F_GETFD)
 	testing.expect(t, fd_err == .NONE, "server FD must remain owned while a non-close pin is pending")
@@ -232,7 +231,7 @@ connection_close_barrier_run :: proc(t: ^testing.T, kind: Connection_Close_Barri
 	testing.expect_value(t, ctx.terminal_callbacks, 1)
 	retained := connection_get_by_handle(handle)
 	if retained != nil {
-		testing.expect(t, retained.close_submitted, "terminal transport callback must submit the reserved close")
+		testing.expect(t, retained.state == .Close_Submitted, "terminal transport callback must submit the reserved close")
 	}
 
 	for connection_get_by_handle(handle) != nil && time.since(start) < time.Second * 2 {

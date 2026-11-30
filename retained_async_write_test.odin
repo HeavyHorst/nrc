@@ -533,8 +533,9 @@ test_retained_deferred_residence_and_wall :: proc(t: ^testing.T) {
 					bytes, built := cluster_message_segment_wal(store, store.frozen.active_generation, store.frozen.active_generation + 1)
 					testing.expect(t, built)
 					store.seal_bytes = bytes
+					store.seal_phase = .Ready
 					testing.expect(t, publish_frozen_message_seal(store))
-					testing.expect(t, store.frozen_published && store.frozen != nil)
+					testing.expect(t, store.seal_phase == .Published && store.frozen != nil)
 				}
 				store.rotation_pending = true
 				async_test_send(conn, 3) // Unique: never assigned a sequence.

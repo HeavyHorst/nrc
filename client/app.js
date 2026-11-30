@@ -1492,9 +1492,7 @@ async function connectWebSocket() {
     retainedOperations.clear();
     for (const pending of pendingMessages.values()) {
       if (pending.retained) {
-        pending.timestamp = Number.POSITIVE_INFINITY;
-        pending.queued = false;
-        pending.attemptCorrelationId = null;
+        pending.attempt = null;
       }
     }
     stopPingInterval(); // Stop ping measurements
@@ -2234,13 +2232,13 @@ function checkRetransmissions() {
         logMessage("Error", "RETAINED MESSAGE UNCONFIRMED; RETRY BUDGET EXHAUSTED", msgData.convId);
         continue;
       }
-      if (!ws || ws.readyState !== WebSocket.OPEN || retainedRoomStates.get(msgData.convId) !== "enabled" || msgData.queued || now < msgData.retryAt) continue;
-      if (msgData.attemptCorrelationId !== null) {
-        if (now - msgData.timestamp < RETRY_TIMEOUT) continue;
+      if (!ws || ws.readyState !== WebSocket.OPEN || retainedRoomStates.get(msgData.convId) !== "enabled" || msgData.attempt?.phase === "queued" || now < msgData.retryAt) continue;
+      if (msgData.attempt?.phase === "inFlight") {
+        if (now - msgData.attempt.sentAt < RETRY_TIMEOUT) continue;
         // The earlier attempt can still commit. Keep its ACK alias, but free
         // the client scheduling slot and send a separately correlated retry.
-        retainedOperations.delete(msgData.attemptCorrelationId);
-        msgData.attemptCorrelationId = null;
+        retainedOperations.delete(msgData.attempt.correlationId);
+        msgData.attempt = null;
       }
       queuePendingRetainedSend(reqId, msgData);
       continue;
@@ -2324,12 +2322,11 @@ function parseErrorResponse(dataView) {
     const logicalId = retainedSendAttempts.get(correlationId);
     const pending = pendingMessages.get(logicalId);
     // Ignore an old attempt's failure; only a valid late ACK can settle it.
-    if (!pending || correlationId !== pending.attemptCorrelationId) return;
+    if (pending?.attempt?.phase !== "inFlight" || correlationId !== pending.attempt.correlationId) return;
     if (errorMsg === "retained_send_overloaded" || errorMsg === "too many retained message operations" || errorMsg === "too many retained message sends") {
       const delay = Math.min(2000, 100 * 2 ** Math.min(pending.attempts - 1, 5));
       pending.retryAt = Date.now() + delay / 2 + Math.random() * delay / 2;
-      pending.timestamp = Number.POSITIVE_INFINITY;
-      pending.attemptCorrelationId = null;
+      pending.attempt = null;
       completeRetainedOperation(correlationId);
       return;
     }
@@ -3520,27 +3517,27 @@ function finishPendingRetainedSend(logicalId, pending) {
     retainedSendAttempts.delete(correlation);
     retainedOperations.delete(correlation);
   }
-  retainedOperations.delete(pending.attemptCorrelationId);
   retainedOperationQueue = retainedOperationQueue.filter(
-    (operation) => operation.correlationId !== pending.attemptCorrelationId && !pending.attemptCorrelations.has(operation.correlationId),
+    (operation) => operation.correlationId !== pending.attempt?.correlationId,
   );
   drainRetainedOperationQueue();
 }
 
 function queuePendingRetainedSend(logicalId, pending) {
-  if (pending.queued || pending.attemptCorrelationId !== null || pending.attempts >= MAX_RETAINED_SEND_ATTEMPTS || Date.now() < pending.retryAt) return;
+  if (pending.attempt || pending.attempts >= MAX_RETAINED_SEND_ATTEMPTS || Date.now() < pending.retryAt) return;
   const correlationId = pending.attempts === 0 ? logicalId : (clientRequestIdCounter = (clientRequestIdCounter + 1) >>> 0);
   const buffer = pending.buffer.slice(0);
   new DataView(buffer).setUint32(26, correlationId, false);
-  pending.queued = true;
-  pending.attemptCorrelationId = correlationId;
+  pending.attempt = { phase: "queued", correlationId };
   queueRetainedOperation(correlationId, "send", buffer, () => {
-    pending.queued = false;
     if (pendingMessages.get(logicalId) !== pending || retainedRoomStates.get(pending.convId) !== "enabled" ||
-        (pending.firstSentAt !== null && Date.now() - pending.firstSentAt >= RETAINED_SEND_RETRY_BUDGET)) return false;
+        (pending.firstSentAt !== null && Date.now() - pending.firstSentAt >= RETAINED_SEND_RETRY_BUDGET)) {
+      pending.attempt = null;
+      return false;
+    }
     const now = Date.now();
     pending.firstSentAt ??= now;
-    pending.timestamp = now;
+    pending.attempt = { phase: "inFlight", correlationId, sentAt: now };
     pending.retryAt = 0;
     pending.attempts++;
     pending.attemptCorrelations.add(correlationId);
@@ -3711,12 +3708,10 @@ function sendRawProtocolMessage(content) {
     );
     pendingMessages.set(clientReqId, {
       buffer,
-      timestamp: Number.POSITIVE_INFINITY,
       attempts: 0,
       firstSentAt: null,
       retryAt: 0,
-      queued: false,
-      attemptCorrelationId: null,
+      attempt: null,
       attemptCorrelations: new Set(),
       retained: true,
       convId: currentRoomId,

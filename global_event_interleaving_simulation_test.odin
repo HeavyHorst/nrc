@@ -120,11 +120,11 @@ when NRC_SIMULATION {
 		} else {
 			// Closing reserves one pin before cancellation. It becomes the close
 			// completion's pin only after every earlier I/O context has retired.
-			reserved_close := old_conn.state >= .Closing && !old_conn.close_submitted ? u32(1) : u32(0)
+			reserved_close := old_conn.state == .Closing ? u32(1) : u32(0)
 			if old_conn.pending_io != queued_io + reserved_close {
 				return fmt.tprintf("old pending_io mismatch: connection=%d queued=%d reserved_close=%d", old_conn.pending_io, queued_io, reserved_close)
 			}
-			if old_conn.close_completed && queued_io == 0 {
+			if old_conn.state == .Closed && queued_io == 0 {
 				return "closed old handle retained without queued I/O"
 			}
 		}

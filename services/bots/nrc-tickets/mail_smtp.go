@@ -48,23 +48,23 @@ func safeMailHeader(s string) bool {
 
 // sent means the relay accepted DATA, not that the recipient received it.
 // Once DATA starts, transport errors cannot prove that the relay did not accept it.
-func sendSMTP(ctx context.Context, c smtpMailConfig, recipient string, raw []byte) (string, error) {
+func sendSMTP(ctx context.Context, c smtpMailConfig, recipient string, raw []byte) (mailJobState, error) {
 	from, err := smtpAddress(c.From)
 	if err != nil {
-		return "failed", err
+		return mailFailed, err
 	}
 	to, err := smtpAddress(recipient)
 	if err != nil {
-		return "failed", err
+		return mailFailed, err
 	}
 	if c.Host == "" || len(raw) > mailRawLimit {
-		return "failed", fmt.Errorf("invalid SMTP configuration or message size")
+		return mailFailed, fmt.Errorf("invalid SMTP configuration or message size")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	conn, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", c.Address)
 	if err != nil {
-		return "failed", err
+		return mailFailed, err
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -76,21 +76,21 @@ func sendSMTP(ctx context.Context, c smtpMailConfig, recipient string, raw []byt
 	if c.ImplicitTLS {
 		t := tls.Client(conn, tc)
 		if err := t.HandshakeContext(ctx); err != nil {
-			return "failed", err
+			return mailFailed, err
 		}
 		wire = t
 	}
 	client, err := smtp.NewClient(wire, c.Host)
 	if err != nil {
-		return "failed", err
+		return mailFailed, err
 	}
 	defer client.Close()
 	if !c.ImplicitTLS {
 		if ok, _ := client.Extension("STARTTLS"); !ok {
-			return "failed", fmt.Errorf("SMTP requires STARTTLS")
+			return mailFailed, fmt.Errorf("SMTP requires STARTTLS")
 		}
 		if err := client.StartTLS(tc); err != nil {
-			return "failed", err
+			return mailFailed, err
 		}
 	}
 	if c.Username != "" {
@@ -98,34 +98,34 @@ func sendSMTP(ctx context.Context, c smtpMailConfig, recipient string, raw []byt
 		if c.OAuth2 != nil {
 			token, err := c.OAuth2.token(ctx)
 			if err != nil {
-				return "failed", err
+				return mailFailed, err
 			}
 			auth = mailSMTPAuth{mailXOAUTH2{c.Username, token}}
 		}
 		if err := client.Auth(auth); err != nil {
-			return "failed", err
+			return mailFailed, err
 		}
 	}
 	if err := client.Mail(from.Address); err != nil {
-		return "failed", err
+		return mailFailed, err
 	}
 	if err := client.Rcpt(to.Address); err != nil {
-		return "failed", err
+		return mailFailed, err
 	}
 	w, err := client.Data()
 	if err != nil {
-		return "failed", err
+		return mailFailed, err
 	}
 	if _, err := w.Write(raw); err != nil {
-		return "unknown", err
+		return mailUnknown, err
 	}
 	if err := w.Close(); err != nil {
 		if e, ok := err.(*textproto.Error); ok && e.Code >= 400 && e.Code <= 599 {
-			return "failed", err
+			return mailFailed, err
 		}
-		return "unknown", err
+		return mailUnknown, err
 	}
-	return "sent", nil
+	return mailSent, nil
 }
 
 func buildMail(from, to, replyTo, subject, id string, references []string, body string, files []mailAttachment) ([]byte, error) {
