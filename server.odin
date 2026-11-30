@@ -214,11 +214,9 @@ Server_Thread :: struct {
 
 	// Normal fanout is collected during a callback wave and published afterwards
 	// in bounded batches, allowing priority ACKs to reach io_uring first. The
-	// depth supports nested fanout scopes. Each connection appears at most once
-	// in the fixed-capacity deferred_outbox_handles ring, guarded by
-	// conn.outbox_pump_deferred.
+	// depth supports nested fanout scopes. Each connection is queued at most once.
 	defer_normal_outbox_pumps: int,
-	deferred_outbox_handles:   queue.Queue(Connection_Handle),
+	deferred_outboxes:         Deferred_Outboxes,
 	input_budget_active:       bool,
 	input_frames_remaining:    int,
 	deferred_input_handles:    queue.Queue(Connection_Handle),
@@ -250,7 +248,7 @@ Server_Thread :: struct {
 	maintenance_completion:    ^nbio.Completion,
 }
 
-BUILD_VERSION :: "dev-2026-11:abadd93"
+BUILD_VERSION :: "dev-2026-11:acab4d0"
 PROTOCOL_VERSION :: 10 // Calendar kind 3 carries a stable series occurrence identity.
 
 jwt_auth_secret: string

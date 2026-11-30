@@ -5,7 +5,6 @@ package main
 
 import "base:runtime"
 
-import "core:container/queue"
 import "core:fmt"
 import "core:log"
 import "core:net"
@@ -28,23 +27,20 @@ test_deferred_outbox_drain_removes_bounded_fifo_batches :: proc(t: ^testing.T) {
 	worker_state_init_core(nil, 120)
 	defer worker_state_destroy_core_for_test()
 
-	testing.expect_value(t, queue.cap(td.deferred_outbox_handles), Deferred_Outbox_Max_Handles)
+	testing.expect_value(t, len(td.deferred_outboxes.nodes) - 1, Deferred_Outbox_Max_Handles)
 
-	queued_count := Deferred_Outbox_Publish_Batch * 2 + 1
+	queued_count := 33
 	for i in 0 ..< queued_count {
 		handle := Connection_Handle {
 			idx = u32(i + 1),
 			gen = 1,
 		}
-		if ok, _ := queue.push_back(&td.deferred_outbox_handles, handle); !ok {
-			testing.expect(t, false, "failed to grow deferred outbox queue")
-			return
-		}
+		deferred_outbox_append(&td.deferred_outboxes, "test", handle)
 	}
 
 	testing.expect_value(t, deferred_outbox_pump_count(), queued_count)
 	testing.expect_value(t, drain_deferred_outbox_pumps(), true)
-	testing.expect_value(t, deferred_outbox_pump_count(), Deferred_Outbox_Publish_Batch + 1)
+	testing.expect_value(t, deferred_outbox_pump_count(), 17)
 	testing.expect_value(t, drain_deferred_outbox_pumps(), true)
 	testing.expect_value(t, deferred_outbox_pump_count(), 1)
 	testing.expect_value(t, drain_deferred_outbox_pumps(), true)
@@ -62,12 +58,8 @@ test_deferred_outbox_stale_handle_does_not_target_reused_socket :: proc(t: ^test
 	testing.expect(t, old_conn != nil, "expected old deferred-outbox connection")
 	if old_conn == nil do return
 	old_handle := old_conn.handle
-	old_conn.outbox_pump_deferred = true
-	if ok, _ := queue.push_back(&td.deferred_outbox_handles, old_handle); !ok {
-		testing.expect(t, false, "expected deferred handle enqueue")
-		connection_test_uninstall(old_conn)
-		return
-	}
+	old_conn.workspace_id = "old"
+	deferred_outbox_enqueue(old_conn)
 
 	connection_test_uninstall(old_conn)
 	replacement := connection_test_install_fake(Fake_Connection_Options{sock = sock, state = .Active})
@@ -96,12 +88,7 @@ test_deferred_outbox_full_queue_compacts_stale_generations :: proc(t: ^testing.T
 	testing.expect(t, old_conn != nil, "expected old capacity-test connection")
 	if old_conn == nil do return
 	old_handle := old_conn.handle
-	old_conn.outbox_pump_deferred = true
-	if ok, _ := queue.push_back(&td.deferred_outbox_handles, old_handle); !ok {
-		testing.expect(t, false, "expected old generation enqueue")
-		connection_test_uninstall(old_conn)
-		return
-	}
+	deferred_outbox_enqueue(old_conn)
 	connection_test_uninstall(old_conn)
 
 	for i in 1 ..< Deferred_Outbox_Max_Handles {
@@ -109,11 +96,7 @@ test_deferred_outbox_full_queue_compacts_stale_generations :: proc(t: ^testing.T
 			idx = u32(i + 10_000),
 			gen = 777,
 		}
-		if ok, _ := queue.push_back(&td.deferred_outbox_handles, stale); !ok {
-			testing.expect(t, false, "expected stale capacity filler enqueue")
-			discard_deferred_outbox_pumps()
-			return
-		}
+		deferred_outbox_append(&td.deferred_outboxes, "stale", stale)
 	}
 	testing.expect_value(t, deferred_outbox_pump_count(), Deferred_Outbox_Max_Handles)
 
@@ -131,6 +114,135 @@ test_deferred_outbox_full_queue_compacts_stale_generations :: proc(t: ^testing.T
 	testing.expect_value(t, deferred_outbox_pump_count(), 1)
 	testing.expect_value(t, drain_deferred_outbox_pumps(), true)
 	testing.expect(t, !replacement.outbox_pump_deferred, "drain should clear replacement deferred state")
+}
+
+@(test)
+test_outbox_rotates_across_turns_and_drops_empty_workspaces :: proc(t: ^testing.T) {
+	worker_state_init_core(nil, 0, connection_capacity = 32)
+	defer worker_state_destroy_core_for_test()
+	q := &td.deferred_outboxes
+	// A stays backlogged across the batch boundary; B leaves and rejoins.
+	for i in 1 ..= 20 {deferred_outbox_append(q, "A", {idx = u32(i), gen = 1})}
+	deferred_outbox_append(q, "B", {idx = 21, gen = 1})
+	for i in 1 ..= 16 {
+		expected := i
+		if i == 2 {expected = 21} else if i > 2 {expected -= 1}
+		testing.expect_value(t, deferred_outbox_pop(q).idx, u32(expected))
+	}
+	deferred_outbox_append(q, "B", {idx = 22, gen = 1})
+	rest := [6]u32{16, 22, 17, 18, 19, 20}
+	for expected in rest {testing.expect_value(t, deferred_outbox_pop(q).idx, expected)}
+	// Many more workspace lifetimes than connection slots, with no retained queues.
+	reserved := cap(q.tails)
+	for wave in 0 ..< 16 {
+		keys: [32]string
+		for &key, i in keys {
+			key = fmt.aprintf("short-%d-%d", wave, i)
+			deferred_outbox_append(q, key, {idx = u32(i + 1), gen = 1})
+		}
+		testing.expect_value(t, cap(q.tails), reserved)
+		for key, i in keys {
+			testing.expect_value(t, deferred_outbox_pop(q).idx, u32(i + 1))
+			delete(key)
+		}
+		testing.expect_value(t, len(q.tails), 0)
+	}
+}
+
+@(test)
+test_deferred_outbox_disconnect_churn_preserves_workspace_turns :: proc(t: ^testing.T) {
+	worker_state_init_core(nil, 0, connection_capacity = 5)
+	defer worker_state_destroy_core_for_test()
+	ws := [6]string{"A", "B", "A", "B", "C", "D"}
+	cs: [6]^NRC_Connection
+	for id, i in ws {
+		cs[i] = connection_test_install_fake({sock = connection_test_fake_socket(100 + i), state = .Active, workspace_id = id})
+		deferred_outbox_enqueue(cs[i])
+		if i == 4 {
+			// Drop A's head, B's tail and C's only member before a drain.
+			for dead in ([3]int{0, 3, 4}) {connection_test_uninstall(cs[dead]); cs[dead] = nil}
+		}
+	}
+	defer {for c in cs {if c != nil do connection_test_uninstall(c)}}
+	for survivor in ([3]int{2, 1, 5}) {
+		testing.expect_value(t, deferred_outbox_pop(&td.deferred_outboxes), cs[survivor].handle)
+		cs[survivor].outbox_pump_deferred = false
+	}
+}
+
+@(test)
+test_hegel_outbox_workspace_turns_under_churn :: proc(t: ^testing.T) {
+	if !hgl.can_run() do return
+	result, err := hgl.run(prop_outbox_workspace_turns_under_churn, nil, {test_cases = 100})
+	testing.expectf(t, err == nil, "workspace rotation: %v %v", err, result.interesting_test_cases)
+}
+
+prop_outbox_workspace_turns_under_churn :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Result {
+	worker_state_init_core(nil, 0, connection_capacity = 6)
+	defer worker_state_destroy_core_for_test()
+	names := [3]string{"A", "B", "C"}
+	slots: [6]struct {
+		c:           ^NRC_Connection,
+		ws, arrival: int,
+	}
+	defer {
+		discard_deferred_outbox_pumps()
+		for slot in slots {if slot.c != nil do connection_test_uninstall(slot.c)}
+	}
+	// Independent reference: choose the oldest workspace ticket, then oldest arrival.
+	// Zero ticket means idle. Neither selection uses the scheduler's queues.
+	tickets: [3]int
+	stamp := 0
+	for round in 0 ..< 4 {
+		for &slot, i in slots {
+			if slot.c != nil do continue
+			w, err := hgl.draw_i64(tc, 0, 2)
+			if err == .Stop_Test do return hgl.abort()
+			if err != nil do return hgl.interesting("drawing workspace")
+			stamp += 1
+			slot.ws, slot.arrival = int(w), stamp
+			slot.c = connection_test_install_fake({sock = connection_test_fake_socket(700 + i), workspace_id = names[w], state = .Active})
+			deferred_outbox_enqueue(slot.c)
+			if tickets[w] == 0 do tickets[w] = stamp
+		}
+		victim, err := hgl.draw_i64(tc, 0, 5)
+		if err == .Stop_Test do return hgl.abort()
+		if err != nil do return hgl.interesting("drawing disconnect")
+		dead := &slots[victim]
+		connection_test_uninstall(dead.c)
+		dead.c = nil
+		live := false
+		for slot in slots {if slot.c != nil && slot.ws == dead.ws do live = true}
+		if !live do tickets[dead.ws] = 0
+		// Reuse the disconnected socket while the old generation still occupies the full queue.
+		dead.ws = (dead.ws + 1) % 3
+		stamp += 1
+		dead.arrival = stamp
+		if tickets[dead.ws] == 0 do tickets[dead.ws] = stamp
+		dead.c = connection_test_install_fake({sock = connection_test_fake_socket(700 + int(victim)), workspace_id = names[dead.ws], state = .Active})
+		deferred_outbox_enqueue(dead.c)
+		n, draw_err := hgl.draw_i64(tc, 1, 5)
+		if draw_err == .Stop_Test do return hgl.abort()
+		if draw_err != nil do return hgl.interesting("drawing partial drain")
+		if round == 3 do n = 6
+		for _ in 0 ..< n {
+			first := -1
+			for slot, i in slots {
+				if slot.c == nil do continue
+				if first < 0 || tickets[slot.ws] < tickets[slots[first].ws] || (slot.ws == slots[first].ws && slot.arrival < slots[first].arrival) do first = i
+			}
+			slot := &slots[first]
+			if deferred_outbox_pump_count() == 0 || deferred_outbox_pop(&td.deferred_outboxes) != slot.c.handle do return hgl.interesting("unexpected next connection generation")
+			slot.c.outbox_pump_deferred = false
+			connection_test_uninstall(slot.c)
+			slot.c = nil
+			stamp += 1
+			tickets[slot.ws] = 0
+			for other in slots {if other.c != nil && other.ws == slot.ws do tickets[slot.ws] = stamp}
+		}
+	}
+	if deferred_outbox_pump_count() != 0 do return hgl.interesting("unexpected leftover handle")
+	return {}
 }
 
 Fast_Ack_Test_Accept_Context :: struct {

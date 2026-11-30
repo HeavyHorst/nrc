@@ -301,9 +301,7 @@ worker_state_init_core :: proc(server: ^NRC_Server, thread_index: int, connectio
 	td.active_sockets = make(map[net.TCP_Socket]struct{}, connection_capacity)
 	// One handle per active connection is the hard upper bound. Reserve it once
 	// so deferred fanout never allocates while processing callback waves.
-	if qerr := queue.init(&td.deferred_outbox_handles, connection_capacity); qerr != nil {
-		panic("failed to initialize deferred outbox queue")
-	}
+	deferred_outboxes_init(&td.deferred_outboxes, connection_capacity)
 	if qerr := queue.init(&td.deferred_input_handles, connection_capacity); qerr != nil {
 		panic("failed to initialize deferred input queue")
 	}
@@ -581,8 +579,7 @@ worker_state_destroy_core_for_test :: proc() {
 		delete(td.active_sockets)
 		td.active_sockets = nil
 	}
-	queue.destroy(&td.deferred_outbox_handles)
-	td.deferred_outbox_handles = {}
+	deferred_outboxes_destroy(&td.deferred_outboxes)
 	queue.destroy(&td.deferred_input_handles)
 	td.deferred_input_handles = {}
 	delete(td.inflight_send_handles)
@@ -708,8 +705,7 @@ _server_thread_shutdown :: proc(s: ^NRC_Server, loc := #caller_location) {
 	assert(deferred_outbox_pump_count() == 0, "worker shutdown with deferred outboxes")
 	assert(len(td.inflight_send_handles) == 0, "worker shutdown with indexed in-flight sends")
 	presence_discard()
-	queue.destroy(&td.deferred_outbox_handles)
-	td.deferred_outbox_handles = {}
+	deferred_outboxes_destroy(&td.deferred_outboxes)
 	queue.destroy(&td.deferred_input_handles)
 	td.deferred_input_handles = {}
 	delete(td.inflight_send_handles)

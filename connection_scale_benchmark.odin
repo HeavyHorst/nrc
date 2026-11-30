@@ -11,7 +11,6 @@
 //
 package main
 
-import "core:container/queue"
 import "core:fmt"
 import "core:log"
 import "core:net"
@@ -143,10 +142,7 @@ benchmark_max_connection_scale :: proc(t: ^testing.T) {
 			idx = u32(100_000 + i),
 			gen = 777,
 		}
-		if pushed, _ := queue.push_back(&td.deferred_outbox_handles, stale); !pushed {
-			testing.expect(t, false, "failed to fill deferred queue with stale handles")
-			break
-		}
+		deferred_outbox_append(&td.deferred_outboxes, "stale", stale)
 	}
 	compaction_started_at := nrc_time_now_monotonic()
 	deferred_outbox_enqueue(connections[0])

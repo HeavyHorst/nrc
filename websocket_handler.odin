@@ -991,44 +991,131 @@ defer_normal_outbox_pumps_end :: #force_inline proc() {
 // multi-thousand-SQE send burst that starves receive processing near saturation.
 // The ring queue keeps each batch removal O(batch size), independent of the
 // remaining backlog.
-Deferred_Outbox_Publish_Batch :: 256
+Deferred_Outbox_Publish_Batch :: 16
 Deferred_Outbox_Max_Handles :: MAX_CONNECTIONS_PER_THREAD
 
+// The active ring contains each nonempty workspace once. Each tail points
+// into the same bounded node pool: tail.next is the oldest handle in its FIFO.
+Deferred_Outboxes :: struct {
+	active: queue.Queue(string),
+	tails:  map[string]int,
+	nodes:  []struct {
+		handle: Connection_Handle,
+		next:   int,
+	},
+	free:   int,
+	count:  int,
+}
+
+deferred_outboxes_init :: proc(q: ^Deferred_Outboxes, capacity: int) {
+	nodes, node_err := make(type_of(q.nodes), capacity + 1) // index zero is the empty list
+	if node_err != nil do panic("cannot reserve deferred outbox handles")
+	q.nodes = nodes
+	for i in 1 ..< capacity {q.nodes[i].next = i + 1}
+	q.free = 1
+	// Odin's map grows at 75% occupancy. Even if every connection belongs
+	// to a different workspace, insertion must not rehash during a wave.
+	tails, map_err := make(type_of(q.tails), (4 * capacity + 2) / 3)
+	if map_err != nil do panic("cannot reserve deferred outbox workspace index")
+	q.tails = tails
+	if err := queue.init(&q.active, capacity); err != nil do panic("cannot reserve active outbox workspaces")
+}
+
+deferred_outboxes_destroy :: proc(q: ^Deferred_Outboxes) {
+	assert(q.count == 0 && len(q.tails) == 0)
+	queue.destroy(&q.active)
+	delete(q.tails)
+	delete(q.nodes)
+	q^ = {}
+}
+
+deferred_outbox_activate :: proc(q: ^Deferred_Outboxes, workspace: string) {
+	if ok, _ := queue.push_back(&q.active, workspace); !ok do panic("active outbox workspace overflow")
+}
+
+deferred_outbox_append :: proc(q: ^Deferred_Outboxes, workspace: string, handle: Connection_Handle) {
+	i := q.free
+	assert(i != 0)
+	q.free = q.nodes[i].next
+	q.nodes[i].handle = handle
+	tail := q.tails[workspace]
+	if tail == 0 {
+		q.nodes[i].next = i
+		deferred_outbox_activate(q, workspace)
+	} else {
+		q.nodes[i].next = q.nodes[tail].next
+		q.nodes[tail].next = i
+	}
+	q.tails[workspace] = i
+	q.count += 1
+}
+
+deferred_outbox_pop :: proc(q: ^Deferred_Outboxes) -> Connection_Handle {
+	ws := queue.pop_front(&q.active)
+	tail := q.tails[ws]
+	head := q.nodes[tail].next
+	if head == tail {
+		delete_key(&q.tails, ws)
+	} else {
+		q.nodes[tail].next = q.nodes[head].next
+		deferred_outbox_activate(q, ws)
+	}
+	q.nodes[head].next = q.free
+	q.free = head
+	q.count -= 1
+	return q.nodes[head].handle
+}
+
 deferred_outbox_pump_count :: #force_inline proc() -> int {
-	return queue.len(td.deferred_outbox_handles)
+	return td.deferred_outboxes.count
 }
 
 // Reclaim queue capacity from closed connection generations without allocating.
 // This full-queue path is rare; pop/reappend preserves surviving FIFO order.
 compact_deferred_outbox_pumps :: proc() {
-	entry_count := deferred_outbox_pump_count()
-	for _ in 0 ..< entry_count {
-		handle := queue.pop_front(&td.deferred_outbox_handles)
-		conn := connection_get_by_handle(handle)
-		if conn == nil do continue
-		if conn.state >= .Will_Close {
-			conn.outbox_pump_deferred = false
-			continue
+	q := &td.deferred_outboxes
+	groups := queue.len(q.active)
+	for _ in 0 ..< groups {
+		ws := queue.pop_front(&q.active)
+		tail := q.tails[ws]
+		i := q.nodes[tail].next
+		kept := 0
+		for {
+			next := q.nodes[i].next
+			c := connection_get_by_handle(q.nodes[i].handle)
+			if c == nil || c.state >= .Will_Close {
+				if c != nil do c.outbox_pump_deferred = false
+				q.nodes[i].next = q.free
+				q.free = i
+				q.count -= 1
+			} else {
+				assert(c.outbox_pump_deferred)
+				if kept == 0 {q.nodes[i].next = i} else {
+					q.nodes[i].next = q.nodes[kept].next
+					q.nodes[kept].next = i
+				}
+				kept = i
+			}
+			if i == tail do break
+			i = next
 		}
-		assert(conn.outbox_pump_deferred, "deferred outbox entry missing connection flag")
-		if !conn.outbox_pump_deferred do continue
-		if ok, _ := queue.push_back(&td.deferred_outbox_handles, handle); !ok {
-			panic("failed to retain deferred outbox handle during compaction")
+		if kept == 0 {delete_key(&q.tails, ws)} else {
+			q.tails[ws] = kept
+			deferred_outbox_activate(q, ws)
 		}
 	}
 }
 
 deferred_outbox_enqueue :: proc(c: ^NRC_Connection) {
 	assert(!c.outbox_pump_deferred, "connection already has a deferred outbox entry")
-	if deferred_outbox_pump_count() >= queue.cap(td.deferred_outbox_handles) {
+	q := &td.deferred_outboxes
+	if q.free == 0 {
 		compact_deferred_outbox_pumps()
-		if deferred_outbox_pump_count() >= queue.cap(td.deferred_outbox_handles) {
+		if q.free == 0 {
 			panic("deferred outbox queue exceeded per-worker connection limit")
 		}
 	}
-	if ok, _ := queue.push_back(&td.deferred_outbox_handles, c.handle); !ok {
-		panic("failed to enqueue deferred outbox handle")
-	}
+	deferred_outbox_append(q, c.workspace_id, c.handle)
 	c.outbox_pump_deferred = true
 }
 
@@ -1039,7 +1126,7 @@ drain_deferred_outbox_pumps :: proc() -> bool {
 	drain_count := min(deferred_outbox_pump_count(), Deferred_Outbox_Publish_Batch)
 	handles: [Deferred_Outbox_Publish_Batch]Connection_Handle
 	for i in 0 ..< drain_count {
-		handles[i] = queue.pop_front(&td.deferred_outbox_handles)
+		handles[i] = deferred_outbox_pop(&td.deferred_outboxes)
 	}
 
 	for handle in handles[:drain_count] {
@@ -1056,7 +1143,7 @@ drain_deferred_outbox_pumps :: proc() -> bool {
 discard_deferred_outbox_pumps :: proc() {
 	assert(td.defer_normal_outbox_pumps == 0, "cannot discard deferred outboxes while collecting fanout")
 	for deferred_outbox_pump_count() > 0 {
-		handle := queue.pop_front(&td.deferred_outbox_handles)
+		handle := deferred_outbox_pop(&td.deferred_outboxes)
 		if conn := connection_get_by_handle(handle); conn != nil {
 			conn.outbox_pump_deferred = false
 		}

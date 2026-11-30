@@ -570,6 +570,53 @@ when NRC_SIMULATION {
 	}
 
 	@(test)
+	test_workspace_fanout_shares_wave_and_resumes_without_input :: proc(t: ^testing.T) {
+		for counts in ([2][3]int{{20, 1, 0}, {12, 12, 12}}) {check_workspace_fanout_waves(t, counts)}
+	}
+
+	check_workspace_fanout_waves :: proc(t: ^testing.T, counts: [3]int) {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		names := [3]string{"A", "B", "C"}
+		clients: [3][20]^NRC_Connection
+		defer {for group in clients {for c in group {simulation_test_uninstall_client(c)}}}
+		for count, w in counts {
+			for &c, i in clients[w][:count] {
+				c = simulation_test_install_client(&ctx.sim, 100 + 20 * w + i, names[w], "receiver", true)
+				testing.expect(t, c != nil)
+				if c == nil do return
+				subscribe_to_conversation(c, 77)
+			}
+		}
+		nrc_sim_clear_inboxes(&ctx.sim)
+		msg := pr.NewMessageEvent {
+			conv_id         = 77,
+			seq             = 1,
+			author_username = transmute([]byte)string("sender"),
+			content_type    = .PlainText,
+			content         = transmute([]byte)string("test"),
+		}
+		for count, w in counts {if count > 0 do broadcast_new_message(msg, connection_test_fake_socket(99), names[w])}
+		_, ok := worker_finish_callback_wave()
+		testing.expect(t, ok)
+		check := proc(t: ^testing.T, sim: ^Sim_Runtime, clients: ^[3][20]^NRC_Connection, expected: [3]int) {
+			for group, w in clients^ {for c, i in group {if c != nil do testing.expect_value(t, nrc_sim_client_opcode_count(sim, c.sock, .S_NewMessage), int(i < expected[w]))}}
+		}
+		three := counts[2] > 0
+		check(t, &ctx.sim, &clients, three ? {6, 5, 5} : {15, 1, 0})
+		// No completions or client input. With three backlogged workspaces, wave two starts at B.
+		testing.expect(t, sim_world_run_runnable_rank(&ctx.sim.world, 0, .Input_Turn))
+		if three {
+			check(t, &ctx.sim, &clients, {11, 11, 10})
+			testing.expect(t, sim_world_run_runnable_rank(&ctx.sim.world, 0, .Input_Turn))
+		}
+		check(t, &ctx.sim, &clients, counts)
+		nrc_sim_run_all_send_completions(&ctx.sim)
+		check(t, &ctx.sim, &clients, counts)
+	}
+
+	@(test)
 	test_message_fanout_pumps_after_completion_wave :: proc(t: ^testing.T) {
 		ctx: Sim_Test_Context
 		simulation_test_begin(&ctx)
