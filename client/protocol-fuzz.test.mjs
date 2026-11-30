@@ -112,6 +112,7 @@ const RESPONSE_KINDS = {
   172: "ticket_assignees",
   173: "calendar_people",
   182: "review",
+  184: "incident_page",
 };
 
 test("every supported response opcode maps to its frame kind", () => {

@@ -44,6 +44,41 @@ try {
   assert.equal(await defaultIncident.textContent(), 'Marketplace / API');
   assert.deepEqual(await defaultIncident.locator('..').locator('.customer-meta').allTextContents(), ['#52 · MONITOR #12']);
   assert.deepEqual(await page.locator('#monitorList th').allTextContents(), ['INCIDENT', 'STATE', 'TIMING', 'ACKNOWLEDGED', 'ASSIGNEE']);
+  const incidentOrder = () => page.locator('#monitorList [data-incident]').evaluateAll(elements => elements.map(element => element.dataset.incident));
+  assert.deepEqual(await incidentOrder(), ['51', '52'], 'Opening time takes precedence over incident ID');
+  await page.evaluate(() => { monitorFixture.incidentOverrides = { '52': { opened_at: String(BigInt(Date.now()) * 1000000n) } }; });
+  await page.click('#monitorRefresh');
+  await page.waitForFunction(() => document.querySelector('#monitorList [data-incident]')?.dataset.incident === '52');
+  assert.deepEqual(await incidentOrder(), ['52', '51'], 'A newer recovered incident precedes an older firing incident');
+  await page.evaluate(() => { monitorFixture.incidentOverrides = { '51': { opened_at: '1000000000000000000' }, '52': { opened_at: '1000000000000000000' } }; });
+  await page.click('#monitorRefresh');
+  assert.deepEqual(await incidentOrder(), ['52', '51'], 'Equal opening times use descending incident IDs');
+  await page.evaluate(() => { delete monitorFixture.incidentOverrides; });
+  await page.click('#monitorRefresh');
+  await page.waitForFunction(() => document.querySelector('#monitorList [data-incident]')?.dataset.incident === '51');
+  await page.setViewportSize({ width: 1600, height: 600 });
+  await page.evaluate(() => {
+    monitorFixture.incidentRequests = [];
+    monitorFixture.incidentRows = Array.from({ length: 35 }, (_, i) => ({
+      assetId: BigInt(100 + i), payload: '{}', preview: JSON.stringify({ version: 1, title: `Incident ${100 + i}`, status: 'recovered', monitor_id: '12', opened_at: String(1700000000000000000n + BigInt(i) * 60000000000n), closed_at: String(1700000100000000000n + BigInt(i) * 60000000000n) }),
+    }));
+  });
+  await page.click('#monitorRefresh');
+  await page.waitForSelector('[data-incident="134"]');
+  assert.equal(await page.locator('#monitorList [data-incident]').count(), 16, 'Initial incident load is one bounded page');
+  assert.equal(await page.evaluate(() => monitorFixture.incidentRequests.length), 1, 'Does not eagerly request all incident pages');
+  assert.match(await page.locator('#monitorSummary').textContent(), /MORE INCIDENTS AVAILABLE/);
+  for (const count of [32, 35]) {
+    await page.evaluate(() => { const scroller = document.querySelector('#monitorRegisterScroll'); scroller.scrollTop = scroller.scrollHeight; scroller.dispatchEvent(new Event('scroll')); });
+    await page.waitForFunction(count => document.querySelectorAll('#monitorList [data-incident]').length === count, count);
+  }
+  assert.deepEqual(await incidentOrder(), Array.from({ length: 35 }, (_, i) => String(134 - i)), 'Scrolling preserves newest-first order without gaps or duplicates');
+  assert.equal(await page.evaluate(() => monitorFixture.incidentRequests.length), 3);
+  assert.doesNotMatch(await page.locator('#monitorSummary').textContent(), /MORE INCIDENTS AVAILABLE/);
+  await page.evaluate(() => { delete monitorFixture.incidentRows; });
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.click('#monitorRefresh');
+  await page.waitForSelector('[data-incident="51"]');
   await page.fill('#monitorSearch', 'Mountpoint /');
   assert.equal(await defaultIncident.count(), 0);
   assert.equal(await incident.count(), 1);
@@ -88,6 +123,8 @@ try {
         assert.ok(controls.every(control => control.y === controls[0].y && control.height === controls[0].height), 'Header actions share one height and baseline');
         await page.evaluate(() => NRCInspector.close());
         await page.waitForSelector(marker, { state: 'hidden' });
+        // Closing the overlay restores background focus on the next frame.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
       }
       // Preserve keyboard access through the existing record button.
       await page.locator('#monitorList .task-row-open').first().press('Enter');

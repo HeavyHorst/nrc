@@ -542,6 +542,13 @@ build_request_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	assert(n > 0)
 	add_seed(seeds, "review_get", buf[:n])
 
+	n = pr.serializeListIncidentsRequest({correlation_id = 0x01020304, limit = 16}, buf)
+	assert(n > 0)
+	add_seed(seeds, "list_incidents_first", buf[:n])
+	n = pr.serializeListIncidentsRequest({correlation_id = 0x01020304, cursor_opened_at = max(i64), cursor_id = max(u64), limit = 1}, buf)
+	assert(n > 0)
+	add_seed(seeds, "list_incidents_cursor", buf[:n])
+
 	// Tickets: the body is the raw query payload behind a correlation id.
 	n = pr.serializeTicketQueryRequest(0x01020304, bstr(`{"ticket":1}`), buf)
 	assert(n > 0)
