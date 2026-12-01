@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -27,9 +28,9 @@ func newNRCSource(server, workspace, nickname, secret string) nrcSource {
 	return nrcSource{server, workspace, nickname, secret, make(chan struct{}, 7)}
 }
 
-// One request per connection, sent once. Network errors after a write are not
-// rejection; the next cycle reads NRC's committed sequence instead of replaying
-// a newly measured result under an old sequence.
+// One RPC per connection. Only explicit, correlated pre-admission overload
+// refusals permit resending on that connection. Network errors after a write
+// leave the outcome unknown; the next cycle reads NRC's committed sequence.
 func (s nrcSource) request(ctx context.Context, wire []byte, expected uint16, correlation uint32) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -56,36 +57,56 @@ func (s nrcSource) request(ctx context.Context, wire []byte, expected uint16, co
 	c.SetWriteDeadline(deadline)
 	c.SetReadLimit(1 << 20)
 	sent := false
-	for {
-		kind, b, err := c.ReadMessage()
-		if err != nil {
-			return nil, errors.New("NRC response unavailable")
-		}
-		if kind != websocket.BinaryMessage {
-			return nil, errors.New("invalid NRC frame")
-		}
-		m, err := p.ReadMessage(b)
-		if err != nil {
-			return nil, errors.New("invalid NRC message")
-		}
-		if m.Opcode == p.S_ServerReady && !sent {
-			sent = true
+	opcode := binary.BigEndian.Uint16(wire)
+	reply, err := p.RetryDatabaseRequest(ctx, opcode, correlation, func(ctx context.Context) (*p.Message, error) {
+		// The first exchange waits for ServerReady; retries reuse the ready socket.
+		if sent {
 			if err := c.WriteMessage(websocket.BinaryMessage, wire); err != nil {
 				return nil, errors.New("NRC write outcome unknown")
 			}
-			continue
 		}
-		if sent && m.Opcode == expected {
-			return m.Data, nil
-		}
-		if m.Opcode == p.S_ErrorResponse {
-			failure, decodeErr := p.DecodeErrorResponse(m.Data)
-			if sent && decodeErr == nil && failure.OriginOpcode == binary.BigEndian.Uint16(wire) && failure.CorrelationID == correlation {
-				return nil, errRejected
+		for {
+			kind, b, err := c.ReadMessage()
+			if err != nil {
+				return nil, errors.New("NRC response unavailable")
 			}
-			return nil, errors.New("unmatched NRC error response")
+			if kind != websocket.BinaryMessage {
+				return nil, errors.New("invalid NRC frame")
+			}
+			m, err := p.ReadMessage(b)
+			if err != nil {
+				return nil, errors.New("invalid NRC message")
+			}
+			if m.Opcode == p.S_ServerReady && !sent {
+				sent = true
+				if err := c.WriteMessage(websocket.BinaryMessage, wire); err != nil {
+					return nil, errors.New("NRC write outcome unknown")
+				}
+				continue
+			}
+			if sent && m.Opcode == expected {
+				return m, nil
+			}
+			if m.Opcode == p.S_ErrorResponse {
+				failure, decodeErr := p.DecodeErrorResponse(m.Data)
+				if sent && decodeErr == nil && failure.OriginOpcode == opcode && failure.CorrelationID == correlation {
+					return m, nil
+				}
+				return nil, errors.New("unmatched NRC error response")
+			}
 		}
+	})
+	if err != nil {
+		return nil, err
 	}
+	if code := p.DatabaseOverload(reply, opcode, correlation); code != "" {
+		// Preserve a safe reason, never arbitrary server error text or credentials.
+		return nil, fmt.Errorf("%w: %s", errRejected, code)
+	}
+	if reply.Opcode == p.S_ErrorResponse {
+		return nil, errRejected
+	}
+	return reply.Data, nil
 }
 
 func (s nrcSource) monitor(ctx context.Context, id uint64) (p.Asset, p.MonitorState, error) {

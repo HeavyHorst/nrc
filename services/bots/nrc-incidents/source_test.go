@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -192,6 +193,102 @@ func TestDeliveryProtocol(t *testing.T) {
 	}
 }
 
+func TestSourceRetriesOnlyPreAdmissionOverload(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, acceptance string
+		refusals, requests     int
+	}{
+		{"worker-recovers", p.DBWorkerOverloaded, "confirmed", 1, 2},
+		{"connection-recovers", p.DBConnectionOverloaded, "confirmed", 2, 3},
+		{"exhausted", p.DBWorkerOverloaded, "rejected", 10, 4},
+		{"other-rejection", "private-server-detail", "rejected", 1, 1},
+		{"wrong-correlation", p.DBWorkerOverloaded, "unknown", 1, 1},
+		{"wrong-opcode", p.DBWorkerOverloaded, "unknown", 1, 1},
+		{"lost-after-refusal", p.DBWorkerOverloaded, "unknown", 1, 2},
+		{"cancel-backoff", p.DBWorkerOverloaded, "unknown", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var connections, requests atomic.Int64
+			done := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				connections.Add(1)
+				up := websocket.Upgrader{}
+				ws, err := up.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer close(done)
+				defer ws.Close()
+				ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+				ready, _ := (&p.Message{Opcode: p.S_ServerReady}).Write()
+				ws.WriteMessage(websocket.BinaryMessage, ready)
+				var first []byte
+				for {
+					_, wire, err := ws.ReadMessage()
+					if err != nil {
+						return
+					}
+					n := requests.Add(1)
+					if first == nil {
+						first = wire
+					} else if !bytes.Equal(first, wire) {
+						t.Error("retry changed the measurement")
+					}
+					if tc.name == "lost-after-refusal" && n == 2 {
+						return // It may have committed: never send a third request.
+					}
+					opcode := p.S_MonitorRunApplied
+					body := make([]byte, 21)
+					binary.BigEndian.PutUint32(body, 37)
+					binary.BigEndian.PutUint64(body[4:], 2)
+					binary.BigEndian.PutUint64(body[12:], 4)
+					if n <= int64(tc.refusals) {
+						opcode = p.S_ErrorResponse
+						body = make([]byte, 4, 8+len(tc.code))
+						binary.BigEndian.PutUint16(body, p.C_ApplyMonitorRun)
+						binary.BigEndian.PutUint16(body[2:], uint16(len(tc.code)))
+						body = append(body, tc.code...)
+						body = binary.BigEndian.AppendUint32(body, 37)
+						if tc.name == "wrong-correlation" {
+							binary.BigEndian.PutUint32(body[len(body)-4:], 38)
+						}
+						if tc.name == "wrong-opcode" {
+							binary.BigEndian.PutUint16(body, p.C_MonitorHistory)
+						}
+					}
+					reply, _ := (&p.Message{Opcode: opcode, Data: body}).Write()
+					ws.WriteMessage(websocket.BinaryMessage, reply)
+					if tc.name == "cancel-backoff" {
+						cancel()
+					}
+				}
+			}))
+			defer server.Close()
+			source := newNRCSource("ws"+strings.TrimPrefix(server.URL, "http"), "test", "checker", "test-secret")
+			acceptance, err := source.apply(ctx, p.ApplyMonitorRun{CorrelationID: 37, MonitorID: 2, Revision: 3, Sequence: 4})
+			<-done
+			if acceptance != tc.acceptance || (err == nil) != (tc.acceptance == "confirmed") {
+				t.Fatalf("acceptance=%s error=%v", acceptance, err)
+			}
+			if connections.Load() != 1 || requests.Load() != int64(tc.requests) {
+				t.Fatalf("connections=%d requests=%d", connections.Load(), requests.Load())
+			}
+			if tc.acceptance == "rejected" && !errors.Is(err, errRejected) {
+				t.Fatalf("rejection identity lost: %v", err)
+			}
+			if tc.name == "exhausted" && !strings.Contains(err.Error(), p.DBWorkerOverloaded) {
+				t.Fatalf("overload reason lost: %v", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "private-server-detail") {
+				t.Fatal("arbitrary server error leaked")
+			}
+		})
+	}
+}
+
 func TestApplyDistinguishesRejectionFromLostAcknowledgement(t *testing.T) {
 	for _, mode := range []string{"confirmed", "replayed", "rejected", "lost", "wrong-correlation", "malformed"} {
 		t.Run(mode, func(t *testing.T) {
@@ -260,7 +357,7 @@ func TestApplyDistinguishesRejectionFromLostAcknowledgement(t *testing.T) {
 }
 
 func TestAvailabilitySnapshotPagingAndFences(t *testing.T) {
-	for _, mode := range []string{"complete", "pause", "revision", "time", "capture-kind", "lost-page", "duplicate", "budget"} {
+	for _, mode := range []string{"complete", "overloaded", "pause", "revision", "time", "capture-kind", "lost-page", "duplicate", "budget"} {
 		t.Run(mode, func(t *testing.T) {
 			var calls atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -282,6 +379,21 @@ func TestAvailabilitySnapshotPagingAndFences(t *testing.T) {
 				if len(wire) != 39 || binary.BigEndian.Uint16(wire) != p.C_MonitorHistory || binary.BigEndian.Uint64(wire[6:]) != 7 || wire[38] != 0 {
 					t.Error("invalid snapshot request")
 					return
+				}
+				if mode == "overloaded" {
+					code := p.DBWorkerOverloaded
+					body := make([]byte, 4)
+					binary.BigEndian.PutUint16(body, p.C_MonitorHistory)
+					binary.BigEndian.PutUint16(body[2:], uint16(len(code)))
+					body = append(body, code...)
+					body = binary.BigEndian.AppendUint32(body, 1)
+					reply, _ := (&p.Message{Opcode: p.S_ErrorResponse, Data: body}).Write()
+					ws.WriteMessage(websocket.BinaryMessage, reply)
+					_, retry, err := ws.ReadMessage()
+					if err != nil || !bytes.Equal(wire, retry) {
+						t.Error("snapshot retry must preserve its page and must not ACK", err)
+						return
+					}
 				}
 				cursor := binary.BigEndian.Uint64(wire[22:])
 				if cursor == 0 && (binary.BigEndian.Uint64(wire[14:]) != 0 || binary.BigEndian.Uint64(wire[30:]) != 0) || cursor != 0 && (binary.BigEndian.Uint64(wire[14:]) != 11 || binary.BigEndian.Uint64(wire[30:]) != 100) {
@@ -340,7 +452,7 @@ func TestAvailabilitySnapshotPagingAndFences(t *testing.T) {
 			defer server.Close()
 			source := newNRCSource("ws"+strings.TrimPrefix(server.URL, "http"), "ops", "checker", "test-secret")
 			snapshot, found, err := source.pendingSnapshot(context.Background(), 7)
-			if mode == "complete" || mode == "pause" {
+			if mode == "complete" || mode == "overloaded" || mode == "pause" {
 				if err != nil || !found || len(snapshot.Instances) != 17 || snapshot.Instances[16].Identity != "disk-17" || snapshot.At != 100 || snapshot.PauseObservation != (mode == "pause") || calls.Load() != 2 {
 					t.Fatalf("snapshot %+v calls %d: %v", snapshot, calls.Load(), err)
 				}
