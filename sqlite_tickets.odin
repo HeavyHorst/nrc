@@ -297,7 +297,7 @@ sqlite_ticket_candidate :: proc(store: ^db.Store, request: ^db.Request, q: Ticke
 
 // Limit each index range before merging. A cursor can be deep inside one
 // company; an OR over the two ranges can walk all earlier IDs in that group.
-sqlite_ticket_company_page_sql :: proc(descending, continued: bool, allocator: mem.Allocator) -> cstring {
+sqlite_ticket_company_page_sql :: proc(descending, continued: bool, allocator: mem.Allocator, candidates_only := false) -> cstring {
 	direction, index, comparison := "ASC", "ticket_company_asc", ">"
 	if descending {direction, index, comparison = "DESC", "ticket_company_desc", "<"}
 	source: string
@@ -313,6 +313,7 @@ sqlite_ticket_company_page_sql :: proc(descending, continued: bool, allocator: m
  WHERE workspace=?1 AND sort_key%s?3 ORDER BY sort_key %s,asset_id DESC LIMIT ?4)
  ORDER BY sort_key %s,asset_id DESC LIMIT ?4`, index, index, comparison, direction, direction, allocator = allocator)
 	}
+	if candidates_only do return strings.clone_to_cstring(source, allocator)
 	// Seek the newest values for each candidate. Only the unread customer
 	// reply count needs to walk a range of entries.
 	// MIN(i64) leaves the ticket's own creation time unchanged when it has no entries.
@@ -341,13 +342,14 @@ sqlite_bind_ticket_company_page :: proc(s: ^sql.Statement, workspace, key: strin
 	return sql.bind_int64(s, 4, i64(limit + 1))
 }
 
-sqlite_load_ticket_reads :: proc(store: ^db.Store, reads: []db.Ticket_Read_Cursor) -> c.int {
+sqlite_load_ticket_reads :: proc(store: ^db.Store, reads: []db.Ticket_Read_Cursor, candidates: map[u64]bool) -> c.int {
 	if len(reads) == 0 do return sql.OK
 	s: ^sql.Statement
 	rc := sql.prepare_v2(store.db, "INSERT INTO temp.nrc_ticket_reads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET through=excluded.through", -1, &s, nil)
 	if rc != sql.OK do return rc
 	defer sql.finalize(s)
 	for read in reads {
+		if candidates != nil && !candidates[read.id] do continue
 		if rc = sql.bind_id(s, 1, read.id); rc != sql.OK do return rc
 		if rc = sql.bind_id(s, 2, read.through); rc != sql.OK do return rc
 		if rc = sql.step(s); rc != sql.DONE do return rc
@@ -436,7 +438,28 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			company_page = sql.column_int64(s, 0) != 0
 			if company_page && !q.omit_total_count do page.total_count = int(sql.column_int64(s, 1))
 		}
-		if rc = sqlite_load_ticket_reads(store, request.ticket_reads); rc != sql.OK do return rc
+		candidates: map[u64]bool
+		// The continuation needs two index ranges, so it takes more saved
+		// inserts to pay for the extra candidate query.
+		min_reads_to_filter := 128 if cursor == 0 else 256
+		if company_page && len(request.ticket_reads) >= min_reads_to_filter {
+			// The company order does not depend on read markers. Use the exact
+			// same cursor range and lookahead as the response query below.
+			s: ^sql.Statement
+			source := sqlite_ticket_company_page_sql(q.descending, cursor != 0, a, candidates_only = true)
+			rc = sql.prepare_v2(store.db, source, -1, &s, nil)
+			if rc != sql.OK do return rc
+			defer sql.finalize(s)
+			if rc = sqlite_bind_ticket_company_page(s, request.workspace, q.cursor.text, cursor, limit); rc != sql.OK do return rc
+			candidates = make(map[u64]bool, limit + 1, a)
+			for {
+				rc = sql.step(s); if rc == sql.DONE do break
+				if rc != sql.ROW do return rc
+				id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
+				candidates[id] = true
+			}
+		}
+		if rc = sqlite_load_ticket_reads(store, request.ticket_reads, candidates); rc != sql.OK do return rc
 		rows: ^sql.Statement
 		defer sql.finalize(rows)
 		if company_page {
