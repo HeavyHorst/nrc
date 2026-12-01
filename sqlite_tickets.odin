@@ -612,8 +612,8 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		// the cursor separate: its escaped length can change on every row.
 		base_json, base_err := json.marshal(page, allocator = a)
 		if base_err != nil do return sql.CONSTRAINT
-		empty_cursor, cursor_err := json.marshal(page.cursor, allocator = a)
-		if cursor_err != nil do return sql.CONSTRAINT
+		empty_cursor, empty_cursor_err := json.marshal(page.cursor, allocator = a)
+		if empty_cursor_err != nil do return sql.CONSTRAINT
 		base_size := pr.getSizeTicketPage({metadata = base_json}) - len(empty_cursor)
 		rows_size := 0
 		budget := min(pr.MAX_PROTOCOL_PAYLOAD_SIZE, output.limit - output.bytes - size_of(db.Command_Frame))

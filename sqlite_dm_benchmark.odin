@@ -139,12 +139,12 @@ benchmark_sqlite_dm :: proc(t: ^testing.T) {
 				if label == "leave" {
 					// Restore the viewer's membership outside the measured interval.
 					reset: [64]byte
-					length := pr.serializeStartDMRequest("a000000", 17, reset[:])
+					reset_length := pr.serializeStartDMRequest("a000000", 17, reset[:])
 					reopen := db.Request {
 						opcode    = .C_StartDM,
 						workspace = "bench",
 						actor     = "viewer",
-						body      = reset[2:length],
+						body      = reset[2:reset_length],
 					}
 					restored := db.Command_Output {
 						limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE,
