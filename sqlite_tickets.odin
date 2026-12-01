@@ -522,6 +522,14 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		if rc = sql.bind_bytes(s, 3, transmute([]byte)q.cursor.text); rc != sql.OK do return rc
 		if rc = sql.bind_int64(s, 4, i64(limit) + 1); rc != sql.OK do return rc
 		page.activity = make([dynamic]Ticket_Activity, 0, limit, a)
+		// The compact JSON array adds just the encoded row and a comma. Keep
+		// the cursor separate: its escaped length can change on every row.
+		base_json, base_err := json.marshal(page, allocator = a)
+		if base_err != nil do return sql.CONSTRAINT
+		empty_cursor, cursor_err := json.marshal(page.cursor, allocator = a)
+		if cursor_err != nil do return sql.CONSTRAINT
+		base_size := pr.getSizeTicketPage({metadata = base_json}) - len(empty_cursor)
+		rows_size := 0
 		budget := min(pr.MAX_PROTOCOL_PAYLOAD_SIZE, output.limit - output.bytes - size_of(db.Command_Frame))
 		for {
 			rc = sql.step(s); if rc == sql.DONE do break
@@ -542,22 +550,26 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				latest        = strings.clone(string(sql.column_bytes_view(s, 6)), a),
 				timestamp     = strings.clone(string(sql.column_bytes_view(s, 7)), a),
 			}
-			previous := page.cursor
-			page.cursor = {
+			candidate_cursor := Ticket_Cursor{
 				fmt.aprint(id, allocator = a),
 				fmt.aprint(sql.column_int64(s, 1), allocator = a),
 				strings.clone(string(sql.column_bytes_view(s, 5)), a),
 			}
-			append(&page.activity, activity)
-			metadata, metadata_error := json.marshal(page)
-			if metadata_error != nil do return sql.CONSTRAINT
-			size := pr.getSizeTicketPage({metadata = metadata, assets = assets[:count + 1], full_content = q.mode == "entries"})
-			delete(metadata)
-			if size > budget {
-				pop(&page.activity); page.cursor = previous; page.has_more = true
+			cursor_json, cursor_err := json.marshal(candidate_cursor)
+			if cursor_err != nil do return sql.CONSTRAINT
+			defer delete(cursor_json)
+			activity_json, activity_err := json.marshal(activity)
+			if activity_err != nil do return sql.CONSTRAINT
+			defer delete(activity_json)
+			rows_size += len(activity_json) + (count != 0 ? 1 : 0)
+			rows_size += q.mode == "entries" ? pr.getSizeAsset(assets[count]) : pr.getSizeAssetHeader(assets[count])
+			if base_size + len(cursor_json) + rows_size > budget {
+				page.has_more = true
 				if count == 0 do return sqlite_command_error(output, .C_QueryTickets, req.correlation_id, "Ticket exceeds page byte limit")
 				break
 			}
+			page.cursor = candidate_cursor
+			append(&page.activity, activity)
 			count += 1
 		}
 	}

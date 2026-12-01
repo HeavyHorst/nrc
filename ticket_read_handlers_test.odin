@@ -1,13 +1,76 @@
 package main
 
+import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem/virtual"
+import "core:os"
+import "core:strings"
 import "core:testing"
 import pr "protocol"
 import sql "sqlite"
 import ws "websocket"
 import db "workspace_db"
+
+@(test)
+test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-budget-*", context.allocator)
+	assert(err == nil)
+	defer {os.remove_all(dir); delete(dir)}
+	name := fmt.aprintf("%s/shard.sqlite3", dir); defer delete(name)
+	path := strings.clone_to_cstring(name); defer delete(path)
+	store, rc := db.open(path, create = true)
+	assert(rc == sql.OK)
+	defer db.close(&store)
+	assert(db.begin(&store) == sql.OK)
+	for preview, i in ([?]string{`{"title":"A"}`, `{"title":"Z\"\\☃"}`}) {
+		company := pr.Asset{asset_id = u64(i + 10), asset_type = .CustomerCompany, preview = task_query_test_bytes(preview)}
+		assert(sqlite_put_asset(&store, "tickets", &company, insert_only = true) == sql.OK)
+		linked := fmt.aprintf(`%s"company_id":"%d",%s`, "{", company.asset_id, preview[1:]); defer delete(linked)
+		ticket := pr.Asset{asset_id = u64(i + 1), asset_type = .Ticket, preview = task_query_test_bytes(linked)}
+		assert(sqlite_put_asset(&store, "tickets", &ticket, insert_only = true) == sql.OK)
+	}
+	query :: proc(t: ^testing.T, store: ^db.Store, body: string, budget, count: int, cursor: string, more: bool) -> int {
+		wire: [256]byte
+		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:])
+		request := db.Request{opcode = .C_QueryTickets, workspace = "tickets", body = wire[2:n]}
+		output := db.Command_Output{limit = budget + size_of(db.Command_Frame)}
+		defer db.destroy_command_output(&output)
+		if !testing.expect_value(t, sqlite_query_tickets(store, &request, &output), sql.OK) do return 0
+		if !testing.expect_value(t, output.count, 1) do return 0
+		frame := output.frames[0].payload
+		if pr.get_opcode(frame) == .S_ErrorResponse {
+			response, _ := pr.parseErrorResponseMessage(frame)
+			testing.expectf(t, false, "query %s (budget %d): %s", body, budget, string(response.error_msg))
+			return 0
+		}
+		if !testing.expect_value(t, pr.get_opcode(frame), .S_TicketPage) do return 0
+		length, _ := endian.get_u32(frame[6:], .Big)
+		arena: virtual.Arena
+		assert(virtual.arena_init_growing(&arena) == nil)
+		defer virtual.arena_destroy(&arena)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(frame[10:][:length], &page, allocator = virtual.arena_allocator(&arena)) == nil)
+		rows, _ := endian.get_u16(frame[10 + length:], .Big)
+		testing.expect_value(t, int(rows), count)
+		testing.expect_value(t, len(page.activity), count)
+		testing.expect_value(t, page.cursor.id, cursor)
+		testing.expect_value(t, page.cursor.text, "a" if cursor == "1" else "z\"\\☃")
+		testing.expect_value(t, page.has_more, more)
+		testing.expect_value(t, page.total_count, 2)
+		return len(frame)
+	}
+	for sort in ([?]string{"title", "company_id"}) {
+		body := `{"sort":"title","limit":2}` if sort == "title" else `{"sort":"company_id","limit":2}`
+		full_size := query(t, &store, body, pr.MAX_PROTOCOL_PAYLOAD_SIZE, 2, "2", false)
+		if full_size == 0 do return
+		query(t, &store, body, full_size, 2, "2", false)
+		query(t, &store, body, full_size - 1, 1, "1", true)
+		next := `{"sort":"title","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}` if sort == "title" else `{"sort":"company_id","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}`
+		query(t, &store, next, full_size - 1, 1, "2", false)
+	}
+	assert(db.commit(&store) == sql.OK)
+}
 
 worker_db_test_ticket_send :: proc(c: ^NRC_Connection, query: string, correlation: u32) {
 	buffer: [65536]byte
