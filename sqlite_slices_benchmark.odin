@@ -1,0 +1,182 @@
+package main
+
+import "clock"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import pr "protocol"
+import sql "sqlite"
+import db "workspace_db"
+
+@(test)
+benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
+	enabled := os.get_env("BENCH_SQLITE_SLICE_REGISTER", context.allocator); defer delete(enabled)
+	if enabled != "1" do return
+	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
+	for n in ([3]int{1000, 10000, 100000}) {
+		dir, err := os.make_directory_temp(base, "nrc-slice-register-*", context.allocator)
+		if !testing.expect(t, err == nil) do return
+		defer {os.remove_all(dir); delete(dir)}
+		name := fmt.aprintf("%s/shard.sqlite3", dir); defer delete(name)
+		path := strings.clone_to_cstring(name); defer delete(path)
+		store, rc := db.open(path, create = true)
+		if !testing.expect_value(t, rc, sql.OK) do return
+		defer db.close(&store)
+		assert(db.begin(&store) == sql.OK)
+		for i in 1 ..= n {
+			// Exactly 64 slices match the sparse filters at every size. Each
+			// slice has one task, plus one unassigned task in the workspace.
+			owner := i > n - 64 ? "needle" : "background"
+			buf: [96]byte
+			preview := fmt.bprintf(buf[:], `%s"version":1,"name":"%s slice","owner":"%s"}`, "{", owner, owner)
+			asset := slice_test_slice_asset(u64(i), preview, i64(i))
+			assert(sqlite_put_asset(&store, "bench", &asset, insert_only = true) == sql.OK)
+			task := pr.Task {
+				id      = u64(i),
+				status  = .Todo,
+				project = transmute([]byte)owner,
+			}
+			assert(db.put_task(&store, "bench", &task) == sql.OK)
+			key := pr.Asset {
+				asset_id = u64(i),
+			}
+			assert(
+				sqlite_projection_write(
+					&store,
+					"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
+					"bench",
+					&key,
+					{i64(pr.TargetType.Task), u64(i), i64(pr.TargetType.Asset), u64(i), i64(pr.RelationType.MemberOf)},
+				) ==
+				sql.OK,
+			)
+		}
+		unassigned := pr.Task {
+			id     = u64(n + 1),
+			status = .Todo,
+		}
+		assert(db.put_task(&store, "bench", &unassigned) == sql.OK)
+		assert(db.commit(&store) == sql.OK)
+		for label in ([?]string{"first", "middle_cursor", "owner", "project", "name", "ungrouped", "owners_facet"}) {
+			if !sqlite_slice_register_bench_case(t, &store, n, label) do return
+		}
+		assert(db.begin(&store) == sql.OK)
+		group := pr.Asset {
+			asset_id   = u64(n + 1),
+			asset_type = .SliceGroup,
+			preview    = transmute([]byte)string(`{"version":1,"name":"Group"}`),
+		}
+		assert(sqlite_put_asset(&store, "bench", &group, insert_only = true) == sql.OK)
+		for i in n - 63 ..= n {
+			preview := fmt.aprintf(`%s"version":2,"name":"needle slice","owner":"needle","closed":%v,"group_id":"%d"}`, "{", i > n - 32, n + 1)
+			defer delete(preview)
+			asset := slice_test_slice_asset(u64(i), preview, i64(i))
+			assert(sqlite_put_asset(&store, "bench", &asset) == sql.OK)
+		}
+		// Increase the membership of one closed slice without changing page size.
+		for i in 1 ..= n / 10 {
+			key := pr.Asset {
+				asset_id = u64(n + i + 1),
+			}
+			assert(
+				sqlite_projection_write(
+					&store,
+					"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
+					"bench",
+					&key,
+					{i64(pr.TargetType.Task), u64(i), i64(pr.TargetType.Asset), u64(n), i64(pr.RelationType.MemberOf)},
+				) ==
+				sql.OK,
+			)
+		}
+		assert(db.commit(&store) == sql.OK)
+		for label in ([?]string{"group_open", "group_closed_cursor", "group_name"}) {
+			if !sqlite_slice_register_bench_case(t, &store, n, label) do return
+		}
+	}
+}
+
+sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int, label: string) -> bool {
+	wire: [128]byte
+	length: int
+	first, total := n, n
+	group_id: u64
+	closed := false
+	if label == "owners_facet" {
+		length = pr.serializeListTaskProjectsRequest(0, 71, wire[:], .C_ListSliceOwners)
+	} else {
+		q := pr.ListTaskSlicesRequest {
+			limit          = 16,
+			correlation_id = 71,
+		}
+		switch label {
+		case "first":
+		case "middle_cursor":
+			q.has_cursor = true; q.cursor_sort_at = i64(n / 2); q.cursor_slice_id = u64(n / 2)
+			first = n / 2 - 1
+		case "owner":
+			q.has_owner = true; q.owner = transmute([]byte)string("needle"); total = 64
+		case "project":
+			q.project = transmute([]byte)string("needle"); total = 64
+		case "name":
+			q.has_name = true; q.name = transmute([]byte)string("NEEDLE"); total = 64
+		case "ungrouped":
+			q.has_group = true
+		case "group_open", "group_closed_cursor", "group_name":
+			group_id = u64(n + 1)
+			q.has_group = true; q.include_groups = true; q.group_id = group_id
+			first, total = n - 32, 32
+			if label == "group_closed_cursor" {
+				q.include_closed = true; q.has_cursor = true
+				q.cursor_sort_at = i64(n - 63); q.cursor_slice_id = u64(n - 63)
+				first, total, closed = n, 64, true
+			}
+			if label == "group_name" {q.has_name = true; q.name = transmute([]byte)string("NEEDLE")}
+		}
+		length = pr.serializeListTaskSlicesRequest(q, wire[:])
+	}
+	assert(length > 2)
+	request := db.Request {
+		workspace = "bench",
+		opcode    = pr.get_opcode(wire[:length]),
+		body      = wire[2:length],
+	}
+	{
+		output := db.Command_Output {
+			limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE,
+		}
+		defer db.destroy_command_output(&output)
+		assert(db.begin(store) == sql.OK)
+		assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+		assert(db.commit(store) == sql.OK)
+		if !testing.expect_value(t, output.count, 1) do return false
+		p := output.frames[0].payload
+		if label == "owners_facet" {
+			want: [96]byte
+			count := pr.serializeTaskProjects({projects = {"background", "needle"}, correlation_id = 71}, want[:], .S_SliceOwners)
+			if !testing.expect(t, count > 0 && string(p) == string(want[:count])) do return false
+		} else {
+			page, err := pr.parseTaskSliceList(p); defer delete(page.slices)
+			if !testing.expect(t, err == nil && page.success && len(page.slices) == 16 && page.has_more && page.total_count == u32(total), label) do return false
+			if !testing.expect(t, page.assigned_tasks == (label == "first" ? u32(n) : 0) && page.unassigned_tasks == (label == "first" ? 1 : 0), label) do return false
+			for item, i in page.slices {
+				want_todo := 1 + (n / 10 if closed && i == 0 else 0)
+				if !testing.expect(t, item.slice_id == u64(first - i) && int(item.todo) == want_todo && item.group_id == group_id && (item.flags & pr.TaskSliceFlag_CLOSED != {}) == closed, label) do return false
+			}
+		}
+	}
+	expected := sqlite_graph_bench_once(store, &request)
+	if !testing.expect(t, expected != 0) do return false
+	checksum: u64; rounds := 0
+	start := clock.now_monotonic()
+	for {
+		checksum += sqlite_graph_bench_once(store, &request); rounds += 1
+		if time.diff(start, clock.now_monotonic()) >= 600 * time.Millisecond do break
+	}
+	elapsed := i64(time.diff(start, clock.now_monotonic()))
+	if !testing.expect_value(t, checksum, expected * u64(rounds)) do return false
+	fmt.printf("SQLITE_SLICE_REGISTER,%s,%d,warm,WAL_FULL,%d,%d\n", label, n, rounds, elapsed)
+	return true
+}
