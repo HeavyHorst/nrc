@@ -167,6 +167,12 @@ sqlite_graph_bench_validate :: proc(t: ^testing.T, store: ^db.Store, request: ^d
 	#partial switch request.opcode {
 	case .C_GraphQuery:
 		msg, err := pr.parseGraphQueryResult(payload, nodes[:], edges[:]); testing.expect(t, err == nil)
+		if request.workspace == "bench-reachable" {
+			count := min(n, 499)
+			if !testing.expect(t, err == nil && msg.start_id == 1 && len(msg.nodes) == count + 1 && len(msg.edges) == count && msg.truncated == (n > 499)) do return
+			for edge, i in msg.edges do testing.expect(t, edge.edge_id == u64(i + 1) && edge.source_id == 1 && edge.target_id == u64(i + 1))
+			return
+		}
 		testing.expect_value(t, len(msg.nodes), min(n + 1, 500)); testing.expect_value(t, len(msg.edges), n < 500 ? 2 * n - 1 : 997)
 		testing.expect_value(t, msg.truncated, n >= 500)
 	case .C_GraphShortestPath:
@@ -208,7 +214,7 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 	enabled := os.get_env("BENCH_SQLITE_GRAPH", context.allocator); defer delete(enabled)
 	if enabled != "1" do return
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
-	for n in ([3]int{100, 1000, 10000}) {
+	for n in ([4]int{100, 1_000, 10_000, 100_000}) {
 		dir, err := os.make_directory_temp(base, "nrc-sqlite-graph-bench-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -250,8 +256,10 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expect_value(t, db.commit(&store), sql.OK)
-		for kind in 0 ..< 6 {
+		for kind in 0 ..< 7 {
 			buffer: [1024]byte; length := 0; opcode: pr.Opcode; label: string
+			workspace := "bench"
+			edge_count := edge_id
 			switch kind {
 			case 0:
 				opcode = .C_GraphQuery; label = "bfs"
@@ -279,10 +287,27 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 			case 5:
 				opcode = .C_QueryTasks; label = "workorder"
 				length = pr.serializeTaskQueryRequest({status_mask = 7, sort = .WorkOrder, limit = 50, color = 255}, buffer[:])
+			case 6:
+				// All edges are one hop from the root; unlike the original hub,
+				// its degree grows without adding any disconnected edges.
+				workspace, edge_count = "bench-reachable", u64(n)
+				assert(db.begin(&store) == sql.OK)
+				root := pr.Asset{asset_id = 1, asset_type = .Document}
+				assert(sqlite_put_asset(&store, workspace, &root, insert_only = true) == sql.OK)
+				for id in 1 ..= n {
+					task := pr.Task{id = u64(id), status = .Todo}
+					assert(db.put_task(&store, workspace, &task) == sql.OK)
+					key := pr.Asset{asset_id = u64(id)}
+					assert(sqlite_projection_write(&store, "INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')", workspace, &key,
+						{i64(pr.TargetType.Asset), u64(1), i64(pr.TargetType.Task), u64(id), i64(pr.RelationType.References)}) == sql.OK)
+				}
+				assert(db.commit(&store) == sql.OK)
+				opcode, label = .C_GraphQuery, "bfs_growing_reachable"
+				length = pr.serializeGraphQueryRequest({start_type = .Asset, start_id = 1, max_depth = 1, direction = .Outgoing}, buffer[:])
 			}
 			request := db.Request {
 				opcode    = opcode,
-				workspace = "bench",
+				workspace = workspace,
 				body      = buffer[2:length],
 			}
 			sqlite_graph_bench_validate(t, &store, &request, n)
@@ -300,7 +325,7 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 			for _ in 0 ..< rounds do checksum += sqlite_graph_bench_once(&store, &request)
 			elapsed := i64(time.diff(start, clock.now_monotonic()))
 			testing.expect_value(t, checksum, expected * u64(rounds))
-			fmt.printf("SQLITE_GRAPH,%s,%d,%d,%d,%d\n", label, n, edge_id, rounds, elapsed)
+			fmt.printf("SQLITE_GRAPH,%s,%d,%d,%d,%d\n", label, n, edge_count, rounds, elapsed)
 		}
 	}
 }
