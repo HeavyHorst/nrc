@@ -24,6 +24,364 @@ expiry and the retained-only storage-owner benchmark remain available.
 7. Disk, network, and concurrent workloads use explicit stopwatches because their multi-phase boundaries do not fit a single microbenchmark callback. Their output must state warm/cold cache and durability semantics.
 8. Allocation counts are separate runs with explicit tracking allocators. Do not compare allocator-instrumented timing with normal timing.
 
+## SQLite path register
+
+Track production workspace database paths by command and query shape, not by
+individual SQL statements. For each new benchmark, record which filters, sorts,
+cursors or mutation sizes it covers and what should scale: a fixed page should
+not track unrelated workspace rows; an exact aggregate may track its input
+rows. Measure writes with commit and keep durability settings fixed. The entry
+points are `sqlite_execute_task_command` in `sqlite_task_commands.odin` and
+`Operation` plus the maintenance loop in `workspace_db/executor_linux.odin`.
+An existing benchmark marks partial coverage only, not every variant in a row.
+
+| Domain | Paths to cover | Existing coverage |
+|---|---|---|
+| Chronicle reads | `status`, `history`, `gaps`; workspace vs note scope; first and continuation pages in both directions | `benchmark_sqlite_chronicle`: both status scopes with and without pending inputs; both page directions, scopes and cursor forms for history and gaps |
+| Chronicle processing | `list`, `claim`, `chunk`, `reserve`, `commit`, `retry`, `delete`; capture during note writes, publication, expiry and cleanup | `benchmark_sqlite_chronicle_processing`: all seven commands, note-create capture, lease reclaim and TTL cleanup with publication |
+| Tasks | Executor `Get_Task`/`Put_Task`/`Remove_Task`/`Create_Task`; get/list/by-ID/query/dependents, projects/assignees, update/move/delete, including unblock fan-out | Graph WorkOrder case and task read/write suite below |
+| Assets and notes | Create/update/delete, get/by-ID, asset list and pages by project/tag, note project/tag facets | `benchmark_sqlite_assets_history` for reads; `benchmark_sqlite_asset_writes` for notes, growing child cascades, attachments, recurring appointments, slices, contacts and monitor configuration |
+| Edges and graph | Edge create/delete/list (endpoint and workspace; paged and unpaged), graph traversal, shortest path, rank, degree, common neighbors | `benchmark_sqlite_edges_transactions`: lists and generic/membership writes; `benchmark_sqlite_graph_queries`: traversal with fixed and growing reachable neighborhoods, shortest path, rank, degree and common neighbors |
+| Slices | Slice register, owners, slice-scoped task query, projection maintenance on member changes | `benchmark_sqlite_slice_register`: first/deep pages, owner/project/name/group filters, closed continuation, growing member count and owner facet; `benchmark_sqlite_slice_workorder`: scoped first page; edge suite: membership writes |
+| Tickets | Ticket queries by mode, search, sort and cursor; assignee facets; ticket/entry changes and read-marker effects | `benchmark_sqlite_tickets`: ranked, attention, search and entry pages, linked customer sorts, assignees, read-marker validation, staff and portal writes, growing cascade; `benchmark_ticket_trigram` isolates search indexing |
+| Calendar and customers | Calendar window query and people facets; customer search and paging | Task-backed calendar, active/archived company lists, company-name and contact-membership search in `benchmark_sqlite_workspace`; appointment windows and people facets in `benchmark_sqlite_calendar` |
+| Workspace overview and technical history | Overview and `ListHistory`, workspace/entity scopes, paging and private visibility | Overview with growing tasks or open slices in `benchmark_sqlite_workspace`; workspace, task, asset, edge and private-reminder pages in `benchmark_sqlite_assets_history` |
+| Transactions | `ApplyTransaction`, including mixed writes, rollback and projection fan-out | `benchmark_sqlite_edges_transactions`: each operation kind, mixed commit and rollback, fixed/growing batches and fixed/growing cascades |
+| Monitoring | Apply runs, read state/status/history, list incidents/open incidents, instance control, incident actions, delivery, maintenance | `benchmark_sqlite_monitoring` for reads (including byte-limited status pages) and steady runs; `benchmark_sqlite_monitoring_transitions` for state changes and delivery; `benchmark_sqlite_monitoring_delivery` for retry, replay and resync; `benchmark_sqlite_monitoring_maintenance` for idle and due overflow |
+| Reviews and portal accounts | `Review` and `PortalAccount` operation variants, including review runs and portal-originated writes | `benchmark_sqlite_reviews` covers form and run lifecycles; `benchmark_sqlite_portal_accounts` covers account commands without bcrypt; `benchmark_sqlite_tickets` covers portal-originated ticket creation and replies |
+| DMs and chat authorization | Start/list/leave DMs, send, subscribe and history/replay authorization | `benchmark_sqlite_dm`: start/leave, fixed and growing viewer lists, V1/V2 subscription and send, history/replay authorization; unsubscribe and retained-message storage do not execute SQL |
+| Shard lifecycle | Open, startup configuration, lazy handle reuse, projection rebuild | `benchmark_sqlite_projections`, `benchmark_sqlite_mixed_projection_rebuild`, `benchmark_sqlite_chronicle_startup`, `benchmark_sqlite_shard_access` |
+
+#### Command and query-shape checklist
+
+The rows below name the dispatcher keys explicitly so a command is not hidden
+behind a domain label. A semicolon separates workloads that should be reported
+independently. This is a checklist, not a list of measured results; the suite
+table below describes the cases implemented today. Apply all three fixture
+sizes where the protocol allows it. Keep the result limit, mutation size or
+reachable graph fixed unless that is the variable being measured. Do not count
+a rejected or empty response as coverage for a populated read or a committed
+mutation. `Command` is the executor envelope for the `C_*` keys below, not a
+separate SQL workload.
+
+| Dispatcher keys | Workloads to separate |
+|---|---|
+| `Get_Task`, `Put_Task`, `Remove_Task`, `Create_Task` | Primary-key hit/miss; insert vs replace; delete; create with and without dependency, under WAL/FULL |
+| `C_GetTasks`, `C_ListTasksPaged`, `C_GetTasksByIDs`, `C_ListTaskDependents` | Full export vs first/continuation page; fixed and growing batch; dependents with fixed and growing fan-out |
+| `C_QueryTasks` | Each order (`WorkOrder`, `Priority`, `Status`, `Assignee`, `DueAt`, `CreatedAt`, `Title`, `Color`, `Project`); first/continuation and both directions where supported; narrow vs broad status, text and facet filters; scoped vs workspace; WorkOrder cache miss vs hit |
+| `C_ListTaskProjects`, `C_ListTaskAssignees`, `C_ListSliceOwners`, `C_ListTicketAssignees`, `C_ListCalendarPeople`, `C_ListNoteProjects`, `C_ListNoteTags` | Each facet; independently grow record count and distinct names |
+| `C_UpdateTask`, `C_MoveTask`, `C_DeleteTask` | Field/attachment updates; explicit position vs append; completing a blocker with dependents; deletion with linked records |
+| `C_GetAsset`, `C_GetAssetsByIDs`, `C_ListAssets`, `C_ListAssetsPaged`, `C_ListAssetsPagedByProject`, `C_ListAssetsPagedByTag` | Hit/miss and batch; full list, type page, project page, tag page; leading and continuation pages with few matching rows among many nonmatches |
+| `C_CreateAsset`, `C_UpdateAsset`, `C_DeleteAsset` | Note, attachment, appointment, slice, customer, ticket/entry and monitoring projections where applicable; parent validation, cascade vs leaf, portal proof, Chronicle capture |
+| `C_CreateEdge`, `C_DeleteEdge`, `C_ListEdges`, `C_ListEdgesPaged`, `C_ListAllEdges`, `C_ListAllEdgesPaged` | Endpoint and workspace lists; filtered and unfiltered paging; sparse vs dense adjacency; generic vs membership writes and projection effects |
+| `C_GraphQuery`, `C_GraphShortestPath`, `C_GraphRank`, `C_GraphDegree`, `C_GraphCommonNeighbors` | Each operation; fixed reachable graph vs growing graph; filters and direction; bounded results vs disconnected paths |
+| `C_ListTaskSlices`, `C_SearchCustomers`, `C_QueryCalendar` | Slice register and member growth; customer name/filter and keyset pages; task-backed dates, one-off appointments and recurring expansion in a fixed window |
+| `C_GetWorkspaceOverview`, `C_ListHistory` | Overview aggregates; workspace, entity and edge endpoint scope; public vs private visibility; first and continuation pages |
+| `C_QueryTickets` | Pages vs read-cursor upload; sort and filter variants, attention with/without total; continuation; no search, short search, trigram hit/miss; fixed and growing entries per ticket |
+| `C_ApplyTransaction` | Each supported operation kind; mixed writes; commit vs rollback; batch size and affected graph/projection fan-out separately |
+| `C_ApplyMonitorRun`, `C_GetMonitorState`, `C_MonitorHistory`, `C_QueryMonitorStatus` | Run acceptance/replay and state transitions; state hit/miss; history page; monitor status budgets/filters |
+| `C_ListIncidents`, `C_ListOpenIncidents`, `C_ControlMonitorInstance`, `C_ActOnIncident`, `C_MonitorDelivery`, `Monitor_Maintenance` | Incident sort/filter/cursor, bounded open lists; control and action transitions; delivery listing/claim/settlement; idle vs due maintenance batches |
+| `C_Chronicle` | `status`, `history`, `gaps` with workspace/note scope, page direction and cursor; `list`, `claim`, `chunk`, `reserve`, `commit`, `retry`, `delete` with nonempty input/job sets; active claims vs expired claims |
+| `C_Review` | Forms: `create`, `get`, `update`, `copy`, `release`, `unrelease`, `archive`, `restore`, `delete_draft`; runs: `run_create`, `run_get`, `run_list`, `participant_accounts`, `participant_add`, `answer`, `close`, `invite`, `invite_list`, `revoke`, `invitation_info`, `guest_join` |
+| `C_PortalAccount` | `list`, `get`, `create`, `disable`, `enable`, `reset_password`, `import`, `login`, `mapping`, `change_password`; distinguish SQL from password hashing |
+| `C_StartDM`, `C_ListDMs`, `C_LeaveDM` | New vs existing conversation, viewer membership list, leave, live visibility and user-scoped growth |
+| `C_SendMessage`, `C_SendMessageV2`, `C_SubscribeConvs`, `C_SubscribeConvsV2`, `C_ListMessagesBefore`, `C_ReplayMessagesAfter` | Persisted DM authorization with allowed/denied membership; conversation batch size; exclude `C_UnsubscribeConvs` and retained-message reads, which do not execute SQL |
+| Internal store work | `cleanup_chronicle`, expiry batches, publication backlog, shard open and lazy handle reuse, projection rebuild and startup configuration; report separately from request latency |
+
+#### Running the expanded command benchmarks
+
+The additional opt-in cases use disposable SQLite shards and exercise the
+production command handlers. Run `./test/run_sqlite_benchmarks.sh` for one
+optimized pass over the SQLite matrix. It builds once, uses one test thread,
+and leaves the ordinary test run unchanged. Use the exact test and environment
+flag below to measure one domain.
+
+| Odin test (`main.` prefix) | Enable with | Fixture focus |
+|---|---|---|
+| `benchmark_sqlite_tasks` | `BENCH_SQLITE_TASKS=1` | Task reads, sort and cursor cases |
+| `benchmark_sqlite_task_writes` | `BENCH_SQLITE_TASK_WRITES=1` | Task mutations with commit |
+| `benchmark_sqlite_assets_history` | `BENCH_SQLITE_ASSETS_HISTORY=1` | Asset reads, note facets and technical history |
+| `benchmark_sqlite_chronicle` | `BENCH_SQLITE_CHRONICLE=1` | Workspace/note status and forward/backward first and continuation pages |
+| `benchmark_sqlite_graph_queries`, `benchmark_sqlite_slice_workorder` | `BENCH_SQLITE_GRAPH=1`, `BENCH_SQLITE_SLICE=1` | Graph traversal/rank/aggregates and scoped work order |
+| `benchmark_sqlite_monitoring` | `BENCH_SQLITE_MONITORING=1` | Monitor and incident reads, incident assignment and steady 40-observation apply with commit, identical receipt replay |
+| `benchmark_sqlite_workspace` | `BENCH_SQLITE_WORKSPACE=1` | Overview over tasks, task-backed calendar first/cursor pages, customer first page and search with cursor |
+| `benchmark_sqlite_edges_transactions` | `BENCH_SQLITE_EDGES_TRANSACTIONS=1` | Edge lists with fixed/growing degree; generic and membership create/delete; durable mixed transaction and rollback |
+| `benchmark_sqlite_dm` | `BENCH_SQLITE_DM=1` | Viewer lists of 64 or 5/50/500 DMs, V2 authorization for 1/64 DMs and denial, V1 mixed subscription, both send versions, history/replay, start new/existing, leave |
+| `benchmark_sqlite_portal_accounts` | `BENCH_SQLITE_PORTAL_ACCOUNTS=1` | First/cursor page, get/login/mapping, password and enable/disable writes, create and 16-row import (dry run, replay, commit) |
+| `benchmark_sqlite_chronicle_processing` | `BENCH_SQLITE_CHRONICLE_PROCESSING=1` | Queue and lease handling, chunk/reserve/commit/retry, fixed/growing delete, TTL cleanup and capture |
+| `benchmark_sqlite_reviews` | `BENCH_SQLITE_REVIEWS=1` | Form lifecycle, staff and portal run reads, accounts and invite pages, run/participant/answer/guest writes |
+| `benchmark_sqlite_asset_writes` | `BENCH_SQLITE_ASSET_WRITES=1` | Notes, attachments, recurring appointments, slices, contacts and monitor configuration; fixed and growing note cascades; room-name insert/reuse and agenda insert/replace |
+| `benchmark_sqlite_slice_register` | `BENCH_SQLITE_SLICE_REGISTER=1` | First and midpoint pages, fixed 64-match filters, group filter, closed continuation, growing member count and owner facet |
+| `benchmark_sqlite_tickets` | `BENCH_SQLITE_TICKETS=1` | Ticket and entry pages, search, linked customer sort keys, assignees, 64-marker validation, staff and portal writes with commit, growing cascade |
+| `benchmark_sqlite_calendar` | `BENCH_SQLITE_CALENDAR=1` | One-off and recurring appointment windows, recurrence cursor, fixed/growing people facet |
+| `benchmark_sqlite_monitoring_maintenance` | `BENCH_SQLITE_MONITORING_MAINTENANCE=1` | Idle with empty or not-yet-due index; 64-row expiry and 16-row continuation commit |
+| `benchmark_sqlite_monitoring_transitions` | `BENCH_SQLITE_MONITORING_TRANSITIONS=1` | Run transitions, instance controls, incident actions and delivery queue |
+| `benchmark_sqlite_monitoring_delivery` | `BENCH_SQLITE_MONITORING_DELIVERY=1` | Delivery retry/due claim, expired lease reclaim, permanent failure, dead head, settlement replay, attempt cap and resync; incident idempotency and unassignment |
+| `benchmark_sqlite_projections` | `BENCH_SQLITE_PROJECTIONS=1` | Existing shard opens (fresh SQLite handle, warm OS cache), rebuild of missing note project and tag projections |
+| `benchmark_sqlite_mixed_projection_rebuild` | `BENCH_SQLITE_PROJECTIONS=1` | Rebuild projections from mixed canonical asset rows |
+| `benchmark_sqlite_chronicle_startup`, `benchmark_sqlite_shard_access` | `BENCH_SQLITE_LIFECYCLE=1` | Chronicle configuration across 256 shards; hot, reused and first-touch reader handles |
+
+For example, run a smoke measurement for calendar, customers and overview:
+
+```sh
+BENCH_SQLITE_WORKSPACE=1 ./test/run_odin_tests.sh . -o:speed \
+  -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false \
+  -define:ODIN_TEST_NAMES=main.benchmark_sqlite_workspace
+```
+
+The final two fields of each timing CSV sample are operation count and elapsed
+nanoseconds. For a baseline, build once and run ten independent processes as
+shown for Chronicle below. Do not compare timing runs with the full correctness
+suite running alongside them. The read-marker upload benchmark measures
+validation in the executor; applying validated markers to the connection is
+outside SQL. The shard executor keeps opened handles until shutdown, so
+there is no LRU eviction path to measure. Startup and shard fan-out cases
+scale the actual workspace/shard counts rather than using the row-count
+tiers. Legacy full task export is measured only where it fits one frame.
+
+Three cases vary the data that matters to the request, or exercise a response limit:
+
+- `overview_open_slices` grows the open slice count with the task count fixed at two. Half
+  the open slices share one blocked task; the others are empty. `overview` grows the task
+  count with no slices.
+- `bfs_growing_reachable` grows the root's outgoing edges in a separate workspace. The
+  depth-one request still stops at the production cap of 500 nodes including the root.
+- `status_instance_byte_limit` grows the workspace instance count while keeping the selected
+  monitor at 40 firing instances. Escape-heavy 4,096-byte identities hit the 120,000-byte
+  response budget before the 16-row limit. The untimed `SQLITE_MONITORING_PAGE` record reports
+  the returned row count and frame size.
+
+For unfiltered ticket pages sorted by company title, the schema-16 index and
+workspace counter replace the full candidate scan. A paired warm run of
+`company_sort` and `company_sort_next` measured the same seven-row pages on the
+same fixture, first with the backfill marker forcing the legacy reader, then
+without it. Times are optimized local handler means in ms, from BEGIN through
+COMMIT, without network or queueing:
+
+| Tickets | First legacy | First indexed | Next legacy | Next indexed |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 78.38 | 0.946 | 78.27 | 1.000 |
+| 10,000 | 805.36 | 0.986 | 833.34 | 1.015 |
+| 100,000 | 9,536.11 | 1.785 | 9,508.10 | 1.108 |
+
+The first page includes the hot ticket with 10, 100 or 1,000 entries. Its
+activity is still computed at read time. Fixture writes were not timed; the
+paired run was compiled before the write-trigger plan fix, which does not
+change the read SQL or the populated sort keys.
+
+With the ticket register's 50-row limit, the same comparison gave these warm
+handler means in ms:
+
+| Tickets | First legacy | First indexed | Next legacy | Next indexed |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 80.373 | 5.774 | 79.887 | 5.799 |
+| 10,000 | 796.848 | 5.922 | 813.975 | 6.117 |
+| 100,000 | 9,363.179 | 7.473 | 9,411.520 | 6.869 |
+
+To measure only this comparison, set `BENCH_SQLITE_TICKETS=1` and
+`BENCH_TICKET_COMPANY_50=1` and select `main.benchmark_sqlite_tickets`.
+This run uses the final write triggers and checks the returned IDs, activity,
+cursor and total outside the timed interval. It does not simulate a populated
+read-marker snapshot.
+
+A follow-up run after incremental byte-budget accounting measured the indexed
+first page at 4.922 / 5.042 / 5.184 ms and the continuation at
+5.002 / 5.232 / 4.635 ms for 1k / 10k / 100k tickets. These are separate
+single-process runs, not paired samples. The handler still serializes the full
+metadata for the final response; the budget check only encodes the new activity
+row and current cursor.
+
+The indexed company page now reuses the ticket headers and attachments loaded
+for ranking. A fresh local before/after run measured these warm handler means
+in ms (one process per revision, 91–116 timed calls per case, no network or
+populated read-marker snapshot):
+
+| Tickets | First before | First after | Next before | Next after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 5.531 | 4.497 | 4.949 | 4.319 |
+| 10,000 | 5.255 | 4.501 | 5.196 | 4.496 |
+| 100,000 | 5.246 | 5.409 | 4.647 | 4.542 |
+
+The first page at 100,000 includes the ticket with 1,000 entries. Activity for
+that ticket is still computed on read. This pair of runs does not establish
+whether the smaller differences at 100,000 persist across runs.
+
+Batching activity in the indexed company page query gave the following warm
+handler means in ms. The baseline is the previous run with header reuse; the
+batched run timed 114–179 calls per case in one process, with the same fixture.
+
+| Tickets | First before | First batched | Next before | Next batched |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4.497 | 2.804 | 4.319 | 2.803 |
+| 10,000 | 4.501 | 2.969 | 4.496 | 2.872 |
+| 100,000 | 5.409 | 4.401 | 4.542 | 3.507 |
+
+SQLite limits the page before joining its tickets to entries by workspace and
+ticket ID. The query still aggregates entries at read time, so it removes
+per-ticket statement overhead but does not cap work for a ticket with many entries.
+
+Reusing the header and attachment statements for the page reduced the number
+of prepares for these reads from up to 102 to two. Warm handler means in ms,
+compared with the preceding uninstrumented run (161–268 timed calls per case
+after the change; one process per run):
+
+| Tickets | First before | First reused | Next before | Next reused |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 2.804 | 2.101 | 2.803 | 2.465 |
+| 10,000 | 2.969 | 2.322 | 2.872 | 2.335 |
+| 100,000 | 4.401 | 3.116 | 3.507 | 1.871 |
+
+The company page now reads the latest activity values from the existing
+entry indexes and counts only customer replies beyond the read marker. It no
+longer groups all entries for the page. Warm handler means in ms, compared
+with the preceding run (231–285 timed calls per case after the change):
+
+| Tickets | First before | First indexed activity | Next before | Next indexed activity |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 2.101 | 2.105 | 2.465 | 2.104 |
+| 10,000 | 2.322 | 2.170 | 2.335 | 2.156 |
+| 100,000 | 3.116 | 1.757 | 1.871 | 1.886 |
+
+The indexed company page now feeds its ordered rows into the response builder.
+It reads status and follow-up time from `ticket_metadata` instead of parsing
+each preview and writing a temporary candidate row. The byte limit and cursor
+still apply to the emitted rows. Warm handler means in ms (481–553 timed
+calls per case, no network or populated read-marker snapshot):
+
+| Tickets | First before | First direct | Next before | Next direct |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 2.105 | 0.905 | 2.104 | 0.937 |
+| 10,000 | 2.170 | 0.985 | 2.156 | 1.033 |
+| 100,000 | 1.757 | 1.000 | 1.886 | 1.041 |
+
+Set `BENCH_SQLITE_TICKETS=1` and `BENCH_TICKET_COMPANY_50=snapshot` to compare
+0, 100 and 1,000 read markers on the same fixture. Both pages receive the
+same snapshot and the benchmark checks their unread counts. These warm handler
+means in ms include loading the markers into SQLite on each request, but not
+uploading the snapshot, copying it in the worker or sending the response:
+
+| Tickets | First / next (0) | First / next (100) | First / next (1,000) |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.891 / 0.927 | 0.900 / 0.990 | 1.557 / 1.647 |
+| 10,000 | 0.898 / 1.006 | 0.961 / 1.075 | 1.619 / 1.738 |
+| 100,000 | 0.933 / 1.041 | 0.993 / 1.112 | 1.643 / 1.756 |
+
+After filtering to the indexed company's page candidates before inserting
+markers into SQLite, the same benchmark gave these warm handler means in ms:
+
+| Tickets | First / next (0) | First / next (100) | First / next (1,000) |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.847 / 1.008 | 0.913 / 1.133 | 0.934 / 1.161 |
+| 10,000 | 0.978 / 1.026 | 0.977 / 1.154 | 0.987 / 1.166 |
+| 100,000 | 0.995 / 1.041 | 0.976 / 1.154 | 1.008 / 1.187 |
+
+The handler still scans the input snapshot in memory. A nonempty snapshot
+adds a bounded index lookup for page IDs; this can cost more than it saves
+with a small snapshot, particularly on continuation pages.
+
+Portal account timings include parsing, SQLite, response serialization and
+commit. Login fetches an existing hash; password mutations store precomputed
+hashes. None of these measurements include bcrypt computation in the portal.
+In one optimized run at 1,000/10,000/100,000 accounts, login averaged
+0.042/0.043/0.047 ms. A 16-new-account import dry run averaged
+2.53/21.89/260.53 ms; replaying 16 existing accounts averaged
+0.293/0.294/0.300 ms. On the fixture schema without `ANALYZE`, the import's
+uniqueness probe chooses `SEARCH portal_accounts USING PRIMARY KEY (workspace=?)`.
+The observed plan can scan unmatched workspace rows for each new account.
+
+Chronicle processing holds 12 pending inputs fixed while terminal inputs,
+published receipts and source links grow together. In one optimized run at
+1,000/10,000/100,000 terminal inputs, `list_first` averaged
+0.84/4.11/47.26 ms, `claim_fresh` 5.24/8.48/45.10 ms and `chunk`
+0.224/0.224/0.213 ms. The fixed delete targets one receipt; the growing
+delete targets a note with N − 1 receipts. The large growing-delete sample
+contains one measured operation, so it is not a latency distribution.
+
+The review fixture grows forms, runs, participants, answers, invites and portal
+accounts together. Staff run detail has one answer and one participant at all
+three sizes. One run measured 1.14/10.53/120.20 ms for staff run detail versus
+0.097/0.093/0.095 ms for the standalone form. On the same schema without
+`ANALYZE`, the answer read's query plan uses the `(workspace, asset_id)` index
+to satisfy ordering but constrains only `workspace`, not `run_id`.
+
+The following cases are intentionally distinct: task WorkOrder cache hit vs
+miss, task point lookup vs total-count pages, and calendar first page vs a
+cursor halfway through the task stream. For task full export only the 1,000-row
+fixture fits in the protocol response; use the paginated case for larger
+fixtures. Monitoring scales total instances and past incidents; it keeps the
+number of currently open incidents fixed. These fixtures do not establish the
+cost of exporting or scanning those larger result sets.
+
+One optimized smoke run on the orb produced the following process averages,
+in ms per command. These are scale indicators, not ten-process baselines:
+
+| Case | 1,000 | 10,000 | 100,000 |
+|---|---:|---:|---:|
+| Task WorkOrder, selection-cache miss | 2.26 | 14.22 | 151.85 |
+| Task WorkOrder, cached first page | 0.57 | 0.58 | 0.59 |
+| Technical history, first workspace page | 0.36 | 0.37 | 0.37 |
+| Monitor workspace status | 4.62 | 38.62 | 398.91 |
+| Calendar, first task page | 0.37 | 0.37 | 0.38 |
+| Calendar, cursor halfway through | 0.54 | 2.56 | 26.53 |
+| Customer first page with exact total | 1.19 | 6.75 | 71.49 |
+| Edge list, all 64 edges at a fixed-degree endpoint | 0.23 | 0.24 | 0.24 |
+| Edge page at the same endpoint, with exact total | 0.28 | 1.07 | 9.75 |
+
+For the endpoint page, SQLite 3.54.1 `EXPLAIN QUERY PLAN` on the fixture's
+schema without `ANALYZE` picks the source index for the outgoing count, but
+uses the primary key constrained only by workspace for the incoming count.
+That plan examines unrelated edges even though the endpoint has only 64.
+
+### Chronicle status and newest pages
+
+`benchmark_sqlite_chronicle` runs four cases at 1,000, 10,000 and 100,000
+terminal Chronicle inputs. The database has one historical receipt/source link
+per terminal input, one acknowledgement per 256 inputs, one live note, and
+N/10 one-input gaps. This is a synthetic Chronicle-heavy workspace, not a model
+for how every type of workspace record grows. The cases are:
+
+- `status_history`: no pending inputs. Status currently scans historical inputs
+  and sums gaps; growth with relevant rows is expected, not repeated job scans.
+- `history` and `gaps`: newest workspace-wide page, 16 rows at every size.
+  Indexed page reads should be largely insensitive to older rows.
+- `status_pending`: the same history plus 100, 1,000 or 4,096 pending inputs
+  (the last reaches the workspace quota), with one live claim. Compare with
+  `status_history` at the same size to see the additional backlog cost.
+
+The benchmark uses real file-backed SQLite with the normal store settings
+(WAL/FULL, 4 MiB page cache, mmap off). It warms each case and measures from
+transaction begin through command handling, response serialization, commit,
+checksum and response cleanup. There is no socket, executor queue or concurrent
+traffic. Fixture inserts and response assertions (counters, row IDs and cursors)
+run outside timing. It reports calibrated batches targeting about 600 ms as
+`CHRONICLE` CSV rows; divide `elapsed_ns` by `rounds` for ns per command. Runs
+measure warm workloads, not cold disk; a working set can exceed the page cache.
+The normal test run skips these workloads, and timings do not gate CI.
+
+Initial measurements on an AMD EPYC orb, Linux 7.3.1, ext4, Odin
+`dev-2026-11-nightly:9a69916`, working tree over `e8b7d55` with the Chronicle
+status optimization. CPU governor was not exposed. Values are milliseconds per
+command, median (min–max) of ten independent process averages.
+
+| Case | 1,000 terminal inputs | 10,000 terminal inputs | 100,000 terminal inputs |
+|---|---:|---:|---:|
+| `status_history` | 1.036 (1.021–1.059) | 7.251 (7.199–7.373) | 70.537 (69.893–72.522) |
+| `status_pending` | 1.217 (1.200–1.234) | 9.069 (9.002–9.241) | 78.754 (77.872–80.731) |
+| `history` | 0.517 (0.506–0.531) | 0.524 (0.514–0.551) | 0.526 (0.516–0.552) |
+| `gaps` | 0.265 (0.258–0.276) | 0.270 (0.262–0.283) | 0.269 (0.262–0.283) |
+
+```sh
+bench_dir=$(mktemp -d)
+trap 'rm -rf "$bench_dir"' EXIT
+HEGEL_LIBHEGEL_PATH=$(./test/fetch_libhegel.sh) odin build . -build-mode:test \
+  -o:speed -out:"$bench_dir/chronicle" -define:ODIN_TEST_THREADS=1 \
+  -define:ODIN_TEST_TRACK_MEMORY=false -define:ODIN_TEST_NAMES=main.benchmark_sqlite_chronicle
+for sample in $(seq 1 10); do
+  BENCH_SQLITE_CHRONICLE=1 BENCH_SQLITE_DIR="$bench_dir" SQLITE_TMPDIR="$bench_dir" \
+    "$bench_dir/chronicle" || exit
+done
+```
+
 ## SQLite graph queries and WorkOrder
 
 `benchmark_sqlite_graph_queries` measures the complete SQLite command: begin,
@@ -33,11 +391,11 @@ wakeups and network I/O. Each process warms each query, calibrates to about 0.6s
 then reports rounds and elapsed nanoseconds. Result-shape checks run outside
 timing; response checksums must remain stable across timed rounds.
 
-The fixture has 100, 1,000 or 10,000 tasks in a dependency chain and graph chain,
-plus two asset hubs pointing to the first min(N,499) and first 50 tasks. This
-produces 249, 1,548 or 10,548 edges. BFS queries the first hub to depth 2;
-shortest path walks task 1 to task 5; degree returns 50 entries; common-neighbor
-search returns 50 nodes/100 edges; ranking uses both hubs, depth 2, top 50;
+The fixture has 100, 1,000, 10,000 or 100,000 tasks in a dependency chain and
+graph chain, plus two asset hubs pointing to the first min(N,499) and first 50
+tasks. This produces 249, 1,548, 10,548 or 100,548 edges. BFS queries the first
+hub to depth 2; shortest path walks task 1 to task 5; degree returns 50 entries;
+common-neighbor search returns 50 nodes/100 edges; ranking uses both hubs, depth 2, top 50;
 WorkOrder returns its first 50 tasks. At larger sizes BFS and ranking reach
 their node caps. Their flat timings do not describe unrestricted whole-graph
 traversal. WorkOrder still rebuilds the full order for every page.
