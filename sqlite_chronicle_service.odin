@@ -625,13 +625,17 @@ sqlite_chronicle_status :: proc(
 	r: ^SQLite_Chronicle_Response,
 ) -> c.int {
 	note, _ := strconv.parse_u64(q.note_id)
+	// CASE skips the correlated lookup for terminal or expired inputs; AND in
+	// the aggregate expressions does not guarantee short-circuit evaluation.
 	s, rc := sqlite_chronicle_statement(
 		store,
 		`WITH classified AS (
  SELECT i.state,
  (i.expires_at<=?2 OR i.epoch<=?3) AS expired,
- EXISTS(SELECT 1 FROM chronicle_job_inputs ji JOIN chronicle_jobs j USING(workspace,generation)
- WHERE ji.workspace=i.workspace AND ji.source_id=i.source_id AND j.state=0 AND j.epoch=?4 AND j.lease_until>?2) AS active,
+ CASE WHEN i.state=0 AND i.expires_at>?2 AND i.epoch>?3 THEN EXISTS(
+ SELECT 1 FROM chronicle_jobs j INDEXED BY chronicle_active_job JOIN chronicle_job_inputs ji USING(workspace,generation)
+ WHERE j.workspace=i.workspace AND ji.source_id=i.source_id AND j.state=0 AND j.epoch=?4 AND j.lease_until>?2
+ ) ELSE 0 END AS active,
  (i.attempts>=5 OR i.retry_at=i.expires_at) AS failed
  FROM chronicle_inputs i WHERE i.workspace=?1 AND (?5=zeroblob(8) OR i.note_id=?5)
  ) SELECT coalesce(sum(state=0 AND NOT expired),0),
