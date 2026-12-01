@@ -121,7 +121,25 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 15
+## SQLite schema 16
+
+Unfiltered ticket pages sorted by company title use separate ascending and
+descending indexes. Both keep descending ticket ID as the tie-breaker. A
+per-workspace counter preserves the exact total without scanning tickets.
+Changing a linked title updates the sort keys of its tickets in the same
+transaction. Filtered searches and legacy links to actor-visible reminders
+continue to use the previous reader.
+
+Stop writers, back up the stopped data directory and rehearse on a disposable
+copy. For each schema-15 shard, apply `workspace_db/ticket_company_page.sql`
+with `sqlite3 -bail` inside `BEGIN IMMEDIATE` / `COMMIT`, then run the schema-16
+`projection-builder` on that shard. Until the builder succeeds, existing ticket
+pages keep using the previous reader. Check `PRAGMA user_version` (16),
+`PRAGMA integrity_check`, `PRAGMA foreign_key_check`, an empty
+`ticket_company_backfill`, and equal row counts in `ticket_metadata` and
+`ticket_company_sort`. Restore the stopped backup to roll back.
+
+## Historical SQLite schema 15 migration
 
 Incident pages put firing episodes before other lifecycle states, with newest
 opening time and descending unsigned ID within each group. The index is

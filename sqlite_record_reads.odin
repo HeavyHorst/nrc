@@ -7,6 +7,11 @@ import pr "protocol"
 import sql "sqlite"
 import db "workspace_db"
 
+// Scoped to one read operation; the caller finalizes any statements prepared on demand.
+SQLite_Asset_Read_Statements :: struct {
+	header, attachments: ^sql.Statement,
+}
+
 // Copies one visible asset into the caller's scoped arena. No SQLite view
 // escapes. The executor transaction supplies a common snapshot for attachments.
 // validate_only preserves all checks but returns an empty asset without copies.
@@ -17,23 +22,32 @@ sqlite_read_asset :: proc(
 	full: bool,
 	check_visibility := true,
 	validate_only := false,
+	prepared: ^SQLite_Asset_Read_Statements = nil,
 ) -> (
 	a: pr.Asset,
 	found: bool,
 	rc: c.int,
 ) {
 	defer if validate_only {a = {}}
-	s: ^sql.Statement
-	rc = sql.prepare_v2(
-		store.db,
-		`SELECT asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview,
+	local: SQLite_Asset_Read_Statements
+	statements := prepared if prepared != nil else &local
+	defer if prepared == nil {
+		sql.finalize(local.attachments)
+		sql.finalize(local.header)
+	}
+	if statements.header == nil {
+		rc = sql.prepare_v2(
+			store.db,
+			`SELECT asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview,
 	 CASE WHEN ?3 THEN payload ELSE x'' END FROM assets WHERE workspace=?1 AND id=?2`,
-		-1,
-		&s,
-		nil,
-	)
-	if rc != sql.OK do return
-	defer sql.finalize(s)
+			-1,
+			&statements.header,
+			nil,
+		)
+		if rc != sql.OK do return
+	}
+	s := statements.header
+	defer if prepared != nil do sql.reset(s)
 	if rc = sql.bind_bytes(s, 1, transmute([]byte)workspace); rc != sql.OK do return
 	if rc = sql.bind_id(s, 2, id); rc != sql.OK do return
 	if rc = sql.bind_int64(s, 3, full ? 1 : 0); rc != sql.OK do return
@@ -57,16 +71,18 @@ sqlite_read_asset :: proc(
 		a.preview = transmute([]byte)strings.clone(string(a.preview))
 		a.payload = transmute([]byte)strings.clone(string(a.payload))
 	}
-	attachments: ^sql.Statement
-	rc = sql.prepare_v2(
-		store.db,
-		"SELECT file_id,filename,size,mime_type,uploaded_at FROM asset_attachments WHERE workspace=?1 AND asset_id=?2 ORDER BY ordinal",
-		-1,
-		&attachments,
-		nil,
-	)
-	if rc != sql.OK do return
-	defer sql.finalize(attachments)
+	if statements.attachments == nil {
+		rc = sql.prepare_v2(
+			store.db,
+			"SELECT file_id,filename,size,mime_type,uploaded_at FROM asset_attachments WHERE workspace=?1 AND asset_id=?2 ORDER BY ordinal",
+			-1,
+			&statements.attachments,
+			nil,
+		)
+		if rc != sql.OK do return
+	}
+	attachments := statements.attachments
+	defer if prepared != nil do sql.reset(attachments)
 	if rc = sql.bind_bytes(attachments, 1, transmute([]byte)workspace); rc != sql.OK do return
 	if rc = sql.bind_id(attachments, 2, id); rc != sql.OK do return
 	items: []pr.Attachment

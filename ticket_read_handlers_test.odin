@@ -13,6 +13,90 @@ import ws "websocket"
 import db "workspace_db"
 
 @(test)
+test_sqlite_ticket_company_page_tracks_link_changes :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-company-*", context.allocator)
+	if !testing.expect(t, err == nil) do return
+	defer {os.remove_all(dir); delete(dir)}
+	name := fmt.aprintf("%s/shard.sqlite3", dir); defer delete(name)
+	path := strings.clone_to_cstring(name); defer delete(path)
+	store, rc := db.open(path, create = true)
+	if !testing.expect_value(t, rc, sql.OK) do return
+	defer db.close(&store)
+	workspace :: "tickets"
+	preview :: `{"version":1,"title":"Ticket","status":"open","assignee":"","company_id":"20","contact_id":"","requester":"","requester_name":""}`
+	attachment := [1]pr.Attachment{{file_id = task_query_test_bytes("f1"), filename = task_query_test_bytes("details.txt"), size = 123}}
+	ticket := pr.Asset{asset_id = 10, asset_type = .Ticket, created_at = -5, preview = task_query_test_bytes(preview), attachments = attachment[:]}
+	company := pr.Asset{asset_id = 20, asset_type = .CustomerCompany, preview = task_query_test_bytes(`{"version":1,"title":"Äpfel"}`)}
+	check :: proc(t: ^testing.T, store: ^db.Store, key: string, total: int, activity := Ticket_Activity{waiting = true, latest = "10", timestamp = "-5"}) {
+		wire: [128]byte
+		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(`{"sort":"company_id","limit":1}`), wire[:])
+		reads := [1]db.Ticket_Read_Cursor{{id = 10, through = 11}}
+		request := db.Request{opcode = .C_QueryTickets, workspace = "tickets", body = wire[2:n], ticket_reads = reads[:]}
+		output := db.Command_Output{limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE + size_of(db.Command_Frame)}
+		defer db.destroy_command_output(&output)
+		if !testing.expect_value(t, sqlite_query_tickets(store, &request, &output), sql.OK) do return
+		if !testing.expect_value(t, output.count, 1) do return
+		frame := output.frames[0].payload
+		if !testing.expect_value(t, pr.get_opcode(frame), .S_TicketPage) do return
+		length, _ := endian.get_u32(frame[6:], .Big)
+		arena: virtual.Arena
+		assert(virtual.arena_init_growing(&arena) == nil)
+		defer virtual.arena_destroy(&arena)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(frame[10:][:length], &page, allocator = virtual.arena_allocator(&arena)) == nil)
+		testing.expect_value(t, page.total_count, total)
+		testing.expect_value(t, page.cursor.text, key)
+		testing.expect_value(t, page.cursor.id, "10" if total > 0 else "")
+		if total > 0 {
+			if !testing.expect_value(t, len(page.activity), 1) do return
+			testing.expect_value(t, page.activity[0], activity)
+			attachments: [1]pr.Attachment
+			asset, end, parse_err := pr.parseAssetFromPayload(frame, 13 + int(length), attachments[:])
+			if !testing.expect_value(t, parse_err, nil) do return
+			testing.expect_value(t, end, len(frame))
+			testing.expect_value(t, asset.asset_id, u64(10))
+			testing.expect_value(t, string(asset.preview), preview)
+			if !testing.expect_value(t, len(asset.attachments), 1) do return
+			testing.expect_value(t, string(asset.attachments[0].filename), "details.txt")
+			testing.expect_value(t, asset.attachments[0].size, u64(123))
+		}
+	}
+	assert(db.begin(&store) == sql.OK)
+	assert(sqlite_put_asset(&store, workspace, &ticket, insert_only = true) == sql.OK)
+	check(t, &store, "# 20", 1)
+	assert(sqlite_put_asset(&store, workspace, &company, insert_only = true) == sql.OK)
+	check(t, &store, "äpfel", 1)
+	assert(db.commit(&store) == sql.OK)
+	// The migrated shard must read correctly before the builder fills its index.
+	assert(db.begin(&store) == sql.OK)
+	assert(sql.exec(store.db, "DELETE FROM ticket_company_sort; INSERT INTO ticket_company_backfill VALUES(1)", nil, nil, nil) == sql.OK)
+	check(t, &store, "äpfel", 1)
+	assert(db.commit(&store) == sql.OK)
+	assert(sqlite_rebuild_projections(&store) == sql.OK)
+	assert(db.begin(&store) == sql.OK)
+	check(t, &store, "äpfel", 1)
+	assert(db.commit(&store) == sql.OK)
+	assert(db.begin(&store) == sql.OK)
+	company.preview = task_query_test_bytes(`{"version":1,"title":"Zebra"}`)
+	assert(sqlite_put_asset(&store, workspace, &company) == sql.OK)
+	entry := pr.Asset{asset_type = .TicketEntry, parent_type = .Asset, parent_id = ticket.asset_id}
+	for kind, i in ([?]string{`{"kind":"customer_reply"}`, `{"kind":"customer_reply"}`, `{"kind":"public_reply"}`, `{"kind":"customer_reply"}`}) {
+		entry.asset_id, entry.created_at = u64(11 + i), i64(-2 - i)
+		entry.preview = task_query_test_bytes(kind)
+		assert(sqlite_put_asset(&store, "foreign" if i == 3 else workspace, &entry, insert_only = true) == sql.OK)
+	}
+	check(t, &store, "zebra", 1, {unread = 1, latest = "12", timestamp = "-2"})
+	db.rollback(&store)
+	assert(db.begin(&store) == sql.OK)
+	check(t, &store, "äpfel", 1)
+	assert(sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, &company, nil) == sql.OK)
+	check(t, &store, "# 20", 1)
+	assert(sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, &ticket, nil) == sql.OK)
+	check(t, &store, "", 0)
+	assert(db.commit(&store) == sql.OK)
+}
+
+@(test)
 test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-ticket-budget-*", context.allocator)
 	assert(err == nil)
@@ -186,6 +270,7 @@ worker_db_test_ticket_pages :: proc(t: ^testing.T, c: ^NRC_Connection, fixtures:
 worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) {
 	store, rc := db.open(path); if !testing.expect_value(t, rc, sql.OK) do return
 	defer db.close(&store)
+	attachment := [1]pr.Attachment{{file_id = task_query_test_bytes("f1"), filename = task_query_test_bytes("ticket-one.txt"), size = 137}}
 	fixtures := [?]pr.Asset {
 		{
 			asset_id = 1,
@@ -193,6 +278,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 			created_at = 10,
 			preview = task_query_test_bytes(`{"title":"Äpfel","status":"open","assignee":"alice","priority":"urgent","company_id":"20","contact_id":"21"}`),
 			payload = task_query_test_bytes("alpha body"),
+			attachments = attachment[:],
 		},
 		{
 			asset_id = 2,

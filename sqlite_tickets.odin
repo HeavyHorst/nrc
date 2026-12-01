@@ -3,6 +3,7 @@ package main
 import "core:c"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:strconv"
 import "core:strings"
@@ -205,8 +206,6 @@ sqlite_ticket_search_ids :: proc(store: ^db.Store, request: ^db.Request, source:
 	}
 }
 
-// One candidate's canonical data and decoded text live only in this arena.
-// The returned values are inserted into SQLite before the arena is destroyed.
 sqlite_ticket_candidate :: proc(store: ^db.Store, request: ^db.Request, q: Ticket_Query, id: u64, insert: ^sql.Statement, accepted: ^bool) -> c.int {
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil do return sql.NOMEM
@@ -230,19 +229,13 @@ sqlite_ticket_candidate :: proc(store: ^db.Store, request: ^db.Request, q: Ticke
 		if !selected do return sql.OK
 	}
 	s: ^sql.Statement
-	rc = sql.prepare_v2(
-		store.db,
-		`SELECT
+	rc = sql.prepare_v2(store.db, `SELECT
  coalesce((SELECT through FROM temp.nrc_ticket_reads WHERE id=?2),x'0000000000000000'),
  coalesce(max(created_at),?3),
  coalesce(max(CASE WHEN kind=x'637573746f6d65725f7265706c79' THEN asset_id END),x'0000000000000000'),
  coalesce(max(CASE WHEN kind=x'7075626c69635f7265706c79' THEN asset_id END),x'0000000000000000'),
  coalesce(sum(kind=x'637573746f6d65725f7265706c79' AND asset_id>coalesce((SELECT through FROM temp.nrc_ticket_reads WHERE id=?2),x'0000000000000000')),0)
- FROM ticket_entry_metadata INDEXED BY ticket_entry_time WHERE workspace=?1 AND ticket_id=?2`,
-		-1,
-		&s,
-		nil,
-	)
+ FROM ticket_entry_metadata INDEXED BY ticket_entry_time WHERE workspace=?1 AND ticket_id=?2`, -1, &s, nil)
 	if rc != sql.OK do return rc
 	defer sql.finalize(s)
 	if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
@@ -302,6 +295,67 @@ sqlite_ticket_candidate :: proc(store: ^db.Store, request: ^db.Request, q: Ticke
 	return sql.reset(insert)
 }
 
+// Limit each index range before merging. A cursor can be deep inside one
+// company; an OR over the two ranges can walk all earlier IDs in that group.
+sqlite_ticket_company_page_sql :: proc(descending, continued: bool, allocator: mem.Allocator) -> cstring {
+	direction, index, comparison := "ASC", "ticket_company_asc", ">"
+	if descending {direction, index, comparison = "DESC", "ticket_company_desc", "<"}
+	source: string
+	if !continued {
+		source = fmt.aprintf(`SELECT asset_id,sort_key FROM ticket_company_sort INDEXED BY %s
+ WHERE workspace=?1 ORDER BY sort_key %s,asset_id DESC LIMIT ?4`, index, direction, allocator = allocator)
+	} else {
+		source = fmt.aprintf(`SELECT * FROM (
+ SELECT asset_id,sort_key FROM ticket_company_sort INDEXED BY %s
+ WHERE workspace=?1 AND sort_key=?3 AND asset_id<?2 ORDER BY asset_id DESC LIMIT ?4)
+ UNION ALL SELECT * FROM (
+ SELECT asset_id,sort_key FROM ticket_company_sort INDEXED BY %s
+ WHERE workspace=?1 AND sort_key%s?3 ORDER BY sort_key %s,asset_id DESC LIMIT ?4)
+ ORDER BY sort_key %s,asset_id DESC LIMIT ?4`, index, index, comparison, direction, direction, allocator = allocator)
+	}
+	// Seek the newest values for each candidate. Only the unread customer
+	// reply count needs to walk a range of entries.
+	// MIN(i64) leaves the ticket's own creation time unchanged when it has no entries.
+	return strings.clone_to_cstring(fmt.aprintf(`WITH page AS MATERIALIZED (%s)
+ SELECT p.asset_id,p.sort_key,coalesce(r.through,zeroblob(8)),
+ coalesce((SELECT created_at FROM ticket_entry_metadata INDEXED BY ticket_entry_time
+ WHERE workspace=?1 AND ticket_id=p.asset_id ORDER BY created_at DESC LIMIT 1),-9223372036854775808),
+ coalesce((SELECT asset_id FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
+ WHERE workspace=?1 AND ticket_id=p.asset_id AND kind=x'637573746f6d65725f7265706c79' ORDER BY asset_id DESC LIMIT 1),zeroblob(8)),
+ coalesce((SELECT asset_id FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
+ WHERE workspace=?1 AND ticket_id=p.asset_id AND kind=x'7075626c69635f7265706c79' ORDER BY asset_id DESC LIMIT 1),zeroblob(8)),
+ (SELECT count(*) FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
+ WHERE workspace=?1 AND ticket_id=p.asset_id AND kind=x'637573746f6d65725f7265706c79' AND asset_id>coalesce(r.through,zeroblob(8))),
+ m.status,m.follow_up_at
+ FROM page p CROSS JOIN ticket_metadata m ON m.workspace=?1 AND m.asset_id=p.asset_id
+ LEFT JOIN temp.nrc_ticket_reads r ON r.id=p.asset_id
+ ORDER BY p.sort_key %s,p.asset_id DESC`, source, direction, allocator = allocator), allocator)
+}
+
+sqlite_bind_ticket_company_page :: proc(s: ^sql.Statement, workspace, key: string, cursor: u64, limit: int) -> c.int {
+	if rc := sql.bind_bytes(s, 1, transmute([]byte)workspace); rc != sql.OK do return rc
+	if cursor != 0 {
+		if rc := sql.bind_id(s, 2, cursor); rc != sql.OK do return rc
+		if rc := sql.bind_bytes(s, 3, transmute([]byte)key); rc != sql.OK do return rc
+	}
+	return sql.bind_int64(s, 4, i64(limit + 1))
+}
+
+sqlite_load_ticket_reads :: proc(store: ^db.Store, reads: []db.Ticket_Read_Cursor) -> c.int {
+	if len(reads) == 0 do return sql.OK
+	s: ^sql.Statement
+	rc := sql.prepare_v2(store.db, "INSERT INTO temp.nrc_ticket_reads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET through=excluded.through", -1, &s, nil)
+	if rc != sql.OK do return rc
+	defer sql.finalize(s)
+	for read in reads {
+		if rc = sql.bind_id(s, 1, read.id); rc != sql.OK do return rc
+		if rc = sql.bind_id(s, 2, read.through); rc != sql.OK do return rc
+		if rc = sql.step(s); rc != sql.DONE do return rc
+		if rc = sql.reset(s); rc != sql.OK do return rc
+	}
+	return sql.OK
+}
+
 sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	req, err := pr.parseTicketQueryRequest(request.body); if err != nil do return sql.CONSTRAINT
 	backing := context.allocator
@@ -326,29 +380,12 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		)
 		rc := sql.exec(
 			store.db,
-			`CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID;
- CREATE TEMP TABLE nrc_ticket_candidates(id BLOB PRIMARY KEY,number INTEGER,unread INTEGER,waiting INTEGER,due INTEGER,text BLOB,latest BLOB,timestamp BLOB) WITHOUT ROWID`,
+			"CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID",
 			nil,
 			nil,
 			nil,
 		)
 		if rc != sql.OK do return rc
-		reads: ^sql.Statement
-		rc = sql.prepare_v2(
-			store.db,
-			"INSERT INTO temp.nrc_ticket_reads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET through=excluded.through",
-			-1,
-			&reads,
-			nil,
-		)
-		if rc != sql.OK do return rc
-		defer sql.finalize(reads)
-		for read in request.ticket_reads {
-			if rc = sql.bind_id(reads, 1, read.id); rc != sql.OK do return rc
-			if rc = sql.bind_id(reads, 2, read.through); rc != sql.OK do return rc
-			if rc = sql.step(reads); rc != sql.DONE do return rc
-			if rc = sql.reset(reads); rc != sql.OK do return rc
-		}
 		// Apply projected filters before ranking. Text search and attention still
 		// need bodies or per-actor reply state to decide which tickets qualify.
 		title_key := q.sort == "title"
@@ -384,143 +421,169 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		direction := q.descending ? "DESC" : "ASC"; comparison := q.descending ? "<" : ">"
 		cursor, _ := strconv.parse_u64(q.cursor.id); number, _ := strconv.parse_i64(q.cursor.number)
 		limit := q.limit == 0 ? 50 : q.limit
-		if q.mode == "entries" {
-			parent, _ := strconv.parse_u64(q.parent)
-			key := pr.Asset {
-				asset_id = parent,
-			}
-			rc = sqlite_projection_write(
-				store,
-				`INSERT INTO temp.nrc_ticket_candidates SELECT id,created_at,0,0,0,x'',x'',x'' FROM assets
- WHERE workspace=?1 AND parent_id=?2 AND parent_type=?3 AND asset_type=?4`,
-				request.workspace,
-				&key,
-				{i64(pr.ParentType.Asset), i64(pr.AssetType.TicketEntry)},
-			)
-			if rc != sql.OK do return rc
-		} else {
-			s: ^sql.Statement; insert: ^sql.Statement
-			fast :=
-				q.omit_total_count &&
-				q.mode == "attention" &&
-				q.sort == "id" &&
-				q.descending &&
-				(cursor == 0 || (number == i64(cursor) && q.cursor.text == ""))
-			source: cstring
-			if !ranked_page && !fast {
-				if q.mode == "attention" do filter = fmt.aprintf("%s AND m.assignee IN (x'',?2)", filter, allocator = a)
-				source = strings.clone_to_cstring(fmt.aprintf("SELECT m.asset_id FROM ticket_metadata m WHERE %s", filter, allocator = a), a)
-			}
-			if fast do source = `SELECT asset_id FROM ticket_metadata INDEXED BY ticket_assignee WHERE workspace=?1 AND assignee=?2 AND asset_id<=?3 AND asset_id>=?4
- UNION ALL SELECT asset_id FROM ticket_metadata INDEXED BY ticket_assignee WHERE workspace=?1 AND assignee=x'' AND ?2!=x'' AND asset_id<=?3 AND asset_id>=?4 ORDER BY asset_id DESC`
-			if fast && q.search != "" do source = `SELECT h.id FROM temp.nrc_ticket_hits h CROSS JOIN ticket_metadata m
- WHERE h.id BETWEEN ?4 AND ?3 AND m.workspace=?1 AND m.asset_id=h.id AND m.assignee IN (x'',?2) ORDER BY h.id DESC`
-			if ranked_page {
-				join := " CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id"
-				key := `max(a.created_at,coalesce((SELECT e.created_at FROM ticket_entry_metadata e
- WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id ORDER BY e.created_at DESC LIMIT 1),a.created_at))`
-				switch q.sort {
-				case "title":
-					join = ""; key = "nrc_lower(m.title)"
-				case "priority":
-					join = ""; key = "CASE CAST(m.priority AS TEXT) WHEN '' THEN 1 WHEN 'normal' THEN 1 WHEN 'high' THEN 2 WHEN 'urgent' THEN 3 ELSE 0 END"
-				case "unread":
-					join = fmt.aprint(join, " LEFT JOIN temp.nrc_ticket_reads r ON r.id=m.asset_id", allocator = a)
-					key = `((m.asset_id>coalesce(r.through,zeroblob(8)) AND a.owner!=?10) +
- (SELECT count(*) FROM ticket_entry_metadata e WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id
- AND e.kind=x'637573746f6d65725f7265706c79' AND e.asset_id>coalesce(r.through,zeroblob(8))))`
-				}
-				query := fmt.aprintf(
-					`SELECT id FROM (SELECT m.asset_id id,%s sort_key FROM ticket_metadata m%s WHERE %s)
- WHERE ?2=zeroblob(8) OR sort_key%s?3 OR (sort_key=?3 AND id<?2)
- ORDER BY sort_key %s,id DESC LIMIT ?4`,
-					key,
-					join,
-					filter,
-					comparison,
-					direction,
-					allocator = a,
-				)
-				source = strings.clone_to_cstring(query, a)
-			}
-			rc = sql.prepare_v2(store.db, source, -1, &s, nil)
+		company_page := false
+		if q.mode == "" && q.sort == "company_id" && !q.search_results && q.search == "" &&
+		   q.status == "" && q.assignee == "" && q.company == "" && q.priority == "" && q.follow_up != "due" &&
+		   (cursor == 0 || number == 0) {
+			s: ^sql.Statement
+			rc = sql.prepare_v2(store.db, `SELECT NOT EXISTS(SELECT 1 FROM ticket_company_backfill)
+ AND NOT EXISTS(SELECT 1 FROM ticket_company_sort INDEXED BY ticket_company_private WHERE workspace=?1 AND sort_key IS NULL),
+ coalesce((SELECT total FROM ticket_company_totals WHERE workspace=?1),0)`, -1, &s, nil)
 			if rc != sql.OK do return rc
 			defer sql.finalize(s)
 			if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
-			if !fast {
-				if rc = sqlite_bind_ticket_filters(s, q, request.timestamp); rc != sql.OK do return rc
-			}
-			if ranked_page {
-				if rc = sql.bind_id(s, 2, cursor); rc != sql.OK do return rc
-				if title_key {rc = sql.bind_bytes(s, 3, transmute([]byte)q.cursor.text)} else {rc = sql.bind_int64(s, 3, number)}
-				if rc != sql.OK do return rc
-				if q.sort == "unread" {if rc = sql.bind_bytes(s, 10, transmute([]byte)request.actor); rc != sql.OK do return rc}
-				if rc = sql.bind_int64(s, 4, i64(limit + 1)); rc != sql.OK do return rc
-			}
-			if q.mode == "attention" {
-				if rc = sql.bind_bytes(s, 2, transmute([]byte)request.actor); rc != sql.OK do return rc
-			}
-			rc = sql.prepare_v2(store.db, "INSERT INTO temp.nrc_ticket_candidates VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", -1, &insert, nil)
-			if rc != sql.OK do return rc
-			defer sql.finalize(insert)
-			matched := 0
-			// The wire cursor orders IDs as signed numbers. Seek positive IDs
-			// first, then negative IDs, retaining bounded unsigned index scans.
-			for phase in 0 ..< (fast ? 2 : 1) {
-				if fast {
-					if phase == 0 && cursor != 0 && i64(cursor) < 0 do continue
-					lower := phase == 0 ? u64(0) : u64(max(i64)) + 1
-					upper := phase == 0 ? u64(max(i64)) : max(u64)
-					if cursor != 0 && (phase == 0 || i64(cursor) < 0) do upper = cursor - 1
-					if upper < lower do continue
-					if rc = sql.bind_id(s, 3, upper); rc != sql.OK do return rc
-					if rc = sql.bind_id(s, 4, lower); rc != sql.OK do return rc
-				}
-				for {
-					rc = sql.step(s); if rc == sql.DONE do break
-					if rc != sql.ROW do return rc
-					id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
-					accepted := false
-					if rc = sqlite_ticket_candidate(store, request, q, id, insert, &accepted); rc != sql.OK do return rc
-					if accepted do matched += 1
-					if fast && matched > (q.limit == 0 ? 50 : q.limit) do break
-				}
-				if fast && matched > (q.limit == 0 ? 50 : q.limit) do break
-				if rc = sql.reset(s); rc != sql.OK do return rc
-			}
-		}
-		page.total_count_omitted = q.omit_total_count
-		if !q.omit_total_count {
-			s: ^sql.Statement
-			count_sql: cstring = "SELECT count(*) FROM temp.nrc_ticket_candidates"
-			if ranked_page do count_sql = strings.clone_to_cstring(fmt.aprintf("SELECT count(*) FROM ticket_metadata m WHERE %s", filter, allocator = a), a)
-			rc = sql.prepare_v2(store.db, count_sql, -1, &s, nil); if rc != sql.OK do return rc
-			defer sql.finalize(s)
-			if ranked_page {
-				if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
-				if rc = sqlite_bind_ticket_filters(s, q, request.timestamp); rc != sql.OK do return rc
-			}
 			if rc = sql.step(s); rc != sql.ROW do return rc
-			page.total_count = int(sql.column_int64(s, 0))
+			company_page = sql.column_int64(s, 0) != 0
+			if company_page && !q.omit_total_count do page.total_count = int(sql.column_int64(s, 1))
 		}
-		query := fmt.aprintf(
-			`SELECT id,number,unread,waiting,due,text,latest,timestamp FROM temp.nrc_ticket_candidates
+		if rc = sqlite_load_ticket_reads(store, request.ticket_reads); rc != sql.OK do return rc
+		rows: ^sql.Statement
+		defer sql.finalize(rows)
+		if company_page {
+			source := sqlite_ticket_company_page_sql(q.descending, cursor != 0, a)
+			rc = sql.prepare_v2(store.db, source, -1, &rows, nil)
+			if rc != sql.OK do return rc
+			if rc = sqlite_bind_ticket_company_page(rows, request.workspace, q.cursor.text, cursor, limit); rc != sql.OK do return rc
+		} else {
+			rc = sql.exec(store.db, `CREATE TEMP TABLE nrc_ticket_candidates(id BLOB PRIMARY KEY,number INTEGER,unread INTEGER,waiting INTEGER,due INTEGER,text BLOB,latest BLOB,timestamp BLOB) WITHOUT ROWID`, nil, nil, nil)
+			if rc != sql.OK do return rc
+			if q.mode == "entries" {
+				parent, _ := strconv.parse_u64(q.parent)
+				key := pr.Asset {
+					asset_id = parent,
+				}
+				rc = sqlite_projection_write(
+					store,
+					`INSERT INTO temp.nrc_ticket_candidates SELECT id,created_at,0,0,0,x'',x'',x'' FROM assets
+ WHERE workspace=?1 AND parent_id=?2 AND parent_type=?3 AND asset_type=?4`,
+					request.workspace,
+					&key,
+					{i64(pr.ParentType.Asset), i64(pr.AssetType.TicketEntry)},
+				)
+				if rc != sql.OK do return rc
+			} else {
+				s: ^sql.Statement; insert: ^sql.Statement
+				fast :=
+					q.omit_total_count &&
+					q.mode == "attention" &&
+					q.sort == "id" &&
+					q.descending &&
+					(cursor == 0 || (number == i64(cursor) && q.cursor.text == ""))
+				source: cstring
+				if !ranked_page && !fast {
+					if q.mode == "attention" do filter = fmt.aprintf("%s AND m.assignee IN (x'',?2)", filter, allocator = a)
+					source = strings.clone_to_cstring(fmt.aprintf("SELECT m.asset_id FROM ticket_metadata m WHERE %s", filter, allocator = a), a)
+				}
+				if fast do source = `SELECT asset_id FROM ticket_metadata INDEXED BY ticket_assignee WHERE workspace=?1 AND assignee=?2 AND asset_id<=?3 AND asset_id>=?4
+ UNION ALL SELECT asset_id FROM ticket_metadata INDEXED BY ticket_assignee WHERE workspace=?1 AND assignee=x'' AND ?2!=x'' AND asset_id<=?3 AND asset_id>=?4 ORDER BY asset_id DESC`
+				if fast && q.search != "" do source = `SELECT h.id FROM temp.nrc_ticket_hits h CROSS JOIN ticket_metadata m
+ WHERE h.id BETWEEN ?4 AND ?3 AND m.workspace=?1 AND m.asset_id=h.id AND m.assignee IN (x'',?2) ORDER BY h.id DESC`
+				if ranked_page {
+					join := " CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id"
+					key := `max(a.created_at,coalesce((SELECT e.created_at FROM ticket_entry_metadata e
+ WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id ORDER BY e.created_at DESC LIMIT 1),a.created_at))`
+					switch q.sort {
+					case "title":
+						join = ""; key = "nrc_lower(m.title)"
+					case "priority":
+						join = ""; key = "CASE CAST(m.priority AS TEXT) WHEN '' THEN 1 WHEN 'normal' THEN 1 WHEN 'high' THEN 2 WHEN 'urgent' THEN 3 ELSE 0 END"
+					case "unread":
+						join = fmt.aprint(join, " LEFT JOIN temp.nrc_ticket_reads r ON r.id=m.asset_id", allocator = a)
+						key = `((m.asset_id>coalesce(r.through,zeroblob(8)) AND a.owner!=?10) +
+ (SELECT count(*) FROM ticket_entry_metadata e WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id
+ AND e.kind=x'637573746f6d65725f7265706c79' AND e.asset_id>coalesce(r.through,zeroblob(8))))`
+					}
+					query := fmt.aprintf(
+						`SELECT id FROM (SELECT m.asset_id id,%s sort_key FROM ticket_metadata m%s WHERE %s)
+ WHERE ?2=zeroblob(8) OR sort_key%s?3 OR (sort_key=?3 AND id<?2)
+ ORDER BY sort_key %s,id DESC LIMIT ?4`,
+						key,
+						join,
+						filter,
+						comparison,
+						direction,
+						allocator = a,
+					)
+					source = strings.clone_to_cstring(query, a)
+				}
+				rc = sql.prepare_v2(store.db, source, -1, &s, nil)
+				if rc != sql.OK do return rc
+				defer sql.finalize(s)
+				if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
+				if !fast {
+					if rc = sqlite_bind_ticket_filters(s, q, request.timestamp); rc != sql.OK do return rc
+				}
+				if ranked_page {
+					if rc = sql.bind_id(s, 2, cursor); rc != sql.OK do return rc
+					if title_key {rc = sql.bind_bytes(s, 3, transmute([]byte)q.cursor.text)} else {rc = sql.bind_int64(s, 3, number)}
+					if rc != sql.OK do return rc
+					if q.sort == "unread" {if rc = sql.bind_bytes(s, 10, transmute([]byte)request.actor); rc != sql.OK do return rc}
+					if rc = sql.bind_int64(s, 4, i64(limit + 1)); rc != sql.OK do return rc
+				}
+				if q.mode == "attention" {
+					if rc = sql.bind_bytes(s, 2, transmute([]byte)request.actor); rc != sql.OK do return rc
+				}
+				rc = sql.prepare_v2(store.db, "INSERT INTO temp.nrc_ticket_candidates VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", -1, &insert, nil)
+				if rc != sql.OK do return rc
+				defer sql.finalize(insert)
+				matched := 0
+				// The wire cursor orders IDs as signed numbers. Seek positive IDs
+				// first, then negative IDs, retaining bounded unsigned index scans.
+				for phase in 0 ..< (fast ? 2 : 1) {
+					if fast {
+						if phase == 0 && cursor != 0 && i64(cursor) < 0 do continue
+						lower := phase == 0 ? u64(0) : u64(max(i64)) + 1
+						upper := phase == 0 ? u64(max(i64)) : max(u64)
+						if cursor != 0 && (phase == 0 || i64(cursor) < 0) do upper = cursor - 1
+						if upper < lower do continue
+						if rc = sql.bind_id(s, 3, upper); rc != sql.OK do return rc
+						if rc = sql.bind_id(s, 4, lower); rc != sql.OK do return rc
+					}
+					for {
+						rc = sql.step(s); if rc == sql.DONE do break
+						if rc != sql.ROW do return rc
+						id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
+						accepted := false
+						if rc = sqlite_ticket_candidate(store, request, q, id, insert, &accepted); rc != sql.OK do return rc
+						if accepted do matched += 1
+						if fast && matched > (q.limit == 0 ? 50 : q.limit) do break
+					}
+					if fast && matched > (q.limit == 0 ? 50 : q.limit) do break
+					if rc = sql.reset(s); rc != sql.OK do return rc
+				}
+			}
+			if !q.omit_total_count {
+				s: ^sql.Statement
+				count_sql: cstring = "SELECT count(*) FROM temp.nrc_ticket_candidates"
+				if ranked_page do count_sql = strings.clone_to_cstring(fmt.aprintf("SELECT count(*) FROM ticket_metadata m WHERE %s", filter, allocator = a), a)
+				rc = sql.prepare_v2(store.db, count_sql, -1, &s, nil); if rc != sql.OK do return rc
+				defer sql.finalize(s)
+				if ranked_page {
+					if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
+					if rc = sqlite_bind_ticket_filters(s, q, request.timestamp); rc != sql.OK do return rc
+				}
+				if rc = sql.step(s); rc != sql.ROW do return rc
+				page.total_count = int(sql.column_int64(s, 0))
+			}
+			query := fmt.aprintf(
+				`SELECT id,number,unread,waiting,due,text,latest,timestamp FROM temp.nrc_ticket_candidates
  WHERE ?1=x'0000000000000000' OR number%s?2 OR (number=?2 AND (text%s?3 OR (text=?3 AND id<?1)))
  ORDER BY number %s,text %s,id DESC LIMIT ?4`,
-			comparison,
-			comparison,
-			direction,
-			direction,
-		)
-		defer delete(query)
-		text := strings.clone_to_cstring(query); defer delete(text)
-		s: ^sql.Statement
-		rc = sql.prepare_v2(store.db, text, -1, &s, nil); if rc != sql.OK do return rc
-		defer sql.finalize(s)
-		if rc = sql.bind_id(s, 1, cursor); rc != sql.OK do return rc
-		if rc = sql.bind_int64(s, 2, number); rc != sql.OK do return rc
-		if rc = sql.bind_bytes(s, 3, transmute([]byte)q.cursor.text); rc != sql.OK do return rc
-		if rc = sql.bind_int64(s, 4, i64(limit) + 1); rc != sql.OK do return rc
+				comparison,
+				comparison,
+				direction,
+				direction,
+			)
+			defer delete(query)
+			text := strings.clone_to_cstring(query); defer delete(text)
+			rc = sql.prepare_v2(store.db, text, -1, &rows, nil); if rc != sql.OK do return rc
+			if rc = sql.bind_id(rows, 1, cursor); rc != sql.OK do return rc
+			if rc = sql.bind_int64(rows, 2, number); rc != sql.OK do return rc
+			if rc = sql.bind_bytes(rows, 3, transmute([]byte)q.cursor.text); rc != sql.OK do return rc
+			if rc = sql.bind_int64(rows, 4, i64(limit) + 1); rc != sql.OK do return rc
+		}
+		s := rows
+		page.total_count_omitted = q.omit_total_count
 		page.activity = make([dynamic]Ticket_Activity, 0, limit, a)
 		// The compact JSON array adds just the encoded row and a comma. Keep
 		// the cursor separate: its escaped length can change on every row.
@@ -531,6 +594,11 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		base_size := pr.getSizeTicketPage({metadata = base_json}) - len(empty_cursor)
 		rows_size := 0
 		budget := min(pr.MAX_PROTOCOL_PAYLOAD_SIZE, output.limit - output.bytes - size_of(db.Command_Frame))
+		prepared: SQLite_Asset_Read_Statements
+		defer if company_page {
+			sql.finalize(prepared.attachments)
+			sql.finalize(prepared.header)
+		}
 		for {
 			rc = sql.step(s); if rc == sql.DONE do break
 			if rc != sql.ROW do return rc
@@ -538,22 +606,42 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
 			{
 				context.allocator = a
-				asset, found, read_rc := sqlite_read_asset(store, request.workspace, request.actor, id, q.mode == "entries")
+				asset, found, read_rc := sqlite_read_asset(store, request.workspace, request.actor, id, q.mode == "entries", prepared = &prepared if company_page else nil)
 				if read_rc != sql.OK do return read_rc
 				if !found do return sql.CORRUPT
 				assets[count] = asset
 			}
-			activity := Ticket_Activity {
-				unread        = int(sql.column_int64(s, 2)),
-				waiting       = sql.column_int64(s, 3) != 0,
-				follow_up_due = sql.column_int64(s, 4) != 0,
-				latest        = strings.clone(string(sql.column_bytes_view(s, 6)), a),
-				timestamp     = strings.clone(string(sql.column_bytes_view(s, 7)), a),
-			}
-			candidate_cursor := Ticket_Cursor{
-				fmt.aprint(id, allocator = a),
-				fmt.aprint(sql.column_int64(s, 1), allocator = a),
-				strings.clone(string(sql.column_bytes_view(s, 5)), a),
+			activity: Ticket_Activity
+			candidate_cursor: Ticket_Cursor
+			if company_page {
+				read, read_rc := sql.column_id(s, 2); if read_rc != sql.OK do return read_rc
+				latest, latest_rc := sql.column_id(s, 4); if latest_rc != sql.OK do return latest_rc
+				reply, reply_rc := sql.column_id(s, 5); if reply_rc != sql.OK do return reply_rc
+				latest = max(latest, id)
+				status := string(sql.column_bytes_view(s, 7))
+				paused := latest == id && (status == "waiting_customer" || status == "resolved" || status == "closed")
+				follow_up := sql.column_int64(s, 8)
+				activity = {
+					unread        = int(sql.column_int64(s, 6)) + (id > read && string(assets[count].owner) != request.actor ? 1 : 0),
+					waiting       = reply <= latest && !paused,
+					follow_up_due = follow_up > 0 && follow_up <= request.timestamp / 1_000_000,
+					latest        = fmt.aprint(latest, allocator = a),
+					timestamp     = fmt.aprint(max(assets[count].created_at, sql.column_int64(s, 3)), allocator = a),
+				}
+				candidate_cursor = {fmt.aprint(id, allocator = a), "0", strings.clone(string(sql.column_bytes_view(s, 1)), a)}
+			} else {
+				activity = {
+					unread        = int(sql.column_int64(s, 2)),
+					waiting       = sql.column_int64(s, 3) != 0,
+					follow_up_due = sql.column_int64(s, 4) != 0,
+					latest        = strings.clone(string(sql.column_bytes_view(s, 6)), a),
+					timestamp     = strings.clone(string(sql.column_bytes_view(s, 7)), a),
+				}
+				candidate_cursor = {
+					fmt.aprint(id, allocator = a),
+					fmt.aprint(sql.column_int64(s, 1), allocator = a),
+					strings.clone(string(sql.column_bytes_view(s, 5)), a),
+				}
 			}
 			cursor_json, cursor_err := json.marshal(candidate_cursor)
 			if cursor_err != nil do return sql.CONSTRAINT
