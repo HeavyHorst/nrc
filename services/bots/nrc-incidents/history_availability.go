@@ -36,7 +36,7 @@ func collectStoredAvailability(ctx context.Context, h *historyWriter, ids *monit
 			}
 			if err != nil {
 				h.availabilityReadFailures.Add(1)
-				slog.Warn("availability read failed; durable snapshot retained", "monitor_id", id)
+				slog.Warn("availability read failed; durable snapshot retained", "monitor_id", id, "error", err)
 				return time.Second
 			}
 			if !found {
@@ -72,7 +72,7 @@ func collectStoredAvailability(ctx context.Context, h *historyWriter, ids *monit
 			err = source.acknowledgeSnapshot(ackCtx, page)
 			cancel()
 			if err != nil {
-				slog.Warn("availability acknowledgment failed; snapshot may be replayed", "monitor_id", id)
+				slog.Warn("availability acknowledgment failed; snapshot may be replayed", "monitor_id", id, "error", err)
 				return time.Second
 			}
 			// Disabled monitors receive another immutable bounded pause observation
