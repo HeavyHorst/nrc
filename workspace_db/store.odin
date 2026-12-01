@@ -16,7 +16,7 @@ Store :: struct {
 	slice_statement_count: int,
 }
 
-SCHEMA_VERSION :: 15
+SCHEMA_VERSION :: 16
 APPLICATION_ID :: 0x4e524351
 SCHEMA ::
 	#load("schema.sql", string) +
@@ -33,7 +33,8 @@ SCHEMA ::
 	#load("portal_accounts.sql", string) +
 	#load("slice_groups.sql", string) +
 	#load("incident_pagination.sql", string) +
-	#load("incident_priority.sql", string)
+	#load("incident_priority.sql", string) +
+	#load("ticket_company_page.sql", string)
 
 // create permits initialization of an empty database only. Existing NRC files
 // must match the schema version; other databases are never adopted or migrated.
@@ -52,6 +53,7 @@ open :: proc(path: cstring, create := false, read_only := false) -> (store: Stor
 	// to initialization; ordinary requests retain immediate BUSY errors.
 	if status == sql.OK do status = sql.busy_timeout(store.db, 100)
 	if status == sql.OK do status = sql.register_lower(store.db)
+	if status == sql.OK do status = sql.register_ticket_link_title(store.db)
 	if status == sql.OK do status = initialize(&store, create)
 	if status == sql.OK do status = sql.busy_timeout(store.db, 0)
 	if status != sql.OK {

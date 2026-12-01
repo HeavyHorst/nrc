@@ -5,6 +5,8 @@ package sqlite
 import "base:runtime"
 import "core:c"
 import "core:encoding/endian"
+import "core:encoding/json"
+import "core:mem/virtual"
 import "core:strings"
 
 Database :: struct {}
@@ -72,6 +74,26 @@ register_lower :: proc(db: ^Database) -> c.int {
 		result_blob(ctx, len(key) == 0 ? rawptr(&empty) : rawptr(raw_data(key)), c.int(len(key)), transmute(Destructor)(uintptr(max(uintptr))))
 	}
 	return create_function_v2(db, "nrc_lower", 1, 1 | 0x800, nil, lower, nil, nil, nil) // UTF8 | DETERMINISTIC
+}
+
+// Match the legacy ticket linked-title parser (not SQLite's ASCII lower()).
+// Leaving the default NULL result lets SQL use the ticket's missing-link key.
+register_ticket_link_title :: proc(db: ^Database) -> c.int {
+	title :: proc "c" (ctx: rawptr, argc: c.int, argv: [^]rawptr) {
+		context = runtime.default_context()
+		p := ([^]byte)(value_blob(argv[0])); n := value_bytes(argv[0])
+		if n == 0 do return
+		arena: virtual.Arena
+		if virtual.arena_init_growing(&arena) != nil {result_error_nomem(ctx); return}
+		defer virtual.arena_destroy(&arena)
+		context.allocator = virtual.arena_allocator(&arena)
+		name: struct {title: string}
+		_ = json.unmarshal(p[:n], &name)
+		if name.title == "" do return
+		key, err := strings.to_lower(name.title); if err != nil {result_error_nomem(ctx); return}
+		result_blob(ctx, rawptr(raw_data(key)), c.int(len(key)), transmute(Destructor)(uintptr(max(uintptr))))
+	}
+	return create_function_v2(db, "nrc_ticket_link_title", 1, 1 | 0x800, nil, title, nil, nil, nil)
 }
 
 // SQLite copies bindings before returning, including stack-allocated ID bytes.
