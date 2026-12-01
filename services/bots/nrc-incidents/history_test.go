@@ -349,7 +349,7 @@ func TestHistoryRetentionBoundariesAndCalendarMonths(t *testing.T) {
 	check(0, 0, 0)
 }
 
-func TestHistoryMaintenanceRollbackAndBoundedBacklog(t *testing.T) {
+func TestHistoryCleanupFailurePreservesRollupsAndBoundedBacklog(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "history.duckdb")
 	db, err := openHistory(ctx, path)
@@ -376,7 +376,7 @@ func TestHistoryMaintenanceRollbackAndBoundedBacklog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Fail after aggregation, cleanup and watermark updates have started.
+	// Fail cleanup after aggregation and the acceptance cutoff have committed.
 	if _, err = db.Exec("DROP INDEX samples_run; ALTER TABLE samples RENAME TO saved_samples; CREATE VIEW samples AS SELECT * FROM saved_samples"); err != nil {
 		t.Fatal(err)
 	}
@@ -384,8 +384,8 @@ func TestHistoryMaintenanceRollbackAndBoundedBacklog(t *testing.T) {
 		t.Fatal("expected nonwritable raw table failure")
 	}
 	var raw, dirty, buckets, floor int
-	if err = db.QueryRow(`SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM history_dirty_hours),(SELECT count(*) FROM sample_buckets),(SELECT value FROM history_meta WHERE key='raw_floor')`).Scan(&raw, &dirty, &buckets, &floor); err != nil || raw != 2 || dirty != 2 || buckets != 0 || floor != 0 {
-		t.Fatalf("rollback %d/%d/%d/%d: %v", raw, dirty, buckets, floor, err)
+	if err = db.QueryRow(`SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM history_dirty_hours),(SELECT count(*) FROM sample_buckets),(SELECT value FROM history_meta WHERE key='raw_floor')`).Scan(&raw, &dirty, &buckets, &floor); err != nil || raw != 2 || dirty != 1 || buckets != 2 || int64(floor) != base.Add(24*time.Hour).UnixNano() {
+		t.Fatalf("cleanup undid rollup or deleted source data %d/%d/%d/%d: %v", raw, dirty, buckets, floor, err)
 	}
 	if _, err = db.Exec("DROP VIEW samples; ALTER TABLE saved_samples RENAME TO samples; CREATE INDEX samples_run ON samples(run_id)"); err != nil {
 		t.Fatal(err)
@@ -393,14 +393,113 @@ func TestHistoryMaintenanceRollbackAndBoundedBacklog(t *testing.T) {
 	if err = maintainHistory(ctx, db, base.Add(15*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.QueryRow(`SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM history_dirty_hours),(SELECT count(*) FROM sample_buckets WHERE resolution_ns=3600000000000)`).Scan(&raw, &dirty, &buckets); err != nil || raw != 1 || dirty != 1 || buckets != 1 {
-		t.Fatalf("first batch %d/%d/%d: %v", raw, dirty, buckets, err)
+	if err = db.QueryRow(`SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM history_dirty_hours),(SELECT count(*) FROM sample_buckets WHERE resolution_ns=3600000000000)`).Scan(&raw, &dirty, &buckets); err != nil || raw != 0 || dirty != 0 || buckets != 2 {
+		t.Fatalf("retried cleanup %d/%d/%d: %v", raw, dirty, buckets, err)
 	}
-	if err = maintainHistory(ctx, db, base.Add(15*24*time.Hour)); err != nil {
+}
+
+func TestHistoryCleanupBatchesKeepChildrenAndSnapshotAnchors(t *testing.T) {
+	ctx := context.Background()
+	db, err := openHistory(ctx, filepath.Join(t.TempDir(), "batches.duckdb"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err = db.QueryRow(`SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM history_dirty_hours),(SELECT count(*) FROM sample_buckets WHERE resolution_ns=3600000000000)`).Scan(&raw, &dirty, &buckets); err != nil || raw != 0 || dirty != 0 || buckets != 2 {
-		t.Fatalf("second batch %d/%d/%d: %v", raw, dirty, buckets, err)
+	defer db.Close()
+	base := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	var runs []historyRun
+	var snapshots []historySnapshot
+	for i := 1; i <= 257; i++ {
+		runs = append(runs, historyRun{ID: strconv.Itoa(i), Workspace: "ops", Acceptance: "confirmed", ObservedAt: base.UnixNano(),
+			Run:         p.ApplyMonitorRun{CorrelationID: 1, MonitorID: 2, Revision: 3, Sequence: uint64(i), Observations: []p.MonitorObservation{{Identity: "a", Value: 7}, {Identity: "b", Value: 11}}},
+			Diagnostics: &checkDiagnostics{Version: 1}})
+		snapshots = append(snapshots, historySnapshot{Workspace: "ops", MonitorSnapshotPage: p.MonitorSnapshotPage{
+			MonitorState: p.MonitorState{MonitorID: 2, Revision: 3}, SnapshotID: uint64(i), At: base.UnixNano(), Horizon: int64(time.Minute),
+			Instances: []p.MonitorAvailability{{ID: 1, Identity: "a", ValidUntil: base.Add(time.Minute).UnixNano()}, {ID: 2, Identity: "b", ValidUntil: base.Add(time.Minute).UnixNano()}},
+		}})
+	}
+	for i, at := range []time.Time{base.Add(time.Second), base.Add(15 * 24 * time.Hour)} {
+		s := snapshots[0]
+		s.SnapshotID, s.At = uint64(258+i), at.UnixNano()
+		s.Instances = []p.MonitorAvailability{{ID: 1, Identity: "a", ValidUntil: at.Add(time.Minute).UnixNano()}, {ID: 2, Identity: "b", ValidUntil: at.Add(time.Minute).UnixNano()}}
+		snapshots = append(snapshots, s)
+	}
+	if err := writeHistory(ctx, db, runs...); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAvailability(ctx, db, snapshots...); err != nil {
+		t.Fatal(err)
+	}
+	// Calculate the source hour before it expires, then exercise individual
+	// cleanup transactions at the later retention frontier.
+	if err := maintainHistory(ctx, db, base.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for step, remaining := range []int{1, 0} {
+		if _, err := pruneHistory(ctx, db, base.Add(24*time.Hour).UnixNano(), base.Add(-90*24*time.Hour).UnixNano(), base.AddDate(-1, -1, 0).UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+		var raw, samples, diagnostics, captures, states, anchors, orphans int
+		if err := db.QueryRow(`SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM samples),
+ (SELECT count(*) FROM check_diagnostics),(SELECT count(*) FROM uptime_snapshots),
+ (SELECT count(*) FROM uptime_states),(SELECT count(*) FROM uptime_snapshots WHERE observed_at=?),
+ (SELECT count(*) FROM uptime_states s WHERE NOT EXISTS(SELECT 1 FROM uptime_snapshots c
+ WHERE s.workspace=c.workspace AND s.monitor_id=c.monitor_id AND s.observed_at=c.observed_at AND s.snapshot_id=c.snapshot_id))`,
+			base.Add(time.Second).UnixNano()).Scan(&raw, &samples, &diagnostics, &captures, &states, &anchors, &orphans); err != nil || raw != remaining || samples != 2*remaining || diagnostics != remaining || captures != remaining+2 || states != 2*(remaining+2) || anchors != 1 || orphans != 0 {
+			t.Fatalf("batch %d: raw=%d samples=%d diagnostics=%d captures=%d states=%d anchors=%d orphans=%d: %v", step, raw, samples, diagnostics, captures, states, anchors, orphans, err)
+		}
+	}
+}
+
+func TestHistoryMaintenancePreservesActiveReaderSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db, err := openHistory(ctx, filepath.Join(t.TempDir(), "readers.duckdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+	r := historyRun{ID: "first", Workspace: "ops", Acceptance: "confirmed", ObservedAt: base.UnixNano(), Run: p.ApplyMonitorRun{CorrelationID: 1, MonitorID: 2, Revision: 3, Sequence: 1}}
+	if err := writeHistory(ctx, db, r); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback()
+	var count int
+	if err := reader.QueryRowContext(ctx, "SELECT count(*) FROM runs").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("initial snapshot: %d %v", count, err)
+	}
+	r.ID = "second"
+	if err := writeHistory(ctx, db, r); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- maintainHistory(ctx, db, base.Add(15*24*time.Hour)) }()
+	finished := false
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		finished = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := reader.QueryRowContext(ctx, "SELECT count(*) FROM runs").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("checkpoint aborted or changed reader snapshot: %d %v", count, err)
+	}
+	if err := reader.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if !finished {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM runs").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("cleanup did not become visible to new readers: %d %v", count, err)
 	}
 }
 

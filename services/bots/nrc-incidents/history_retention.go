@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"time"
 )
 
 const historyHour = int64(time.Hour)
 const historyFiveMinutes = int64(5 * time.Minute)
+const historyCleanupBatch = 256
 
 const historyRollupSchema = `
 CREATE TABLE IF NOT EXISTS history_meta (key VARCHAR PRIMARY KEY, value BIGINT NOT NULL);
@@ -73,10 +76,14 @@ func initializeHistoryRollups(ctx context.Context, db *sql.DB) error {
 	return tx.Commit()
 }
 
-// A maintenance transaction processes one dirty UTC hour and retires at most
-// one raw hour and one bucket timestamp per aggregate resolution. The writer
-// serializes all writes, so inserts cannot race recomputation/deletion.
+// Publish rollups before attempting retention. Cleanup failure must not undo a
+// completed hour or its progress. The single writer serializes both transactions
+// with incoming evidence, so cleanup cannot race a late-arrival dirty receipt.
 func maintainHistory(ctx context.Context, db *sql.DB, now time.Time) error {
+	// Incoming inserts can fill the ART index cache before aggregation starts.
+	if _, err := db.ExecContext(ctx, "FORCE CHECKPOINT"); err != nil {
+		return fmt.Errorf("history checkpoint before rollup: %w", err)
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -98,41 +105,84 @@ func maintainHistory(ctx context.Context, db *sql.DB, now time.Time) error {
 	}
 	if hour.Valid {
 		if err = aggregateHistoryHour(ctx, tx, hour.Int64, fiveFloor, hourFloor); err != nil {
-			return err
+			return fmt.Errorf("history raw rollup: %w", err)
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM history_dirty_hours WHERE hour_ns=?", hour.Int64); err != nil {
 			return err
 		}
 	}
+	if err = maintainAvailability(ctx, tx, now.UnixNano(), fiveFloor, hourFloor); err != nil {
+		return fmt.Errorf("history availability rollup: %w", err)
+	}
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("history rollup commit: %w", err)
+	}
+	// Release index pages loaded by rollup progress before starting deletion.
+	if _, err = db.ExecContext(ctx, "FORCE CHECKPOINT"); err != nil {
+		return fmt.Errorf("history checkpoint before cleanup (rollups committed): %w", err)
+	}
+
+	// Start further batches for up to one second, rather than limiting cleanup
+	// throughput to 256 records/minute. Finish each batch before yielding to writes.
+	cleanupUntil := time.Now().Add(time.Second)
+	for {
+		cleaned, cleanupErr := pruneHistory(ctx, db, rawFloor, fiveFloor, hourFloor)
+		if cleanupErr != nil {
+			cleanupErr = fmt.Errorf("history cleanup (rollups committed): %w", cleanupErr)
+		}
+		// Deletes load ART index pages at commit. Release them after every batch,
+		// including failed cleanup. DuckDB 2.0 preserves active reader snapshots.
+		if _, checkpointErr := db.ExecContext(ctx, "FORCE CHECKPOINT"); checkpointErr != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("history checkpoint (rollups committed): %w", checkpointErr))
+		}
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		if !cleaned || !time.Now().Before(cleanupUntil) {
+			return nil
+		}
+	}
+}
+
+func pruneHistory(ctx context.Context, db *sql.DB, rawFloor, fiveFloor, hourFloor int64) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
 	// Never delete an unaggregated hour, even after a long shutdown or failed batch.
 	if _, err = tx.ExecContext(ctx, `CREATE OR REPLACE TEMP TABLE history_expired_runs AS
  SELECT run_id FROM runs WHERE observed_at // ? * ? = (
  SELECT min(observed_at // ? * ?) FROM runs r
  WHERE observed_at < ? AND NOT EXISTS (
- SELECT 1 FROM history_dirty_hours d WHERE d.hour_ns = r.observed_at // ? * ?))`,
-		historyHour, historyHour, historyHour, historyHour, rawFloor, historyHour, historyHour); err != nil {
-		return err
+ SELECT 1 FROM history_dirty_hours d WHERE d.hour_ns = r.observed_at // ? * ?)) LIMIT ?`,
+		historyHour, historyHour, historyHour, historyHour, rawFloor, historyHour, historyHour, historyCleanupBatch); err != nil {
+		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM samples WHERE run_id IN (SELECT run_id FROM history_expired_runs)"); err != nil {
-		return err
+		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM check_diagnostics WHERE run_id IN (SELECT run_id FROM history_expired_runs)"); err != nil {
-		return err
+		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM runs WHERE run_id IN (SELECT run_id FROM history_expired_runs)"); err != nil {
-		return err
+		return false, err
 	}
-	if err = maintainAvailability(ctx, tx, now.UnixNano(), rawFloor, fiveFloor, hourFloor); err != nil {
-		return err
+	if err = pruneAvailability(ctx, tx, rawFloor); err != nil {
+		return false, err
 	}
 	for _, table := range []string{"sample_buckets", "run_buckets", "uptime_buckets"} {
 		for _, tier := range []struct{ resolution, floor int64 }{{historyFiveMinutes, fiveFloor}, {historyHour, hourFloor}} {
 			if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE resolution_ns=? AND bucket_ns=(SELECT min(bucket_ns) FROM "+table+" WHERE resolution_ns=? AND bucket_ns<?)", tier.resolution, tier.resolution, tier.floor); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
-	return tx.Commit()
+	var cleaned bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM history_expired_runs) OR EXISTS(SELECT 1 FROM uptime_expired)").Scan(&cleaned); err != nil {
+		return false, err
+	}
+	return cleaned, tx.Commit()
 }
 
 func aggregateHistoryHour(ctx context.Context, tx *sql.Tx, hour, fiveFloor, hourFloor int64) error {

@@ -180,7 +180,7 @@ func writeAvailability(ctx context.Context, db *sql.DB, snapshots ...historySnap
 	return tx.Commit()
 }
 
-func maintainAvailability(ctx context.Context, tx *sql.Tx, now, rawFloor, fiveFloor, hourFloor int64) error {
+func maintainAvailability(ctx context.Context, tx *sql.Tx, now, fiveFloor, hourFloor int64) error {
 	var tail int64
 	if err := tx.QueryRowContext(ctx, "SELECT value FROM history_meta WHERE key='uptime_tail'").Scan(&tail); err != nil {
 		return err
@@ -214,6 +214,10 @@ func maintainAvailability(ctx context.Context, tx *sql.Tx, now, rawFloor, fiveFl
 			return err
 		}
 	}
+	return nil
+}
+
+func pruneAvailability(ctx context.Context, tx *sql.Tx, rawFloor int64) error {
 	// Keep the latest snapshot before the cleanup frontier as a per-monitor
 	// anchor. An outage then remains unknown, instead of disappearing from coverage.
 	_, err := tx.ExecContext(ctx, `CREATE OR REPLACE TEMP TABLE uptime_expired AS
@@ -223,12 +227,13 @@ func maintainAvailability(ctx context.Context, tx *sql.Tx, now, rawFloor, fiveFl
  WHERE observed_at<=boundary GROUP BY workspace,monitor_id), candidates AS (
  SELECT s.* FROM uptime_snapshots s JOIN anchors a USING(workspace,monitor_id)
  WHERE s.observed_at<a.observed_at)
- SELECT * FROM candidates WHERE observed_at // ? = (SELECT min(observed_at // ?) FROM candidates)`, rawFloor, rawFloor, historyHour, historyHour)
+ SELECT * FROM candidates WHERE observed_at // ? = (SELECT min(observed_at // ?) FROM candidates)
+ LIMIT ?`, rawFloor, rawFloor, historyHour, historyHour, historyCleanupBatch)
 	if err != nil {
 		return err
 	}
 	for _, table := range []string{"uptime_states", "uptime_snapshots"} {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" s USING uptime_expired e WHERE s.workspace=e.workspace AND s.monitor_id=e.monitor_id AND s.observed_at=e.observed_at"); err != nil {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" s USING uptime_expired e WHERE s.workspace=e.workspace AND s.monitor_id=e.monitor_id AND s.observed_at=e.observed_at AND s.snapshot_id=e.snapshot_id"); err != nil {
 			return err
 		}
 	}
