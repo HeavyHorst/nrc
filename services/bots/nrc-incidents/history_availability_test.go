@@ -327,7 +327,7 @@ func TestAvailabilityIdleGapAndExpiredPause(t *testing.T) {
 	}
 }
 
-func TestAvailabilityRetentionKeepsGapAnchorAndRollsBack(t *testing.T) {
+func TestAvailabilityCleanupFailurePreservesRollupAndGapAnchor(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "history.duckdb")
 	db, err := openHistory(ctx, path)
@@ -345,7 +345,7 @@ func TestAvailabilityRetentionKeepsGapAnchorAndRollsBack(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// This failure happens after bucket replacement and progress updates.
+	// Cleanup failure must preserve the published bucket and progress.
 	if _, err = db.Exec("ALTER TABLE uptime_states RENAME TO saved_uptime_states; CREATE VIEW uptime_states AS SELECT * FROM saved_uptime_states"); err != nil {
 		t.Fatal(err)
 	}
@@ -353,8 +353,9 @@ func TestAvailabilityRetentionKeepsGapAnchorAndRollsBack(t *testing.T) {
 		t.Fatal("expected cleanup failure")
 	}
 	var count int
-	if err = db.QueryRow("SELECT count(*) FROM uptime_buckets").Scan(&count); err != nil || count != 0 {
-		t.Fatalf("partial rollup %d: %v", count, err)
+	var healthy, unknown int64
+	if err = db.QueryRow("SELECT healthy_ns,unknown_ns FROM uptime_buckets WHERE resolution_ns=? AND bucket_ns=?", historyHour, base.UnixNano()).Scan(&healthy, &unknown); err != nil || healthy != int64(70*time.Second) || unknown != int64(3530*time.Second) {
+		t.Fatalf("cleanup undid rollup %d/%d: %v", healthy, unknown, err)
 	}
 	if _, err = db.Exec("DROP VIEW uptime_states; ALTER TABLE saved_uptime_states RENAME TO uptime_states"); err != nil {
 		t.Fatal(err)
@@ -377,7 +378,6 @@ func TestAvailabilityRetentionKeepsGapAnchorAndRollsBack(t *testing.T) {
 	if err = maintainHistory(ctx, db, base.Add(15*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	var healthy, unknown int64
 	if err = db.QueryRow("SELECT healthy_ns,unknown_ns FROM uptime_buckets WHERE resolution_ns=? AND bucket_ns=?", historyHour, base.Add(time.Hour).UnixNano()).Scan(&healthy, &unknown); err != nil || healthy != 0 || unknown != historyHour {
 		t.Fatalf("gap after cleanup %d/%d: %v", healthy, unknown, err)
 	}

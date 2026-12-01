@@ -70,7 +70,7 @@ func openHistory(ctx context.Context, path string) (*sql.DB, error) {
 	// One serialized writer plus at most two admitted HTTP readers.
 	db.SetMaxOpenConns(3)
 	for _, statement := range []string{
-		"SET memory_limit='256MB'", "SET enable_external_access=false",
+		"SET memory_limit='512MB'", "SET threads=2", "SET enable_external_access=false",
 		`CREATE TABLE IF NOT EXISTS runs (
  run_id VARCHAR PRIMARY KEY, workspace VARCHAR NOT NULL, monitor_id UBIGINT NOT NULL,
  revision BIGINT NOT NULL, sequence UBIGINT NOT NULL, observed_at BIGINT NOT NULL,
@@ -270,7 +270,7 @@ func (h *historyWriter) serve(ctx context.Context, path string) {
 		cancel()
 		if err != nil {
 			if runCount+snapshotCount == 0 {
-				slog.Warn("DuckDB history maintenance failed; retained data will be retried")
+				slog.Warn("DuckDB history maintenance failed; retained data will be retried", "error", err)
 			}
 			if db != nil {
 				h.db.Store(nil)

@@ -275,7 +275,7 @@ samples have no index. No target URL, headers or full response bodies are stored
 HTTP diagnostics retain the scalar values selected by configured conditions;
 choose fields safe for every workspace reader to see. Even a selected scalar can
 contain sensitive data. Objects and arrays are never copied into diagnostics.
-The writer uses DuckDB's default thread count and a 256 MiB memory limit. Files
+The writer uses two DuckDB execution threads and a 512 MB buffer-memory limit. Files
 created by the process use private permissions. Existing files must already be protected.
 
 ## Retention and aggregation
@@ -296,14 +296,37 @@ Hourly aggregates sum counts and sums from the 5-minute stage; averages must use
 sum/count, never an average of bucket averages. Equal last-value timestamps use
 the attempt ID as a deterministic tie-breaker. There are no additional read indexes.
 
-Each maintenance transaction recomputes one dirty raw-data hour and one dirty
-availability hour. It then removes at most one expired raw hour and one expired
-bucket timestamp per table/resolution. Each job has a five-second deadline. A
-failed job rolls back aggregation, progress and deletion together and retries on
-the next tick. Large backlogs or repeated failures therefore extend retention;
-these are age targets, not a hard byte quota or a guaranteed cleanup deadline.
+Each maintenance job first commits one dirty raw-data hour, one dirty availability
+hour and their progress. Separate cleanup transactions each remove up to 256 expired
+runs with their samples/diagnostics and up to 256 expired availability captures
+with their states, from the oldest eligible hour in each stream, plus one expired
+bucket timestamp per table/resolution. Further batches start for up to one second
+while expired raw evidence remains; the last batch finishes before yielding to
+incoming writes. Cleanup failure leaves published rollups intact and retries on
+the next tick. Queries and checkpoints use a five-second job context; the pinned
+driver's transaction commit is not interruptible by that context. Large backlogs,
+insufficient processing capacity or repeated failures extend retention; these are
+age targets, not a hard byte quota or a guaranteed cleanup deadline.
 The boundary hour remains until wholly expired; 5-minute data retains its boundary
 bucket. Calendar-month subtraction clamps month-end dates rather than using 390 days.
+
+DuckDB uses a 512 MB buffer-memory budget and two execution threads.
+Checkpoints before aggregation, before cleanup and after each cleanup batch
+release index memory loaded by inserts and deletes. The pinned DuckDB 2.0 `FORCE CHECKPOINT` can wait for active snapshots
+without aborting readers. This buffer budget is not a process RSS limit.
+
+The opt-in retention load test copies a checkpointed, offline history database
+into a temporary directory; it never writes to the supplied file. Use a large
+copy with existing raw data and at least 7,440 expired runs and captures ready for
+cleanup. It adds 7,440 runs and 7,440 captures across 93 monitors at four checks
+per simulated minute, runs 20 accelerated maintenance ticks alongside two HTTP
+readers, and requires cleanup to keep pace with incoming records. It checks live
+data and a calculated hour, then reopens the file and checks that the hour persisted:
+
+```sh
+NRC_HISTORY_RETENTION_LOAD_DB=/absolute/path/to/checkpointed-history.duckdb \
+  go test -run '^TestHistoryRetentionUnderLoad$' -count=1 -timeout=4m -v
+```
 
 New observations mark their hour dirty in the same transaction as the raw insert.
 Late observations within the retained raw window replace affected aggregates.
