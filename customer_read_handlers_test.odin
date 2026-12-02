@@ -17,7 +17,7 @@ worker_db_test_customer_search :: proc(t: ^testing.T, c: ^NRC_Connection, path: 
 			id:      u64,
 			kind:    pr.AssetType,
 			preview: string,
-		}{{10, .CustomerCompany, `{"version":1,"title":"Delta"}`}, {20, .CustomerCompany, `{"version":1,"title":"Beta"}`}, {30, .CustomerCompany, `{"version":1,"title":"Archived","archived":true}`}, {40, .CustomerCompany, `{"version":2,"title":"Invalid"}`}, {50, .CustomerContact, `{"version":1,"title":"ÄNNE","email":"person@example.test","archived":true}`}, {60, .CustomerActivity, `{"version":1,"title":"Activity"}`}, {max(u64), .CustomerCompany, `{"version":1,"title":"Omega"}`}}) {
+		}{{10, .CustomerCompany, `{"version":1,"title":"Delta"}`}, {20, .CustomerCompany, `{"version":1,"title":"Beta Änne"}`}, {30, .CustomerCompany, `{"version":1,"title":"Archived","archived":true}`}, {40, .CustomerCompany, `{"version":2,"title":"Invalid"}`}, {50, .CustomerContact, `{"version":1,"title":"ÄNNE \"NORD\"\u0000Suffix","email":"person@example.test","archived":true}`}, {60, .CustomerActivity, `{"version":1,"title":"Activity"}`}, {max(u64), .CustomerCompany, `{"version":1,"title":"Omega"}`}}) {
 		a := pr.Asset {
 			asset_id        = f.id,
 			asset_type      = f.kind,
@@ -50,7 +50,7 @@ worker_db_test_customer_search :: proc(t: ^testing.T, c: ^NRC_Connection, path: 
 			ids:      []u64,
 			total:    u32,
 			more:     bool,
-		}{{"", false, 0, 0, {10, 20, max(u64)}, 3, false}, {"", true, 0, 250, {10, 20, 30, max(u64)}, 4, false}, {"ÄNNE", false, 0, 1, {10}, 2, true}, {"änne", false, 10, 1, {20}, 2, false}, {"person@", true, 0, 250, {10, 20, 30}, 3, false}, {"50", false, 0, 250, {}, 0, false}, {"activity", false, 0, 250, {}, 0, false}, {"18446744073709551615", false, 0, 250, {max(u64)}, 1, false}, {"", false, max(u64), 250, {}, 3, false}}) {
+		}{{"", false, 0, 0, {10, 20, max(u64)}, 3, false}, {"", true, 0, 250, {10, 20, 30, max(u64)}, 4, false}, {"ÄNNE", false, 0, 1, {10}, 2, true}, {"änne", false, 10, 1, {20}, 2, false}, {"person@", true, 0, 250, {10, 20, 30}, 3, false}, {"\"nord\"", false, 0, 250, {10, 20}, 2, false}, {"Suffix", false, 10, 250, {20}, 2, false}, {"ÄN", false, 10, 250, {20}, 2, false}, {"\x00Suffix", false, 10, 250, {20}, 2, false}, {"50", false, 0, 250, {}, 0, false}, {"activity", false, 0, 250, {}, 0, false}, {"18446744073709551615", false, 0, 250, {max(u64)}, 1, false}, {"", false, max(u64), 250, {}, 3, false}}) {
 		request := pr.SearchCustomersRequest {
 			query            = transmute([]byte)f.query,
 			include_archived = f.archived,
@@ -118,6 +118,36 @@ worker_db_test_customer_search :: proc(t: ^testing.T, c: ^NRC_Connection, path: 
 			testing.expect(t, parse_err == nil && err.origin_opcode == .C_SearchCustomers && err.correlation_id == 750)
 			testing.expect_value(t, string(err.error_msg), "Company exceeds page byte limit")
 		}
+	}
+	// Moving a company to the archived bucket and cascading an asset deletion
+	// must update future register totals, but a rolled-back deletion must not.
+	archived := pr.Asset{asset_id = 10, asset_type = .CustomerCompany, preview = transmute([]byte)string(`{"version":1,"title":"Gamma","archived":true}`)}
+	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
+	if !testing.expect_value(t, sqlite_put_asset(&store, c.workspace_id, &archived), sql.OK) do return
+	if !testing.expect_value(t, sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", c.workspace_id, &pr.Asset{asset_id = 20}, nil), sql.OK) do return
+	if !testing.expect_value(t, db.commit(&store), sql.OK) do return
+	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
+	if !testing.expect_value(t, sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", c.workspace_id, &pr.Asset{asset_id = max(u64)}, nil), sql.OK) do return
+	if !testing.expect_value(t, db.rollback(&store), sql.OK) do return
+	for f in ([?]struct { query: string, archived: bool, total: u32 }{
+		{"", false, 1}, {"", true, 3}, {"gamma", true, 1}, {"gamma", false, 0},
+		{"delta", true, 0}, {"beta", true, 0}, {"omega", false, 1},
+	}) {
+		request.query = transmute([]byte)f.query
+		request.include_archived = f.archived
+		request.after_company_id = max(u64)
+		n = pr.serializeSearchCustomersRequest(request, buffer[:])
+		job := db.Request{opcode = .C_SearchCustomers, workspace = c.workspace_id, actor = "alice", body = buffer[2:n]}
+		output := db.Command_Output{limit = 1024 * 1024}
+		defer db.destroy_command_output(&output)
+		if !testing.expect_value(t, db.begin(&store), sql.OK) do return
+		if !testing.expect_value(t, sqlite_execute_task_command(&store, &job, &output), sql.OK) do return
+		if !testing.expect_value(t, db.commit(&store), sql.OK) do return
+		if !testing.expect(t, output.count == 1 && pr.get_opcode(output.frames[0].payload) == .S_CustomerSearchPage) do return
+		p := output.frames[0].payload
+		total, _ := endian.get_u32(p[19:], .Big)
+		count, _ := endian.get_u16(p[23:], .Big)
+		testing.expect(t, total == f.total && count == 0 && p[10] == 0, f.query)
 	}
 	c.authenticated = false
 	process_protocol_payload(c, buffer[:n]); c.authenticated = true

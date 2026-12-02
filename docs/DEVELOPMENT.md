@@ -121,7 +121,34 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 18
+## SQLite schema 20
+
+Customer search uses an FTS5 trigram index over the existing lowercase search
+projection. Triggers maintain it in the same transaction as projection writes.
+No search text is duplicated in FTS5. The wire protocol and exact totals are unchanged.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/customer_trigram.sql` to each schema-19 shard with `sqlite3 -bail`
+inside `BEGIN IMMEDIATE` / `COMMIT`. The migration indexes existing projections;
+no projection rebuild is needed. Apply the preceding migrations in order for
+older shards. Verify `PRAGMA user_version` (20), `PRAGMA integrity_check`, and
+`PRAGMA foreign_key_check` before restarting.
+
+## Historical SQLite schema 19
+
+The unfiltered company register reads persisted active and archived company
+counts per workspace. SQLite triggers adjust them in the same transaction as
+the customer projection, including archive changes and asset deletion. Text
+search still computes the exact number of matches for the search term.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/customer_company_counts.sql` to each schema-18 shard with
+`sqlite3 -bail` inside `BEGIN IMMEDIATE` / `COMMIT`. This script backfills the
+company counts from existing projections. For schema-17 shards, apply the
+schema-18 migration below first. Verify `PRAGMA user_version` (19),
+`PRAGMA integrity_check`, and `PRAGMA foreign_key_check` before restarting.
+
+## Historical SQLite schema 18
 
 Workspace monitoring status uses indexed rank intervals. Time-based rank
 changes require no background writes. Instance counts are still calculated at
@@ -1203,10 +1230,14 @@ original correlation, so the overview client completes the request immediately.
 It preserves Unicode-lowered substring matching, decimal unsigned ID search,
 company archive filtering, and contact matches through either membership direction.
 Archived contacts remain searchable, as before; contact IDs and activity records
-do not match companies. Contact probes seek the existing endpoint/relation indexes
-and stop at the first match. Exact totals still scan metadata, while canonical
-headers are loaded only for one bounded page plus a possible byte-limit candidate.
-The checked query plans need neither a full edge scan nor a temporary sort.
+do not match companies. Contact probes seek the existing endpoint/relation indexes.
+Text search uses FTS5 for terms with at least three Unicode code points, then
+verifies literal substring matches against the projection. Short terms and terms
+containing NUL scan the projection; numeric queries also scan decimal company IDs.
+Direct and contact-derived company IDs are deduplicated before looking up their
+company metadata. The exact total includes matches before the cursor. Without a
+search term, the total comes from the company counters and the page seeks directly
+to its ID cursor.
 
 The worker fixture covers late history failures, output-credit rollback, private
 reminder reads/events/deletion, descendant organizer protection, project/tag cursor
