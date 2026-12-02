@@ -77,7 +77,7 @@ separate SQL workload.
 | `C_GraphQuery`, `C_GraphShortestPath`, `C_GraphRank`, `C_GraphDegree`, `C_GraphCommonNeighbors` | Each operation; fixed reachable graph vs growing graph; filters and direction; bounded results vs disconnected paths |
 | `C_ListTaskSlices`, `C_SearchCustomers`, `C_QueryCalendar` | Slice register and member growth; customer name/filter and keyset pages; task-backed dates, one-off appointments and recurring expansion in a fixed window |
 | `C_GetWorkspaceOverview`, `C_ListHistory` | Overview aggregates; workspace, entity and edge endpoint scope; public vs private visibility; first and continuation pages |
-| `C_QueryTickets` | Pages vs read-cursor upload; sort and filter variants; Attention pagination without totals; no search, short search, trigram hit/miss; fixed and growing entries per ticket |
+| `C_QueryTickets` | Pages vs read-cursor upload; sort and filter variants; Attention pagination without totals; no search, three-character search, trigram hit/miss; fixed and growing entries per ticket |
 | `C_ApplyTransaction` | Each supported operation kind; mixed writes; commit vs rollback; batch size and affected graph/projection fan-out separately |
 | `C_ApplyMonitorRun`, `C_GetMonitorState`, `C_MonitorHistory`, `C_QueryMonitorStatus` | Run acceptance/replay and state transitions; state hit/miss; history page; monitor status budgets/filters |
 | `C_ListIncidents`, `C_ListOpenIncidents`, `C_ControlMonitorInstance`, `C_ActOnIncident`, `C_MonitorDelivery`, `Monitor_Maintenance` | Incident sort/filter/cursor, bounded open lists; control and action transitions; delivery listing/claim/settlement; idle vs due maintenance batches |

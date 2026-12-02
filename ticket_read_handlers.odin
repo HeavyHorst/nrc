@@ -84,6 +84,10 @@ parse_ticket_query :: proc(data: []byte, allocator: mem.Allocator) -> (q: Ticket
 			   q.sort != "contact_id") {
 		return {}, "Invalid ticket query"
 	}
+	q.search = strings.trim_space(q.search)
+	if q.search != "" && strings.rune_count(q.search) < 3 {
+		return {}, "Ticket search requires at least 3 characters"
+	}
 	if q.cursor.id != "" {
 		id, id_ok := strconv.parse_u64(q.cursor.id)
 		_, number_ok := strconv.parse_i64(q.cursor.number)

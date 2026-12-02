@@ -58,13 +58,19 @@
     const query = String(state.filters.search || '').trim();
     const { status = '', owner = '', company = '', priority = '', follow_up = '' } = state.filters;
     const key = JSON.stringify([query, status, owner, company, priority, follow_up]);
+    if (query && [...query].length < 3) {
+      listGeneration++; state.loading = false; state.hasMore = false;
+      searchState = { mode: 'too-short', ids: new Set(), stale: false, key };
+      renderList(); renderStatus();
+      return;
+    }
     if (!query || key !== searchState.key) searchState = { mode: query ? 'loading' : 'idle', ids: new Set(), stale: false, key };
     renderList(); renderStatus();
-    if (!query) { loadPage(true, preserve); return; }
+    if (!query) return loadPage(true, preserve);
     // Due-time filtering must happen before any ranked top-N truncation.
     if (follow_up === 'due') {
       searchState = { mode: 'due-text', ids: new Set(), stale: false, key };
-      loadPage(true, preserve); return;
+      return loadPage(true, preserve);
     }
     listGeneration++; state.loading = false; state.hasMore = false;
     searchController ||= window.NRCSearch.createController();
@@ -163,6 +169,7 @@
     renderUploads(d, host); renderStatus();
   }
   async function loadPage(reset = false, preserve = false) {
+    if (searchState.mode === 'too-short') return;
     if (!reset && (state.loading || !state.hasMore)) return;
     const token = reset ? ++listGeneration : listGeneration, scope = generation;
     const depth = preserve ? Math.max(50, state.rows.length) : 50;
@@ -264,7 +271,7 @@
     const peopleRead = window.NRCAssets.requestPersonList(66, { isCancelled: () => scope !== generation || peopleScope !== peopleGeneration })
       .then(values => { people = values; })
       .catch(error => { if (scope === generation && peopleScope === peopleGeneration) { state.error = error.message; renderStatus(); } });
-    const list = String(state.filters.search || '').trim() ? updateSearch({ preserve }) : loadPage(true, preserve);
+    const list = updateSearch({ preserve });
     await Promise.all([list, refreshAttention(), loadDetail(), peopleRead]);
     if (scope !== generation) return;
     const assigneeSelect = document.getElementById('ticketAssigneeFilter');
@@ -366,7 +373,7 @@
       ? `${searchState.ids.size} RESULTS · TOP 100${searchState.stale ? ' · INDEX STALE' : ''}`
       : searchState.mode === 'fallback' ? 'SERVER TEXT FALLBACK' : searchState.mode === 'due-text' ? 'DUE · SERVER TEXT SEARCH' : '';
     if (el) {
-      el.textContent = state.error || (state.pending ? 'SAVING · awaiting NRC acknowledgement' : state.loading ? 'LOADING PAGE' : `${state.rows.length} / ${state.total} TICKETS${searchStatus ? ` · ${searchStatus}` : ''}`);
+      el.textContent = searchState.mode === 'too-short' ? 'Enter at least 3 characters to search' : state.error || (state.pending ? 'SAVING · awaiting NRC acknowledgement' : state.loading ? 'LOADING PAGE' : `${state.rows.length} / ${state.total} TICKETS${searchStatus ? ` · ${searchStatus}` : ''}`);
       el.title = searchState.mode === 'due-text' ? 'Due follow-ups: server text search applies before pagination, without ranked search truncation.' : searchState.mode === 'fallback' ? 'Search service unavailable. Server searches ticket metadata, requests and conversations before paging.' : searchState.mode === 'results' ? 'Search service: up to 100 ticket results. Index updates are asynchronous.' : '';
     }
     document.getElementById('ticketsPager')?.setState({ hasMore: state.hasMore, loading: state.loading, error: state.error,
@@ -410,7 +417,7 @@
   }
   function renderList() {
     const el = document.getElementById('ticketsList'); if (!el) return;
-    const rows = (searchState.mode === 'loading' ? [] : state.rows).map(asset => ({ asset, ...activity(asset) }));
+    const rows = (['loading', 'too-short'].includes(searchState.mode) ? [] : state.rows).map(asset => ({ asset, ...activity(asset) }));
     const focused = el.contains?.(document.activeElement) ? document.activeElement.closest('[data-ticket]')?.dataset.ticket : null;
     const titleFocused = !!document.activeElement?.closest('nrc-inline-field');
     el.innerHTML = rows.map(({ asset: a, unread, waiting, timestamp, followUpDue }) => {
@@ -429,7 +436,7 @@
       return `<tr data-ticket="${a.assetId}" class="${selected ? 'task-row-selected' : ''}" aria-selected="${selected}"><td class="col-id">#${a.assetId}</td><td class="col-title">${title}<span class="customer-meta" title="${esc(context)}">${esc(context)}</span></td>
         <td class="col-status"><span class="ticket-status" data-status="${esc(m.status)}">${esc(statusLabels[m.status] || m.status)}</span>${waiting ? '<span class="customer-meta">CUSTOMER WAITING</span>' : ''}</td>
         <td class="col-category"><span class="ticket-category" data-category="${esc(m.category || '')}">${esc(categories[m.category || ''] || m.category)}</span></td><td class="col-priority" data-priority="${esc(m.priority)}">${esc(m.priority.toUpperCase())}</td><td class="col-follow-up${due ? ' ticket-follow-up-due' : ''}" title="${esc(scheduled ? followUpLabel(m.follow_up_at, due) : 'No follow-up scheduled')}">${due ? '<span>DUE</span>' : ''}<span class="customer-meta">${esc(dateLabel)}</span></td><td class="col-activity" title="${esc(window.NRCDetailUI.formatHeaderDate(timestamp))}">${timestamp ? esc(typeof formatRelativeAge === 'function' ? formatRelativeAge(timestamp) : window.NRCDetailUI.formatHeaderDate(timestamp)) : ''}${unread ? `<span class="col-unread">${unread} UNREAD</span>` : ''}</td></tr>`;
-    }).join('') || `<tr><td colspan="7" class="customer-empty">${searchState.mode === 'loading' ? 'Searching tickets…' : 'No matching tickets.'}</td></tr>`;
+    }).join('') || (searchState.mode === 'too-short' ? '' : `<tr><td colspan="7" class="customer-empty">${searchState.mode === 'loading' ? 'Searching tickets…' : 'No matching tickets.'}</td></tr>`);
     el.querySelectorAll('[data-ticket]').forEach(row => {
       row.tabIndex = 0;
       row.setAttribute('aria-label', `Open ticket ${row.dataset.ticket}: ${row.querySelector('nrc-inline-field button').textContent}`);

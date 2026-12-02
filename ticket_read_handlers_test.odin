@@ -597,7 +597,11 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 		{M, 1},
 	)
 	worker_db_test_ticket_pages(t, c, fixtures[:], {search_results = true, ids = {"2", "4"}, search = "afterzero", limit = 1}, {})
-	worker_db_test_ticket_pages(t, c, fixtures[:], {search_results = true, ids = {"1", "4"}, search = "äp", limit = 1}, {1})
+	worker_db_test_ticket_pages(t, c, fixtures[:], {search_results = true, ids = {"1", "4"}, search = " äpf ", limit = 1}, {1})
+	worker_db_test_ticket_send(c, `{"search":" äp "}`, 1300)
+	worker_db_test_pump(t)
+	worker_db_test_ticket_error(t, c, 1300, "Ticket search requires at least 3 characters")
+	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "id", search = "  ", limit = 5}, {max(u64), 1, 2, 3, 4})
 	worker_db_test_ticket_pages(
 		t, c, fixtures[:],
 		{mode = "attention", sort = "id", descending = true, search_results = true, ids = {"18446744073709551615", "1", "3"}, limit = 1},

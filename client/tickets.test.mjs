@@ -54,6 +54,25 @@ function fixture(uploadFile = async () => { throw new Error('upload unavailable'
     edit: (name, value) => controls.get(name).save(value), ack: value => success(value), fail: message => failure({ message }) };
 }
 
+test('ticket search waits for three Unicode code points and clearing reloads the register', async () => {
+  const f = fixture();
+  await f.api.reload();
+  f.pages.length = 0;
+  f.api.state.filters.follow_up = 'due';
+  f.api.state.filters.search = ' 😀ä ';
+  await f.api.reload();
+  assert.equal(f.pages.filter(query => !query.mode).length, 0);
+  assert.match(f.elements.get('ticketsStatus').textContent, /at least 3 characters/);
+  assert.doesNotMatch(f.elements.get('ticketsList').innerHTML, /data-ticket=/);
+  f.api.state.filters.search = ' äpf ';
+  await f.api.reload();
+  assert.ok(f.pages.some(query => query.search?.trim() === 'äpf'));
+  f.api.state.filters.search = '  ';
+  await f.api.reload();
+  assert.equal(f.pages.filter(query => !query.mode).at(-1).search, '');
+  assert.match(f.elements.get('ticketsList').innerHTML, /data-ticket=/);
+});
+
 test('ticket register displays category labels and unclassified tickets', async () => {
   const f = fixture();
   for (const [category, label] of [['bug', 'BUG'], ['support', 'SUPPORT'], ['feature', 'FEATURE'], ['unclear', 'UNCLEAR'], ['', 'NOT CLASSIFIED']]) {
