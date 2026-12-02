@@ -103,11 +103,10 @@ reconnect rebuilds the snapshot. No desktop notification or reminder asset is cr
 The Tickets navigation badge remains an unread count; the Attention count includes
 due follow-ups.
 
-Attention polling opts into `omit_total_count: true` on descending-ID ticket
-queries. The response marks `total_count_omitted: true`; its zero `total_count`
-is unavailable, not an exact count. The client walks `has_more` pages and counts
-the complete result. Queries without this opt-in retain exact totals. Other sort
-orders and text searches retain the existing scan path.
+Attention responses always set `total_count_omitted: true`; their zero
+`total_count` means the count is unavailable. The client follows `has_more` and
+counts the complete result locally. The ticket register still returns exact
+totals unless the caller requests `omit_total_count: true`.
 
 The fast path merges the operator and unassigned ranges of a worker-owned
 assignee/ID B-tree. Per-ticket decoded metadata and conversation summaries are

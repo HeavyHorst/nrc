@@ -161,22 +161,24 @@ sqlite_project_asset :: proc(store: ^db.Store, workspace: string, asset: ^pr.Ass
 		fields := strings.to_lower(fmt.aprint(m.title, "\n", m.requester, "\n", m.requester_name, "\n#", asset.asset_id))
 		if rc := sqlite_project_ticket_document(store, workspace, asset, asset.asset_id, fields); rc != sql.OK do return rc
 		follow_up, _ := ticket_follow_up_time(m.follow_up_at)
-		if rc := sqlite_projection_write(
-			store,
-			"INSERT INTO ticket_metadata VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-			workspace,
-			asset,
-			{m.title, m.status, m.assignee, m.company_id, m.contact_id, m.requester, m.requester_name, m.priority, follow_up},
-		); rc != sql.OK do return rc
+		if rc := sqlite_projection_write(store, "INSERT INTO ticket_metadata VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", workspace, asset, {m.title, m.status, m.assignee, m.company_id, m.contact_id, m.requester, m.requester_name, m.priority, follow_up}); rc != sql.OK do return rc
 		company_ref, _ := strconv.parse_u64(m.company_id)
 		fallback := ""
 		if m.company_id != "" do fallback = strings.to_lower(fmt.aprint("#", m.company_id))
+		if rc := sqlite_projection_write(store, `INSERT INTO ticket_company_sort SELECT ?1,?2,?3,?4,
+ CASE WHEN a.asset_type=?5 THEN NULL ELSE coalesce(nrc_ticket_link_title(a.preview),?4) END
+ FROM (SELECT 1) LEFT JOIN assets a ON a.workspace=?1 AND a.id=?3 AND ?3!=zeroblob(8)`, workspace, asset, {company_ref, fallback, i64(pr.AssetType.Reminder)}); rc != sql.OK do return rc
+		contact_ref, _ := strconv.parse_u64(m.contact_id)
+		fallback = m.requester_name if m.requester_name != "" else m.requester
+		if m.contact_id != "" do fallback = fmt.aprint("#", m.contact_id)
 		return sqlite_projection_write(
 			store,
-			`INSERT INTO ticket_company_sort SELECT ?1,?2,?3,?4,
- CASE WHEN a.asset_type=?5 THEN NULL ELSE coalesce(nrc_ticket_link_title(a.preview),?4) END
+			`INSERT INTO ticket_register_sort SELECT ?1,?2,?3,?4,
+ CASE WHEN a.asset_type=?5 THEN NULL ELSE coalesce(nrc_ticket_link_title(a.preview),?4) END,?6,?7
  FROM (SELECT 1) LEFT JOIN assets a ON a.workspace=?1 AND a.id=?3 AND ?3!=zeroblob(8)`,
-			workspace, asset, {company_ref, fallback, i64(pr.AssetType.Reminder)},
+			workspace,
+			asset,
+			{contact_ref, strings.to_lower(fallback), i64(pr.AssetType.Reminder), strings.to_lower(m.status), strings.to_lower(m.assignee)},
 		)
 	case .TicketEntry:
 		if asset.parent_type != .Asset do return sql.OK

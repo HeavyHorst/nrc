@@ -43,7 +43,7 @@ Request :: struct {
 	timestamp:                                i64,
 	monitor_cursor:                           u64, // Last globally allocated instance ID scanned in this shard.
 	monitor_through:                          u64, // Fixed scan boundary, captured with the first page.
-	ticket_reads:                             []Ticket_Read_Cursor,
+	ticket_reads:                             []Ticket_Read_Cursor, // Finalized query snapshots are sorted by ID; upload chunks need not be.
 	read_generation:                          u64,
 	dm_target_online:                         bool, // Worker presence snapshot; SQLite still checks persistent identity.
 }
@@ -322,15 +322,7 @@ submit :: proc(port: ^Worker_Port, request: Request, rejection: ^Admission_Rejec
 	remaining -= len(request.ticket_reads) * size_of(Ticket_Read_Cursor)
 	if (request.operation == .Get_Task || request.operation == .Command || request.operation == .Monitor_Maintenance) && !take_credit(&remaining, e.max_result_bytes) do return false
 	if request.operation == .Put_Task || request.operation == .Create_Task {
-		for bytes in ([7][]byte {
-				request.task.title,
-				request.task.description,
-				request.task.assignee,
-				request.task.created_by,
-				request.task.external_ref,
-				request.task.completed_by,
-				request.task.project,
-			}) {
+		for bytes in ([7][]byte{request.task.title, request.task.description, request.task.assignee, request.task.created_by, request.task.external_ref, request.task.completed_by, request.task.project}) {
 			if !take_credit(&remaining, len(bytes)) do return false
 		}
 		for attachment in request.task.attachments {

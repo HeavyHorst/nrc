@@ -12,6 +12,8 @@ SQLite_Asset_Read_Statements :: struct {
 	header, attachments: ^sql.Statement,
 }
 
+SQLITE_ASSET_HEADER_COLUMNS :: "asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview"
+
 // Copies one visible asset into the caller's scoped arena. No SQLite view
 // escapes. The executor transaction supplies a common snapshot for attachments.
 // validate_only preserves all checks but returns an empty asset without copies.
@@ -28,7 +30,6 @@ sqlite_read_asset :: proc(
 	found: bool,
 	rc: c.int,
 ) {
-	defer if validate_only {a = {}}
 	local: SQLite_Asset_Read_Statements
 	statements := prepared if prepared != nil else &local
 	defer if prepared == nil {
@@ -38,8 +39,7 @@ sqlite_read_asset :: proc(
 	if statements.header == nil {
 		rc = sql.prepare_v2(
 			store.db,
-			`SELECT asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview,
-	 CASE WHEN ?3 THEN payload ELSE x'' END FROM assets WHERE workspace=?1 AND id=?2`,
+			"SELECT " + SQLITE_ASSET_HEADER_COLUMNS + ", CASE WHEN ?3 THEN payload ELSE x'' END FROM assets WHERE workspace=?1 AND id=?2",
 			-1,
 			&statements.header,
 			nil,
@@ -54,6 +54,26 @@ sqlite_read_asset :: proc(
 	rc = sql.step(s)
 	if rc == sql.DONE do return {}, false, sql.OK
 	if rc != sql.ROW do return
+	defer if prepared != nil && statements.attachments != nil do sql.reset(statements.attachments)
+	return sqlite_read_asset_row(store, workspace, actor, id, s, &statements.attachments, check_visibility, validate_only)
+}
+
+// Decode a stepped asset header and read its attachments in the same transaction.
+// The caller owns resetting or finalizing the statements.
+sqlite_read_asset_row :: proc(
+	store: ^db.Store,
+	workspace, actor: string,
+	id: u64,
+	s: ^sql.Statement,
+	attachment_statement: ^^sql.Statement,
+	check_visibility := true,
+	validate_only := false,
+) -> (
+	a: pr.Asset,
+	found: bool,
+	rc: c.int,
+) {
+	defer if validate_only {a = {}}
 	a.asset_id = id; a.asset_type = pr.AssetType(sql.column_int64(s, 0))
 	a.parent_type = pr.ParentType(sql.column_int64(s, 1))
 	a.parent_id, rc = sql.column_id(s, 2); if rc != sql.OK do return
@@ -71,22 +91,21 @@ sqlite_read_asset :: proc(
 		a.preview = transmute([]byte)strings.clone(string(a.preview))
 		a.payload = transmute([]byte)strings.clone(string(a.payload))
 	}
-	if statements.attachments == nil {
+	if attachment_statement^ == nil {
 		rc = sql.prepare_v2(
 			store.db,
 			"SELECT file_id,filename,size,mime_type,uploaded_at FROM asset_attachments WHERE workspace=?1 AND asset_id=?2 ORDER BY ordinal",
 			-1,
-			&statements.attachments,
+			attachment_statement,
 			nil,
 		)
 		if rc != sql.OK do return
 	}
-	attachments := statements.attachments
-	defer if prepared != nil do sql.reset(attachments)
+	attachments := attachment_statement^
 	if rc = sql.bind_bytes(attachments, 1, transmute([]byte)workspace); rc != sql.OK do return
 	if rc = sql.bind_id(attachments, 2, id); rc != sql.OK do return
-	items: []pr.Attachment
-	if !validate_only do items = make([]pr.Attachment, pr.MAX_ATTACHMENTS_PER_TASK)
+	// Stage the bounded list on the stack; empty assets need no arena array.
+	items: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment = ---
 	count := 0
 	for {
 		rc = sql.step(attachments)
@@ -111,7 +130,10 @@ sqlite_read_asset :: proc(
 		count += 1
 	}
 	if validate_only do return {}, true, sql.OK
-	a.attachments = items[:count]
+	if count > 0 {
+		a.attachments = make([]pr.Attachment, count)
+		copy(a.attachments, items[:count])
+	}
 	return a, true, sql.OK
 }
 
