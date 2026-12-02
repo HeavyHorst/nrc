@@ -161,7 +161,22 @@ try {
   assert.equal(await metrics.textContent(), '99.39%Coverage 90.21%');
   assert.match(await metrics.locator('.monitor-history-metrics').getAttribute('title'), /2 observed identities.*current revision/);
   assert.equal(await trail.locator('.monitor-history-bar').count(), 24);
-  assert.equal(await trail.locator('.monitor-history-axis > span').count(), 24, 'Each completed hour has a local-time axis label');
+  const sharedAxis = page.locator('#monitorList thead .monitor-history-axis');
+  const localAxis = trail.locator('.monitor-history-axis');
+  const assertAxisAlignment = async (indices) => {
+    assert.equal(await sharedAxis.isVisible(), true);
+    assert.equal(await localAxis.isVisible(), false);
+    const ticks = await sharedAxis.locator('span').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().left));
+    const bars = await trail.locator('button.monitor-history-bar').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().left));
+    assert.equal(ticks.length, indices.length);
+    indices.forEach((bar, i) => assert.ok(Math.abs(ticks[i] - bars[bar]) < 1, `Tick ${i} aligns with the start of bar ${bar}`));
+  };
+  await assertAxisAlignment([0, 4, 8, 12, 16, 20]);
+  await page.setViewportSize({ width: 390, height: 1000 });
+  assert.equal(await sharedAxis.isVisible(), false);
+  assert.equal(await localAxis.isVisible(), true);
+  assert.equal(await localAxis.locator('span').count(), 24);
+  await page.setViewportSize({ width: 1600, height: 1000 });
   assert.equal(await trail.locator('[data-state="healthy"]').count(), 19);
   assert.equal(await trail.locator('[data-state="unknown"]').count(), 2);
   assert.equal(await trail.locator('[data-state="partial"]').count(), 1);
@@ -350,6 +365,9 @@ try {
     const url = await page.evaluate(() => monitorFixture.historyRequests.findLast(u => new URL(u).searchParams.get('ids')?.split(',').includes('12')));
     const q = new URL(url).searchParams;
     assert.equal(Date.parse(q.get('to')) - Date.parse(q.get('from')), days * 86400000);
+    await assertAxisAlignment(days === 7 ? [0, 2, 4, 6] : [0, 5, 10, 15, 20, 25]);
+    const start = await page.evaluate(iso => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), q.get('from'));
+    assert.equal(await sharedAxis.locator('span').first().textContent(), start);
   }
   await page.evaluate(() => { delete monitorFixture.registerRows; });
   await page.evaluate(() => { monitorFixture.deferRegister = true; });

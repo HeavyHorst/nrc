@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261130incidentpriority1";
+const CACHE_NAME = "nrc-terminal-20261202historyaxis2";
 
 const APP_SHELL = [
   "./",
@@ -11,7 +11,7 @@ const APP_SHELL = [
   "./icons/apple-touch-icon.png",
   "./icons/apple-touch-icon.png?v=20261013fold1",
   "./manifest.webmanifest",
-  "./css/main.css?v=20261130incidenttiming1",
+  "./css/main.css?v=20261202historyaxis2",
   "./css/foundation.css?v=20261124ticketstatus2",
   "./css/workspace.css?v=20261116monitor5",
   "./css/entities.css?v=20261127sliceactions1",
@@ -55,7 +55,7 @@ const APP_SHELL = [
   "./reminder-notify.js?v=20260923attention7",
   "./task-query.js?v=20261120projects3",
   "./slices.js?v=20261127visiblegroups1",
-  "./overview.js?v=20261114overload1",
+  "./overview.js?v=20261202definitions1",
   "./chronicle.js?v=20261118chronicle1",
   "./history.js?v=20261117chronicle1",
   "./note-html.js?v=20261007fragments1",
@@ -67,7 +67,7 @@ const APP_SHELL = [
   "./retained-messages.js?v=20261023protocol2",
   "./chat.js?v=20261020composer1",
   "./app.js?v=20261130incidentpage1",
-  "./monitoring.js?v=20261130incidentpriority1",
+  "./monitoring.js?v=20261202historyaxis2",
   "./calls.js?v=20261124personlabels1",
   "./newsletter.js?v=20261022cancel1",
   "./customers.js?v=20261124personlabels1",

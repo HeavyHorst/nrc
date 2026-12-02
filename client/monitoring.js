@@ -12,7 +12,7 @@ window.NRCMonitoring = (() => {
   let inspectorHistoryTail = Promise.resolve();
   let registerHistoryTail = Promise.resolve();
   let registerController;
-  let period = 1;
+  let period = 1, registerHistoryTo = 0;
   let statusPages = 1, refreshTimer, searchTimer;
   let registerWindow = null;
   let pageError = false;
@@ -59,12 +59,29 @@ window.NRCMonitoring = (() => {
 
   function cachedHistory(row) {
     const cached = registerHistory.get(row.id);
-    return cached?.scope === currentWorkspaceId && cached.revision === row.revision && cached.period === period && cached.to === Math.floor(Date.now() / hour) * hour ? cached : null;
+    return cached?.scope === currentWorkspaceId && cached.revision === row.revision && cached.period === period && cached.to === registerHistoryTo ? cached : null;
   }
   function historyDisplay(row, part) {
     const cached = cachedHistory(row);
     if (!cached) return part === 'trail' ? '<span class="customer-meta">Reading history…</span>' : '—';
     return cached[part] + (part === 'trail' && Date.now() - cached.updatedAt >= historyMaxAge ? `<span class="customer-meta">${esc(cached.error || 'HISTORY UPDATING · PREVIOUS RESULT')}</span>` : '');
+  }
+
+  const historyTime = date => date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  function historyWindow({ from, to }) {
+    const start = new Date(from), end = new Date(to);
+    return esc(`${start.toLocaleDateString()} – ${end.toLocaleDateString()} · ${historyTime(start)}–${historyTime(end)}`);
+  }
+  function registerAxis(range) {
+    const hourly = period === 1, count = hourly ? 24 : period;
+    const stride = hourly ? 4 : period === 7 ? 2 : 5;
+    const ticks = [];
+    for (let i = 0; i < count; i += stride) {
+      const date = new Date(range.from + i * (hourly ? hour : 24 * hour));
+      const label = hourly ? historyTime(date) : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      ticks.push(`<span style="grid-column:${i + 1}">${esc(label)}</span>`);
+    }
+    return `<div class="monitor-history-heading"><span>HISTORY · ${hourly ? '24H' : `${period}D`}</span><small>${historyWindow(range)}</small></div><div class="monitor-history-axis monitor-history-axis--shared" style="--monitor-bars:${count}" aria-hidden="true">${ticks.join('')}</div>`;
   }
 
   function availability(result, revision, range) {
@@ -89,7 +106,6 @@ window.NRCMonitoring = (() => {
       const seconds = Math.round(Number(ns) / 1e9);
       return [Math.floor(seconds / 3600) ? `${Math.floor(seconds / 3600)} h` : '', Math.floor(seconds / 60) % 60 ? `${Math.floor(seconds / 60) % 60} min` : '', seconds % 60 ? `${seconds % 60} s` : ''].filter(Boolean).join(' ') || '0 s';
     };
-    const time = date => date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
     let healthy = 0n, failing = 0n, paused = 0n;
     const bars = buckets.map((b, i) => {
       healthy += b.healthy; failing += b.failing; paused += b.paused;
@@ -99,7 +115,7 @@ window.NRCMonitoring = (() => {
       const from = new Date(range.from + i * width), to = new Date(range.from + (i + 1) * width);
       const rawDuration = ns => `${(Number(ns) / 1e9).toLocaleString(undefined, { maximumFractionDigits: 2 })} s`;
       const label = `${from.toLocaleString()} – ${to.toLocaleString()}: ${b.failing > 0n ? 'CONDITION FAILED' : state.toUpperCase()} · conditions met ${percent(b.healthy, known)} · coverage ${percent(known, capacity - b.paused)} · INSTANCE TIME: healthy ${rawDuration(b.healthy)} · failing ${rawDuration(b.failing)} · unknown ${capacity > 0n ? rawDuration(unknown) : 'UNKNOWN'} · paused ${rawDuration(b.paused)}`;
-      const periodLabel = width === hour ? `${time(from)}–${time(to)}` : `${from.toLocaleDateString(undefined, { day: '2-digit', month: 'short' })} ${time(from)} – ${to.toLocaleDateString(undefined, { day: '2-digit', month: 'short' })} ${time(to)}`;
+      const periodLabel = width === hour ? `${historyTime(from)}–${historyTime(to)}` : `${from.toLocaleDateString(undefined, { day: '2-digit', month: 'short' })} ${historyTime(from)} – ${to.toLocaleDateString(undefined, { day: '2-digit', month: 'short' })} ${historyTime(to)}`;
       // Fractions are durations, not an inferred event order. Keep subpixel gaps
       // proportional; the separate marker makes them discoverable at any width.
       const parts = ['healthy', 'failing', 'unknown', 'paused'].map(part => {
@@ -118,12 +134,12 @@ window.NRCMonitoring = (() => {
     }).join('');
     const pending = result.pending_rollup_hours_global !== '0';
     return {
-      trail: `<div class="monitor-history-bars" style="--monitor-bars:${count}" role="group" aria-label="${count} completed ${width === hour ? 'hours' : '24-hour periods'}, oldest first; select a period for instance-time durations">${bars}</div><div class="monitor-history-axis" style="--monitor-bars:${count}" aria-hidden="true">${axis}</div><div class="monitor-history-detail" hidden></div><span class="customer-meta">${esc(new Date(range.from).toLocaleDateString())} – ${esc(new Date(range.to).toLocaleDateString())} · ${esc(time(new Date(range.from)))}–${esc(time(new Date(range.to)))}${pending ? ' · ROLLUPS PENDING (GLOBAL)' : ''}</span>`,
+      trail: `<div class="monitor-history-bars" style="--monitor-bars:${count}" role="group" aria-label="${count} completed ${width === hour ? 'hours' : '24-hour periods'}, oldest first; select a period for instance-time durations">${bars}</div><div class="monitor-history-axis monitor-history-axis--local" style="--monitor-bars:${count}" aria-hidden="true">${axis}</div><div class="monitor-history-detail" hidden></div><span class="customer-meta monitor-history-window--local">${historyWindow(range)}</span>${pending ? '<span class="customer-meta">ROLLUPS PENDING (GLOBAL)</span>' : ''}`,
       metrics: `<div class="monitor-history-metrics" title="${identities.size} observed identities · current revision · weighted by instance time"><strong>${percent(healthy, healthy + failing)}</strong><span>Coverage ${percent(healthy + failing, BigInt(count) * capacity - paused)}</span>${identities.size ? '' : '<span class="customer-meta">NO HISTORY</span>'}</div>`,
     };
   }
   async function loadRegisterHistory(token, scope, snapshot, controller) {
-    const to = Math.floor(Date.now() / hour) * hour;
+    const to = registerHistoryTo;
     const range = { from: to - period * 24 * hour, to, resolution: '1h' };
     const valid = () => token === generation && scope === currentWorkspaceId && active() && tab === 'status';
     const previous = registerHistoryTail;
@@ -326,6 +342,7 @@ window.NRCMonitoring = (() => {
   }
   function render() {
     if (!el('monitorList')) return;
+    registerHistoryTo = Math.floor(Date.now() / hour) * hour;
     const focusedMonitor = el('monitorList').contains(document.activeElement) ? document.activeElement.dataset.monitor : null;
     const scroller = el('monitorRegisterScroll');
     const previousBody = el('monitorList').querySelector('tbody');
@@ -366,7 +383,7 @@ window.NRCMonitoring = (() => {
       return node;
     };
     const headers = tab === 'status'
-      ? ['MONITOR / INSTANCES', 'CURRENT STATE', `HISTORY · ${period === 1 ? '24H' : `${period}D`}`, 'CONDITIONS MET']
+      ? ['MONITOR / INSTANCES', 'CURRENT STATE', registerAxis({ from: registerHistoryTo - period * 24 * hour, to: registerHistoryTo }), 'CONDITIONS MET']
       : ['INCIDENT', 'STATE', 'TIMING', 'ACKNOWLEDGED', 'ASSIGNEE'];
     el('monitorList').innerHTML = visible.length ? table(headers, '', tab === 'incidents' ? ' monitor-incidents-table' : '') :
       `<p class="customer-empty">${loading ? 'Reading NRC…' : tab === 'status' && page && (query || filter !== 'all') ? 'No matching monitors in this workspace.' : rows.length ? 'No matching loaded records.' : 'No records loaded.'}</p>`;

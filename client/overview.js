@@ -67,11 +67,11 @@ window.NRCOverview = (() => {
   function section(title, content, actions = "") {
     return `<section class="overview-chart"><header class="panel-header"><div><span>${title}</span>${actions}</div></header>${content}</section>`;
   }
-  function distribution(title, labels, values, total) {
-    return section(title, `<div class="overview-distribution">${labels.map((label, i) => {
+  function distribution(title, definition, labels, values, total) {
+    return section(title, `<p class="overview-note overview-definition">${definition}</p><div class="overview-distribution">${labels.map((label, i) => {
       const share = total ? values[i] / total * 100 : 0;
       return `<div class="overview-bucket"><span>${label}</span><span class="overview-bucket-track"><span style="width:${share}%"></span></span><strong>${values[i]}</strong><small>${Math.round(share)}%</small></div>`;
-    }).join("")}</div><p class="overview-note">${total} OPEN SLICES · SHARE OF SLICES</p>`);
+    }).join("")}</div>`);
   }
   function render() {
     const showLoading = loadingIndicator.update(mode === "loading" && active());
@@ -88,13 +88,13 @@ window.NRCOverview = (() => {
     const legend = `<div class="overview-legend">${labels.map((label, i) => `<span><i class="overview-${colors[i]}"></i>${label}</span>`).join("")}</div>`;
     el("overviewBody").innerHTML = section(`WORKSPACE STATUS <small>${total} UNIQUE TASKS</small>`,
       total ? `<div class="overview-bar overview-bar--hero">${segments(counts, total, true)}</div>${legend}` : '<p class="overview-note">NO TASKS IN THIS WORKSPACE</p>', refreshButton) +
-      `<div class="overview-grid">` +
-      distribution("WORK SIZE <small>TASKS PER SLICE</small>", ["0 TASKS", "1–5 TASKS", "6–15 TASKS", "16–30 TASKS", "31+ TASKS"], sizes, openSlices) +
-      distribution("BLOCKAGES <small>BLOCKED TASKS PER SLICE</small>", ["0 BLOCKED", "1–2 BLOCKED", "3+ BLOCKED"], blockages, openSlices) +
-      distribution("OLDEST OPEN TASK <small>AGE SINCE CREATION</small>", ["≤7 DAYS", "8–30 DAYS", "31–90 DAYS", "91+ DAYS", "NO OPEN TASKS"], ages, openSlices) + `</div>` +
+      `<section aria-labelledby="overviewSliceDenominator"><p id="overviewSliceDenominator" class="overview-note overview-grid-caption">SHARE OF ${openSlices} OPEN ${openSlices === 1 ? 'SLICE' : 'SLICES'} · INCLUDES EMPTY SLICES</p><div class="overview-grid">` +
+      distribution("WORK SIZE <small>TASKS PER SLICE</small>", "Includes done tasks.", ["0 TASKS", "1–5 TASKS", "6–15 TASKS", "16–30 TASKS", "31+ TASKS"], sizes, openSlices) +
+      distribution("BLOCKAGES <small>BLOCKED TASKS PER SLICE</small>", "Blocked is a flag, not a status.", ["0 BLOCKED", "1–2 BLOCKED", "3+ BLOCKED"], blockages, openSlices) +
+      distribution("OLDEST OPEN TASK <small>AGE IN COMPLETED DAYS</small>", "Since creation, not since status change.", ["≤7 DAYS", "8–30 DAYS", "31–90 DAYS", "91+ DAYS", "NO OPEN TASKS"], ages, openSlices) + `</div></section>` +
       section(`SLICE COVERAGE <small>${assignedTasks + unassignedTasks} UNIQUE TASKS</small>`,
-        `<div class="overview-bar overview-bar--coverage">${assignedTasks ? `<span class="overview-segment overview-backlog" style="flex-grow:${assignedTasks}" title="In at least one slice: ${assignedTasks}" aria-label="In at least one slice: ${assignedTasks}">${assignedTasks}</span>` : ""}${unassignedTasks ? `<span class="overview-segment overview-inprogress" style="flex-grow:${unassignedTasks}" title="Without slice: ${unassignedTasks}" aria-label="Without slice: ${unassignedTasks}">${unassignedTasks}</span>` : ""}</div><div class="overview-legend"><span><i class="overview-backlog"></i>IN AT LEAST ONE SLICE</span><span><i class="overview-inprogress"></i>WITHOUT SLICE</span></div>`) +
-      `<details class="overview-explanation"><summary>HOW TO READ THIS OVERVIEW</summary><p>Workspace status and coverage count each task once. Each distribution counts every open slice once, including empty slices. Work size includes done tasks; slice memberships may overlap. Coverage includes closed slices. Blocked is a flag, not a status. Age uses completed days since the oldest open task was created, not time in status. Without slice means membership, not assignee.</p></details>`;
+        `<p class="overview-note overview-definition">Includes closed slices.</p><div class="overview-bar overview-bar--coverage">${assignedTasks ? `<span class="overview-segment overview-backlog" style="flex-grow:${assignedTasks}" title="In at least one slice: ${assignedTasks}" aria-label="In at least one slice: ${assignedTasks}">${assignedTasks}</span>` : ""}${unassignedTasks ? `<span class="overview-segment overview-inprogress" style="flex-grow:${unassignedTasks}" title="Without slice: ${unassignedTasks}" aria-label="Without slice: ${unassignedTasks}">${unassignedTasks}</span>` : ""}</div><div class="overview-legend"><span><i class="overview-backlog"></i>IN AT LEAST ONE SLICE</span><span><i class="overview-inprogress"></i>WITHOUT SLICE</span></div>`) +
+      `<details class="overview-explanation"><summary>HOW TO READ THIS OVERVIEW</summary><p>Each distribution counts every open slice once. Slice memberships may overlap: a task can appear in several slices but counts only once in workspace status and coverage. Without slice means membership, not assignee.</p></details>`;
   }
   function init() {
     el("overviewBtn").addEventListener("click", () => window.NRCViewManager.setActiveView("overview"));
