@@ -101,6 +101,10 @@ try {
   assert.equal(await page.locator("#inspector").isVisible(), false);
   assert.equal(await page.locator("#inspector").evaluate(el => getComputedStyle(el).display), "none", "the inspector must release its layout space, not merely become invisible");
   assert.deepEqual(await page.locator(".overview-bucket strong").allTextContents(), ["0", "0", "1", "2", "0", "0", "2", "1", "0", "3", "0", "0", "0"]);
+  const distributions = page.getByRole('region', { name: 'SHARE OF 3 OPEN SLICES · INCLUDES EMPTY SLICES' });
+  assert.equal(await distributions.isVisible(), true);
+  assert.match(await distributions.innerText(), /OLDEST OPEN TASK\s+AGE IN COMPLETED DAYS\s+Since creation, not since status change\./);
+  assert.match(await page.locator('.overview-chart').last().innerText(), /SLICE COVERAGE\s+48 UNIQUE TASKS\s+Includes closed slices\./);
   const share = await page.locator(".overview-bucket-track > span").nth(2).evaluate(el => el.getBoundingClientRect().width / el.parentElement.getBoundingClientRect().width);
   assert.ok(Math.abs(share - 1 / 3) < 0.01, "bucket bars show the share of all open slices");
   assert.equal(await page.locator(".overview-explanation").getAttribute("open"), null);
@@ -109,10 +113,11 @@ try {
   await page.locator(".overview-explanation summary").click();
   // Deterministic presentation timing through the production request/dispatcher.
   await page.clock.install();
-  await page.clock.pauseAt(new Date());
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   const originalTop = (await page.locator(".overview-chart").first().boundingBox()).y;
   for (const width of [1600, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
+    assert.equal(await page.locator("#overviewBody").evaluate(el => el.scrollWidth <= el.clientWidth), true);
     const top = (await page.locator(".overview-chart").first().boundingBox()).y;
     await page.evaluate(() => { window.overviewFixture.hold = true; window.NRCOverview.refresh(); });
     assert.equal(await page.locator("#overviewBody").getAttribute("aria-busy"), "true");
@@ -138,7 +143,7 @@ try {
       if (width === 390) await page.setViewportSize({ width, height: 1400 });
       await page.screenshot({ path: `${dir}overview-loading-${width}.png` });
       if (width === 390) await page.setViewportSize({ width, height: 844 });
-      await page.clock.pauseAt(await page.evaluate(() => new Date().toISOString()));
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     }
     await page.evaluate(() => window.overviewFixture.release());
     await page.clock.runFor(1);
@@ -194,7 +199,7 @@ try {
   assert.equal(await page.evaluate(() => currentDetailTask.id.toString()), "469");
   // Let the Tasks view's debounced metadata refresh finish before measuring
   // Overview's own requests (it is not a request made by Overview).
-  await page.waitForTimeout(250);
+  await page.clock.runFor(500);
   await page.click("#overviewBtn");
   await page.waitForFunction(() => document.getElementById("overviewBody").getAttribute("aria-busy") === "false");
   await page.evaluate(() => { window.overviewFixture.large = true; window.overviewFixture.requests = []; });

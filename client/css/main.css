@@ -86,6 +86,13 @@
 .monitor-history-bars { display: grid; grid-template-columns: repeat(var(--monitor-bars, 24), minmax(0, 1fr)); gap: 2px; min-width: 0; padding-bottom: 0.5rem; }
 .monitor-history-axis { display: grid; grid-template-columns: repeat(var(--monitor-bars, 24), minmax(0, 1fr)); gap: 2px; font: var(--font-xs)/1.5 var(--font-mono); text-align: center; color: var(--text-primary); }
 .monitor-history-axis > span { min-width: 0; white-space: nowrap; overflow-wrap: normal; }
+.monitor-history-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.125rem 0.625rem; }
+.monitor-history-heading > small { color: var(--text-dim); font: var(--font-xs)/1.25 var(--font-mono); }
+.monitor-history-axis--shared { margin-top: 0.25rem; text-align: left; }
+.monitor-history-axis--shared > span { border-inline-start: var(--content-border); padding-inline-start: 0.125rem; }
+@container monitor-register (width > 700px) {
+    .monitor-history-axis--local, .monitor-table .monitor-history-window--local { display: none; }
+}
 .monitor-history-bar { display: inline-block; height: 1.25rem; background: var(--text-dim); }
 .monitor-history-bar[data-state="healthy"], .monitor-history-healthy { background: var(--status-done); }
 .monitor-history-bar[data-state="failing"], .monitor-history-failing { background: var(--accent-danger); }
@@ -268,7 +275,8 @@ button.monitor-history-bar:is(:hover, :focus-visible, [aria-pressed="true"]) { o
     .monitor-record input, .monitor-filters input, .monitor-filters select { font-size: 16px; }
 }
 @container monitor-register (max-width: 700px) {
-    .monitor-history-axis > span:nth-child(even) { visibility: hidden; }
+    .monitor-history-axis--local > span:nth-child(even) { visibility: hidden; }
+    .monitor-register-example .monitor-table:has(.monitor-history-axis--shared) thead { display: none; }
     #monitorList .monitor-table, #monitorList .monitor-table tbody { display: block; width: 100%; }
     #monitorList .monitor-table thead { display: none; }
     #monitorList .monitor-table tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0.5rem; padding: 0.75rem; }
@@ -835,9 +843,12 @@ body.sullivan-workbench #chatAttach {
 .overview-chart > .panel-header .btn { flex-shrink: 0; }
 .overview-chart > .panel-header > div > span { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.375rem 1rem; }
 .overview-chart .panel-header small { font-size: var(--font-xs); font-weight: normal; color: var(--text-dim); }
+.overview-body > section { min-width: 0; }
 .overview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem; }
 .overview-note { padding: 0.625rem; margin: 0; color: var(--text-dim); font-size: var(--font-xs); }
 .overview-note[hidden] { display: none; }
+.overview-grid-caption, .overview-definition { padding: 0; }
+.overview-grid-caption { margin-bottom: 0.5rem; }
 .overview-bar { display: flex; height: 1.5rem; min-width: 0; }
 .overview-bar--hero { margin: 0.5rem 0 1rem; height: 3.25rem; font-size: 1.125rem; }
 .overview-bar--coverage { margin: 0.5rem 0 0.75rem; height: 1.75rem; font-size: var(--font-sm); }
