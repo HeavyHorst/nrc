@@ -590,6 +590,19 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	worker_db_test_ticket_pages(t, c, fixtures[:], {search = "splitword", limit = 2}, {})
 	worker_db_test_ticket_pages(t, c, fixtures[:], {search = "afterzero", limit = 2}, {1})
 	worker_db_test_ticket_pages(t, c, fixtures[:], {search = "split\uE000word", limit = 2}, {})
+	worker_db_test_ticket_pages(t, c, fixtures[:], {search_results = true, limit = 1}, {})
+	worker_db_test_ticket_pages(
+		t, c, fixtures[:],
+		{search_results = true, ids = {"1", "0x1", "2", "18446744073709551615", "20", "999", "invalid"}, status = "open", sort = "title", limit = 1},
+		{M, 1},
+	)
+	worker_db_test_ticket_pages(t, c, fixtures[:], {search_results = true, ids = {"2", "4"}, search = "afterzero", limit = 1}, {})
+	worker_db_test_ticket_pages(t, c, fixtures[:], {search_results = true, ids = {"1", "4"}, search = "äp", limit = 1}, {1})
+	worker_db_test_ticket_pages(
+		t, c, fixtures[:],
+		{mode = "attention", sort = "id", descending = true, search_results = true, ids = {"18446744073709551615", "1", "3"}, limit = 1},
+		{1, M},
+	)
 	worker_db_test_ticket_pages(t, c, fixtures[:], {mode = "attention", sort = "id", descending = true, search = "afterzero", limit = 1}, {1})
 	worker_db_test_ticket_pages(t, c, fixtures[:], {mode = "attention", sort = "id", descending = true, follow_up = "due", limit = 1}, {2})
 	worker_db_test_ticket_pages(
