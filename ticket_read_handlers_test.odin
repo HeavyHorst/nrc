@@ -605,6 +605,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	)
 	worker_db_test_ticket_pages(t, c, fixtures[:], {mode = "attention", sort = "id", descending = true, search = "afterzero", limit = 1}, {1})
 	worker_db_test_ticket_pages(t, c, fixtures[:], {mode = "attention", sort = "id", descending = true, follow_up = "due", limit = 1}, {2})
+	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "follow_up_at", follow_up = "due", priority = "normal", descending = true, limit = 1}, {2})
 	worker_db_test_ticket_pages(
 		t,
 		c,
