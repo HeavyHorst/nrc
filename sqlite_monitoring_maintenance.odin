@@ -17,6 +17,7 @@ sqlite_monitor_maintenance :: proc(store: ^db.Store, request: ^db.Request, outpu
 	if virtual.arena_init_growing(&arena) != nil do return sql.NOMEM
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
+	if rc := sqlite_monitor_rank_backfill(store); rc != sql.OK do return rc
 	through := request.monitor_through
 	if through == 0 {
 		if request.monitor_cursor != 0 do return sql.CONSTRAINT
@@ -62,6 +63,8 @@ sqlite_monitor_maintenance :: proc(store: ^db.Store, request: ^db.Request, outpu
 		}
 	}
 	// Materialize the bounded page before updates remove rows from its index.
+	// Aging changes nonzero freshness to another nonzero value and clears
+	// streaks; neither affects display ranks at any requested snapshot time.
 	for row in rows[:count] {
 		monitor, found, rc := sqlite_read_asset(store, row.workspace, "", row.monitor_id, true, check_visibility = false)
 		if rc != sql.OK do return rc

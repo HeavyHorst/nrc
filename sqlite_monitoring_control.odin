@@ -104,6 +104,7 @@ sqlite_control_monitor_instance :: proc(store: ^db.Store, request: ^db.Request, 
 	if rc = sqlite_projection_write(store, "UPDATE monitor_runs SET revision=CASE WHEN revision=?3 THEN ?4 ELSE revision END,evaluated_at=max(evaluated_at,?4) WHERE workspace=?1 AND monitor_id=?2", request.workspace, &monitor, {monitor.updated_at, at}); rc != sql.OK do return rc
 	monitor.updated_at = at
 	if rc = sqlite_projection_write(store, "UPDATE assets SET updated_at=?3 WHERE workspace=?1 AND id=?2", request.workspace, &monitor, {at}); rc != sql.OK do return rc
+	if rc = sqlite_refresh_monitor_rank(store, request.workspace, r.monitor_id); rc != sql.OK do return rc
 	if rc = sqlite_projection_write(store, `INSERT INTO monitor_actions VALUES(?1,?2,?3,?4,?5,?6)
  ON CONFLICT(workspace,monitor_id) DO UPDATE SET revision=excluded.revision,actor=excluded.actor,subject=excluded.subject,receipt=excluded.receipt`, request.workspace, &monitor, {at, request.actor, request.subject, string(request.body[4:])}); rc != sql.OK do return rc
 	actions := [3]string{"instance_paused", "instance_resumed", "instance_retired"}

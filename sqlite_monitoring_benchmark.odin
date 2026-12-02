@@ -31,6 +31,7 @@ Monitor_Bench_Read :: enum {
 	history_first,
 	history_next,
 	status_workspace,
+	status_workspace_fresh,
 	status_filtered,
 	status_instance_first,
 	status_instance_next,
@@ -63,7 +64,10 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 		writer, rc := db.open(path, create = true)
 		if !testing.expect_value(t, rc, sql.OK) do return
 		defer db.close(&writer)
-		if !sqlite_monitor_bench_seed(t, &writer, n) do return
+		// Fixed as-of times on either side of the stale boundary, independent
+		// of how long it takes to seed the fixture or time other cases.
+		run_epoch := nrc_time_unix_nanos() - 1_000_000_000
+		if !sqlite_monitor_bench_seed(t, &writer, n, run_epoch) do return
 		reader, read_rc := db.open(path, read_only = true)
 		if !testing.expect_value(t, read_rc, sql.OK) do return
 		defer db.close(&reader)
@@ -82,7 +86,7 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 				assert(db.commit(&writer) == sql.OK)
 			}
 			body: [64]byte
-			request := sqlite_monitor_bench_read_request(kind, body[:], n)
+			request := sqlite_monitor_bench_read_request(kind, body[:], n, run_epoch)
 			// History's first poll may capture pause evidence for disabled monitors,
 			// so production routes it via the writer even when a snapshot exists.
 			store := db.read_eligible(request) ? &reader : &writer
@@ -94,7 +98,7 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 				defer db.destroy_command_output(&output)
 				if !testing.expect_value(t, sqlite_monitor_bench_commit(store, &request, &output), sql.OK) do return
 				if !testing.expectf(t, output.count == 1, "%v returned %d frames", kind, output.count) do return
-				if !testing.expectf(t, sqlite_monitor_bench_validate(kind, request, output.frames[0].payload, n), "%v invalid response at N=%d", kind, n) do return
+				if !testing.expectf(t, sqlite_monitor_bench_validate(kind, request, output.frames[0].payload, n, run_epoch), "%v invalid response at N=%d", kind, n) do return
 				expected = sqlite_monitor_bench_hash(output.frames[0].payload)
 			}
 			pilot_rounds := 1
@@ -114,12 +118,12 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 			if !testing.expectf(t, checksum == expected * u64(rounds), "%v changed response at N=%d", kind, n) do return
 			fmt.printf("SQLITE_MONITORING,%v,%d,%d,%d\n", kind, n, rounds, elapsed)
 		}
-		if !sqlite_monitor_bench_assign(t, &writer, &reader, n) do return
-		if !sqlite_monitor_bench_apply(t, &writer, &reader, n) do return
+		if !sqlite_monitor_bench_assign(t, &writer, &reader, n, run_epoch) do return
+		if !sqlite_monitor_bench_apply(t, &writer, &reader, n, run_epoch) do return
 	}
 }
 
-sqlite_monitor_bench_apply :: proc(t: ^testing.T, writer, reader: ^db.Store, n: int) -> bool {
+sqlite_monitor_bench_apply :: proc(t: ^testing.T, writer, reader: ^db.Store, n: int, run_epoch: i64) -> bool {
 	identities: [MONITOR_BENCH_INSTANCES]string
 	rows: [MONITOR_BENCH_INSTANCES]pr.Monitor_Observation
 	defer for identity in identities do delete(identity)
@@ -143,7 +147,7 @@ sqlite_monitor_bench_apply :: proc(t: ^testing.T, writer, reader: ^db.Store, n: 
 				wire[:],
 			)
 			assert(length > 2)
-			request := sqlite_monitor_bench_request(.C_ApplyMonitorRun, wire[2:length], 1000 + i64(sequence))
+			request := sqlite_monitor_bench_request(.C_ApplyMonitorRun, wire[2:length], run_epoch + 10_000 + i64(sequence))
 			output := db.Command_Output {
 				limit = MONITOR_BENCH_OUTPUT_LIMIT,
 			}
@@ -201,7 +205,7 @@ sqlite_monitor_bench_request :: proc(opcode: pr.Opcode, body: []byte, timestamp:
 	}
 }
 
-sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bool {
+sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int, run_epoch: i64 = 0) -> bool {
 	groups := n / MONITOR_BENCH_INSTANCES
 	wire: [4096]byte
 	config :: `","evaluator":"checker","enabled":true,"interval_ns":60,"timeout_ns":10,"failures":1,"recoveries":1,"missing":3,"webhooks":[]}`
@@ -216,6 +220,9 @@ sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 	defer if sql.get_autocommit(store.db) == 0 do db.rollback(store)
 	for group in 0 ..= groups {
 		preview: string = group == 0 ? firing_preview : (group == groups ? no_runs_preview : recovered_preview)
+		allocated := false
+		if run_epoch != 0 do preview, allocated = strings.replace_all(preview, `"interval_ns":60`, `"interval_ns":1000000`)
+		defer if allocated do delete(preview)
 		size := pr.serializeCreateAssetRequest(
 			{
 				asset_type = .Monitor,
@@ -279,7 +286,7 @@ sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 					wire[:],
 				)
 				if !testing.expect(t, size > 2) do return false
-				request = sqlite_monitor_bench_request(.C_ApplyMonitorRun, wire[2:size], MONITOR_BENCH_OPENED + i64(group + sequence - 1))
+				request = sqlite_monitor_bench_request(.C_ApplyMonitorRun, wire[2:size], run_epoch + MONITOR_BENCH_OPENED + i64(group + sequence - 1))
 				output := db.Command_Output {
 					limit = MONITOR_BENCH_OUTPUT_LIMIT,
 				}
@@ -298,7 +305,7 @@ sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 	return testing.expect_value(t, db.commit(store), sql.OK)
 }
 
-sqlite_monitor_bench_read_request :: proc(kind: Monitor_Bench_Read, body: []byte, n: int) -> db.Request {
+sqlite_monitor_bench_read_request :: proc(kind: Monitor_Bench_Read, body: []byte, n: int, run_epoch: i64) -> db.Request {
 	endian.put_u32(body, .Big, MONITOR_BENCH_CORRELATION)
 	request: db.Request
 	switch kind {
@@ -319,13 +326,13 @@ sqlite_monitor_bench_read_request :: proc(kind: Monitor_Bench_Read, body: []byte
 		if kind == .history_next {
 			endian.put_u64(body[12:], .Big, 1) // First accepted run gets capture ID 1.
 			endian.put_u64(body[20:], .Big, MONITOR_BENCH_PAGE)
-			endian.put_i64(body[28:], .Big, MONITOR_BENCH_OPENED)
+			endian.put_i64(body[28:], .Big, run_epoch + MONITOR_BENCH_OPENED)
 		}
 		request = sqlite_monitor_bench_request(.C_MonitorHistory, body[:37])
-	case .status_workspace, .status_filtered, .status_instance_first, .status_instance_next, .status_instance_byte_limit:
+	case .status_workspace, .status_workspace_fresh, .status_filtered, .status_instance_first, .status_instance_next, .status_instance_byte_limit:
 		if kind == .status_instance_first || kind == .status_instance_next || kind == .status_instance_byte_limit do endian.put_u64(body[4:], .Big, 1)
 		if kind == .status_instance_next do endian.put_u64(body[12:], .Big, MONITOR_BENCH_PAGE)
-		endian.put_i64(body[21:], .Big, nrc_time_unix_nanos())
+		endian.put_i64(body[21:], .Big, run_epoch + (1_000_000 if kind == .status_workspace_fresh else 10_000_000))
 		body[29] = MONITOR_BENCH_PAGE
 		length := 31
 		if kind == .status_filtered {
@@ -335,7 +342,7 @@ sqlite_monitor_bench_read_request :: proc(kind: Monitor_Bench_Read, body: []byte
 		request = sqlite_monitor_bench_request(.C_QueryMonitorStatus, body[:length])
 	case .incidents_first, .incidents_cross_priority:
 		if kind == .incidents_cross_priority {
-			endian.put_i64(body[4:], .Big, MONITOR_BENCH_OPENED)
+			endian.put_i64(body[4:], .Big, run_epoch + MONITOR_BENCH_OPENED)
 			endian.put_u64(body[12:], .Big, 2) // The oldest/lowest-ID firing episode.
 			body[21] = 1
 		}
@@ -349,7 +356,7 @@ sqlite_monitor_bench_read_request :: proc(kind: Monitor_Bench_Read, body: []byte
 	return request
 }
 
-sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Request, frame: []byte, n: int) -> bool {
+sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Request, frame: []byte, n: int, run_epoch: i64) -> bool {
 	if len(frame) < 6 do return false
 	correlation, _ := endian.get_u32(frame[2:], .Big)
 	if correlation != MONITOR_BENCH_CORRELATION do return false
@@ -377,7 +384,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 		if history {
 			at, _ := endian.get_i64(frame[30:], .Big)
 			capture, _ := endian.get_u64(frame[len(frame) - 9:], .Big)
-			if at != MONITOR_BENCH_OPENED || capture != 1 || frame[len(frame) - 1] != 0 do return false
+			if at != run_epoch + MONITOR_BENCH_OPENED || capture != 1 || frame[len(frame) - 1] != 0 do return false
 		} else {
 			at, _ := endian.get_i64(frame[30:], .Big)
 			requested, _ := endian.get_i64(request.body[36:], .Big)
@@ -410,7 +417,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 			}
 		}
 		fmt.printf("SQLITE_MONITORING_PAGE,status_instance_byte_limit,%d,%d,%d\n", n, len(page.rows), len(frame))
-	case .status_workspace, .status_filtered, .status_instance_first, .status_instance_next:
+	case .status_workspace, .status_workspace_fresh, .status_filtered, .status_instance_first, .status_instance_next:
 		page: Monitor_Status_Page
 		if opcode != .S_MonitorStatusPage ||
 		   json.unmarshal(frame[6:], &page) != nil ||
@@ -420,8 +427,20 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 		   page.cursor_id != page.rows[MONITOR_BENCH_PAGE - 1].id {
 			return false
 		}
+		if kind == .status_workspace_fresh && page.cursor_rank != 6 do return false
 		for row, i in page.rows {
-			if kind == .status_workspace || kind == .status_filtered {
+			if kind == .status_workspace_fresh {
+				// One firing group, then the group with no runs, then healthy groups.
+				group := 0 if i == 0 else (n / MONITOR_BENCH_INSTANCES if i == 1 else i - 1)
+				rank := 0 if i == 0 else (4 if i == 1 else 6)
+				status := "firing" if i == 0 else ("unknown" if i == 1 else "healthy")
+				counts: [9]u64
+				if i != 1 do counts[rank] = MONITOR_BENCH_INSTANCES
+				if row.id != fmt.aprintf("%d", group * (MONITOR_BENCH_INSTANCES + 1) + 1) ||
+				   row.monitor_id != row.id || row.status != status || row.counts != counts {
+					return false
+				}
+			} else if kind == .status_workspace || kind == .status_filtered {
 				group := i + (kind == .status_filtered ? 1 : 0)
 				id, ok := strconv.parse_u64(row.id)
 				if !ok ||
@@ -462,7 +481,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 			   row.payload != fmt.aprintf("host-%02d", MONITOR_BENCH_INSTANCES - i) ||
 			   json.unmarshal(transmute([]byte)row.preview, &record) != nil ||
 			   record.status != (firing ? "firing" : "recovered") ||
-			   record.opened_at != fmt.aprintf("%d", MONITOR_BENCH_OPENED + (firing ? 0 : last_group)) {
+			   record.opened_at != fmt.aprintf("%d", run_epoch + MONITOR_BENCH_OPENED + i64(firing ? 0 : last_group)) {
 				return false
 			}
 		}
@@ -514,8 +533,8 @@ sqlite_monitor_bench_assign_once :: proc(writer: ^db.Store, revision: i64) -> bo
 	return id == 2 && updated == revision + 1
 }
 
-sqlite_monitor_bench_assign :: proc(t: ^testing.T, writer, reader: ^db.Store, n: int) -> bool {
-	revision: i64 = MONITOR_BENCH_OPENED
+sqlite_monitor_bench_assign :: proc(t: ^testing.T, writer, reader: ^db.Store, n: int, run_epoch: i64) -> bool {
+	revision := run_epoch + MONITOR_BENCH_OPENED
 	pilot_rounds :: 32
 	accepted := 0
 	start := clock.now_monotonic()

@@ -36,6 +36,7 @@ sqlite_put_asset :: proc(store: ^db.Store, workspace: string, a: ^pr.Asset, inse
 	if rc != sql.OK do return rc
 	if a.asset_type == .Monitor {
 		if rc = sqlite_monitor_register_lanes(store, workspace, a); rc != sql.OK do return rc
+		if rc = sqlite_refresh_monitor_rank(store, workspace, a.asset_id); rc != sql.OK do return rc
 	}
 	if !insert_only {
 		if rc = sqlite_projection_write(store, "DELETE FROM asset_attachments WHERE workspace=?1 AND asset_id=?2", workspace, a, nil); rc != sql.OK do return rc
