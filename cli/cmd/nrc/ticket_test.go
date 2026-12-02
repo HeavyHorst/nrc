@@ -1,10 +1,25 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	p "github.com/heavyhorst/nrc/protocol-go"
+	"github.com/spf13/cobra"
 )
+
+func TestTicketSearchMinimumLength(t *testing.T) {
+	for _, cmd := range []*cobra.Command{ticketCommand("list"), ticketSearchCommand()} {
+		args := []string{" 😀ä "}
+		if cmd.Name() == "list" {
+			args = append([]string{"--search"}, args...)
+		}
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "at least 3 characters") {
+			t.Errorf("%s: expected a search length error, got %v", cmd.Name(), err)
+		}
+	}
+}
 
 func TestTicketCommandContract(t *testing.T) {
 	for _, action := range []string{"create", "update", "list"} {

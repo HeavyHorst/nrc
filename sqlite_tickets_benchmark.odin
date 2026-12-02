@@ -163,7 +163,7 @@ sqlite_ticket_bench_seed_thread :: proc(store: ^db.Store, arena: ^virtual.Arena,
 		n + (2 if rare else 1),
 		n + (3 if rare else 4),
 	)
-	body := "Request body with qx" if i % 100 == 0 else "Request body"
+	body := "Request body with qxy" if i % 100 == 0 else "Request body"
 	a := pr.Asset {
 		asset_id        = u64(i),
 		asset_type      = .Ticket,
@@ -287,7 +287,7 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 			total = sqlite_ticket_bench_fanout(parent, n)
 			first = total
 		case "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss":
-			q.search = "qx" if label == "short_hit" else "no-such-term" if label == "trigram_miss" else "late needle"
+			q.search = "qxy" if label == "short_hit" else "no-such-term" if label == "trigram_miss" else "late needle"
 			q.limit = 4
 			stride, total = -100, 0 if label == "trigram_miss" else n / 100
 		case "search_results", "search_results_next":

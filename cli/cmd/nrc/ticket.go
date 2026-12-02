@@ -11,6 +11,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heavyhorst/nrc/cli/pkg/conn"
 	"github.com/heavyhorst/nrc/cli/pkg/output"
@@ -241,7 +242,17 @@ func ticketCommand(action string) *cobra.Command {
 	}
 	if action == "list" {
 		c.Flags().Bool("follow-up-due", false, "Only tickets with follow-up at or before now")
-		c.Flags().String("search", "", "Case-insensitive title/requester/body search")
+		c.Flags().String("search", "", "Case-insensitive title/requester/body search (at least 3 characters)")
+		c.Args = func(cmd *cobra.Command, args []string) error {
+			if err := cobra.NoArgs(cmd, args); err != nil {
+				return err
+			}
+			query, _ := cmd.Flags().GetString("search")
+			if query = strings.TrimSpace(query); query != "" && utf8.RuneCountInString(query) < 3 {
+				return &conn.InvalidArgumentError{Err: fmt.Errorf("ticket search requires at least 3 characters")}
+			}
+			return nil
+		}
 	}
 	if action == "create" || action == "reply" || action == "internal-note" {
 		c.Flags().String("body", "", "Message body")
@@ -303,6 +314,8 @@ func ticketCommand(action string) *cobra.Command {
 			return nil
 		}
 		if action == "list" {
+			query, _ := cmd.Flags().GetString("search")
+			query = strings.ToLower(strings.TrimSpace(query))
 			priority, _ := cmd.Flags().GetString("priority")
 			if cmd.Flags().Changed("priority") && !p.ValidTicketPriority(priority) {
 				return fmt.Errorf("invalid ticket priority")
@@ -363,8 +376,7 @@ func ticketCommand(action string) *cobra.Command {
 						match = false
 					}
 				}
-				q, _ := cmd.Flags().GetString("search")
-				if q != "" && !strings.Contains(strings.ToLower(ticketString(v.Metadata, "title")+" "+ticketString(v.Metadata, "requester")+" "+v.Body), strings.ToLower(q)) {
+				if query != "" && !strings.Contains(strings.ToLower(ticketString(v.Metadata, "title")+" "+ticketString(v.Metadata, "requester")+" "+v.Body), query) {
 					match = false
 				}
 				if match {
@@ -547,8 +559,11 @@ func ticketSearchCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			query := strings.TrimSpace(args[0])
 			top, _ := cmd.Flags().GetInt("top")
-			if query == "" || top < 1 || top > 100 {
-				return &conn.InvalidArgumentError{Err: fmt.Errorf("ticket search requires a nonblank query and --top between 1 and 100")}
+			if utf8.RuneCountInString(query) < 3 {
+				return &conn.InvalidArgumentError{Err: fmt.Errorf("ticket search requires at least 3 characters")}
+			}
+			if top < 1 || top > 100 {
+				return &conn.InvalidArgumentError{Err: fmt.Errorf("--top must be between 1 and 100")}
 			}
 			status, _ := cmd.Flags().GetString("status")
 			priority, _ := cmd.Flags().GetString("priority")
