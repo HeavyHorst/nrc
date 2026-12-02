@@ -26,6 +26,7 @@ import hm "core:container/handle_map"
 import nbio "nbio/poly"
 import pr "protocol"
 import "spsc"
+import db "workspace_db"
 
 // Connection_Handle is a generational handle referencing a specific connection instance.
 Connection_Handle :: hm.Handle64
@@ -84,6 +85,7 @@ connection_remove :: proc(conn: ^NRC_Connection) {
 	}
 	// Ephemeral browser read state belongs to this allocation, including direct
 	// fixture removal and shutdown paths that skip logical user cleanup.
+	delete(conn.ticket_read_pending)
 	delete(conn.ticket_read_cursors)
 	_, _ = hm.remove(&td.connections_by_handle, conn.handle)
 	assert(td.retained_connection_count > 0)
@@ -1022,7 +1024,8 @@ NRC_Connection :: struct #align (64) {
 
 	// ============ FEATURE STATE ============
 	workspace:                                ^Workspace_State, // Cached workspace state for connection-scoped handlers
-	ticket_read_cursors:                      map[pr.AssetID]pr.AssetID,
+	ticket_read_pending:                      map[u64]u64, // Last watermark per ticket during upload.
+	ticket_read_cursors:                      []db.Ticket_Read_Cursor, // Finalized snapshot, sorted by ID.
 	ticket_read_snapshot:                     u32,
 	ticket_read_upload:                       u32,
 	ticket_read_generation:                   u64,

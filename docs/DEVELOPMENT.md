@@ -121,7 +121,24 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 16
+## SQLite schema 17
+
+Unfiltered ticket pages sorted by contact, status or assignee now use indexed
+sort keys, with descending ticket ID as the tie-breaker in both directions.
+Contact title changes update linked tickets in the same transaction. Queries
+with actor-dependent contact titles, filters or search use the previous reader.
+
+Stop writers and back up the data directory. On each schema-16 shard, apply
+`workspace_db/ticket_register_sorts.sql` with `sqlite3 -bail` inside
+`BEGIN IMMEDIATE` / `COMMIT`, then run the schema-17 `projection-builder` on
+that shard. While backfill is pending, all four indexed ticket sorts use the
+previous reader. Before reopening, check `PRAGMA user_version` (17),
+`PRAGMA integrity_check`, `PRAGMA foreign_key_check`, an empty
+`ticket_company_backfill`, and matching counts in `ticket_metadata`,
+`ticket_company_sort` and `ticket_register_sort`. Restore the stopped backup
+to roll back.
+
+## Historical SQLite schema 16 migration
 
 Unfiltered ticket pages sorted by company title use separate ascending and
 descending indexes. Both keep descending ticket ID as the tie-breaker. A

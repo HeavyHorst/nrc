@@ -654,7 +654,10 @@ Request: opcode `u16`, correlation ID `u32`, then a UTF-8 JSON object (at most
 Response: opcode `u16`, correlation ID `u32`, JSON byte length `u32`, JSON,
 asset count `u16`, full-content flag `u8`, then ordinary binary assets. The JSON
 contains `has_more`, `total_count` (before the cursor), `cursor`, and an `activity`
-array aligned with the assets. Activity contains `unread`, `waiting`, `latest`
+array aligned with the assets. In `attention` mode, or when the request sets
+`omit_total_count: true`, the response sets `total_count_omitted: true` and
+`total_count: 0`. Use `has_more` to continue; the zero is not a count.
+Activity contains `unread`, `waiting`, `latest`
 (incoming asset ID as a string), and `timestamp` (nanoseconds as a string).
 Register and attention responses carry asset headers, never conversation bodies.
 An internal note or a read acknowledgement does not answer a customer follow-up.

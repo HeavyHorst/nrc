@@ -23,16 +23,41 @@ test_sqlite_ticket_company_page_tracks_link_changes :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, rc, sql.OK) do return
 	defer db.close(&store)
 	workspace :: "tickets"
-	preview :: `{"version":1,"title":"Ticket","status":"open","assignee":"","company_id":"20","contact_id":"","requester":"","requester_name":""}`
+	preview :: `{"version":1,"title":"Ticket","status":"open","assignee":"Änne","company_id":"20","contact_id":"20","requester":"","requester_name":""}`
 	attachment := [1]pr.Attachment{{file_id = task_query_test_bytes("f1"), filename = task_query_test_bytes("details.txt"), size = 123}}
-	ticket := pr.Asset{asset_id = 10, asset_type = .Ticket, created_at = -5, preview = task_query_test_bytes(preview), attachments = attachment[:]}
-	company := pr.Asset{asset_id = 20, asset_type = .CustomerCompany, preview = task_query_test_bytes(`{"version":1,"title":"Äpfel"}`)}
-	check :: proc(t: ^testing.T, store: ^db.Store, key: string, total: int, activity := Ticket_Activity{waiting = true, latest = "10", timestamp = "-5"}) {
+	ticket := pr.Asset {
+		asset_id    = 10,
+		asset_type  = .Ticket,
+		created_at  = -5,
+		preview     = task_query_test_bytes(preview),
+		attachments = attachment[:],
+	}
+	company := pr.Asset {
+		asset_id   = 20,
+		asset_type = .CustomerCompany,
+		preview    = task_query_test_bytes(`{"version":1,"title":"Äpfel"}`),
+	}
+	check :: proc(
+		t: ^testing.T,
+		store: ^db.Store,
+		key: string,
+		total: int,
+		activity := Ticket_Activity{waiting = true, latest = "10", timestamp = "-5"},
+		sort := "company_id",
+	) {
 		wire: [128]byte
-		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(`{"sort":"company_id","limit":1}`), wire[:])
+		query := fmt.aprintf(`%s"sort":"%s","limit":1}`, "{", sort); defer delete(query)
+		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(query), wire[:])
 		reads := [1]db.Ticket_Read_Cursor{{id = 10, through = 11}}
-		request := db.Request{opcode = .C_QueryTickets, workspace = "tickets", body = wire[2:n], ticket_reads = reads[:]}
-		output := db.Command_Output{limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE + size_of(db.Command_Frame)}
+		request := db.Request {
+			opcode       = .C_QueryTickets,
+			workspace    = "tickets",
+			body         = wire[2:n],
+			ticket_reads = reads[:],
+		}
+		output := db.Command_Output {
+			limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE + size_of(db.Command_Frame),
+		}
 		defer db.destroy_command_output(&output)
 		if !testing.expect_value(t, sqlite_query_tickets(store, &request, &output), sql.OK) do return
 		if !testing.expect_value(t, output.count, 1) do return
@@ -64,33 +89,54 @@ test_sqlite_ticket_company_page_tracks_link_changes :: proc(t: ^testing.T) {
 	assert(db.begin(&store) == sql.OK)
 	assert(sqlite_put_asset(&store, workspace, &ticket, insert_only = true) == sql.OK)
 	check(t, &store, "# 20", 1)
+	check(t, &store, "# 20", 1, sort = "contact_id")
+	check(t, &store, "änne", 1, sort = "assignee")
 	assert(sqlite_put_asset(&store, workspace, &company, insert_only = true) == sql.OK)
 	check(t, &store, "äpfel", 1)
+	check(t, &store, "äpfel", 1, sort = "contact_id")
 	assert(db.commit(&store) == sql.OK)
 	// The migrated shard must read correctly before the builder fills its index.
 	assert(db.begin(&store) == sql.OK)
-	assert(sql.exec(store.db, "DELETE FROM ticket_company_sort; INSERT INTO ticket_company_backfill VALUES(1)", nil, nil, nil) == sql.OK)
+	assert(
+		sql.exec(
+			store.db,
+			"DELETE FROM ticket_company_sort; DELETE FROM ticket_register_sort; INSERT INTO ticket_company_backfill VALUES(1)",
+			nil,
+			nil,
+			nil,
+		) ==
+		sql.OK,
+	)
 	check(t, &store, "äpfel", 1)
+	check(t, &store, "äpfel", 1, sort = "contact_id")
+	check(t, &store, "open", 1, sort = "status")
 	assert(db.commit(&store) == sql.OK)
 	assert(sqlite_rebuild_projections(&store) == sql.OK)
 	assert(db.begin(&store) == sql.OK)
 	check(t, &store, "äpfel", 1)
+	check(t, &store, "äpfel", 1, sort = "contact_id")
 	assert(db.commit(&store) == sql.OK)
 	assert(db.begin(&store) == sql.OK)
 	company.preview = task_query_test_bytes(`{"version":1,"title":"Zebra"}`)
 	assert(sqlite_put_asset(&store, workspace, &company) == sql.OK)
-	entry := pr.Asset{asset_type = .TicketEntry, parent_type = .Asset, parent_id = ticket.asset_id}
+	entry := pr.Asset {
+		asset_type  = .TicketEntry,
+		parent_type = .Asset,
+		parent_id   = ticket.asset_id,
+	}
 	for kind, i in ([?]string{`{"kind":"customer_reply"}`, `{"kind":"customer_reply"}`, `{"kind":"public_reply"}`, `{"kind":"customer_reply"}`}) {
 		entry.asset_id, entry.created_at = u64(11 + i), i64(-2 - i)
 		entry.preview = task_query_test_bytes(kind)
 		assert(sqlite_put_asset(&store, "foreign" if i == 3 else workspace, &entry, insert_only = true) == sql.OK)
 	}
 	check(t, &store, "zebra", 1, {unread = 1, latest = "12", timestamp = "-2"})
+	check(t, &store, "zebra", 1, {unread = 1, latest = "12", timestamp = "-2"}, sort = "contact_id")
 	db.rollback(&store)
 	assert(db.begin(&store) == sql.OK)
 	check(t, &store, "äpfel", 1)
 	assert(sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, &company, nil) == sql.OK)
 	check(t, &store, "# 20", 1)
+	check(t, &store, "# 20", 1, sort = "contact_id")
 	assert(sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, &ticket, nil) == sql.OK)
 	check(t, &store, "", 0)
 	assert(db.commit(&store) == sql.OK)
@@ -108,17 +154,31 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 	defer db.close(&store)
 	assert(db.begin(&store) == sql.OK)
 	for preview, i in ([?]string{`{"title":"A"}`, `{"title":"Z\"\\☃"}`}) {
-		company := pr.Asset{asset_id = u64(i + 10), asset_type = .CustomerCompany, preview = task_query_test_bytes(preview)}
+		company := pr.Asset {
+			asset_id   = u64(i + 10),
+			asset_type = .CustomerCompany,
+			preview    = task_query_test_bytes(preview),
+		}
 		assert(sqlite_put_asset(&store, "tickets", &company, insert_only = true) == sql.OK)
 		linked := fmt.aprintf(`%s"company_id":"%d",%s`, "{", company.asset_id, preview[1:]); defer delete(linked)
-		ticket := pr.Asset{asset_id = u64(i + 1), asset_type = .Ticket, preview = task_query_test_bytes(linked)}
+		ticket := pr.Asset {
+			asset_id   = u64(i + 1),
+			asset_type = .Ticket,
+			preview    = task_query_test_bytes(linked),
+		}
 		assert(sqlite_put_asset(&store, "tickets", &ticket, insert_only = true) == sql.OK)
 	}
 	query :: proc(t: ^testing.T, store: ^db.Store, body: string, budget, count: int, cursor: string, more: bool) -> int {
 		wire: [256]byte
 		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:])
-		request := db.Request{opcode = .C_QueryTickets, workspace = "tickets", body = wire[2:n]}
-		output := db.Command_Output{limit = budget + size_of(db.Command_Frame)}
+		request := db.Request {
+			opcode    = .C_QueryTickets,
+			workspace = "tickets",
+			body      = wire[2:n],
+		}
+		output := db.Command_Output {
+			limit = budget + size_of(db.Command_Frame),
+		}
 		defer db.destroy_command_output(&output)
 		if !testing.expect_value(t, sqlite_query_tickets(store, &request, &output), sql.OK) do return 0
 		if !testing.expect_value(t, output.count, 1) do return 0
@@ -150,9 +210,168 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 		if full_size == 0 do return
 		query(t, &store, body, full_size, 2, "2", false)
 		query(t, &store, body, full_size - 1, 1, "1", true)
-		next := `{"sort":"title","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}` if sort == "title" else `{"sort":"company_id","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}`
+		next :=
+			`{"sort":"title","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}` if sort == "title" else `{"sort":"company_id","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}`
 		query(t, &store, next, full_size - 1, 1, "2", false)
 	}
+	assert(db.commit(&store) == sql.OK)
+}
+
+@(test)
+test_sqlite_ticket_attention_byte_boundary :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-attention-budget-*", context.allocator)
+	assert(err == nil)
+	defer {os.remove_all(dir); delete(dir)}
+	path := fmt.caprintf("%s/shard.sqlite3", dir); defer delete(path)
+	store, rc := db.open(path, create = true)
+	assert(rc == sql.OK)
+	defer db.close(&store)
+	assert(db.begin(&store) == sql.OK)
+	for i in 1 ..= 3 {
+		filename := fmt.aprintf("file-%d.txt", i); defer delete(filename)
+		file_id := fmt.aprintf("file-%d", i); defer delete(file_id)
+		attachments := [2]pr.Attachment {
+			{file_id = task_query_test_bytes(file_id), filename = task_query_test_bytes(filename), size = u64(i * 11)},
+			{file_id = task_query_test_bytes("extra"), filename = task_query_test_bytes("extra.txt"), size = 13},
+		}
+		preview := `{"version":1,"title":"Ticket","status":"open"}`
+		if i == 1 do preview = `{"version":1,"title":"Ticket","status":"open","follow_up_at":"1"}`
+		ticket := pr.Asset {
+			asset_id    = u64(i),
+			asset_type  = .Ticket,
+			owner       = task_query_test_bytes("bob"),
+			created_at  = -i64(i * 100),
+			preview     = task_query_test_bytes(preview),
+			attachments = attachments[:3 - i],
+		}
+		assert(sqlite_put_asset(&store, "tickets", &ticket, insert_only = true) == sql.OK)
+	}
+	for id in 10 ..< 19 {
+		entry := pr.Asset {
+			asset_id    = u64(id),
+			asset_type  = .TicketEntry,
+			parent_type = .Asset,
+			parent_id   = 1,
+			created_at  = -200,
+			preview     = task_query_test_bytes(`{"kind":"customer_reply"}`),
+		}
+		assert(sqlite_put_asset(&store, "tickets", &entry, insert_only = true) == sql.OK)
+	}
+	reply := pr.Asset {
+		asset_id    = 19,
+		asset_type  = .TicketEntry,
+		parent_type = .Asset,
+		parent_id   = 2,
+		created_at  = -50,
+		preview     = task_query_test_bytes(`{"kind":"public_reply"}`),
+	}
+	assert(sqlite_put_asset(&store, "tickets", &reply, insert_only = true) == sql.OK)
+	negative_cursor_id :: u64(1) << 63
+	check :: proc(t: ^testing.T, store: ^db.Store, body: string, budget: int, ids: []u64, cursor: string, more: bool) -> int {
+		wire: [256]byte
+		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:])
+		reads := [1]db.Ticket_Read_Cursor{{id = 3, through = 3}}
+		req := db.Request {
+			opcode       = .C_QueryTickets,
+			workspace    = "tickets",
+			actor        = "alice",
+			timestamp    = 1_000_000,
+			body         = wire[2:n],
+			ticket_reads = reads[:],
+		}
+		output := db.Command_Output {
+			limit = budget + size_of(db.Command_Frame),
+		}
+		defer db.destroy_command_output(&output)
+		if !testing.expect_value(t, sqlite_query_tickets(store, &req, &output), sql.OK) do return 0
+		if !testing.expect_value(t, output.count, 1) do return 0
+		frame := output.frames[0].payload
+		if !testing.expect_value(t, pr.get_opcode(frame), .S_TicketPage) do return 0
+		length, _ := endian.get_u32(frame[6:], .Big)
+		pos := 10 + int(length)
+		arena: virtual.Arena
+		assert(virtual.arena_init_growing(&arena) == nil)
+		defer virtual.arena_destroy(&arena)
+		context.allocator = virtual.arena_allocator(&arena)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(frame[10:pos], &page) == nil)
+		rows, _ := endian.get_u16(frame[pos:], .Big)
+		if !testing.expect_value(t, int(rows), len(ids)) || !testing.expect_value(t, len(page.activity), len(ids)) do return 0
+		cursor_number := "-9223372036854775808" if cursor == "9223372036854775808" else cursor
+		testing.expect_value(t, page.cursor, Ticket_Cursor{cursor, cursor_number, ""})
+		testing.expect_value(t, page.has_more, more)
+		testing.expect_value(t, page.total_count_omitted, true)
+		pos += 3
+		for id, i in ids {
+			attachments: [2]pr.Attachment
+			asset, end, parse_err := pr.parseAssetFromPayload(frame, pos, attachments[:])
+			if !testing.expect_value(t, parse_err, nil) do return 0
+			pos = end
+			testing.expect_value(t, asset.asset_id, id)
+			if id == negative_cursor_id {
+				testing.expect_value(t, len(asset.attachments), 0)
+				testing.expect_value(t, page.activity[i], Ticket_Activity{unread = 1, waiting = true, latest = "9223372036854775808", timestamp = "-400"})
+				continue
+			}
+			if !testing.expect_value(t, len(asset.attachments), 3 - int(id)) do return 0
+			if id < 3 {
+				testing.expect_value(t, string(asset.attachments[0].filename), fmt.aprintf("file-%d.txt", id))
+				testing.expect_value(t, asset.attachments[0].size, id * 11)
+			}
+			if id == 1 {
+				testing.expect_value(t, string(asset.attachments[1].filename), "extra.txt")
+				testing.expect_value(t, asset.attachments[1].size, u64(13))
+			}
+			expected := Ticket_Activity {
+				unread    = 0 if id == 3 else 1,
+				waiting   = true,
+				latest    = fmt.aprint(id),
+				timestamp = fmt.aprint(-i64(id * 100)),
+			}
+			if id == 1 do expected = {
+				unread        = 10,
+				waiting       = true,
+				follow_up_due = true,
+				latest        = "18",
+				timestamp     = "-100",
+			}
+			if id == 2 do expected = {
+				unread    = 1,
+				waiting   = false,
+				latest    = "2",
+				timestamp = "-50",
+			}
+			testing.expect_value(t, page.activity[i], expected)
+		}
+		testing.expect_value(t, pos, len(frame))
+		return len(frame)
+	}
+	body :: `{"mode":"attention","sort":"id","descending":true,"limit":3,"read_snapshot":1}`
+	full := check(t, &store, body, pr.MAX_PROTOCOL_PAYLOAD_SIZE, {3, 2, 1}, "1", false)
+	if full == 0 do return
+	check(t, &store, body, full, {3, 2, 1}, "1", false)
+	check(t, &store, body, full - 1, {3, 2}, "2", true)
+	check(
+		t,
+		&store,
+		`{"mode":"attention","sort":"id","descending":true,"limit":3,"read_snapshot":1,"cursor":{"id":"2","number":"2"}}`,
+		full - 1,
+		{1},
+		"1",
+		false,
+	)
+	negative_ticket := pr.Asset {
+		asset_id   = negative_cursor_id,
+		asset_type = .Ticket,
+		created_at = -400,
+		preview    = task_query_test_bytes(`{"title":"Negative sort key","status":"open"}`),
+	}
+	assert(sqlite_put_asset(&store, "tickets", &negative_ticket, insert_only = true) == sql.OK)
+	signed_body :: `{"mode":"attention","sort":"id","descending":true,"limit":4,"read_snapshot":1}`
+	signed_full := check(t, &store, signed_body, pr.MAX_PROTOCOL_PAYLOAD_SIZE, {3, 2, 1, negative_cursor_id}, "9223372036854775808", false)
+	if signed_full == 0 do return
+	check(t, &store, signed_body, signed_full, {3, 2, 1, negative_cursor_id}, "9223372036854775808", false)
+	check(t, &store, signed_body, signed_full - 1, {3, 2, 1}, "1", true)
 	assert(db.commit(&store) == sql.OK)
 }
 
@@ -231,10 +450,11 @@ worker_db_test_ticket_pages :: proc(t: ^testing.T, c: ^NRC_Connection, fixtures:
 		item := send_queue_pop(c); defer frame_lease_dispose(&item.lease)
 		frame := frame_lease_data(item.lease); _, h, _ := ws.readFrameHeader(frame)
 		end := min(start + q.limit, len(ids))
+		omit_total := q.mode == "attention" || q.omit_total_count
 		page := Ticket_Page_Metadata {
 			has_more            = end < len(ids),
-			total_count         = q.omit_total_count ? 0 : len(ids),
-			total_count_omitted = q.omit_total_count,
+			total_count         = omit_total ? 0 : len(ids),
+			total_count_omitted = omit_total,
 		}
 		if end > start do page.activity = make([dynamic]Ticket_Activity, 0, end - start, a)
 		assets := make([]pr.Asset, end - start, a)
@@ -301,7 +521,9 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 			asset_id = 4,
 			asset_type = .Ticket,
 			created_at = 40,
-			preview = task_query_test_bytes(`{"title":"delta","status":"waiting_customer","priority":"low","requester":"visitor@example.test"}`),
+			preview = task_query_test_bytes(
+				`{"title":"delta","status":"waiting_customer","priority":"low","follow_up_at":"01","requester":"visitor@example.test"}`,
+			),
 		},
 		{asset_id = max(u64), asset_type = .Ticket, created_at = 50, preview = task_query_test_bytes(`{"title":"omega","status":"open"}`)},
 		{asset_id = 6, asset_type = .Ticket, preview = task_query_test_bytes("invalid")},
@@ -368,6 +590,15 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	worker_db_test_ticket_pages(t, c, fixtures[:], {search = "splitword", limit = 2}, {})
 	worker_db_test_ticket_pages(t, c, fixtures[:], {search = "afterzero", limit = 2}, {1})
 	worker_db_test_ticket_pages(t, c, fixtures[:], {search = "split\uE000word", limit = 2}, {})
+	worker_db_test_ticket_pages(t, c, fixtures[:], {mode = "attention", sort = "id", descending = true, search = "afterzero", limit = 1}, {1})
+	worker_db_test_ticket_pages(t, c, fixtures[:], {mode = "attention", sort = "id", descending = true, follow_up = "due", limit = 1}, {2})
+	worker_db_test_ticket_pages(
+		t,
+		c,
+		fixtures[:],
+		{mode = "attention", sort = "id", descending = true, status = "closed", assignee = "alice", company = "22", priority = "normal", limit = 1},
+		{2},
+	)
 	worker_db_test_ticket_pages(
 		t,
 		c,
@@ -387,24 +618,24 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 			query: Ticket_Query,
 			ids:   []u64,
 		}{{{mode = "entries", parent = "1", limit = 2}, {11, 12, 10, 13}}, {{mode = "entries", parent = "999", limit = 2}, {}}, {{mode = "attention", sort = "id", descending = true, limit = 1}, {4, 2, 1, M}}, {{mode = "attention", sort = "id", descending = true, limit = 1, omit_total_count = true}, {4, 2, 1, M}}, {{search = "NEEDLE", limit = 2}, {1}}, {{search = "malformed needle", limit = 2}, {1}}, {{search = "äPFEL", limit = 2}, {1}}, {{search = "absent", limit = 2}, {}}, {{priority = "normal", limit = 1}, {2, M}}, {{follow_up = "due", limit = 1}, {2}}, {{status = "open", assignee = "alice", company = "20", limit = 1}, {1}}, {{search_results = true, ids = {"1", "4", "999"}, limit = 1}, {4, 1}}}) {worker_db_test_ticket_pages(t, c, fixtures[:], f.query, f.ids)}
-	worker_db_test_ticket_send(
-		c,
-		`{"mode":"read","read_snapshot":7,"read_start":true,"read_end":true,"read":{"1":"12","4":"4","6":"99","999":"99","20":"99"}}`,
-		1301,
-	)
+	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":7,"read_start":true,"read":{"4":"4","1":"10","6":"99"}}`, 1301)
+	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":7,"read_end":true,"read":{"1":"12","999":"99","20":"99"}}`, 1300)
 	worker_db_test_pump(t)
-	if testing.expect_value(t, send_queue_len(c), 1) {item := send_queue_pop(c); frame_lease_dispose(&item.lease)}
+	if testing.expect_value(t, send_queue_len(c), 2) {
+		for _ in 0 ..< 2 {item := send_queue_pop(c); frame_lease_dispose(&item.lease)}
+	}
 	testing.expect_value(t, c.ticket_read_snapshot, u32(7)); testing.expect_value(t, len(c.ticket_read_cursors), 3)
-	testing.expect_value(t, c.ticket_read_cursors[1], pr.AssetID(12))
-	worker_db_test_ticket_pages(
-		t,
-		c,
-		fixtures[:],
-		{mode = "attention", sort = "id", descending = true, limit = 1, omit_total_count = true, read_snapshot = 7},
-		{2, 1, M},
-	)
+	for omit_total in ([?]bool{false, true}) {
+		worker_db_test_ticket_pages(
+			t,
+			c,
+			fixtures[:],
+			{mode = "attention", sort = "id", descending = true, limit = 1, omit_total_count = omit_total, read_snapshot = 7},
+			{2, 1, M},
+		)
+	}
 	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "unread", limit = 2, read_snapshot = 7}, {4, 2, 1, M, 3})
-	// Queue ownership: overwrite the connection map after submission, not the snapshot.
+	// The second upload supersedes the first before either completion reaches the worker.
 	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":8,"read_start":true,"read_end":true,"read":{"1":"10"}}`, 1302)
 	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":8,"read_start":true,"read_end":true,"read":{"2":"2"}}`, 1303)
 	worker_db_test_pump(t)
@@ -415,7 +646,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 		item = send_queue_pop(c); frame_lease_dispose(&item.lease)
 	}
 	testing.expect_value(t, c.ticket_read_snapshot, u32(8)); testing.expect_value(t, len(c.ticket_read_cursors), 1)
-	testing.expect_value(t, c.ticket_read_cursors[2], pr.AssetID(2))
+	if len(c.ticket_read_cursors) == 1 do testing.expect_value(t, c.ticket_read_cursors[0], db.Ticket_Read_Cursor{2, 2})
 	errors := [3]string{"Ticket read snapshot unavailable", "Invalid ticket read upload", "Invalid ticket query"}
 	for query, i in ([3]string{`{"read_snapshot":7}`, `{"mode":"read","read_snapshot":8,"read":{"1":"5"}}`, `{"priority":null}`}) {
 		worker_db_test_ticket_send(c, query, u32(1310 + i)); worker_db_test_pump(t)
