@@ -144,7 +144,7 @@ sqlite_project_asset :: proc(store: ^db.Store, workspace: string, asset: ^pr.Ass
 		)
 		return sqlite_projection_write(
 			store,
-			"INSERT INTO customer_metadata VALUES(?1,?2,?3,?4,?5,?6,?7)",
+			"INSERT INTO customer_metadata VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
 			workspace,
 			asset,
 			{
@@ -153,6 +153,7 @@ sqlite_project_asset :: proc(store: ^db.Store, workspace: string, asset: ^pr.Ass
 				i64(m.archived ? 1 : 0),
 				i64(customer_preview_is_active_contact(asset.preview, context.allocator) ? 1 : 0),
 				m.email,
+				i64(asset.asset_type == .CustomerCompany ? 1 : 0),
 			},
 		)
 	case .Ticket:

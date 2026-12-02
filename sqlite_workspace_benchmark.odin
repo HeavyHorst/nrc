@@ -48,6 +48,7 @@ benchmark_sqlite_workspace :: proc(t: ^testing.T) {
 				preview    = transmute([]byte)string(`{"version":1,"title":"Common Contact"}`),
 			}
 			if i % 20 == 2 do contact.preview = transmute([]byte)string(`{"version":1,"title":"Quartz Contact"}`)
+			if i == n / 2 + 3 do contact.preview = transmute([]byte)string(`{"version":1,"title":"Sapphire Contact"}`)
 			assert(sqlite_put_asset(&store, "bench", &contact, true) == sql.OK)
 			source, target := contact.asset_id, company.asset_id
 			if i % 40 == 2 {source, target = target, source}
@@ -63,7 +64,7 @@ benchmark_sqlite_workspace :: proc(t: ^testing.T) {
 			)
 		}
 		assert(db.commit(&store) == sql.OK)
-		for label in ([?]string{"calendar_first", "calendar_cursor", "customers_first", "customers_archived", "customers_search_cursor", "customers_contact_cursor", "overview", "overview_open_slices"}) {
+		for label in ([?]string{"calendar_first", "calendar_cursor", "customers_first", "customers_archived", "customers_search_cursor", "customers_contact_cursor", "customers_rare_cursor", "customers_no_match", "overview", "overview_open_slices"}) {
 			wire: [256]byte
 			length: int
 			request := db.Request {
@@ -81,13 +82,15 @@ benchmark_sqlite_workspace :: proc(t: ^testing.T) {
 				}
 				if label == "calendar_cursor" {q.has_cursor = true; q.cursor = {i64(n / 2), 0, u64(n / 2)}}
 				length = pr.serializeCalendarRequest(q, wire[:]); request.opcode = .C_QueryCalendar
-			case "customers_first", "customers_archived", "customers_search_cursor", "customers_contact_cursor":
+			case "customers_first", "customers_archived", "customers_search_cursor", "customers_contact_cursor", "customers_rare_cursor", "customers_no_match":
 				q := pr.SearchCustomersRequest {
 					limit          = 16,
 					correlation_id = 73,
 				}
 				if label == "customers_search_cursor" {q.query = transmute([]byte)string("needle"); q.after_company_id = u64(n / 2)}
 				if label == "customers_contact_cursor" {q.query = transmute([]byte)string("quartz"); q.after_company_id = u64(n / 2)}
+				if label == "customers_rare_cursor" {q.query = transmute([]byte)string("sapphire"); q.after_company_id = u64(n / 2)}
+				if label == "customers_no_match" {q.query = transmute([]byte)string("absent"); q.after_company_id = u64(n / 2)}
 				q.include_archived = label == "customers_archived"
 				length = pr.serializeSearchCustomersRequest(q, wire[:]); request.opcode = .C_SearchCustomers
 			case "overview", "overview_open_slices":
@@ -161,7 +164,7 @@ sqlite_workspace_bench_validate :: proc(t: ^testing.T, store: ^db.Store, request
 		count, _ := endian.get_u16(p[10:], .Big)
 		cursor, _ := endian.get_u64(p[22:], .Big)
 		return testing.expect(t, count == 16 && p[12] == 1 && cursor == u64(label == "calendar_cursor" ? n / 2 + 16 : 16))
-	case "customers_first", "customers_archived", "customers_search_cursor", "customers_contact_cursor":
+	case "customers_first", "customers_archived", "customers_search_cursor", "customers_contact_cursor", "customers_rare_cursor", "customers_no_match":
 		if !testing.expect(t, len(p) >= 29 && pr.get_opcode(p) == .S_CustomerSearchPage) do return false
 		count, _ := endian.get_u16(p[23:], .Big)
 		total, _ := endian.get_u32(p[19:], .Big)
@@ -170,6 +173,8 @@ sqlite_workspace_bench_validate :: proc(t: ^testing.T, store: ^db.Store, request
 		if label == "customers_archived" {want_total, want_cursor = n, 16}
 		if label == "customers_search_cursor" {want_total, want_cursor = n / 10, n / 2 + 160}
 		if label == "customers_contact_cursor" {want_total, want_cursor = n / 20, n / 2 + 302}
+		if label == "customers_rare_cursor" do return testing.expect(t, count == 1 && p[10] == 0 && total == 1 && cursor == u64(n / 2 + 3), label)
+		if label == "customers_no_match" do return testing.expect(t, count == 0 && p[10] == 0 && total == 0 && cursor == 0, label)
 		return testing.expect(t, count == 16 && p[10] == 1 && total == u32(want_total) && cursor == u64(want_cursor), label)
 	case "overview":
 		if !testing.expect(t, len(p) >= 103 && pr.get_opcode(p) == .S_WorkspaceOverview) do return false
