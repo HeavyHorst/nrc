@@ -77,7 +77,7 @@ separate SQL workload.
 | `C_GraphQuery`, `C_GraphShortestPath`, `C_GraphRank`, `C_GraphDegree`, `C_GraphCommonNeighbors` | Each operation; fixed reachable graph vs growing graph; filters and direction; bounded results vs disconnected paths |
 | `C_ListTaskSlices`, `C_SearchCustomers`, `C_QueryCalendar` | Slice register and member growth; customer name/filter and keyset pages; task-backed dates, one-off appointments and recurring expansion in a fixed window |
 | `C_GetWorkspaceOverview`, `C_ListHistory` | Overview aggregates; workspace, entity and edge endpoint scope; public vs private visibility; first and continuation pages |
-| `C_QueryTickets` | Pages vs read-cursor upload; sort and filter variants, attention with/without total; continuation; no search, short search, trigram hit/miss; fixed and growing entries per ticket |
+| `C_QueryTickets` | Pages vs read-cursor upload; sort and filter variants; Attention pagination without totals; no search, short search, trigram hit/miss; fixed and growing entries per ticket |
 | `C_ApplyTransaction` | Each supported operation kind; mixed writes; commit vs rollback; batch size and affected graph/projection fan-out separately |
 | `C_ApplyMonitorRun`, `C_GetMonitorState`, `C_MonitorHistory`, `C_QueryMonitorStatus` | Run acceptance/replay and state transitions; state hit/miss; history page; monitor status budgets/filters |
 | `C_ListIncidents`, `C_ListOpenIncidents`, `C_ControlMonitorInstance`, `C_ActOnIncident`, `C_MonitorDelivery`, `Monitor_Maintenance` | Incident sort/filter/cursor, bounded open lists; control and action transitions; delivery listing/claim/settlement; idle vs due maintenance batches |
@@ -278,6 +278,23 @@ markers into SQLite, the same benchmark gave these warm handler means in ms:
 The handler still scans the input snapshot in memory. A nonempty snapshot
 adds a bounded index lookup for page IDs; this can cost more than it saves
 with a small snapshot, particularly on continuation pages.
+
+Set `BENCH_SQLITE_TICKETS=1` and `BENCH_TICKET_REGISTER_SORTS=1` to rerun just
+the unfiltered contact, status and assignee sorts. This uses the same cases
+as the matrix: seven rows for contact, 25 for status and assignee, exact totals
+and a cursor from the actual first page. Warm handler means after the schema-17
+change, in ms (first / next):
+
+| Tickets | Contact | Status | Assignee |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.402 / 0.481 | 0.578 / 0.662 | 0.573 / 0.716 |
+| 10,000 | 0.400 / 0.493 | 0.630 / 0.740 | 0.604 / 0.745 |
+| 100,000 | 0.424 / 0.516 | 0.663 / 0.776 | 0.648 / 0.739 |
+
+Set `BENCH_SQLITE_TICKETS=1` and `BENCH_TICKET_ATTENTION=1` to run the
+unfiltered Attention cases in descending ID order. The 25-row fixture checks
+the first and continuation pages, including activity, cursor and `has_more`.
+Attention no longer computes an exact total.
 
 Portal account timings include parsing, SQLite, response serialization and
 commit. Login fetches an existing hash; password mutations store precomputed
