@@ -659,6 +659,16 @@ PRAGMA foreign_keys=ON;`,
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM customer_trigrams f JOIN customer_search_docs d ON d.docid=f.rowid
  WHERE customer_trigrams MATCH 'quartz' AND d.workspace=x'77' AND d.asset_id=x'0000000000000030'`)
 	testing.expect(t, indexed_rc == sql.OK && indexed == 1)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, execute(&store, `
+ INSERT INTO assets(workspace,id,asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview,payload)
+ VALUES(x'77',x'0000000000000031',13,0,zeroblob(8),x'',1,1,0,0,x'',x'');
+ INSERT INTO ticket_metadata VALUES(x'77',x'0000000000000031',x'',x'',x'',x'',x'',x'',x'',x'757267656e74',42);`), sql.OK)
+	testing.expect_value(t, execute(&store, #load("ticket_priority_due.sql", string)), sql.OK)
+	testing.expect_value(t, execute(&store, "COMMIT"), sql.OK)
+	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_priority_due
+ WHERE workspace=x'77' AND priority=x'757267656e74' AND follow_up_at>0 AND follow_up_at<=42`)
+	testing.expect(t, indexed_rc == sql.OK && indexed == 1)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")

@@ -121,7 +121,19 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 20
+## SQLite schema 21
+
+Priority-filtered ticket follow-ups can select pages and count exact matches
+from a covering index. The query and its time cutoff are unchanged.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/ticket_priority_due.sql` to each schema-20 shard with
+`sqlite3 -bail` inside `BEGIN IMMEDIATE` / `COMMIT`. SQLite builds the index
+from existing ticket metadata; no projection rebuild is needed. For older
+shards, apply the preceding migrations in order. Verify `PRAGMA user_version`
+(21), `PRAGMA integrity_check`, and `PRAGMA foreign_key_check` before restarting.
+
+## Historical SQLite schema 20
 
 Customer search uses an FTS5 trigram index over the existing lowercase search
 projection. Triggers maintain it in the same transaction as projection writes.
