@@ -301,11 +301,6 @@ sqlite_ticket_candidate :: proc(
 	if q.follow_up == "due" && !due do return sql.OK
 	if q.status != "" && m.status != q.status || q.assignee != "" && m.assignee != q.assignee || q.company != "" && m.company_id != q.company do return sql.OK
 	if q.mode == "attention" && m.assignee != "" && m.assignee != request.actor do return sql.OK
-	if q.search_results {
-		selected := false
-		for value in q.ids {n, _ := strconv.parse_u64(value); if n == id {selected = true; break}}
-		if !selected do return sql.OK
-	}
 	local, s: ^sql.Statement
 	defer if prepared_activity == nil do sql.finalize(local)
 	activity_column: c.int
@@ -549,13 +544,34 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 	} else {
 		defer sql.exec(
 			store.db,
-			"DROP TABLE IF EXISTS temp.nrc_ticket_candidates; DROP TABLE IF EXISTS temp.nrc_ticket_reads; DROP TABLE IF EXISTS temp.nrc_ticket_hits",
+			"DROP TABLE IF EXISTS temp.nrc_ticket_candidates; DROP TABLE IF EXISTS temp.nrc_ticket_reads; DROP TABLE IF EXISTS temp.nrc_ticket_hits; DROP TABLE IF EXISTS temp.nrc_ticket_requested",
 			nil,
 			nil,
 			nil,
 		)
 		rc := sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID", nil, nil, nil)
 		if rc != sql.OK do return rc
+		metadata_source := "ticket_metadata m"
+		requested: map[u64]bool
+		if q.search_results && q.mode != "entries" {
+			rc = sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_requested(id BLOB PRIMARY KEY) WITHOUT ROWID", nil, nil, nil)
+			if rc != sql.OK do return rc
+			s: ^sql.Statement
+			rc = sql.prepare_v2(store.db, "INSERT INTO temp.nrc_ticket_requested VALUES(?1)", -1, &s, nil)
+			if rc != sql.OK do return rc
+			defer sql.finalize(s)
+			requested = make(map[u64]bool, len(q.ids), a)
+			for value in q.ids {
+				id, _ := strconv.parse_u64(value)
+				if requested[id] do continue
+				requested[id] = true
+				if rc = sql.bind_id(s, 1, id); rc != sql.OK do return rc
+				if rc = sql.step(s); rc != sql.DONE do return rc
+				if rc = sql.reset(s); rc != sql.OK do return rc
+			}
+			// Keep the bounded ID set outermost even when a projected filter has an index.
+			metadata_source = "temp.nrc_ticket_requested ids CROSS JOIN ticket_metadata m ON m.asset_id=ids.id"
+		}
 		// Apply projected filters before ranking. Text search and attention still
 		// need bodies or per-actor reply state to decide which tickets qualify.
 		title_key := q.sort == "title"
@@ -581,7 +597,8 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			if rc != sql.OK do return rc
 			source := fmt.aprintf(
 				`SELECT m.asset_id,m.title,m.requester,m.requester_name,a.payload_encoding,a.payload_raw_len,a.payload
- FROM ticket_metadata m CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id WHERE %s`,
+ FROM %s CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id WHERE %s`,
+				metadata_source,
 				filter,
 				allocator = a,
 			)
@@ -621,7 +638,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			indexed_page = sql.column_int64(s, 0) != 0
 			if indexed_page && !q.omit_total_count do page.total_count = int(sql.column_int64(s, 1))
 		}
-		candidates: map[u64]bool
+		candidates := requested
 		// The continuation needs two index ranges, so it takes more saved
 		// inserts to pay for the extra candidate query.
 		min_reads_to_filter := 128 if cursor == 0 else 256
@@ -696,12 +713,22 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				source: cstring
 				if !ranked_page && !fast {
 					if q.mode == "attention" do filter = fmt.aprintf("%s AND m.assignee IN (x'',?2)", filter, allocator = a)
-					source = strings.clone_to_cstring(fmt.aprintf("SELECT m.asset_id FROM ticket_metadata m WHERE %s", filter, allocator = a), a)
+					source = strings.clone_to_cstring(fmt.aprintf("SELECT m.asset_id FROM %s WHERE %s", metadata_source, filter, allocator = a), a)
 				}
 				if fast do source = `SELECT asset_id,status,assignee,company_id,priority,follow_up_at FROM ticket_metadata INDEXED BY ticket_assignee WHERE workspace=?1 AND assignee=?2 AND asset_id<=?3 AND asset_id>=?4
  UNION ALL SELECT asset_id,status,assignee,company_id,priority,follow_up_at FROM ticket_metadata INDEXED BY ticket_assignee WHERE workspace=?1 AND assignee=x'' AND ?2!=x'' AND asset_id<=?3 AND asset_id>=?4 ORDER BY asset_id DESC`
 				if fast && q.search != "" do source = `SELECT h.id,m.status,m.assignee,m.company_id,m.priority,m.follow_up_at FROM temp.nrc_ticket_hits h CROSS JOIN ticket_metadata m
  WHERE h.id BETWEEN ?4 AND ?3 AND m.workspace=?1 AND m.asset_id=h.id AND m.assignee IN (x'',?2) ORDER BY h.id DESC`
+				if fast && q.search_results {
+					query := fmt.aprintf(
+						`SELECT ids.id,m.status,m.assignee,m.company_id,m.priority,m.follow_up_at FROM %s
+ WHERE ids.id BETWEEN ?4 AND ?3 AND m.workspace=?1 AND m.assignee IN (x'',?2)%s ORDER BY ids.id DESC`,
+						metadata_source,
+						q.search == "" ? "" : " AND ids.id IN (SELECT id FROM temp.nrc_ticket_hits)",
+						allocator = a,
+					)
+					source = strings.clone_to_cstring(query, a)
+				}
 				if ranked_page {
 					join := " CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id"
 					key := `max(a.created_at,coalesce((SELECT e.created_at FROM ticket_entry_metadata e
