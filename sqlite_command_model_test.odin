@@ -20,16 +20,17 @@ SQLite_Command_Model :: struct {
 	system_updates:          [2]i64,
 }
 
-// Logical snapshot of every persistent table, including history, ID floors and
-// projections. Hex preserves embedded NULs; typeof preserves SQL types, and
-// JSON framing preserves boundaries (the schema contains no REAL columns).
+// Logical snapshot of persistent rows, including history, ID floors and
+// projections. Read FTS shadow tables, not the virtual tables: contentless
+// indexes do not support full scans. Hex preserves embedded NULs; typeof
+// preserves SQL types, and JSON framing preserves boundaries.
 // Sort complete rows rather than relying on physical layout or index order.
 sqlite_command_snapshot :: proc(store: ^db.Store) -> (snapshot: [dynamic]byte, why: string) {
 	tables: ^sql.Statement
 	query :: `SELECT name, 'SELECT json_group_array(r) FROM (SELECT json_array(' ||
  (SELECT group_concat('typeof("' || replace(name,'"','""') || '") || '':'' || hex("' || replace(name,'"','""') || '")', ',') FROM pragma_table_info(s.name)) ||
  ') r FROM "' || replace(name,'"','""') || '" ORDER BY r)'
- FROM sqlite_schema s WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`
+ FROM pragma_table_list s WHERE s.schema='main' AND s.type IN ('table','shadow') AND s.name NOT LIKE 'sqlite_%' ORDER BY s.name`
 	if sql.prepare_v2(store.db, query, -1, &tables, nil) != sql.OK do return snapshot, "snapshot table enumeration"
 	defer sql.finalize(tables)
 	for {
