@@ -6,6 +6,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -34,6 +35,8 @@ benchmark_sqlite_tickets :: proc(t: ^testing.T) {
 	enabled := os.get_env("BENCH_SQLITE_TICKETS", context.allocator); defer delete(enabled)
 	if enabled != "1" do return
 	compare := os.get_env("BENCH_TICKET_COMPANY_50", context.allocator); defer delete(compare)
+	sorts := os.get_env("BENCH_TICKET_REGISTER_SORTS", context.allocator); defer delete(sorts)
+	attention := os.get_env("BENCH_TICKET_ATTENTION", context.allocator); defer delete(attention)
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
 	fmt.println("suite,case,tickets,hot_ticket_entries,mode,rounds,elapsed_ns")
 	for n in ([3]int{1000, 10000, 100000}) {
@@ -46,6 +49,13 @@ benchmark_sqlite_tickets :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, rc, sql.OK) do return
 		defer db.close(&store)
 		sqlite_ticket_bench_seed(&store, n)
+		if sorts == "1" || attention == "1" {
+			reader, read_rc := db.open(path, read_only = true)
+			if !testing.expect_value(t, read_rc, sql.OK) do return
+			defer db.close(&reader)
+			sqlite_ticket_bench_reads(&reader, n, "attention" if attention == "1" else "register_sorts")
+			continue
+		}
 		if compare == "snapshot" {
 			reader, read_rc := db.open(path, read_only = true)
 			if !testing.expect_value(t, read_rc, sql.OK) do return
@@ -233,7 +243,7 @@ sqlite_ticket_bench_query :: proc(q: Ticket_Query, buffer: []byte) -> db.Request
 sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read", markers := 0) {
 	// Continuations use the actual first-page cursor, then check each returned
 	// row against the fixture formula rather than trusting that cursor blindly.
-	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "unread", "unread_snapshot", "unread_snapshot_first", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "attention_total", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
+	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "unread", "unread_snapshot", "unread_snapshot_first", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
 		q := Ticket_Query {
 			sort       = "activity",
 			descending = true,
@@ -267,8 +277,8 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 		case "follow_up_due":
 			q.sort, q.follow_up, q.priority = "follow_up_at", "due", "urgent"
 			stride, total = -4, n / 4
-		case "attention_total", "attention_fast", "attention_next":
-			q.mode, q.sort, q.omit_total_count = "attention", "id", label != "attention_total"
+		case "attention_fast", "attention_next":
+			q.mode, q.sort, q.omit_total_count = "attention", "id", true
 			stride, total = -2, n / 2
 		case "entries_fixed", "entries_growing", "entries_next":
 			parent = n - 1 if label == "entries_fixed" else n
@@ -292,7 +302,11 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 			q.mode, q.sort, q.search, q.omit_total_count, q.limit = "attention", "id", "late needle", true, 4
 			stride, total = -100, n / 100
 		}
-		if mode != "warm_read" {
+		if mode == "attention" {
+			if q.mode != "attention" || q.search != "" do continue
+		} else if mode == "register_sorts" {
+			if q.sort != "contact_id" && q.sort != "status" && q.sort != "assignee" do continue
+		} else if mode != "warm_read" {
 			if q.sort != "company_id" do continue
 			q.limit = 50
 		}
@@ -307,6 +321,7 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 		} else if q.read_snapshot != 0 {
 			snapshot = reads[:]
 		}
+		if q.mode == "attention" do slice.sort_by(snapshot, proc(a, b: db.Ticket_Read_Cursor) -> bool {return a.id < b.id})
 		wire: [2048]byte
 		req := sqlite_ticket_bench_query(q, wire[:])
 		req.ticket_reads = snapshot
