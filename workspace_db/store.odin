@@ -11,12 +11,13 @@ Store :: struct {
 	metrics:               ^pr.DatabaseStats, // Executor-owned handle; atomic port counters only.
 	db:                    ^sql.Database,
 	read_only:             bool,
+	monitor_rank_pages:    [4]^sql.Statement, // One projected workspace query per status filter, on readers only.
 	// Fixed finalization program, owned exclusively by this connection.
 	slice_statements:      [64]^sql.Statement,
 	slice_statement_count: int,
 }
 
-SCHEMA_VERSION :: 17
+SCHEMA_VERSION :: 18
 APPLICATION_ID :: 0x4e524351
 SCHEMA ::
 	#load("schema.sql", string) +
@@ -35,7 +36,8 @@ SCHEMA ::
 	#load("incident_pagination.sql", string) +
 	#load("incident_priority.sql", string) +
 	#load("ticket_company_page.sql", string) +
-	#load("ticket_register_sorts.sql", string)
+	#load("ticket_register_sorts.sql", string) +
+	#load("monitor_rank_projection.sql", string)
 
 // create permits initialization of an empty database only. Existing NRC files
 // must match the schema version; other databases are never adopted or migrated.
@@ -101,6 +103,10 @@ initialize :: proc(store: ^Store, create: bool) -> c.int {
 close :: proc(store: ^Store) -> c.int {
 	if store.db == nil do return sql.OK
 	clear_slice_statements(store)
+	for &stmt in store.monitor_rank_pages {
+		if stmt != nil do sql.finalize(stmt)
+		stmt = nil
+	}
 	status := sql.close(store.db)
 	if status == sql.OK do store.db = nil
 	return status

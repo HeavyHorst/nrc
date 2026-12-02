@@ -303,14 +303,18 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-status-*", context.allocator)
 	if !testing.expect(t, err == nil) do return
 	defer os.remove_all(dir)
-	store, rc := db.open(strings.clone_to_cstring(fmt.aprintf("%s/model.db", dir)), true)
+	path := strings.clone_to_cstring(fmt.aprintf("%s/model.db", dir))
+	store, rc := db.open(path, true)
 	if !testing.expect_value(t, rc, sql.OK) do return
 	defer db.close(&store)
+	reader, reader_rc := db.open(path, read_only = true)
+	if !testing.expect_value(t, reader_rc, sql.OK) do return
+	defer testing.expect_value(t, db.close(&reader), sql.OK)
 	output := db.Command_Output {
 		limit = 1024 * 1024,
 	}; defer db.destroy_command_output(&output)
-	execute :: proc(store: ^db.Store, output: ^db.Command_Output, wire: []byte, at: i64, actor := "alice", workspace := "w") -> c.int {
-		db.destroy_command_output(output); output.limit = 1024 * 1024
+	execute :: proc(store: ^db.Store, output: ^db.Command_Output, wire: []byte, at: i64, actor := "alice", workspace := "w", output_limit := 1024 * 1024) -> c.int {
+		db.destroy_command_output(output); output.limit = output_limit
 		r := db.Request {
 			opcode    = pr.get_opcode(wire),
 			workspace = workspace,
@@ -392,6 +396,7 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 		workspace := "w",
 		search := "",
 		state_filter: u8 = 0,
+		output_limit := 1024 * 1024,
 	) -> (
 		Monitor_Status_Page,
 		c.int,
@@ -408,7 +413,7 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 			copy(body[34:], transmute([]byte)search)
 			n = 34 + len(search)
 		}
-		rc := execute(store, output, body[:n], at, "viewer", workspace)
+		rc := execute(store, output, body[:n], at, "viewer", workspace, output_limit)
 		if rc != sql.OK do return {}, rc
 		page: Monitor_Status_Page
 		if len(output.frames) != 1 do return {}, sql.CORRUPT
@@ -419,7 +424,7 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 		return page, sql.OK
 	}
 	at := base + 4_000_000_000
-	page, status := query(&store, &output, 0, at, 16)
+	page, status := query(&reader, &output, 0, at, 16)
 	if !testing.expect_value(t, status, sql.OK) do return
 	if !testing.expect_value(t, len(page.rows), 9) do return
 	expected := [9]string{"2", "3", "4", "8", "5", "9", "7", "1", "6"}
@@ -428,23 +433,54 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 	testing.expect_value(t, page.rows[2].status, "error") // Failed run with zero instances.
 	testing.expect_value(t, page.rows[3].status, "no_data") // No maintenance needed for stale display.
 	testing.expect_value(t, page.rows[7].counts, ([9]u64{6 = 18, 7 = 1, 8 = 1}))
+	// Simulate the migration queue for a disabled monitor that will not run.
+	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
+	queue_disabled :: `DELETE FROM monitor_rank_intervals WHERE id=x'0000000000000006';
+ INSERT INTO monitor_rank_backfill SELECT workspace,id FROM assets WHERE id=x'0000000000000006'`
+	if !testing.expect_value(t, sql.exec(store.db, queue_disabled, nil, nil, nil), sql.OK) do return
+	if !testing.expect_value(t, db.commit(&store), sql.OK) do return
+	fallback, fallback_rc := query(&reader, &output, 0, at, 16)
+	if !testing.expect_value(t, fallback_rc, sql.OK) do return
+	if !testing.expect_value(t, len(fallback.rows), len(page.rows)) do return
+	for row, i in fallback.rows do testing.expect_value(t, row, page.rows[i])
+	maintenance_output := db.Command_Output{limit = 1024 * 1024}
+	defer db.destroy_command_output(&maintenance_output)
+	maintenance_request := db.Request{operation = .Monitor_Maintenance, timestamp = at}
+	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_task_command(&store, &maintenance_request, &maintenance_output), sql.OK) do return
+	if !testing.expect_value(t, db.commit(&store), sql.OK) do return
+	pending: ^sql.Statement
+	if !testing.expect_value(t, sql.prepare_v2(store.db, "SELECT 1 FROM monitor_rank_backfill", -1, &pending, nil), sql.OK) do return
+	testing.expect_value(t, sql.step(pending), sql.DONE)
+	sql.finalize(pending)
+	rebuilt, rebuilt_rc := query(&store, &output, 0, at, 16)
+	if !testing.expect_value(t, rebuilt_rc, sql.OK) do return
+	if !testing.expect_value(t, len(rebuilt.rows), len(page.rows)) do return
+	for row, i in rebuilt.rows do testing.expect_value(t, row, page.rows[i])
 	before, before_rc := query(&store, &output, 8, base + 2_999_999_999, 16)
 	after, after_rc := query(&store, &output, 8, base + 3_000_000_000, 16)
 	testing.expect(t, before_rc == sql.OK && after_rc == sql.OK && before.rows[0].status == "healthy" && after.rows[0].status == "no_data")
-	first, first_rc := query(&store, &output, 0, at, 1)
-	testing.expect_value(t, first_rc, sql.OK)
+	first, first_rc := query(&reader, &output, 0, at, 1)
+	if !testing.expect_value(t, first_rc, sql.OK) do return
 	last_id, _ := strconv.parse_u64(first.cursor_id)
-	second, second_rc := query(&store, &output, 0, at, 1, last_id, first.cursor_rank)
-	testing.expect_value(t, second_rc, sql.OK)
-	testing.expect(t, first.has_more && second.rows[0].id == "3")
+	stmt := reader.monitor_rank_pages[0]
+	if !testing.expect(t, stmt != nil && first.has_more) do return
+	// A one-row page stops at the lookahead row before frame allocation fails.
+	_, failed_rc := query(&reader, &output, 0, at, 1, output_limit = 1)
+	if !testing.expect_value(t, failed_rc, sql.TOOBIG) do return
+	testing.expect_value(t, output.count, 0)
+	second, second_rc := query(&reader, &output, 0, at, 1, last_id, first.cursor_rank)
+	if !testing.expect_value(t, second_rc, sql.OK) do return
+	testing.expect(t, len(second.rows) == 1 && second.rows[0].id == "3")
+	testing.expect_value(t, reader.monitor_rank_pages[0], stmt)
 	// Match outside the unfiltered first page, then paginate only filtered rows.
 	matched, matched_rc := query(&store, &output, 0, at, 1, search = "mONItor 1")
 	testing.expect(t, matched_rc == sql.OK && len(matched.rows) == 1 && matched.rows[0].id == "1" && !matched.has_more)
 	matched, matched_rc = query(&store, &output, 0, at, 1, search = "#6", state_filter = 3)
 	testing.expect(t, matched_rc == sql.OK && len(matched.rows) == 1 && matched.rows[0].id == "6")
-	matched, matched_rc = query(&store, &output, 0, at, 1, search = "#6", state_filter = 2)
+	matched, matched_rc = query(&reader, &output, 0, at, 1, search = "#6", state_filter = 2)
 	testing.expect(t, matched_rc == sql.OK && len(matched.rows) == 0)
-	matched, matched_rc = query(&store, &output, 0, at, 1, state_filter = 2)
+	matched, matched_rc = query(&reader, &output, 0, at, 1, state_filter = 2)
 	testing.expect(t, matched_rc == sql.OK && len(matched.rows) == 1 && matched.rows[0].id == "1" && !matched.has_more)
 	matched, matched_rc = query(&store, &output, 0, at, 1, search = "Monitor", state_filter = 1)
 	testing.expect(t, matched_rc == sql.OK && matched.rows[0].id == "2" && matched.has_more)

@@ -640,6 +640,15 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect_value(t, begin(&store), sql.OK)
 	testing.expect(t, execute(&store, #load("incident_priority.sql", string)) != sql.OK)
 	testing.expect_value(t, rollback(&store), sql.OK)
+	testing.expect_value(t, begin(&store), sql.OK)
+	for migration in ([?]string{
+		#load("ticket_company_page.sql", string),
+		#load("ticket_register_sorts.sql", string),
+		#load("monitor_rank_projection.sql", string),
+	}) {
+		if !testing.expect_value(t, execute(&store, migration), sql.OK) do return
+	}
+	testing.expect_value(t, execute(&store, "COMMIT"), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")

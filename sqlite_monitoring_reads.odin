@@ -181,17 +181,17 @@ MONITOR_STATUS_CFG :: `WITH cfg AS (
  coalesce(r.revision,0) run_revision,substr(r.receipt,25,1)=x'01' run_failed
  FROM assets a LEFT JOIN monitor_runs r ON r.workspace=a.workspace AND r.monitor_id=a.id
  WHERE a.workspace=?1 AND a.asset_type=?8`
-MONITOR_STATUS_INSTANCES :: `
-), instances AS (
- SELECT i.*,c.enabled,c.revision,c.name,
- CASE WHEN i.retired THEN 8 WHEN i.paused OR NOT c.enabled THEN 7
+MONITOR_INSTANCE_RANK :: `CASE WHEN i.retired THEN 8 WHEN i.paused OR NOT c.enabled THEN 7
  WHEN i.incident_open THEN 0
  WHEN c.run_revision!=c.revision THEN 4
  WHEN i.freshness=0 THEN 4
  WHEN i.observation=4 THEN 2
  WHEN (i.has_value AND ?3-i.seen_at>=c.stale) OR i.observation=3 THEN 3
  WHEN NOT i.has_value THEN 4 WHEN i.observation=1 THEN 1
- WHEN i.observation=2 THEN 5 ELSE 6 END rank
+ WHEN i.observation=2 THEN 5 ELSE 6 END`
+MONITOR_STATUS_INSTANCES :: `
+), instances AS (
+ SELECT i.*,c.enabled,c.revision,c.name,` + MONITOR_INSTANCE_RANK + ` rank
  FROM monitor_instances i JOIN cfg c ON c.id=i.monitor_id
  WHERE i.workspace=?1`
 MONITOR_STATUS_SUMMARY :: `
@@ -245,6 +245,7 @@ sqlite_query_monitor_status :: proc(store: ^db.Store, request: ^db.Request, outp
  AND (?9=0 OR (?9=1 AND rank<6) OR (?9=2 AND rank=6) OR (?9=3 AND rank=7))
  AND (length(?10)=0 OR instr(lower(name),lower(CAST(?10 AS TEXT)))>0 OR id=?11)
  ORDER BY rank,id LIMIT ?6`
+	cache: ^^sql.Statement
 	if r.monitor_id != 0 {
 		// Without ANALYZE statistics SQLite otherwise prefers a workspace-wide
 		// primary-key scan over the selective (workspace,monitor_id,identity) index.
@@ -260,12 +261,36 @@ sqlite_query_monitor_status :: proc(store: ^db.Store, request: ^db.Request, outp
  FROM instances i LEFT JOIN monitor_episodes e ON e.workspace=i.workspace AND e.instance_id=i.id AND e.episode=i.episode
  LEFT JOIN assets a ON a.workspace=e.workspace AND a.id=e.incident_id
  WHERE (?7 OR NOT i.retired) AND (?4=zeroblob(8) OR i.rank>?5 OR (i.rank=?5 AND i.id>?4)) ORDER BY i.rank,i.id LIMIT ?6`
+	} else {
+		pending: ^sql.Statement
+		rc := sql.prepare_v2(store.db, "SELECT 1 FROM monitor_rank_backfill LIMIT 1", -1, &pending, nil)
+		if rc != sql.OK do return rc
+		defer sql.finalize(pending)
+		rc = sql.step(pending)
+		if rc != sql.ROW && rc != sql.DONE do return rc
+		if rc == sql.DONE {
+			if store.read_only do cache = &store.monitor_rank_pages[r.state_filter]
+			if cache == nil || cache^ == nil do query = sqlite_monitor_rank_page_sql(int(r.state_filter))
+		}
 	}
 	statement: ^sql.Statement
-	cquery := strings.clone_to_cstring(query)
-	rc := sql.prepare_v2(store.db, cquery, -1, &statement, nil)
-	if rc != sql.OK do return rc
-	defer sql.finalize(statement)
+	rc := sql.OK
+	if cache != nil && cache^ != nil {
+		statement = cache^
+	} else {
+		rc = sql.prepare_v2(store.db, strings.clone_to_cstring(query), -1, &statement, nil)
+		if rc != sql.OK do return rc
+		if cache != nil do cache^ = statement
+	}
+	defer {
+		if cache != nil {
+			// A page can stop at the lookahead row; reset before the transaction ends.
+			// The next request replaces every binding before stepping the statement.
+			sql.reset(statement)
+		} else {
+			sql.finalize(statement)
+		}
+	}
 	if rc = sql.bind_bytes(statement, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
 	if rc = sql.bind_id(statement, 2, r.monitor_id); rc != sql.OK do return rc
 	if rc = sql.bind_int64(statement, 3, at); rc != sql.OK do return rc

@@ -121,7 +121,23 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 17
+## SQLite schema 18
+
+Workspace monitoring status uses indexed rank intervals. Time-based rank
+changes require no background writes. Instance counts are still calculated at
+the requested snapshot time for the selected page.
+
+Stop writers and back up the data directory. On each schema-17 shard, apply
+`workspace_db/monitor_rank_projection.sql` with `sqlite3 -bail` inside
+`BEGIN IMMEDIATE` / `COMMIT`. Verify `PRAGMA user_version` (18),
+`PRAGMA integrity_check` and `PRAGMA foreign_key_check` before restarting.
+The migration queues existing monitors, including disabled ones. The server
+uses the previous status query while that shard's `monitor_rank_backfill` is
+nonempty. Monitor writes and bounded maintenance batches drain the queue;
+no projection-builder run is required for monitor ranks. Restore the stopped
+backup to roll back.
+
+## Historical SQLite schema 17
 
 Unfiltered ticket pages sorted by contact, status or assignee now use indexed
 sort keys, with descending ticket ID as the tie-breaker in both directions.
