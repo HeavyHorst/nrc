@@ -575,10 +575,12 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		// Apply projected filters before ranking. Text search and attention still
 		// need bodies or per-actor reply state to decide which tickets qualify.
 		title_key := q.sort == "title"
+		due_order := q.sort == "follow_up_at" && q.follow_up == "due"
 		ranked_page :=
 			q.mode == "" &&
 			!q.search_results &&
-			(title_key ? q.cursor.number == "0" || q.cursor.number == "" : q.cursor.text == "" && (q.sort == "activity" || q.sort == "" || q.sort == "priority" || q.sort == "unread"))
+			(title_key ? q.cursor.number == "0" || q.cursor.number == "" : q.cursor.text == "" &&
+			 (due_order || q.sort == "activity" || q.sort == "" || q.sort == "priority" || q.sort == "unread"))
 		filter := "m.workspace=?1"
 		if q.mode != "entries" {
 			filter = fmt.aprintf(
@@ -738,20 +740,26 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 						join = ""; key = "nrc_lower(m.title)"
 					case "priority":
 						join = ""; key = "CASE CAST(m.priority AS TEXT) WHEN '' THEN 1 WHEN 'normal' THEN 1 WHEN 'high' THEN 2 WHEN 'urgent' THEN 3 ELSE 0 END"
+					case "follow_up_at":
+						join = ""; key = "m.follow_up_at"
 					case "unread":
 						join = fmt.aprint(join, " LEFT JOIN temp.nrc_ticket_reads r ON r.id=m.asset_id", allocator = a)
 						key = `((m.asset_id>coalesce(r.through,zeroblob(8)) AND a.owner!=?10) +
  (SELECT count(*) FROM ticket_entry_metadata e WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id
  AND e.kind=x'637573746f6d65725f7265706c79' AND e.asset_id>coalesce(r.through,zeroblob(8))))`
 					}
+					cursor_filter := q.descending ? "?2=zeroblob(8) OR sort_key<?3 OR (sort_key=?3 AND id<?2)" :
+					                                "?2=zeroblob(8) OR sort_key>?3 OR (sort_key=?3 AND id<?2)"
+					// Both cursor keys are descending in the reverse ticket_follow_up scan.
+					if due_order && q.descending && cursor != 0 do cursor_filter = "(sort_key,id)<(?3,?2)"
 					query := fmt.aprintf(
 						`SELECT id FROM (SELECT m.asset_id id,%s sort_key FROM ticket_metadata m%s WHERE %s)
- WHERE ?2=zeroblob(8) OR sort_key%s?3 OR (sort_key=?3 AND id<?2)
+ WHERE %s
  ORDER BY sort_key %s,id DESC LIMIT ?4`,
 						key,
 						join,
 						filter,
-						comparison,
+						cursor_filter,
 						direction,
 						allocator = a,
 					)

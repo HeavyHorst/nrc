@@ -243,7 +243,7 @@ sqlite_ticket_bench_query :: proc(q: Ticket_Query, buffer: []byte) -> db.Request
 sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read", markers := 0) {
 	// Continuations use the actual first-page cursor, then check each returned
 	// row against the fixture formula rather than trusting that cursor blindly.
-	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "unread", "unread_snapshot", "unread_snapshot_first", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
+	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "unread", "unread_snapshot", "unread_snapshot_first", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "follow_up_due_next", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
 		q := Ticket_Query {
 			sort       = "activity",
 			descending = true,
@@ -274,7 +274,7 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 				q.descending = label == "unread_snapshot"
 				if q.descending do first = n - 1
 			}
-		case "follow_up_due":
+		case "follow_up_due", "follow_up_due_next":
 			q.sort, q.follow_up, q.priority = "follow_up_at", "due", "urgent"
 			stride, total = -4, n / 4
 		case "attention_fast", "attention_next":
