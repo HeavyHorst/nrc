@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -46,21 +45,15 @@ func startServerWithDefines(t *testing.T, defines map[string]int64) *serverProce
 
 	stopSharedServerIfRunning()
 
-	workDir, err := os.MkdirTemp("", "nrc-e2e-graceful-")
+	workDir := t.TempDir()
+	binPath := buildServerBinaryWithDefines(t, defines)
+	prepareServerLayout(t, binPath, workDir)
+	proc, err := startServerProcessWithEnv(binPath, workDir, nil)
 	if err != nil {
-		t.Fatalf("failed to create graceful-close server work dir: %v", err)
-	}
-
-	proc, err := startServerProcess(buildServerBinaryWithDefines(t, defines), workDir)
-	if err != nil {
-		_ = os.RemoveAll(workDir)
 		t.Fatalf("failed to start configured server process: %v", err)
 	}
 
-	t.Cleanup(func() {
-		stopServerProcess(proc)
-		_ = os.RemoveAll(workDir)
-	})
+	t.Cleanup(func() { stopServerProcess(proc) })
 
 	return proc
 }

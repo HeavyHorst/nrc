@@ -91,10 +91,9 @@ func TestOutsideInSQLiteWriteErrorRecoversAcknowledgedPrefixAndContinues(t *test
 func startServerIgnoringFileSizeSignal(t *testing.T, workDir string, extraEnv map[string]string) *serverProcess {
 	t.Helper()
 	stopSharedServerIfRunning()
-	if err := os.MkdirAll(filepath.Join(workDir, "data"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command("sh", "-c", `trap '' XFSZ; exec "$1"`, "sh", buildServerBinaryOnce(t))
+	binPath := buildServerBinaryOnce(t)
+	prepareServerLayout(t, binPath, workDir)
+	cmd := exec.Command("sh", "-c", `trap '' XFSZ; exec "$1"`, "sh", binPath)
 	cmd.Dir = workDir
 	cmd.Env = append(os.Environ(), "NRC_JWT_SECRET="+e2eJWTSecret, "NRC_BOT_SECRET="+metricsBotSecret, "NRC_PORT="+strconv.Itoa(serverPort))
 	for key, value := range extraEnv {
@@ -106,7 +105,7 @@ func startServerIgnoringFileSizeSignal(t *testing.T, workDir string, extraEnv ma
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitForServerReady(proc.cmd); err != nil {
+	if err := waitForServerReady(proc.cmd, 30*time.Second); err != nil {
 		stopServerProcess(proc)
 		t.Fatalf("fault-test server did not become ready: %v\n%s", err, proc.logs.String())
 	}
