@@ -243,6 +243,8 @@ sqlite_rebuild_projections :: proc(store: ^db.Store) -> c.int {
 	// Reject ambiguous legacy aliases rather than silently pick an asset based
 	// on SQL iteration order. Other projections have one independent asset key.
 	if rc = sql.exec(store.db, "DELETE FROM room_mappings", nil, nil, nil); rc != sql.OK do return rc
+	// A stale zero would underflow when per-asset reprojection deletes metadata.
+	if rc = sql.exec(store.db, "DELETE FROM ticket_workspace_counts WHERE total=0", nil, nil, nil); rc != sql.OK do return rc
 	statement: ^sql.Statement
 	rc = sql.prepare_v2(
 		store.db,
@@ -276,6 +278,14 @@ sqlite_rebuild_projections :: proc(store: ^db.Store) -> c.int {
 		}
 		if rc = sqlite_project_asset(store, string(sql.column_bytes_view(statement, 0)), &a); rc != sql.OK do return rc
 	}
+	// The asset triggers do not run when only entry metadata is rebuilt.
+	if rc = sql.exec(store.db, `DELETE FROM ticket_activity;
+ INSERT INTO ticket_activity
+ SELECT a.workspace,a.id,max(a.created_at,coalesce((SELECT e.created_at FROM ticket_entry_metadata e
+ WHERE e.workspace=a.workspace AND e.ticket_id=a.id ORDER BY e.created_at DESC LIMIT 1),a.created_at))
+ FROM assets a WHERE a.asset_type=13;
+ DELETE FROM ticket_workspace_counts;
+ INSERT INTO ticket_workspace_counts SELECT workspace,count(*) FROM ticket_metadata GROUP BY workspace;`, nil, nil, nil); rc != sql.OK do return rc
 	if rc = db.rebuild_slices(store); rc != sql.OK do return rc
 	if rc = sql.exec(store.db, "DELETE FROM ticket_search_backfill; DELETE FROM ticket_company_backfill", nil, nil, nil); rc != sql.OK do return rc
 	rc = db.commit(store)

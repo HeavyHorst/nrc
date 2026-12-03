@@ -242,13 +242,14 @@ sqlite_ticket_candidate :: proc(
 	id: u64,
 	insert: ^sql.Statement,
 	accepted: ^bool,
-	attention_read: u64,
+	read_through: u64,
 	prepared_asset: ^SQLite_Asset_Read_Statements,
 	prepared_activity: ^^sql.Statement,
 	page_arena: ^virtual.Arena,
 	page_asset: ^pr.Asset,
 	page_activity: ^Ticket_Activity,
 	projected: ^sql.Statement,
+	indexed_activity := false,
 ) -> c.int {
 	arena: virtual.Arena
 	scratch: virtual.Arena_Temp
@@ -330,6 +331,11 @@ sqlite_ticket_candidate :: proc(
  coalesce(sum(kind=x'637573746f6d65725f7265706c79' AND asset_id>coalesce(?4,(SELECT through FROM temp.nrc_ticket_reads WHERE id=?2),zeroblob(8))),0)
  FROM ticket_entry_metadata INDEXED BY ticket_entry_time WHERE workspace=?1 AND ticket_id=?2`
 			if q.mode == "attention" do query = "SELECT ?4,coalesce(" + SQLITE_TICKET_LATEST_TIME + ",?3)," + SQLITE_TICKET_REPLY_ACTIVITY
+			if indexed_activity {
+				query = "SELECT ?4" +
+					",coalesce((SELECT last_activity_at FROM ticket_activity WHERE workspace=?1 AND asset_id=?2),?3)," +
+					SQLITE_TICKET_REPLY_ACTIVITY
+			}
 			rc = sql.prepare_v2(store.db, query, -1, statement, nil)
 			if rc != sql.OK do return rc
 		}
@@ -341,8 +347,8 @@ sqlite_ticket_candidate :: proc(
 	if !combined {
 		if rc = sql.bind_int64(s, 3, asset.created_at); rc != sql.OK do return rc
 	}
-	if q.mode == "attention" {
-		if rc = sql.bind_id(s, 4, attention_read); rc != sql.OK do return rc
+	if q.mode == "attention" || indexed_activity {
+		if rc = sql.bind_id(s, 4, read_through); rc != sql.OK do return rc
 	}
 	if rc = sql.step(s); rc != sql.ROW do return sql.CORRUPT if combined && rc == sql.DONE else rc
 	if combined {
@@ -549,8 +555,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			nil,
 			nil,
 		)
-		rc := sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID", nil, nil, nil)
-		if rc != sql.OK do return rc
+		rc: c.int
 		metadata_source := "ticket_metadata m"
 		requested: map[u64]bool
 		if q.search_results && q.mode != "entries" {
@@ -610,6 +615,11 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		direction := q.descending ? "DESC" : "ASC"; comparison := q.descending ? "<" : ">"
 		cursor, _ := strconv.parse_u64(q.cursor.id); number, _ := strconv.parse_i64(q.cursor.number)
 		limit := q.limit == 0 ? 50 : q.limit
+		indexed_activity := ranked_page && (q.sort == "activity" || q.sort == "") && q.descending && filter == "m.workspace=?1"
+		if !indexed_activity {
+			rc = sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID", nil, nil, nil)
+			if rc != sql.OK do return rc
+		}
 		indexed_page := false
 		indexed_sort := q.sort == "company_id" || q.sort == "contact_id" || q.sort == "status" || q.sort == "assignee"
 		if q.mode == "" &&
@@ -662,10 +672,11 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			}
 		}
 		attention := q.mode == "attention"
-		if !attention {
+		direct_reads := attention || indexed_activity
+		if !direct_reads {
 			if rc = sqlite_load_ticket_reads(store, request.ticket_reads, candidates); rc != sql.OK do return rc
 		}
-		// Attention shares the asset statements between candidate evaluation and response assembly.
+		// Reuse the asset statements between candidate evaluation and response assembly.
 		prepared: SQLite_Asset_Read_Statements
 		activity_statement: ^sql.Statement
 		defer {
@@ -731,7 +742,15 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					)
 					source = strings.clone_to_cstring(query, a)
 				}
-				if ranked_page {
+				if indexed_activity {
+					source = `SELECT p.asset_id FROM ticket_activity p INDEXED BY ticket_activity_order
+ WHERE p.workspace=?1 AND EXISTS(SELECT 1 FROM ticket_metadata m WHERE m.workspace=p.workspace AND m.asset_id=p.asset_id)
+ ORDER BY p.last_activity_at DESC,p.asset_id DESC LIMIT ?4`
+					if cursor != 0 do source = `SELECT p.asset_id FROM ticket_activity p INDEXED BY ticket_activity_order
+ WHERE p.workspace=?1 AND (p.last_activity_at,p.asset_id)<(?3,?2)
+ AND EXISTS(SELECT 1 FROM ticket_metadata m WHERE m.workspace=p.workspace AND m.asset_id=p.asset_id)
+ ORDER BY p.last_activity_at DESC,p.asset_id DESC LIMIT ?4`
+				} else if ranked_page {
 					join := " CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id"
 					key := `max(a.created_at,coalesce((SELECT e.created_at FROM ticket_entry_metadata e
  WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id ORDER BY e.created_at DESC LIMIT 1),a.created_at))`
@@ -816,7 +835,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 						// the page rows; the extra match is just for has_more.
 						page_asset := &assets[matched] if fast && matched < limit else nil
 						page_activity := &direct_activity[matched] if fast && matched < limit else nil
-						read := sqlite_ticket_read_through(request.ticket_reads, id) if attention else 0
+						read := sqlite_ticket_read_through(request.ticket_reads, id) if direct_reads else 0
 						rc = sqlite_ticket_candidate(
 							store,
 							request,
@@ -825,12 +844,13 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 							insert,
 							&accepted,
 							read,
-							&prepared if attention else nil,
-							&activity_statement if attention else nil,
+							&prepared if direct_reads else nil,
+							&activity_statement if direct_reads else nil,
 							&arena,
 							page_asset,
 							page_activity,
 							s if fast else nil,
+							indexed_activity,
 						)
 						if rc != sql.OK do return rc
 						if accepted do matched += 1
@@ -843,7 +863,13 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			if !q.omit_total_count {
 				s: ^sql.Statement
 				count_sql: cstring = "SELECT count(*) FROM temp.nrc_ticket_candidates"
-				if ranked_page do count_sql = strings.clone_to_cstring(fmt.aprintf("SELECT count(*) FROM ticket_metadata m WHERE %s", filter, allocator = a), a)
+				if ranked_page {
+					if filter == "m.workspace=?1" {
+						count_sql = "SELECT coalesce((SELECT total FROM ticket_workspace_counts WHERE workspace=?1),0)"
+					} else {
+						count_sql = strings.clone_to_cstring(fmt.aprintf("SELECT count(*) FROM ticket_metadata m WHERE %s", filter, allocator = a), a)
+					}
+				}
 				rc = sql.prepare_v2(store.db, count_sql, -1, &s, nil); if rc != sql.OK do return rc
 				defer sql.finalize(s)
 				if ranked_page {
@@ -911,7 +937,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					request.actor,
 					id,
 					q.mode == "entries",
-					prepared = &prepared if indexed_page || attention else nil,
+					prepared = &prepared if indexed_page || direct_reads else nil,
 				)
 				if read_rc != sql.OK do return read_rc
 				if !found do return sql.CORRUPT
