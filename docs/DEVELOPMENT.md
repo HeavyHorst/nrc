@@ -121,7 +121,20 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 24
+## SQLite schema 25
+
+Task priority pages without additional filters use ordering indexes in both directions
+and the existing workspace status totals. Task ID remains ascending on ties.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/task_priority_page.sql` to each schema-24 shard with `sqlite3 -bail`
+inside `BEGIN IMMEDIATE` / `COMMIT`. Apply preceding migrations in order on older
+shards. Verify `PRAGMA user_version` (25), `PRAGMA integrity_check`, and
+`PRAGMA foreign_key_check` on all 256 shards of the active generation before
+restarting. Deployment does not run this migration. To roll back, restore the
+stopped backup before starting the schema-24 binary.
+
+## Historical SQLite schema 24
 
 Unfiltered Slice Register pages use exact open/closed totals and a sparse
 projection of missing or overflowing member summaries. SQLite triggers maintain

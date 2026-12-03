@@ -778,6 +778,11 @@ PRAGMA foreign_keys=ON;`,
 		testing.expect_value(t, actual, 1)
 	}
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 24)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, #load("task_priority_page.sql", string)), sql.OK) do return
+	testing.expect_value(t, commit(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")
 	testing.expect(t, integrity_rc == sql.OK && integrity == 0)
@@ -789,6 +794,15 @@ PRAGMA foreign_keys=ON;`,
 		"SELECT count(*) FROM tasks WHERE workspace=x'75706772616465' AND id=x'ffffffffffffffff' AND title=x'707265736572766564' AND status=1",
 	)
 	testing.expect(t, preserved_rc == sql.OK && preserved == 1)
+	for query in ([?]cstring{
+		"SELECT id=x'ffffffffffffffff' FROM tasks INDEXED BY tasks_priority_asc WHERE workspace=x'75706772616465' AND status BETWEEN 0 AND 3 ORDER BY priority,id LIMIT 1",
+		"SELECT id=x'ffffffffffffffff' FROM tasks INDEXED BY tasks_priority_desc WHERE workspace=x'75706772616465' AND status BETWEEN 0 AND 3 ORDER BY priority DESC,id LIMIT 1",
+		"SELECT total FROM workspace_task_counts WHERE workspace=x'75706772616465' AND status=1",
+	}) {
+		value, status := scalar(&store, query)
+		testing.expect_value(t, status, sql.OK)
+		testing.expect_value(t, value, 1)
+	}
 	check, check_rc := scalar(&store, "SELECT count(*) FROM pragma_foreign_key_check")
 	testing.expect(t, check_rc == sql.OK && check == 0)
 	// Match the production answer read: the plan must seek by run and the

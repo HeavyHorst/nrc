@@ -202,6 +202,8 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		correlation_id = req.correlation_id,
 	}
 	work := req.sort == .WorkOrder
+	priority_page := req.sort == .Priority && req.slice_id == 0 && req.color == 255 && req.blocked == 0 &&
+		req.overdue_before == 0 && !req.has_assignee && !req.has_project && (!req.has_cursor || len(req.cursor_text) == 0)
 	cache_saved := false
 	cached_count := false
 	defer if work && !cache_saved do sql.exec(store.db, "DROP TABLE IF EXISTS temp.nrc_work; DROP TABLE IF EXISTS temp.nrc_work_cache", nil, nil, nil)
@@ -216,7 +218,10 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 	if !cached_count {
 		s: ^sql.Statement
 		rc := sql.OK
-		if work {rc = sql.prepare_v2(store.db, "SELECT count(*) FROM temp.nrc_work", -1, &s, nil)} else {
+		if work {rc = sql.prepare_v2(store.db, "SELECT count(*) FROM temp.nrc_work", -1, &s, nil)} else if priority_page {
+			s, rc = sqlite_prepare_task_query(store, request.workspace, req,
+				"SELECT coalesce(sum(total),0) FROM workspace_task_counts WHERE workspace=?1 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0")
+		} else {
 			filter := sqlite_task_query_filter(req); defer delete(filter)
 			query := fmt.aprintf("SELECT count(*)%s", filter)
 			defer delete(query)
@@ -249,20 +254,37 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 	}
 	direction := req.descending ? "DESC" : "ASC"
 	comparison := req.descending ? "<" : ">"
-	filter := sqlite_task_query_filter(req, ordered = true); defer delete(filter)
-	query := fmt.aprintf(
-		`SELECT id,n,v,m FROM (SELECT t.id,%s AS n,%s AS v,(%s) AS m%s)
+	query: string
+	if priority_page {
+		index := req.descending ? "tasks_priority_desc" : "tasks_priority_asc"
+		base := fmt.aprintf(`SELECT id,priority AS n,x'' AS v,0 AS m FROM tasks INDEXED BY %s
+ WHERE workspace=?1 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0`, index)
+		defer delete(base)
+		if !req.has_cursor {
+			query = fmt.aprintf("%s ORDER BY n %s,id LIMIT ?20", base, direction)
+		} else {
+			// Seek within the tied priority, then through the later priorities.
+			// Each range emits at most one page's worth of keys.
+			query = fmt.aprintf(`SELECT * FROM (%s AND priority=?17 AND id>?19 ORDER BY n %s,id LIMIT ?20)
+ UNION ALL SELECT * FROM (%s AND priority%s?17 ORDER BY n %s,id LIMIT ?20)
+ ORDER BY n %s,id LIMIT ?20`, base, direction, base, comparison, direction, direction)
+		}
+	} else if !work {
+		filter := sqlite_task_query_filter(req, ordered = true); defer delete(filter)
+		query = fmt.aprintf(
+			`SELECT id,n,v,m FROM (SELECT t.id,%s AS n,%s AS v,(%s) AS m%s)
  WHERE NOT ?15 OR m>?16 OR (m=?16 AND (n%s?17 OR (n=?17 AND (v%s?18 OR (v=?18 AND id>?19)))))
  ORDER BY m,n %s,v %s,id LIMIT ?20`,
-		number,
-		text,
-		missing,
-		filter,
-		comparison,
-		comparison,
-		direction,
-		direction,
-	)
+			number,
+			text,
+			missing,
+			filter,
+			comparison,
+			comparison,
+			direction,
+			direction,
+		)
+	}
 	defer delete(query)
 	s: ^sql.Statement
 	rc := sql.OK
@@ -279,6 +301,11 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		if rc == sql.OK {rc = sql.bind_id(s, 2, req.cursor_task_id)}
 		if rc == sql.OK {rc = sql.bind_int64(s, 3, req.cursor_number)}
 		if rc == sql.OK {rc = sql.bind_int64(s, 4, i64(req.limit) + 1)}
+	} else if priority_page {
+		s, rc = sqlite_prepare_task_query(store, request.workspace, req, query)
+		if rc == sql.OK && req.has_cursor {rc = sql.bind_int64(s, 17, req.cursor_number)}
+		if rc == sql.OK && req.has_cursor {rc = sql.bind_id(s, 19, req.cursor_task_id)}
+		if rc == sql.OK {rc = sql.bind_int64(s, 20, i64(req.limit) + 1)}
 	} else {
 		s, rc = sqlite_prepare_task_query(store, request.workspace, req, query)
 		if rc == sql.OK {rc = sql.bind_int64(s, 15, req.has_cursor ? 1 : 0)}
