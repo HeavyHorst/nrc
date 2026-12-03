@@ -795,12 +795,29 @@ PRAGMA foreign_keys=ON;`,
 	if !testing.expect_value(t, execute(&store, blocked_migration), sql.OK) do return
 	testing.expect_value(t, commit(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 26)
+	revision_migration :: #load("work_order_revision.sql", string)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, revision_migration), sql.OK) do return
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 26)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, revision_migration), sql.OK) do return
+	testing.expect_value(t, commit(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")
 	testing.expect(t, integrity_rc == sql.OK && integrity == 0)
 	testing.expect_value(t, close(&store), sql.OK)
 	store, rc = open(path)
 	if !testing.expect_value(t, rc, sql.OK) do return
+	revision_rows, revision_rc := scalar(&store, "SELECT count(*) FROM work_order_revision")
+	testing.expect(t, revision_rc == sql.OK && revision_rows == 0)
+	testing.expect_value(t, execute(&store, "UPDATE tasks SET priority=priority+1 WHERE workspace=x'75706772616465'"), sql.OK)
+	revision: i64
+	revision, revision_rc = scalar(&store, "SELECT revision FROM work_order_revision WHERE workspace=x'75706772616465'")
+	testing.expect(t, revision_rc == sql.OK && revision == 1)
 	preserved, preserved_rc := scalar(
 		&store,
 		"SELECT count(*) FROM tasks WHERE workspace=x'75706772616465' AND id=x'ffffffffffffffff' AND title=x'707265736572766564' AND status=1",

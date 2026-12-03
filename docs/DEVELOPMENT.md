@@ -121,7 +121,23 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 26
+## SQLite schema 27
+
+Work Order queries without a Slice use a per-workspace revision. SQLite triggers
+advance it in the same transaction as task inserts, deletes, and changes to
+selection or ranking fields. Existing workspaces start at revision zero without
+a backfill. Slice queries keep shard-wide invalidation because they also read
+membership edges and assets.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/work_order_revision.sql` to each schema-26 shard with `sqlite3 -bail`
+inside `BEGIN IMMEDIATE` / `COMMIT`. Apply preceding migrations in order on older
+shards. Verify `PRAGMA user_version` (27), `PRAGMA integrity_check`, and
+`PRAGMA foreign_key_check` on all 256 shards of the active generation before
+restarting. Deployment does not run this migration. To roll back, restore the
+stopped backup before starting the schema-26 binary.
+
+## Historical SQLite schema 26
 
 Task register pages filtered to Blocked and sorted by descending priority use
 a partial covering index for their exact count and page keys. An optional
