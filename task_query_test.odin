@@ -105,6 +105,8 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 	}
 	for &task in fixtures do testing.expect_value(t, db.put_task(&store, c.workspace_id, &task), sql.OK)
 	testing.expect_value(t, db.put_task(&store, "foreign-query", &fixtures[0]), sql.OK)
+	note := pr.Task {id = 4, priority = 3, status = .Note}
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &note), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	ascending := [8][4]int{{0, 3, 1, 2}, {1, 0, 3, 2}, {3, 1, 2, 0}, {2, 3, 1, 0}, {1, 2, 3, 0}, {1, 2, 0, 3}, {3, 1, 2, 0}, {3, 1, 2, 0}}
 	descending := [8][4]int{{1, 2, 3, 0}, {2, 3, 0, 1}, {0, 1, 2, 3}, {1, 3, 2, 0}, {0, 3, 1, 2}, {3, 0, 1, 2}, {0, 1, 2, 3}, {0, 2, 1, 3}}
@@ -121,6 +123,11 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 		worker_db_test_query_expect(t, c, req, fixtures[:], descending[i][:])
 	}
 	req.sort = .Priority; req.descending = false
+	req.status_mask = 7; req.limit = 1
+	worker_db_test_query_expect(t, c, req, fixtures[:], {0, 3, 1})
+	req.descending = true
+	worker_db_test_query_expect(t, c, req, fixtures[:], {1, 3, 0})
+	req.descending = false; req.limit = 2
 	req.color = u8(pr.TaskColor.Cyan); req.status_mask = 7
 	worker_db_test_query_expect(t, c, req, fixtures[:], {1})
 	req.status_mask = 15
