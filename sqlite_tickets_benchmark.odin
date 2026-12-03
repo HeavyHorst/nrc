@@ -37,9 +37,11 @@ benchmark_sqlite_tickets :: proc(t: ^testing.T) {
 	compare := os.get_env("BENCH_TICKET_COMPANY_50", context.allocator); defer delete(compare)
 	sorts := os.get_env("BENCH_TICKET_REGISTER_SORTS", context.allocator); defer delete(sorts)
 	attention := os.get_env("BENCH_TICKET_ATTENTION", context.allocator); defer delete(attention)
+	activity := os.get_env("BENCH_TICKET_ACTIVITY_100K", context.allocator); defer delete(activity)
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
 	fmt.println("suite,case,tickets,hot_ticket_entries,mode,rounds,elapsed_ns")
 	for n in ([3]int{1000, 10000, 100000}) {
+		if activity == "1" && n != 100000 do continue
 		dir, err := os.make_directory_temp(base, "nrc-sqlite-tickets-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -49,6 +51,18 @@ benchmark_sqlite_tickets :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, rc, sql.OK) do return
 		defer db.close(&store)
 		sqlite_ticket_bench_seed(&store, n)
+		if activity == "1" {
+			reader, read_rc := db.open(path, read_only = true)
+			if !testing.expect_value(t, read_rc, sql.OK) do return
+			defer db.close(&reader)
+			for block in 0 ..< 10 {
+				for variant in 0 ..< 2 {
+					markers := 25000 if (block + variant) % 2 != 0 else 0
+					sqlite_ticket_bench_reads(&reader, n, "activity_snapshot" if markers > 0 else "activity", markers)
+				}
+			}
+			return
+		}
 		if sorts == "1" || attention == "1" {
 			reader, read_rc := db.open(path, read_only = true)
 			if !testing.expect_value(t, read_rc, sql.OK) do return
@@ -302,7 +316,9 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 			q.mode, q.sort, q.search, q.omit_total_count, q.limit = "attention", "id", "late needle", true, 4
 			stride, total = -100, n / 100
 		}
-		if mode == "attention" {
+		if mode == "activity" || mode == "activity_snapshot" {
+			if label != "activity" && label != "activity_next" do continue
+		} else if mode == "attention" {
 			if q.mode != "attention" || q.search != "" do continue
 		} else if mode == "register_sorts" {
 			if q.sort != "contact_id" && q.sort != "status" && q.sort != "assignee" do continue
@@ -321,7 +337,7 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 		} else if q.read_snapshot != 0 {
 			snapshot = reads[:]
 		}
-		if q.mode == "attention" do slice.sort_by(snapshot, proc(a, b: db.Ticket_Read_Cursor) -> bool {return a.id < b.id})
+		if q.mode == "attention" || mode == "activity_snapshot" do slice.sort_by(snapshot, proc(a, b: db.Ticket_Read_Cursor) -> bool {return a.id < b.id})
 		wire: [2048]byte
 		req := sqlite_ticket_bench_query(q, wire[:])
 		req.ticket_reads = snapshot
