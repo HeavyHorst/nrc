@@ -750,15 +750,23 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					}
 					cursor_filter := q.descending ? "?2=zeroblob(8) OR sort_key<?3 OR (sort_key=?3 AND id<?2)" :
 					                                "?2=zeroblob(8) OR sort_key>?3 OR (sort_key=?3 AND id<?2)"
+					page_filter := filter
 					// Both cursor keys are descending in the reverse ticket_follow_up scan.
-					if due_order && q.descending && cursor != 0 do cursor_filter = "(sort_key,id)<(?3,?2)"
+					if due_order && q.descending && cursor != 0 {
+						cursor_filter = "(sort_key,id)<(?3,?2)"
+						// For a due cursor the tuple bound also implies follow_up_at<=now.
+						// Keep ?9 bound, but let SQLite seek on both keys instead of on time alone.
+						if number <= request.timestamp / 1_000_000 {
+							page_filter, _ = strings.replace_all(filter, "m.follow_up_at<=?9", "?3<=?9", allocator = a)
+						}
+					}
 					query := fmt.aprintf(
 						`SELECT id FROM (SELECT m.asset_id id,%s sort_key FROM ticket_metadata m%s WHERE %s)
  WHERE %s
  ORDER BY sort_key %s,id DESC LIMIT ?4`,
 						key,
 						join,
-						filter,
+						page_filter,
 						cursor_filter,
 						direction,
 						allocator = a,
