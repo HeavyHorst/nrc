@@ -20,12 +20,23 @@ sqlite_search_customers :: proc(store: ^db.Store, request: ^db.Request, output: 
 	// Deduplicate direct and contact-derived IDs before looking up company metadata.
 	scan :: `WITH matched AS MATERIALIZED (
  SELECT asset_id,is_company FROM customer_metadata WHERE workspace=?1 AND instr(search_text,?4)>0`
-	trigram :: `WITH matched AS MATERIALIZED (
- SELECT m.asset_id,m.is_company FROM customer_trigrams
+	// A small workspace on a shared shard can avoid walking global FTS postings.
+	// Bound the probe and the fallback so a large workspace never trades a rare
+	// trigram lookup for a full metadata scan. The branches share one snapshot.
+	trigram :: `WITH scope AS MATERIALIZED (
+ SELECT CASE WHEN EXISTS(SELECT 1 FROM customer_search_docs WHERE workspace<?1)
+               OR EXISTS(SELECT 1 FROM customer_search_docs WHERE workspace>?1)
+ THEN NOT EXISTS(SELECT 1 FROM customer_search_docs WHERE workspace=?1 LIMIT 1 OFFSET 128)
+ ELSE 0 END AS scan_local
+), matched AS MATERIALIZED (
+ SELECT m.asset_id,m.is_company FROM scope CROSS JOIN customer_trigrams
  CROSS JOIN customer_search_docs d ON d.docid=customer_trigrams.rowid
  CROSS JOIN customer_metadata m ON m.workspace=d.workspace AND m.asset_id=d.asset_id
- WHERE customer_trigrams MATCH ('"'||replace(CAST(?4 AS TEXT),'"','""')||'"')
- AND d.workspace=?1 AND instr(m.search_text,?4)>0`
+ WHERE NOT scope.scan_local AND customer_trigrams MATCH ('"'||replace(CAST(?4 AS TEXT),'"','""')||'"')
+ AND d.workspace=?1 AND instr(m.search_text,?4)>0
+ UNION ALL
+ SELECT m.asset_id,m.is_company FROM scope CROSS JOIN customer_metadata m
+ WHERE scope.scan_local AND m.workspace=?1 AND instr(m.search_text,?4)>0`
 	hits :: `
 ), contacts AS MATERIALIZED (
  SELECT m.asset_id FROM matched m CROSS JOIN assets a ON a.workspace=?1 AND a.id=m.asset_id
