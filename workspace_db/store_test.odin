@@ -740,6 +740,43 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect_value(t, begin(&store), sql.OK)
 	if !testing.expect_value(t, execute(&store, review_migration), sql.OK) do return
 	testing.expect_value(t, commit(&store), sql.OK)
+	// Backfill both fault types from schema 23, including a closed slice.
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, `
+ INSERT INTO assets(workspace,id,asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview,payload)
+ VALUES(x'77',x'0000000000000051',11,0,zeroblob(8),x'',1,1,0,0,x'',x''),
+       (x'77',x'0000000000000052',11,0,zeroblob(8),x'',1,1,0,0,x'',x'');
+ INSERT INTO slice_metadata(workspace,asset_id,name,owner,outcome,closed,closed_at,closed_by)
+ VALUES(x'77',x'0000000000000051',x'41',x'',x'',0,0,x''),
+       (x'77',x'0000000000000052',x'42',x'',x'',1,1,x'');`), sql.OK) {
+		return
+	}
+	if !testing.expect_value(t, finalize_slices(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, `
+ UPDATE slice_summaries SET todo=65536 WHERE workspace=x'77' AND slice_id=x'0000000000000051';
+ DELETE FROM slice_summaries WHERE workspace=x'77' AND slice_id=x'0000000000000052';`), sql.OK) {
+		return
+	}
+	testing.expect_value(t, commit(&store), sql.OK)
+	slice_register_migration :: #load("slice_register_counts.sql", string)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, slice_register_migration), sql.OK) do return
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 23)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, slice_register_migration), sql.OK) do return
+	testing.expect_value(t, commit(&store), sql.OK)
+	for query in ([?]cstring{
+		"SELECT count(*) FROM slice_register_totals WHERE workspace=x'77' AND total=1 AND closed=0",
+		"SELECT count(*) FROM slice_register_totals WHERE workspace=x'77' AND total=1 AND closed=1",
+		"SELECT count(*) FROM slice_register_issues WHERE workspace=x'77' AND slice_id=x'0000000000000051' AND closed=0 AND issue=2",
+		"SELECT count(*) FROM slice_register_issues WHERE workspace=x'77' AND slice_id=x'0000000000000052' AND closed=1 AND issue=1",
+	}) {
+		actual, status := scalar(&store, query)
+		testing.expect_value(t, status, sql.OK)
+		testing.expect_value(t, actual, 1)
+	}
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")

@@ -86,6 +86,11 @@ test_sqlite_projection_rebuild_semantics_and_rollback :: proc(t: ^testing.T) {
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM reminder_metadata WHERE personal=1 AND deadline=19 AND title=x'7061796c6f6164'")
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM reminder_metadata WHERE deadline=0")
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM slice_metadata WHERE owner=x'626f62' AND closed_at=27")
+	testing.expect_value(t, sql.exec(store.db, `UPDATE slice_register_totals SET total=0;
+ INSERT INTO slice_register_issues VALUES(x'616c706861',x'0000000000000064',0,1);`, nil, nil, nil), sql.OK)
+	testing.expect_value(t, sqlite_rebuild_projections(&store), sql.OK)
+	sqlite_projection_test_assert(t, &store, "SELECT coalesce(sum(total),0)=1 FROM slice_register_totals WHERE workspace=x'616c706861'")
+	sqlite_projection_test_assert(t, &store, "SELECT NOT EXISTS(SELECT 1 FROM slice_register_issues)")
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM appointment_metadata WHERE start_at=100 AND end_at=200")
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM appointment_people WHERE person=x'6361726f6c'")
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM customer_metadata WHERE active_contact=1 AND email=x'63406578616d706c652e74657374'")

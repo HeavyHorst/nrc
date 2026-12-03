@@ -239,7 +239,8 @@ sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, outpu
 		success        = true,
 		correlation_id = req.correlation_id,
 	}
-	with_counts := !req.has_cursor && !req.has_owner && !req.has_group && len(req.project) == 0
+	unfiltered := !req.has_owner && !req.has_group && len(req.project) == 0
+	with_counts := unfiltered && !req.has_cursor
 	owner := req.has_owner ? " AND m.owner=?2" : ""
 	group := req.has_group ? " AND m.group_id=?10" : ""
 	group_index := req.has_group ? " INDEXED BY slice_group_page" : ""
@@ -249,7 +250,14 @@ sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, outpu
 	project_from :: `FROM slice_projects p INDEXED BY slice_projects_filter
  CROSS JOIN slice_metadata m ON m.workspace=p.workspace AND m.asset_id=p.slice_id`
 	count_query: string
-	if len(req.project) > 0 && !req.has_group {
+	if unfiltered {
+		// On the first unfiltered page, check closed slices even when they
+		// are excluded from the total, just as the full-scan path did.
+		count_query = `SELECT
+ coalesce((SELECT sum(total) FROM slice_register_totals WHERE workspace=?1 AND closed IN (0,?4)),0),
+ EXISTS(SELECT 1 FROM slice_register_issues WHERE workspace=?1 AND issue=2 AND closed IN (0,?5)),
+ EXISTS(SELECT 1 FROM slice_register_issues WHERE workspace=?1 AND issue=1 AND closed IN (0,?5))`
+	} else if len(req.project) > 0 && !req.has_group {
 		// Missing summaries remain an error even outside the selected project.
 		// Count and overflow checks, however, only need that project's records.
 		count_query = fmt.aprintf(
@@ -280,7 +288,7 @@ sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, outpu
 			count_scope,
 		)
 	}
-	defer delete(count_query)
+	defer if !unfiltered do delete(count_query)
 	c_count := strings.clone_to_cstring(count_query); defer delete(c_count)
 	count: ^sql.Statement
 	rc := sql.prepare_v2(store.db, c_count, -1, &count, nil); if rc != sql.OK do return rc

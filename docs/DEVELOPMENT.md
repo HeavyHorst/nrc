@@ -121,7 +121,21 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 23
+## SQLite schema 24
+
+Unfiltered Slice Register pages use exact open/closed totals and a sparse
+projection of missing or overflowing member summaries. SQLite triggers maintain
+both alongside slice writes; the migration backfills both from existing data.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/slice_register_counts.sql` to each schema-23 shard with
+`sqlite3 -bail` inside `BEGIN IMMEDIATE` / `COMMIT`. For older shards, apply the
+preceding migrations in order. Verify `PRAGMA user_version` (24),
+`PRAGMA integrity_check`, and `PRAGMA foreign_key_check` on all 256 shards of the
+active generation before restarting. Deployment does not run this migration.
+To roll back, restore the stopped backup before starting the schema-23 binary.
+
+## Historical SQLite schema 23
 
 Review run details use a covering index to read answers in asset-ID order
 without scanning other runs in the workspace. Answer order is unchanged.
