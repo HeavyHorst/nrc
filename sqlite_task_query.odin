@@ -58,10 +58,9 @@ sqlite_prepare_task_query :: proc(store: ^db.Store, workspace: string, req: pr.T
 	return
 }
 
-// One selection per connection, kept in SQLite temporary storage. Both the
-// key and validity stamp participate in the executor transaction. Local writes
-// (including rolled-back writes) and commits from other connections invalidate
-// conservatively; cache bookkeeping accounts for its own final inserted row.
+// One selection per connection, kept transactionally in SQLite temporary
+// storage. Flat selections depend on the workspace's task revision; slice
+// selections also depend on edges and assets and keep the shard-wide stamp.
 sqlite_work_order_cache :: proc(store: ^db.Store, workspace: string, req: pr.TaskQueryRequest, total: ^u32, save := false) -> (hit: bool, rc: c.int) {
 	key := req
 	key.limit = 1; key.correlation_id = 0; key.has_cursor = false
@@ -81,6 +80,11 @@ sqlite_work_order_cache :: proc(store: ^db.Store, workspace: string, req: pr.Tas
 	if save {
 		if rc = sql.exec(store.db, "DELETE FROM temp.nrc_work_cache", nil, nil, nil); rc != sql.OK do return
 		query = "INSERT INTO temp.nrc_work_cache SELECT ?1,?2,data_version,total_changes()+1,?3 FROM pragma_data_version"
+	}
+	if req.slice_id == 0 {
+		revision :: "coalesce((SELECT revision FROM work_order_revision WHERE workspace=?1),0)"
+		query = "SELECT total FROM temp.nrc_work_cache WHERE workspace=?1 AND query=?2 AND version=" + revision
+		if save do query = "INSERT INTO temp.nrc_work_cache VALUES(?1,?2," + revision + ",0,?3)"
 	}
 	s: ^sql.Statement
 	rc = sql.prepare_v2(store.db, query, -1, &s, nil); if rc != sql.OK do return

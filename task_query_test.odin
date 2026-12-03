@@ -349,6 +349,20 @@ test_work_order_cache_current_data_and_rollback :: proc(t: ^testing.T) {
 	task_query_cache_expect(t, &store, "w", req, tasks[3:4], 1, 1, false)
 	req.status_mask = 15; req.limit = 1
 	task_query_cache_expect(t, &store, "w", req, tasks[2:3], 4, 1, true)
+	// A payload-only change and a rank change in a different workspace must
+	// leave this selection valid, but the response must hydrate the new title.
+	testing.expect_value(t, db.begin(&other), sql.OK)
+	tasks[2].title = task_query_test_bytes("Renamed")
+	testing.expect_value(t, db.put_task(&other, "w", &tasks[2]), sql.OK)
+	other_task := tasks[3]; other_task.priority = 3
+	testing.expect_value(t, db.put_task(&other, "other", &other_task), sql.OK)
+	testing.expect_value(t, db.commit(&other), sql.OK)
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	total: u32
+	hit, cache_rc := sqlite_work_order_cache(&store, "w", req, &total)
+	testing.expect(t, cache_rc == sql.OK && hit && total == 4)
+	task_query_cache_expect(t, &store, "w", req, tasks[2:3], 4, 1, true)
+	testing.expect_value(t, db.commit(&store), sql.OK)
 	// Own writes invalidate, including a transaction whose cache and writes roll back together.
 	testing.expect_value(t, db.begin(&store), sql.OK)
 	tasks[0].priority = 3
