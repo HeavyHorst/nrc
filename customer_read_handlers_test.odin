@@ -27,6 +27,16 @@ worker_db_test_customer_search :: proc(t: ^testing.T, c: ^NRC_Connection, path: 
 		}
 		testing.expect_value(t, sqlite_put_asset(&store, c.workspace_id, &a), sql.OK)
 	}
+	// Put matching documents in the same physical shard, including overlapping
+	// asset IDs. None should widen the local page or its exact total.
+	for id in 1 ..= 512 {
+		a := pr.Asset {
+			asset_id   = u64(id),
+			asset_type = .CustomerCompany,
+			preview    = transmute([]byte)string(`{"version":1,"title":"Foreign ÄNNE \"NORD\" Suffix person@example.test"}`),
+		}
+		if !testing.expect_value(t, sqlite_put_asset(&store, "foreign", &a), sql.OK) do return
+	}
 	for f in ([?]struct {
 			id, source, target: u64,
 			relation:           pr.RelationType,
@@ -123,6 +133,9 @@ worker_db_test_customer_search :: proc(t: ^testing.T, c: ^NRC_Connection, path: 
 	// must update future register totals, but a rolled-back deletion must not.
 	archived := pr.Asset{asset_id = 10, asset_type = .CustomerCompany, preview = transmute([]byte)string(`{"version":1,"title":"Gamma","archived":true}`)}
 	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
+	// Restore a single customer workspace so the post-write searches also
+	// exercise the trigram branch.
+	if !testing.expect_value(t, sql.exec(store.db, "DELETE FROM assets WHERE workspace=x'666f726569676e'", nil, nil, nil), sql.OK) do return
 	if !testing.expect_value(t, sqlite_put_asset(&store, c.workspace_id, &archived), sql.OK) do return
 	if !testing.expect_value(t, sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", c.workspace_id, &pr.Asset{asset_id = 20}, nil), sql.OK) do return
 	if !testing.expect_value(t, db.commit(&store), sql.OK) do return
