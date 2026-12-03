@@ -121,7 +121,21 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 22
+## SQLite schema 23
+
+Review run details use a covering index to read answers in asset-ID order
+without scanning other runs in the workspace. Answer order is unchanged.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/review_answers_run_order.sql` to each schema-22 shard with
+`sqlite3 -bail` inside `BEGIN IMMEDIATE` / `COMMIT`. SQLite indexes existing
+answers; no projection rebuild is needed. For older shards, apply the preceding
+migrations in order. Verify `PRAGMA user_version` (23), `PRAGMA integrity_check`,
+and `PRAGMA foreign_key_check` on all 256 shards of the active generation before
+restarting. Deployment does not run this migration. To roll back after upgrading,
+restore the stopped backup before starting the schema-22 binary.
+
+## Historical SQLite schema 22
 
 Unfiltered tickets sorted by newest activity use a persisted sort key and
 indexed reply lookups. Triggers maintain exact workspace totals from ticket
