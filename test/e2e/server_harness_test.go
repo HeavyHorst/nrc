@@ -40,6 +40,7 @@ var (
 	sharedServerMu      sync.Mutex
 	sharedServerProc    *serverProcess
 	sharedServerWorkDir string
+	serverLayoutDir     string // Lazily initialized by the serial server tests.
 )
 
 func TestMain(m *testing.M) {
@@ -52,6 +53,9 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	cleanupSharedServer()
+	if serverLayoutDir != "" {
+		_ = os.RemoveAll(serverLayoutDir)
+	}
 	os.Exit(code)
 }
 
@@ -77,10 +81,16 @@ func startServer(t *testing.T) *serverProcess {
 	if err != nil {
 		t.Fatalf("failed to create shared server work dir: %v", err)
 	}
+	defer func() {
+		if sharedServerWorkDir != sharedWorkDir {
+			_ = os.RemoveAll(sharedWorkDir)
+		}
+	}()
 
-	proc, err := startServerProcess(buildServerBinaryOnce(t), sharedWorkDir)
+	binPath := buildServerBinaryOnce(t)
+	prepareServerLayout(t, binPath, sharedWorkDir)
+	proc, err := startServerProcessWithEnv(binPath, sharedWorkDir, nil)
 	if err != nil {
-		_ = os.RemoveAll(sharedWorkDir)
 		t.Fatalf("failed to start shared server: %v", err)
 	}
 
@@ -101,7 +111,9 @@ func startServerInWorkDirWithEnv(t *testing.T, serverWorkDir string, extraEnv ma
 
 	stopSharedServerIfRunning()
 
-	proc, err := startServerProcessWithEnv(buildServerBinaryOnce(t), serverWorkDir, extraEnv)
+	binPath := buildServerBinaryOnce(t)
+	prepareServerLayout(t, binPath, serverWorkDir)
+	proc, err := startServerProcessWithEnv(binPath, serverWorkDir, extraEnv)
 	if err != nil {
 		t.Fatalf("failed to start server in work dir %q: %v", serverWorkDir, err)
 	}
@@ -109,12 +121,72 @@ func startServerInWorkDirWithEnv(t *testing.T, serverWorkDir string, extraEnv ma
 	return proc
 }
 
-func startServerProcess(binPath, workDir string) (*serverProcess, error) {
-	return startServerProcessWithEnv(binPath, workDir, nil)
+func prepareServerLayout(t *testing.T, binPath, workDir string) {
+	t.Helper()
+	data := filepath.Join(workDir, "data")
+	entries, err := os.ReadDir(data)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read test data directory: %v", err)
+	}
+	if len(entries) != 0 {
+		return // Restarts and recovery tests must see exactly the previous data.
+	}
+	if err := os.MkdirAll(data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	template := bootstrapServerLayout(t, binPath)
+	if output, err := exec.Command("cp", "-a", "--reflink=never", filepath.Join(template, "data"), workDir).CombinedOutput(); err != nil {
+		t.Fatalf("copy server layout: %v\n%s", err, output)
+	}
 }
 
+func bootstrapServerLayout(t *testing.T, binPath string) string {
+	t.Helper()
+	if serverLayoutDir != "" {
+		return serverLayoutDir
+	}
+	workDir, err := os.MkdirTemp("", "nrc-e2e-layout-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if serverLayoutDir != workDir {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
+	proc, err := startServerProcessWithTimeout(binPath, workDir, nil, 90*time.Second)
+	if err != nil {
+		t.Fatalf("cold server bootstrap: %v", err)
+	}
+	defer stopServerProcess(proc)
+	proc.stopGracefully(t)
+	sidecars, err := filepath.Glob(filepath.Join(workDir, "data", "sharded-*", "shard_*", "workspace.sqlite3-*"))
+	if err != nil || len(sidecars) != 0 {
+		t.Fatalf("bootstrap left SQLite sidecars after shutdown: %v (glob error: %v)", sidecars, err)
+	}
+	serverLayoutDir = workDir
+	return serverLayoutDir
+}
+
+func TestSQLiteColdBootstrap(t *testing.T) {
+	data := filepath.Join(bootstrapServerLayout(t, buildServerBinaryOnce(t)), "data")
+	if _, err := os.Stat(filepath.Join(data, "storage-layout.manifest")); err != nil {
+		t.Fatal(err)
+	}
+	for shard := range 256 {
+		path := filepath.Join(data, "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", shard), "workspace.sqlite3")
+		if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+			t.Fatalf("cold bootstrap did not create shard %d: %v", shard, err)
+		}
+	}
+}
+
+// Raw startup also supports external binaries whose layout may differ.
 func startServerProcessWithEnv(binPath, workDir string, extraEnv map[string]string) (*serverProcess, error) {
-	// Exercise the server's SQLite bootstrap rather than pre-seeding legacy WALs.
+	return startServerProcessWithTimeout(binPath, workDir, extraEnv, 30*time.Second)
+}
+
+func startServerProcessWithTimeout(binPath, workDir string, extraEnv map[string]string, timeout time.Duration) (*serverProcess, error) {
 	if err := os.MkdirAll(filepath.Join(workDir, "data"), 0o755); err != nil {
 		return nil, fmt.Errorf("failed to initialize test data directory: %w", err)
 	}
@@ -139,7 +211,7 @@ func startServerProcessWithEnv(binPath, workDir string, extraEnv map[string]stri
 		return nil, fmt.Errorf("failed to start server process: %w", err)
 	}
 
-	if err := waitForServerReady(proc.cmd); err != nil {
+	if err := waitForServerReady(proc.cmd, timeout); err != nil {
 		stopServerProcess(proc)
 		return nil, fmt.Errorf("server did not become ready: %v\nserver logs:\n%s", err, proc.logs.String())
 	}
@@ -269,8 +341,7 @@ func cleanupSharedServer() {
 	stopSharedServerIfRunning()
 }
 
-func waitForServerReady(cmd *exec.Cmd) error {
-	const timeout = 30 * time.Second
+func waitForServerReady(cmd *exec.Cmd, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	lastErr := error(nil)
 
