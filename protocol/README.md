@@ -124,8 +124,8 @@ its own cursor and the client asks for the next one when it needs it.
 invalid before any payload parsing happens, so a new opcode must be added to both
 the enum and the range check in `protocol/protocol.odin`.
 
-- Client to server: `1-3`, `8`, `16-78`
-- Server to client: `100`, `102-111`, `121-127`, `130-147`, `150-183`
+- Client to server: `1-3`, `8`, `16-79`
+- Server to client: `100`, `102-111`, `121-127`, `130-147`, `150-184`
 
 ### Client to Server
 
@@ -187,6 +187,7 @@ the enum and the range check in `protocol/protocol.odin`.
 | 76 | `C_ListOpenIncidents` | Workspace-wide open incidents, paginated by instance ID |
 | 77 | `C_Review` | Standalone review forms, team runs and scoped guest access; JSON with trailing correlation |
 | 78 | `C_PortalAccount` | Private portal account command; JSON with trailing correlation |
+| 79 | `C_ListIncidents` | Workspace incident history, with firing incidents first |
 
 #### Assets
 
@@ -296,6 +297,7 @@ them.
 | 181 | `S_OpenIncidentPage` | Correlation u32 followed by bounded version-1 open-incident JSON |
 | 182 | `S_Review` | Review command result; correlation u32 followed by JSON ([contract](../docs/REVIEWS.md)) |
 | 183 | `S_PortalAccount` | Private portal account result; correlation u32 followed by JSON ([operations](../docs/TICKETS.md#portal-account-administration)) |
+| 184 | `S_IncidentPage` | Correlation u32 followed by bounded version-1 incident-history JSON |
 
 #### Assets
 
@@ -1449,6 +1451,21 @@ This is a live keyset read over the workspace's indexed open episodes, not a
 historical snapshot. Clients reconcile concurrent asset events with paged data
 and refresh periodically. Closed episodes are neither scanned nor returned.
 Errors use `S_ErrorResponse` with origin opcode 76 and the request correlation.
+
+### Workspace incident history
+
+`C_ListIncidents` (79) body: correlation u32, cursor opening time i64, cursor
+Incident asset ID u64, limit u8 (1–16), cursor priority u8 (0 or 1). Send zero
+for all cursor fields on the first page. The authenticated workspace determines
+the scope. The live register includes closed incidents and sorts descending by
+priority (1 for firing, 0 otherwise), opening time, then unsigned Incident ID.
+
+`S_IncidentPage` (184) body: correlation u32 followed by UTF-8 JSON with
+`version: 1`, `cursor_opened_at`, `cursor_id`, `cursor_priority`, `has_more`, and
+`rows`. Each row has `id`, `preview`, and `payload` strings. The ID and opening
+time fields are decimal strings; `cursor_priority` is a JSON number. When
+`has_more` is true, send the returned cursor tuple to continue. Errors use
+`S_ErrorResponse` with origin opcode 79 and the request correlation.
 
 ## Chronicle interface
 
