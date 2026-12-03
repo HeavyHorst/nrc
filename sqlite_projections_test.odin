@@ -55,14 +55,27 @@ test_sqlite_projection_rebuild_semantics_and_rollback :: proc(t: ^testing.T) {
 			t,
 			sqlite_projection_write(
 				&store,
-				"INSERT INTO assets VALUES(?1,?2,?3,?6,?7,x'616c696365',13,29,0,?8,?4,?5)",
+				"INSERT INTO assets VALUES(?1,?2,?3,?6,?7,x'616c696365',?9,29,0,?8,?4,?5)",
 				"alpha",
 				&a,
-				{i64(f.kind), f.preview, f.payload, i64(f.kind == .TicketEntry ? 2 : 0), u64(f.kind == .TicketEntry ? 7 : 0), i64(len(f.payload))},
+				{i64(f.kind), f.preview, f.payload, i64(f.kind == .TicketEntry ? 2 : 0), u64(f.kind == .TicketEntry ? 7 : 0), i64(len(f.payload)), i64(f.kind == .TicketEntry ? 17 : 13)},
 			),
 			sql.OK,
 		)
 	}
+	// Model a migrated shard whose entry metadata was missing at backfill time.
+	testing.expect_value(t, sql.exec(store.db, "UPDATE ticket_activity SET last_activity_at=13", nil, nil, nil), sql.OK)
+	entry := pr.Asset {
+		asset_id = 8, asset_type = .TicketEntry, parent_type = .Asset, parent_id = 7,
+		created_at = 17, updated_at = 30, preview = transmute([]byte)fixtures[7].preview,
+		payload = transmute([]byte)fixtures[7].payload, payload_raw_len = u32(len(fixtures[7].payload)),
+	}
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	testing.expect_value(t, sqlite_put_asset(&store, "alpha", &entry), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	sqlite_projection_test_assert(t, &store, "SELECT last_activity_at=17 FROM ticket_activity WHERE workspace=x'616c706861' AND asset_id=x'0000000000000007'")
+	// Independently check the offline repair, without relying on the edit.
+	testing.expect_value(t, sql.exec(store.db, "DELETE FROM ticket_entry_metadata; UPDATE ticket_activity SET last_activity_at=13", nil, nil, nil), sql.OK)
 	testing.expect_value(t, sqlite_rebuild_projections(&store), sql.OK)
 	sqlite_projection_test_assert(
 		t,
@@ -80,8 +93,9 @@ test_sqlite_projection_rebuild_semantics_and_rollback :: proc(t: ^testing.T) {
 	sqlite_projection_test_assert(
 		t,
 		&store,
-		"SELECT count(*)=1 FROM ticket_entry_metadata WHERE ticket_id=x'0000000000000007' AND kind=x'637573746f6d65725f7265706c79' AND created_at=13",
+		"SELECT count(*)=1 FROM ticket_entry_metadata WHERE ticket_id=x'0000000000000007' AND kind=x'637573746f6d65725f7265706c79' AND created_at=17",
 	)
+	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM ticket_activity WHERE workspace=x'616c706861' AND asset_id=x'0000000000000007' AND last_activity_at=17")
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM room_mappings WHERE name=x'535550504f5254'")
 	// One canonical asset cannot acquire a second projected room name.
 	testing.expect_value(
@@ -90,13 +104,25 @@ test_sqlite_projection_rebuild_semantics_and_rollback :: proc(t: ^testing.T) {
 		sql.CONSTRAINT,
 	)
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=1 FROM note_metadata WHERE asset_id=x'000000000000000a' AND project=x''")
+	// Add two canonical tickets and their projections before losing the counter.
+	for id in 11 ..= 12 {
+		ticket := pr.Asset {asset_id = pr.AssetID(id), asset_type = .Ticket, preview = transmute([]byte)fixtures[6].preview}
+		testing.expect_value(t, db.begin(&store), sql.OK)
+		testing.expect_value(t, sqlite_put_asset(&store, "alpha", &ticket, insert_only = true), sql.OK)
+		testing.expect_value(t, db.commit(&store), sql.OK)
+	}
+	for damage in ([?]cstring{"DELETE FROM ticket_workspace_counts", "UPDATE ticket_workspace_counts SET total=0"}) {
+		testing.expect_value(t, sql.exec(store.db, damage, nil, nil, nil), sql.OK)
+		testing.expect_value(t, sqlite_rebuild_projections(&store), sql.OK)
+		sqlite_projection_test_assert(t, &store, "SELECT total=3 FROM ticket_workspace_counts WHERE workspace=x'616c706861'")
+	}
 	// Replacing a type must discard its old index rows. Inject a failure after
 	// earlier rows changed and verify that the entire rebuild rolls back.
 	testing.expect_value(
 		t,
 		sql.exec(
 			store.db,
-			"UPDATE assets SET asset_type=3 WHERE id=x'0000000000000001'; CREATE TRIGGER fail_projection BEFORE INSERT ON ticket_metadata BEGIN SELECT RAISE(ABORT,'test'); END",
+			"UPDATE assets SET asset_type=3 WHERE id=x'0000000000000001'; UPDATE ticket_workspace_counts SET total=99; CREATE TRIGGER fail_projection BEFORE INSERT ON ticket_workspace_counts WHEN new.total=3 BEGIN SELECT RAISE(ABORT,'test'); END",
 			nil,
 			nil,
 			nil,
@@ -105,8 +131,10 @@ test_sqlite_projection_rebuild_semantics_and_rollback :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, sqlite_rebuild_projections(&store), sql.CONSTRAINT)
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=2 FROM note_tags")
+	sqlite_projection_test_assert(t, &store, "SELECT total=99 FROM ticket_workspace_counts WHERE workspace=x'616c706861'")
 	testing.expect_value(t, sql.exec(store.db, "DROP TRIGGER fail_projection", nil, nil, nil), sql.OK)
 	testing.expect_value(t, sqlite_rebuild_projections(&store), sql.OK)
+	sqlite_projection_test_assert(t, &store, "SELECT total=3 FROM ticket_workspace_counts WHERE workspace=x'616c706861'")
 	sqlite_projection_test_assert(t, &store, "SELECT count(*)=0 FROM note_tags")
 	testing.expect_value(t, db.close(&store), sql.OK)
 	store, rc = db.open(path)

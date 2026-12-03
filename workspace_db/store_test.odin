@@ -669,6 +669,42 @@ PRAGMA foreign_keys=ON;`,
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_priority_due
  WHERE workspace=x'77' AND priority=x'757267656e74' AND follow_up_at>0 AND follow_up_at<=42`)
 	testing.expect(t, indexed_rc == sql.OK && indexed == 1)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, execute(&store, `
+ INSERT INTO assets(workspace,id,asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview,payload)
+ VALUES(x'77',x'0000000000000032',14,2,x'0000000000000031',x'',5,5,0,0,x'',x''),
+ (x'77',x'0000000000000033',14,2,x'0000000000000031',x'',3,3,0,0,x'',x''),
+ (x'77',x'0000000000000034',14,2,x'0000000000000031',x'',8,8,0,0,x'',x'');
+ INSERT INTO ticket_entry_metadata SELECT workspace,id,parent_id,x'',created_at FROM assets
+ WHERE workspace=x'77' AND asset_type=14 AND id!=x'0000000000000034';`), sql.OK)
+	testing.expect_value(t, execute(&store, #load("ticket_activity.sql", string)), sql.OK)
+	testing.expect_value(t, execute(&store, "COMMIT"), sql.OK)
+	activity_query :: "SELECT last_activity_at FROM ticket_activity WHERE workspace=x'77' AND asset_id=x'0000000000000031'"
+	activity, activity_rc := scalar(&store, activity_query)
+	testing.expect(t, activity_rc == sql.OK && activity == 5)
+	total_query :: "SELECT coalesce((SELECT total FROM ticket_workspace_counts WHERE workspace=x'77'),0)"
+	total, total_rc := scalar(&store, total_query)
+	testing.expect(t, total_rc == sql.OK && total == 1)
+	testing.expect_value(t, execute(&store, "PRAGMA foreign_keys=ON"), sql.OK)
+	// Restoring metadata omitted before the migration must also repair rank.
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, execute(&store, `INSERT INTO ticket_entry_metadata
+ SELECT workspace,id,parent_id,x'',created_at FROM assets WHERE workspace=x'77' AND id=x'0000000000000034'`), sql.OK)
+	activity, activity_rc = scalar(&store, activity_query)
+	testing.expect(t, activity_rc == sql.OK && activity == 8)
+	testing.expect_value(t, rollback(&store), sql.OK)
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, execute(&store, "DELETE FROM assets WHERE workspace=x'77' AND id=x'0000000000000032'"), sql.OK)
+	activity, activity_rc = scalar(&store, activity_query)
+	testing.expect(t, activity_rc == sql.OK && activity == 3)
+	testing.expect_value(t, execute(&store, "DELETE FROM assets WHERE workspace=x'77' AND id=x'0000000000000031'"), sql.OK)
+	total, total_rc = scalar(&store, total_query)
+	testing.expect(t, total_rc == sql.OK && total == 0)
+	testing.expect_value(t, rollback(&store), sql.OK)
+	total, total_rc = scalar(&store, total_query)
+	testing.expect(t, total_rc == sql.OK && total == 1)
+	activity, activity_rc = scalar(&store, activity_query)
+	testing.expect(t, activity_rc == sql.OK && activity == 5)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")

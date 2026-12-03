@@ -121,7 +121,20 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 21
+## SQLite schema 22
+
+Unfiltered tickets sorted by newest activity use a persisted sort key and
+indexed reply lookups. Triggers maintain exact workspace totals from ticket
+metadata. Filtered queries still count their matching rows.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/ticket_activity.sql` to each schema-21 shard with `sqlite3 -bail`
+inside `BEGIN IMMEDIATE` / `COMMIT`. The migration fills the activity projection
+and workspace totals and builds the index in that transaction. Apply the
+preceding migrations in order for older shards. Verify `PRAGMA user_version` (22), `PRAGMA integrity_check`,
+and `PRAGMA foreign_key_check` before restarting.
+
+## Historical SQLite schema 21
 
 Priority-filtered ticket follow-ups can select pages and count exact matches
 from a covering index. The query and its time cutoff are unchanged.

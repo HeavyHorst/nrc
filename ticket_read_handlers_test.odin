@@ -393,9 +393,9 @@ worker_db_test_ticket_error :: proc(t: ^testing.T, c: ^NRC_Connection, correlati
 // Expected facts for the fixed fixture below, independent of runtime indexes.
 worker_db_test_ticket_fact :: proc(id: u64, q: Ticket_Query) -> (activity: Ticket_Activity, number: i64, text: string) {
 	index := id == max(u64) ? 4 : int(id - 1)
-	timestamps := [5]i64{90, 20, 30, 40, 50}
+	timestamps := [5]i64{90, 20, 30, 40, 90}
 	latest := [5]string{"12", "2", "3", "4", "18446744073709551615"}
-	times := [5]string{"90", "20", "30", "40", "50"}
+	times := [5]string{"90", "20", "30", "40", "90"}
 	unread := [5]int{3, 0, 1, 1, 1}
 	priorities := [5]i64{3, 1, 2, 0, 1}
 	follow_ups := [5]i64{0, 1, max(i64), 0, 0}
@@ -525,7 +525,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 				`{"title":"delta","status":"waiting_customer","priority":"low","follow_up_at":"01","requester":"visitor@example.test"}`,
 			),
 		},
-		{asset_id = max(u64), asset_type = .Ticket, created_at = 50, preview = task_query_test_bytes(`{"title":"omega","status":"open"}`)},
+		{asset_id = max(u64), asset_type = .Ticket, created_at = 90, preview = task_query_test_bytes(`{"title":"omega","status":"open"}`)},
 		{asset_id = 6, asset_type = .Ticket, preview = task_query_test_bytes("invalid")},
 		{
 			asset_id = 10,
@@ -627,7 +627,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	for f in ([?]struct {
 			sort:                  string,
 			ascending, descending: [5]u64,
-		}{{"id", {M, 1, 2, 3, 4}, {4, 3, 2, 1, M}}, {"activity", {2, 3, 4, M, 1}, {1, M, 4, 3, 2}}, {"unread", {2, M, 4, 3, 1}, {1, M, 4, 3, 2}}, {"priority", {4, M, 2, 3, 1}, {1, 3, M, 2, 4}}, {"follow_up_at", {M, 4, 1, 2, 3}, {3, 2, M, 4, 1}}, {"title", {3, 2, 4, M, 1}, {1, M, 4, 3, 2}}, {"status", {2, M, 3, 1, 4}, {4, M, 3, 1, 2}}, {"assignee", {M, 4, 2, 1, 3}, {3, 2, 1, M, 4}}, {"company_id", {M, 4, 2, 3, 1}, {1, 3, 2, M, 4}}, {"contact_id", {M, 3, 2, 4, 1}, {1, 4, 2, M, 3}}}) {
+		}{{"id", {M, 1, 2, 3, 4}, {4, 3, 2, 1, M}}, {"activity", {2, 3, 4, M, 1}, {M, 1, 4, 3, 2}}, {"unread", {2, M, 4, 3, 1}, {1, M, 4, 3, 2}}, {"priority", {4, M, 2, 3, 1}, {1, 3, M, 2, 4}}, {"follow_up_at", {M, 4, 1, 2, 3}, {3, 2, M, 4, 1}}, {"title", {3, 2, 4, M, 1}, {1, M, 4, 3, 2}}, {"status", {2, M, 3, 1, 4}, {4, M, 3, 1, 2}}, {"assignee", {M, 4, 2, 1, 3}, {3, 2, 1, M, 4}}, {"company_id", {M, 4, 2, 3, 1}, {1, 3, 2, M, 4}}, {"contact_id", {M, 3, 2, 4, 1}, {1, 4, 2, M, 3}}}) {
 		ascending, descending := f.ascending, f.descending
 		worker_db_test_ticket_pages(t, c, fixtures[:], {sort = f.sort, limit = 2}, ascending[:])
 		worker_db_test_ticket_pages(t, c, fixtures[:], {sort = f.sort, descending = true, limit = 2}, descending[:])
@@ -653,6 +653,8 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 		)
 	}
 	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "unread", limit = 2, read_snapshot = 7}, {4, 2, 1, M, 3})
+	// The tied timestamps straddle the cursor; IDs break the tie in unsigned descending order.
+	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "activity", descending = true, limit = 1, read_snapshot = 7}, {M, 1, 4, 3, 2})
 	// The second upload supersedes the first before either completion reaches the worker.
 	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":8,"read_start":true,"read_end":true,"read":{"1":"10"}}`, 1302)
 	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":8,"read_start":true,"read_end":true,"read":{"2":"2"}}`, 1303)
