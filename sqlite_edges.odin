@@ -196,9 +196,10 @@ sqlite_list_edges :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Co
 	}
 	if paged {
 		query: cstring = "SELECT count(*) FROM edges WHERE workspace=?1"
+		// Seek by target before fetching source columns to exclude self-edges.
 		if incident do query = `SELECT
  (SELECT count(*) FROM edges WHERE workspace=?1 AND source_type=?2 AND source_id=?3) +
- (SELECT count(*) FROM edges WHERE workspace=?1 AND target_type=?2 AND target_id=?3 AND NOT(source_type=?2 AND source_id=?3))`
+ (SELECT count(*) FROM edges INDEXED BY edges_target_page WHERE workspace=?1 AND target_type=?2 AND target_id=?3 AND NOT(source_type=?2 AND source_id=?3))`
 		s: ^sql.Statement
 		rc := sql.prepare_v2(store.db, query, -1, &s, nil); if rc != sql.OK do return rc
 		defer sql.finalize(s)
