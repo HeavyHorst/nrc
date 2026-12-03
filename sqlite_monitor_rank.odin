@@ -69,21 +69,25 @@ sqlite_monitor_rank_page_sql :: proc(state: int) -> string {
 	case 2: lo, hi = 6, 6
 	case 3: lo = 7
 	}
-	query := "WITH picked AS MATERIALIZED (SELECT id,rank FROM ("
-	for rank in lo ..= hi {
-		// Limit each rank in ID order before merging. The start index bypasses
-		// an entire rank when none of its intervals has started yet.
-		query = fmt.aprintf(`%s%sSELECT * FROM (
- SELECT p.id,p.rank FROM monitor_rank_intervals p
- WHERE p.workspace=?1 AND p.rank=%d AND (?4=zeroblob(8) OR %d>=?5)
- AND p.id>CASE WHEN %d=?5 THEN ?4 ELSE zeroblob(8) END
- AND EXISTS(SELECT 1 FROM monitor_rank_intervals INDEXED BY monitor_rank_start WHERE workspace=?1 AND rank=%d AND since<=?3)
+	// Start one rank before the first eligible rank. Seek one ID at a time,
+	// advancing ranks only on NULL (exhausted). Each non-NULL ID consumes one
+	// slot, including lookahead; the final slot stops the walk before any
+	// more probes. Picks and exact counts still share one statement snapshot.
+	query := fmt.aprintf(`WITH RECURSIVE walk(id,rank,remaining) AS (
+ SELECT NULL,max(%d,?5)-1,?6
+ UNION ALL
+ SELECT CASE WHEN EXISTS(SELECT 1 FROM monitor_rank_intervals INDEXED BY monitor_rank_start
+ WHERE workspace=?1 AND rank=w.rank+(w.id IS NULL) AND since<=?3)
+ THEN (SELECT p.id FROM monitor_rank_intervals p
+ WHERE p.workspace=?1 AND p.rank=w.rank+(w.id IS NULL)
+ AND p.id>coalesce(w.id,CASE WHEN w.rank+1=?5 THEN ?4 ELSE zeroblob(8) END)
  AND p.since<=?3 AND (p.until IS NULL OR p.until>?3)
  AND (length(?10)=0 OR p.id=?11 OR EXISTS(SELECT 1 FROM assets a WHERE a.workspace=?1 AND a.id=p.id
  AND instr(lower(json_extract(CAST(a.preview AS TEXT),'$.name')),lower(CAST(?10 AS TEXT)))>0))
- ORDER BY p.id LIMIT ?6)`, query, rank > lo ? " UNION ALL " : "", rank, rank, rank, rank)
-	}
-	return fmt.aprint(query, `) ORDER BY rank,id LIMIT ?6), cfg AS MATERIALIZED (`, MONITOR_STATUS_CFG[len("WITH cfg AS ("):], ` AND a.id IN (SELECT id FROM picked)
+ ORDER BY p.id LIMIT 1) END, w.rank+(w.id IS NULL), w.remaining-(w.id IS NOT NULL)
+ FROM walk w WHERE w.remaining>(w.id IS NOT NULL) AND w.rank+(w.id IS NULL)<=%d
+), picked AS MATERIALIZED (SELECT id,rank FROM walk WHERE id IS NOT NULL), cfg AS MATERIALIZED (`, lo, hi)
+	return fmt.aprint(query, MONITOR_STATUS_CFG[len("WITH cfg AS ("):], ` AND a.id IN (SELECT id FROM picked)
 ), ranked AS MATERIALIZED (
  SELECT c.id,CASE WHEN i.id IS NOT NULL THEN ` + MONITOR_INSTANCE_RANK + ` END rank
  FROM cfg c LEFT JOIN monitor_instances i ON i.workspace=?1 AND unlikely(i.monitor_id=c.id)

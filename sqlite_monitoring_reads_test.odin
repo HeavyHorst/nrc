@@ -473,6 +473,24 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, second_rc, sql.OK) do return
 	testing.expect(t, len(second.rows) == 1 && second.rows[0].id == "3")
 	testing.expect_value(t, reader.monitor_rank_pages[0], stmt)
+	// Poison the later rank's search expression to detect any scan after the
+	// two firing monitors have filled the page and its lookahead.
+	poison :: `UPDATE assets SET preview=CAST('!' || CAST(preview AS TEXT) AS BLOB)
+ WHERE workspace=x'77' AND id=x'0000000000000004'`
+	restore :: `UPDATE assets SET preview=CAST(substr(CAST(preview AS TEXT),2) AS BLOB)
+ WHERE workspace=x'77' AND id=x'0000000000000004'`
+	if !testing.expect_value(t, sql.exec(store.db, poison, nil, nil, nil), sql.OK) do return
+	filled, filled_rc := query(&reader, &output, 0, at, 1, search = "Monitor")
+	if !testing.expect(t, filled_rc == sql.OK && len(filled.rows) == 1 && filled.rows[0] == page.rows[0] && filled.has_more) do return
+	// Two visible rows are not enough: lookahead must still visit the later rank.
+	_, scan_rc := query(&reader, &output, 0, at, 2, search = "Monitor")
+	if !testing.expect_value(t, scan_rc, sql.ERROR) do return
+	if !testing.expect_value(t, sql.exec(store.db, restore, nil, nil, nil), sql.OK) do return
+	mixed, mixed_rc := query(&reader, &output, 0, at, 3, search = "Monitor")
+	if !testing.expect(t, mixed_rc == sql.OK && len(mixed.rows) == 3 && mixed.has_more) do return
+	for row, i in mixed.rows do testing.expect_value(t, row, page.rows[i])
+	testing.expect(t, mixed.cursor_id == "4" && mixed.cursor_rank == 2)
+	testing.expect_value(t, reader.monitor_rank_pages[0], stmt)
 	// Match outside the unfiltered first page, then paginate only filtered rows.
 	matched, matched_rc := query(&store, &output, 0, at, 1, search = "mONItor 1")
 	testing.expect(t, matched_rc == sql.OK && len(matched.rows) == 1 && matched.rows[0].id == "1" && !matched.has_more)
