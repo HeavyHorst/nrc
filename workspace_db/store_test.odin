@@ -705,6 +705,41 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect(t, total_rc == sql.OK && total == 1)
 	activity, activity_rc = scalar(&store, activity_query)
 	testing.expect(t, activity_rc == sql.OK && activity == 5)
+	// Seed two answers in reverse point order on schema 22 before indexing them.
+	if !testing.expect_value(
+		t,
+		execute(
+			&store,
+			`
+ INSERT INTO assets(workspace,id,asset_type,parent_type,parent_id,owner,created_at,updated_at,payload_encoding,payload_raw_len,preview,payload)
+ VALUES(x'77',x'0000000000000040',18,0,zeroblob(8),x'',1,1,0,0,x'',x''),
+ (x'77',x'0000000000000041',19,0,zeroblob(8),x'',1,1,0,1,x'',x'41'),
+ (x'77',x'8000000000000000',19,0,zeroblob(8),x'',1,1,0,1,x'',x'42'),
+ (x'77',x'0000000000000044',19,0,zeroblob(8),x'',1,1,0,1,x'',x'43');
+ INSERT INTO review_runs(workspace,id,form_id,label,kind,previous_run,revision)
+ VALUES(x'77',x'0000000000000042',x'0000000000000040',x'','qa',zeroblob(8),1),
+ (x'77',x'0000000000000045',x'0000000000000040',x'','qa',zeroblob(8),1);
+ INSERT INTO review_participants VALUES(x'77',x'0000000000000042',x'0000000000000043','staff',x'61',x'41',1,zeroblob(8)),
+ (x'77',x'0000000000000045',x'0000000000000043','staff',x'61',x'41',1,zeroblob(8));
+ INSERT INTO review_answers VALUES
+ (x'77',x'0000000000000042',x'0000000000000043',x'32',x'0000000000000041'),
+ (x'77',x'0000000000000042',x'0000000000000043',x'31',x'8000000000000000'),
+ (x'77',x'0000000000000045',x'0000000000000043',x'31',x'0000000000000044');`,
+		),
+		sql.OK,
+	) {
+		return
+	}
+	review_migration :: #load("review_answers_run_order.sql", string)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, review_migration), sql.OK) do return
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 22)
+	// Reapplying the non-idempotent CREATE INDEX also checks that it rolled back.
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, review_migration), sql.OK) do return
+	testing.expect_value(t, commit(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")
@@ -719,6 +754,29 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect(t, preserved_rc == sql.OK && preserved == 1)
 	check, check_rc := scalar(&store, "SELECT count(*) FROM pragma_foreign_key_check")
 	testing.expect(t, check_rc == sql.OK && check == 0)
+	// Match the production answer read: the plan must seek by run and the
+	// result must still contain the original payloads in unsigned asset order.
+	answers :: `SELECT a.payload FROM review_answers r JOIN assets a ON a.workspace=r.workspace AND a.id=r.asset_id WHERE r.workspace=?1 AND r.run_id=?2 ORDER BY r.asset_id`
+	plan: ^sql.Statement
+	if !testing.expect_value(t, sql.prepare_v2(store.db, "EXPLAIN QUERY PLAN " + answers, -1, &plan, nil), sql.OK) do return
+	defer sql.finalize(plan)
+	seeks_run := false
+	for sql.step(plan) == sql.ROW {
+		detail := string(sql.column_bytes_view(plan, 3))
+		seeks_run ||= strings.contains(detail, "review_answers_run_order") && strings.contains(detail, "run_id=?")
+		testing.expect(t, !strings.contains(detail, "TEMP B-TREE"), detail)
+	}
+	testing.expect(t, seeks_run, "answer reads must seek within the run")
+	rows: ^sql.Statement
+	if !testing.expect_value(t, sql.prepare_v2(store.db, answers, -1, &rows, nil), sql.OK) do return
+	defer sql.finalize(rows)
+	if !testing.expect_value(t, sql.bind_bytes(rows, 1, transmute([]byte)string("w")), sql.OK) do return
+	if !testing.expect_value(t, sql.bind_id(rows, 2, 0x42), sql.OK) do return
+	for payload in ([?]string{"A", "B"}) {
+		if !testing.expect_value(t, sql.step(rows), sql.ROW) do return
+		testing.expect_value(t, string(sql.column_bytes_view(rows, 0)), payload)
+	}
+	testing.expect_value(t, sql.step(rows), sql.DONE)
 }
 
 @(test)
