@@ -783,6 +783,18 @@ PRAGMA foreign_keys=ON;`,
 	if !testing.expect_value(t, execute(&store, #load("task_priority_page.sql", string)), sql.OK) do return
 	testing.expect_value(t, commit(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 25)
+	testing.expect_value(t, execute(&store, "UPDATE tasks SET blocked_by=x'0000000000000001' WHERE workspace=x'75706772616465'"), sql.OK)
+	blocked_migration :: #load("task_blocked_page.sql", string)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, blocked_migration), sql.OK) do return
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 25)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, blocked_migration), sql.OK) do return
+	testing.expect_value(t, commit(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")
 	testing.expect(t, integrity_rc == sql.OK && integrity == 0)
@@ -797,6 +809,7 @@ PRAGMA foreign_keys=ON;`,
 	for query in ([?]cstring{
 		"SELECT id=x'ffffffffffffffff' FROM tasks INDEXED BY tasks_priority_asc WHERE workspace=x'75706772616465' AND status BETWEEN 0 AND 3 ORDER BY priority,id LIMIT 1",
 		"SELECT id=x'ffffffffffffffff' FROM tasks INDEXED BY tasks_priority_desc WHERE workspace=x'75706772616465' AND status BETWEEN 0 AND 3 ORDER BY priority DESC,id LIMIT 1",
+		"SELECT id=x'ffffffffffffffff' FROM tasks INDEXED BY tasks_blocked_page WHERE workspace=x'75706772616465' AND status BETWEEN 0 AND 3 AND blocked_by!=x'0000000000000000' ORDER BY priority DESC,id LIMIT 1",
 		"SELECT total FROM workspace_task_counts WHERE workspace=x'75706772616465' AND status=1",
 	}) {
 		value, status := scalar(&store, query)

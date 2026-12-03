@@ -145,6 +145,27 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 	worker_db_test_query_expect(t, c, req, fixtures[:], {2})
 	req.has_project = false; req.project = nil; req.blocked = 0; req.sort = .WorkOrder
 	worker_db_test_query_expect(t, c, req, fixtures[:], {1, 3, 0, 2})
+	// Descending Blocked pages must retain ascending unsigned-ID ties and count
+	// the full filtered set on each page, not just rows beyond the cursor.
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	fixtures[0].priority = 2; fixtures[2].blocked_by = 2; fixtures[3].blocked_by = 2
+	for i in ([3]int{0, 2, 3}) do testing.expect_value(t, db.put_task(&store, c.workspace_id, &fixtures[i]), sql.OK)
+	lower := pr.Task {id = 5, priority = 1, status = .Backlog, blocked_by = 2}
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &lower), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	blocked := [?]pr.Task{fixtures[0], fixtures[2], fixtures[3], lower}
+	req.sort = .Priority; req.blocked = 1; req.descending = true; req.limit = 1; req.status_mask = 7
+	worker_db_test_query_expect(t, c, req, blocked[:], {0, 2, 3})
+	req.status_mask = 15; req.limit = 2
+	worker_db_test_query_expect(t, c, req, blocked[:], {1, 0, 2, 3})
+	// Removing a blocker must remove the row from both the count and the page.
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	blocked[2].blocked_by = 0
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &blocked[2]), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	req.status_mask = 7; req.limit = 2
+	worker_db_test_query_expect(t, c, req, blocked[:], {0, 3})
+	req.descending = false; req.status_mask = 15; req.blocked = 0; req.sort = .WorkOrder
 	// A newly-ready high priority child outranks existing roots. Cycles,
 	// missing prerequisites and their descendants precede all Done tasks.
 	work := [10]pr.Task {
