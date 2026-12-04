@@ -121,7 +121,23 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 31
+## SQLite schema 32
+
+Chronicle status reads pending inputs from a covering partial index. The
+31 → 32 migration is offline; do not use `docker/deploy.sh`, which starts the
+new server before applying the migration.
+
+Stop all writers and back up the verified data volume. For each shard in the
+active generation, apply any missing migrations through schema 31 first, then
+apply `workspace_db/chronicle_pending_status.sql` inside its own
+`BEGIN IMMEDIATE` / `COMMIT` with the prepared image's
+`/opt/sqlite/bin/sqlite3 -batch -bail`. After interruption, check each shard's
+version before resuming. Verify `user_version=32`, `integrity_check` and
+`foreign_key_check` on all 256 shards before starting the new image. To roll
+back, restore the pre-migration backup with all writers stopped, then start
+the image matching the restored schema.
+
+## Historical SQLite schema 31
 
 Chronicle status uses a partial index for acknowledged inputs, including
 existing rows. The 30 → 31 cutover is offline; do not use `docker/deploy.sh`,

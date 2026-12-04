@@ -630,7 +630,7 @@ sqlite_chronicle_status :: proc(
 		pending_query :: `SELECT count(*) FILTER (WHERE expires_at>?2 AND epoch>?3),
  count(*) FILTER (WHERE expires_at>?2 AND epoch>?3 AND (attempts>=5 OR retry_at=expires_at)),
  count(*) FILTER (WHERE expires_at<=?2 OR epoch<=?3)
- FROM chronicle_inputs INDEXED BY chronicle_pending_order WHERE workspace=?1 AND state=0`
+ FROM chronicle_inputs INDEXED BY chronicle_pending_status WHERE workspace=?1 AND state=0`
 		query: cstring = note == 0 ? pending_query : pending_query + " AND note_id=?4"
 		values := [3]SQLite_Projection_Value{now, w.disabled, note}
 		s, rc := sqlite_chronicle_statement(store, query, workspace, values[:note == 0 ? 2 : 3])
