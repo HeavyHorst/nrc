@@ -168,13 +168,24 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 		}
 		assert(sqlite_put_asset(&store, "tickets", &ticket, insert_only = true) == sql.OK)
 	}
+	reply := pr.Asset {
+		asset_id    = 3,
+		asset_type  = .TicketEntry,
+		parent_type = .Asset,
+		parent_id   = 2,
+		preview     = task_query_test_bytes(`{"version":1,"kind":"customer_reply","author":"Customer"}`),
+	}
+	assert(sqlite_put_asset(&store, "tickets", &reply, insert_only = true) == sql.OK)
 	query :: proc(t: ^testing.T, store: ^db.Store, body: string, budget, count: int, cursor: string, more: bool) -> int {
 		wire: [256]byte
 		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:])
+		reads := [1]db.Ticket_Read_Cursor{{id = 2, through = 3}}
 		request := db.Request {
-			opcode    = .C_QueryTickets,
-			workspace = "tickets",
-			body      = wire[2:n],
+			opcode       = .C_QueryTickets,
+			workspace    = "tickets",
+			body         = wire[2:n],
+			actor        = "reader",
+			ticket_reads = reads[:],
 		}
 		output := db.Command_Output {
 			limit = budget + size_of(db.Command_Frame),
@@ -198,6 +209,9 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 		rows, _ := endian.get_u16(frame[10 + length:], .Big)
 		testing.expect_value(t, int(rows), count)
 		testing.expect_value(t, len(page.activity), count)
+		for activity, i in page.activity {
+			testing.expect_value(t, activity.unread, 1 if i == 0 && (count == 2 || cursor == "1") else 0)
+		}
 		testing.expect_value(t, page.cursor.id, cursor)
 		testing.expect_value(t, page.cursor.text, "a" if cursor == "1" else "z\"\\☃")
 		testing.expect_value(t, page.has_more, more)
@@ -700,6 +714,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 		for _ in 0 ..< 2 {item := send_queue_pop(c); frame_lease_dispose(&item.lease)}
 	}
 	testing.expect_value(t, c.ticket_read_snapshot, u32(7)); testing.expect_value(t, len(c.ticket_read_cursors), 3)
+	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "title", limit = 2, read_snapshot = 7}, {3, 2, 4, M, 1})
 	for omit_total in ([?]bool{false, true}) {
 		worker_db_test_ticket_pages(
 			t,
