@@ -206,12 +206,16 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		correlation_id = req.correlation_id,
 	}
 	work := req.sort == .WorkOrder
-	plain_priority := req.sort == .Priority && req.slice_id == 0 && req.color == 255 &&
-		req.overdue_before == 0 && !req.has_assignee && !req.has_project && (!req.has_cursor || len(req.cursor_text) == 0)
-	blocked_page := plain_priority && req.blocked == 1 && req.descending
-	priority_page := (plain_priority && req.blocked == 0) || blocked_page
+	flat := req.slice_id == 0 && req.overdue_before == 0 && !req.has_assignee && !req.has_project
+	priority_sort := flat && req.sort == .Priority && (!req.has_cursor || len(req.cursor_text) == 0)
+	color_count := flat && req.color != 255 && req.blocked == 0
+	color_page := color_count && priority_sort && req.descending
+	blocked_page := priority_sort && req.color == 255 && req.blocked == 1 && req.descending
+	priority_page := (priority_sort && req.color == 255 && req.blocked == 0) || blocked_page || color_page
 	blocked_source :: ` FROM tasks INDEXED BY tasks_blocked_page
  WHERE workspace=?1 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0 AND blocked_by!=x'0000000000000000'`
+	color_source :: ` FROM tasks INDEXED BY tasks_color_priority_desc
+ WHERE workspace=?1 AND color=?3 AND (?2 & (1 << status))!=0`
 	cache_saved := false
 	cached_count := false
 	defer if work && !cache_saved do sql.exec(store.db, "DROP TABLE IF EXISTS temp.nrc_work; DROP TABLE IF EXISTS temp.nrc_work_cache", nil, nil, nil)
@@ -228,6 +232,13 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		rc := sql.OK
 		if work {rc = sql.prepare_v2(store.db, "SELECT count(*) FROM temp.nrc_work", -1, &s, nil)} else if blocked_page {
 			s, rc = sqlite_prepare_task_query(store, request.workspace, req, "SELECT count(*)" + blocked_source)
+		} else if color_count {
+			s, rc = sqlite_prepare_task_query(
+				store,
+				request.workspace,
+				req,
+				"SELECT coalesce(sum(total),0) FROM workspace_task_color_counts WHERE workspace=?1 AND color=?3 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0",
+			)
 		} else if priority_page {
 			s, rc = sqlite_prepare_task_query(store, request.workspace, req,
 				"SELECT coalesce(sum(total),0) FROM workspace_task_counts WHERE workspace=?1 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0")
@@ -269,11 +280,13 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		index := req.descending ? "tasks_priority_desc" : "tasks_priority_asc"
 		keys :: "SELECT id,priority AS n,x'' AS v,0 AS m"
 		base := keys + blocked_source
-		if !blocked_page {
+		if color_page {
+			base = keys + color_source
+		} else if !blocked_page {
 			base = fmt.aprintf(keys + ` FROM tasks INDEXED BY %s
  WHERE workspace=?1 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0`, index)
 		}
-		defer if !blocked_page do delete(base)
+		defer if !blocked_page && !color_page do delete(base)
 		if !req.has_cursor {
 			query = fmt.aprintf("%s ORDER BY n %s,id LIMIT ?20", base, direction)
 		} else {
