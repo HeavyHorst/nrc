@@ -670,13 +670,10 @@ sqlite_chronicle_status :: proc(
 		if rc = sql.step(s); rc != sql.ROW do return rc
 		r.acknowledged = sql.column_int64(s, 0)
 	}
-	gaps, gap_rc := sqlite_chronicle_statement(
-		store,
-		`SELECT coalesce(sum(input_count),0) FROM chronicle_gaps
- WHERE workspace=?1 AND (?2=zeroblob(8) OR note_id=?2)`,
-		workspace,
-		{note},
-	)
+	gap_query :: `SELECT coalesce(sum(input_count),0) FROM chronicle_gaps WHERE workspace=?1`
+	query: cstring = note == 0 ? gap_query : gap_query + " AND (?2=zeroblob(8) OR note_id=?2)"
+	values := [1]SQLite_Projection_Value{note}
+	gaps, gap_rc := sqlite_chronicle_statement(store, query, workspace, values[:note == 0 ? 0 : 1])
 	if gap_rc != sql.OK do return gap_rc
 	defer sql.finalize(gaps)
 	if rc := sql.step(gaps); rc != sql.ROW do return rc
