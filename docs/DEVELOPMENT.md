@@ -121,7 +121,23 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 33
+## SQLite schema 34
+
+Overdue task pages sorted by descending priority use a covering partial index
+for the exact total and page candidates when there are no additional filters
+besides status. The 33 → 34 migration is offline; do not use `docker/deploy.sh`,
+which starts the new server before migrating.
+
+Stop all writers and back up the verified data volume. For each shard in the
+active generation, apply any missing migrations through schema 33 first, then
+apply `workspace_db/task_overdue.sql` inside its own `BEGIN IMMEDIATE` / `COMMIT`
+with the prepared image's `/opt/sqlite/bin/sqlite3 -batch -bail`. Check each shard's
+version before resuming after interruption. Verify `user_version=34`,
+`integrity_check` and `foreign_key_check` on all 256 shards before starting the
+new image. To roll back, restore the pre-migration backup with all writers
+stopped and start the image matching the restored schema.
+
+## Historical SQLite schema 33
 
 Task pages sorted by due date use two covering ordering indexes when there are
 no filters other than status. The exact total uses the existing status counts;

@@ -137,8 +137,21 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 	worker_db_test_query_expect(t, c, req, due[:], {1, 4, 3, 0, 5})
 	req.overdue_before = 20
 	worker_db_test_query_expect(t, c, req, due[:], {4, 3})
+	// Give the overdue page tied priorities, a lower priority and an excluded
+	// Done task with a positive date. The existing date of 20 is the cutoff.
+	due[2].due_at = 9; due[4].priority = fixtures[3].priority; due[5].due_at = 11
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	for i in ([3]int{2, 4, 5}) do testing.expect_value(t, db.put_task(&store, c.workspace_id, &due[i]), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	req.sort = .Priority; req.status_mask = 15
+	worker_db_test_query_expect(t, c, req, due[:], {4, 3, 5})
+	req.status_mask = 1 << u8(pr.TaskStatus.InProgress)
+	worker_db_test_query_expect(t, c, req, due[:], {4, 3})
+	req.status_mask = 1 << u8(pr.TaskStatus.Done)
+	worker_db_test_query_expect(t, c, req, due[:], nil)
 	req.overdue_before = 0
 	testing.expect_value(t, db.begin(&store), sql.OK)
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &fixtures[2]), sql.OK)
 	for task in due[4:] do testing.expect_value(t, db.remove_task(&store, c.workspace_id, 0, task.id), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	req.sort = .Priority; req.descending = false

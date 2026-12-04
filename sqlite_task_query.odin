@@ -213,6 +213,19 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 	blocked_page := priority_sort && req.color == 255 && req.blocked == 1 && req.descending
 	priority_page := (priority_sort && req.color == 255 && req.blocked == 0) || blocked_page || color_page
 	due_page := flat && req.sort == .DueAt && req.color == 255 && req.blocked == 0 && (!req.has_cursor || len(req.cursor_text) == 0)
+	overdue_page :=
+		req.overdue_before != 0 &&
+		req.sort == .Priority &&
+		req.descending &&
+		req.slice_id == 0 &&
+		!req.has_assignee &&
+		!req.has_project &&
+		req.color == 255 &&
+		req.blocked == 0
+	// An IN list gives SQLite a date-range seek for each selected open status.
+	// Unary + keeps the partial-index predicate from competing with those seeks after ANALYZE.
+	overdue_source :: ` FROM tasks INDEXED BY tasks_overdue WHERE workspace=?1 AND due_at>0 AND due_at<?5
+ AND +status BETWEEN 0 AND 2 AND status IN (CASE WHEN (?2&1)!=0 THEN 0 END,CASE WHEN (?2&2)!=0 THEN 1 END,CASE WHEN (?2&4)!=0 THEN 2 END)`
 	blocked_source :: ` FROM tasks INDEXED BY tasks_blocked_page
  WHERE workspace=?1 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0 AND blocked_by!=x'0000000000000000'`
 	color_source :: ` FROM tasks INDEXED BY tasks_color_priority_desc
@@ -233,6 +246,8 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		rc := sql.OK
 		if work {rc = sql.prepare_v2(store.db, "SELECT count(*) FROM temp.nrc_work", -1, &s, nil)} else if blocked_page {
 			s, rc = sqlite_prepare_task_query(store, request.workspace, req, "SELECT count(*)" + blocked_source)
+		} else if overdue_page {
+			s, rc = sqlite_prepare_task_query(store, request.workspace, req, "SELECT count(*)" + overdue_source)
 		} else if color_count {
 			s, rc = sqlite_prepare_task_query(
 				store,
@@ -282,7 +297,11 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 	comparison := req.descending ? "<" : ">"
 	due_cursor := due_page && req.has_cursor
 	query: string
-	if priority_page {
+	if overdue_page {
+		query = strings.clone(
+			"SELECT id,priority,x''" + overdue_source + ` AND (NOT ?15 OR priority<?17 OR (priority=?17 AND id>?19)) ORDER BY priority DESC,id LIMIT ?20`,
+		)
+	} else if priority_page {
 		index := req.descending ? "tasks_priority_desc" : "tasks_priority_asc"
 		keys :: "SELECT id,priority AS n,x'' AS v,0 AS m"
 		base := keys + blocked_source
@@ -342,8 +361,9 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		if rc == sql.OK {rc = sql.bind_id(s, 2, req.cursor_task_id)}
 		if rc == sql.OK {rc = sql.bind_int64(s, 3, req.cursor_number)}
 		if rc == sql.OK {rc = sql.bind_int64(s, 4, i64(req.limit) + 1)}
-	} else if !due_cursor && (priority_page || due_page) {
+	} else if !due_cursor && (priority_page || due_page || overdue_page) {
 		s, rc = sqlite_prepare_task_query(store, request.workspace, req, query)
+		if rc == sql.OK && overdue_page {rc = sql.bind_int64(s, 15, req.has_cursor ? 1 : 0)}
 		if rc == sql.OK && req.has_cursor {rc = sql.bind_int64(s, 17, req.cursor_number)}
 		if rc == sql.OK && req.has_cursor {rc = sql.bind_id(s, 19, req.cursor_task_id)}
 		if rc == sql.OK {rc = sql.bind_int64(s, 20, i64(req.limit) + 1)}
