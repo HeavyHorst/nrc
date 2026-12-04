@@ -121,7 +121,32 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 28
+## SQLite schema 29
+
+The ticket register uses an index on the Unicode-lowercased title for
+unfiltered ascending title pages. The sort key is stored in `ticket_metadata`
+and backfilled using the same NRC function that derives it on ticket writes.
+
+Do not use `docker/deploy.sh` for the 28 → 29 cutover: it requires a running
+server at preflight and would start the new image without migrating the shards.
+
+1. Prepare the new `websocket-server` image without starting it. Build the
+   offline tool with `odin build workspace_db/migrate_ticket_title -out:migrate-ticket-title`.
+2. Verify that the prepared Compose configuration mounts the same named volume
+   at `/app/data` as the running server. Stop all writers and back up that volume.
+3. Bring older shards to schema 28 with the preceding migrations, then pass the
+   existing shard paths of the active generation to `migrate-ticket-title`.
+   Each shard is committed separately. The tool stops at the first failure and
+   only accepts schema 28. If interrupted, check `PRAGMA user_version` and resume
+   with the remaining schema-28 shards.
+4. Verify version 29, `PRAGMA integrity_check`, and `PRAGMA foreign_key_check`
+   on all 256 shards. Start the prepared image directly with the verified
+   Compose configuration and check server health before resuming traffic.
+
+To roll back, stop writers and restore the pre-migration volume backup before
+starting the schema-28 image. Rolling back the image alone is not sufficient.
+
+## Historical SQLite schema 28
 
 The task register uses a covering index for descending priority pages filtered
 by color and status. Exact totals for color and status alone come from counters

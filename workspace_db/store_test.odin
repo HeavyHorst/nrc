@@ -815,7 +815,23 @@ PRAGMA foreign_keys=ON;`,
 	if !testing.expect_value(t, execute(&store, color_migration), sql.OK) do return
 	testing.expect_value(t, commit(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 28)
+	title_migration :: #load("ticket_title_page.sql", string)
+	if !testing.expect_value(t, sql.register_lower(store.db), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, `UPDATE ticket_metadata SET title=CAST('ÄPFEL' AS BLOB) WHERE workspace=x'77'`), sql.OK) do return
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, title_migration), sql.OK) do return
+	if !testing.expect_value(t, rollback(&store), sql.OK) do return
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 28)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, title_migration), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
+	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
+ WHERE workspace=x'77' AND asset_id=x'0000000000000031' AND title_key=CAST('äpfel' AS BLOB)`)
+	testing.expect(t, indexed_rc == sql.OK && indexed == 1)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")
 	testing.expect(t, integrity_rc == sql.OK && integrity == 0)
 	testing.expect_value(t, close(&store), sql.OK)

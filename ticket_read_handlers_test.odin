@@ -218,6 +218,63 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_sqlite_ticket_title_page_seeks_across_unicode_ties :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-title-*", context.allocator)
+	assert(err == nil)
+	defer {os.remove_all(dir); delete(dir)}
+	path := fmt.caprintf("%s/shard.sqlite3", dir); defer delete(path)
+	store, rc := db.open(path, create = true)
+	assert(rc == sql.OK)
+	defer db.close(&store)
+	assert(db.begin(&store) == sql.OK)
+	for preview, i in ([?]string{`{"title":"ÄPFEL","status":"open"}`, `{"title":"äpfel","status":"open"}`, `{"title":"Öl","status":"open"}`, `{"title":"ÖL","status":"closed"}`, `{"title":"A","status":"open"}`}) {
+		ticket := pr.Asset{asset_type = .Ticket, asset_id = u64(i + 1), preview = task_query_test_bytes(preview)}
+		assert(sqlite_put_asset(&store, "elsewhere" if i == 4 else "tickets", &ticket, insert_only = true) == sql.OK)
+	}
+	check :: proc(t: ^testing.T, store: ^db.Store, body: string, ids: []u64, last: Ticket_Cursor, more: bool, total := 4) {
+		wire: [256]byte
+		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:])
+		assert(n > 2)
+		request := db.Request{opcode = .C_QueryTickets, workspace = "tickets", body = wire[2:n]}
+		output := db.Command_Output{limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE + size_of(db.Command_Frame)}
+		defer db.destroy_command_output(&output)
+		if !testing.expect_value(t, sqlite_query_tickets(store, &request, &output), sql.OK) do return
+		if !testing.expect_value(t, output.count, 1) do return
+		frame := output.frames[0].payload
+		if !testing.expect_value(t, pr.get_opcode(frame), .S_TicketPage) do return
+		length, _ := endian.get_u32(frame[6:], .Big)
+		arena: virtual.Arena
+		assert(virtual.arena_init_growing(&arena) == nil)
+		defer virtual.arena_destroy(&arena)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(frame[10:][:length], &page, allocator = virtual.arena_allocator(&arena)) == nil)
+		testing.expect_value(t, page.total_count, total)
+		testing.expect_value(t, page.has_more, more)
+		testing.expect_value(t, page.cursor, last)
+		pos := 10 + int(length)
+		rows, _ := endian.get_u16(frame[pos:], .Big)
+		if !testing.expect_value(t, int(rows), len(ids)) do return
+		testing.expect_value(t, frame[pos + 2], 0)
+		pos += 3
+		for id in ids {
+			asset, next, err := pr.parseAssetFromPayload(frame, pos)
+			assert(err == nil)
+			testing.expect_value(t, asset.asset_id, id)
+			pos = next
+		}
+	}
+	check(t, &store, `{"sort":"title","limit":1}`, {2}, {"2", "0", "äpfel"}, true)
+	check(t, &store, `{"sort":"title","limit":2,"cursor":{"id":"2","number":"0","text":"äpfel"}}`, {1, 4}, {"4", "0", "öl"}, true)
+	check(t, &store, `{"sort":"title","limit":2,"cursor":{"id":"4","number":"0","text":"öl"}}`, {3}, {"3", "0", "öl"}, false)
+	check(t, &store, `{"sort":"title","descending":true,"limit":4}`, {4, 3, 2, 1}, {"1", "0", "äpfel"}, false)
+	check(t, &store, `{"sort":"title","status":"open","limit":2,"cursor":{"id":"2","number":"0","text":"äpfel"}}`, {1, 3}, {"3", "0", "öl"}, false, 3)
+	renamed := pr.Asset{asset_type = .Ticket, asset_id = 3, preview = task_query_test_bytes(`{"title":"A"}`)}
+	assert(sqlite_put_asset(&store, "tickets", &renamed) == sql.OK)
+	check(t, &store, `{"sort":"title","limit":4}`, {3, 2, 1, 4}, {"4", "0", "öl"}, false)
+	assert(db.commit(&store) == sql.OK)
+}
+
+@(test)
 test_sqlite_ticket_attention_byte_boundary :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-attention-budget-*", context.allocator)
 	assert(err == nil)

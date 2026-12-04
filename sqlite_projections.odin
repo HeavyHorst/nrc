@@ -162,7 +162,7 @@ sqlite_project_asset :: proc(store: ^db.Store, workspace: string, asset: ^pr.Ass
 		fields := strings.to_lower(fmt.aprint(m.title, "\n", m.requester, "\n", m.requester_name, "\n#", asset.asset_id))
 		if rc := sqlite_project_ticket_document(store, workspace, asset, asset.asset_id, fields); rc != sql.OK do return rc
 		follow_up, _ := ticket_follow_up_time(m.follow_up_at)
-		if rc := sqlite_projection_write(store, "INSERT INTO ticket_metadata VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", workspace, asset, {m.title, m.status, m.assignee, m.company_id, m.contact_id, m.requester, m.requester_name, m.priority, follow_up}); rc != sql.OK do return rc
+		if rc := sqlite_projection_write(store, "INSERT INTO ticket_metadata VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,nrc_lower(?3))", workspace, asset, {m.title, m.status, m.assignee, m.company_id, m.contact_id, m.requester, m.requester_name, m.priority, follow_up}); rc != sql.OK do return rc
 		company_ref, _ := strconv.parse_u64(m.company_id)
 		fallback := ""
 		if m.company_id != "" do fallback = strings.to_lower(fmt.aprint("#", m.company_id))
