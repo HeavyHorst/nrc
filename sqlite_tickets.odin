@@ -615,6 +615,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		direction := q.descending ? "DESC" : "ASC"; comparison := q.descending ? "<" : ">"
 		cursor, _ := strconv.parse_u64(q.cursor.id); number, _ := strconv.parse_i64(q.cursor.number)
 		limit := q.limit == 0 ? 50 : q.limit
+		indexed_title := ranked_page && title_key && !q.descending && filter == "m.workspace=?1"
 		indexed_activity := ranked_page && (q.sort == "activity" || q.sort == "") && q.descending && filter == "m.workspace=?1"
 		if !indexed_activity {
 			rc = sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID", nil, nil, nil)
@@ -750,13 +751,25 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
  WHERE p.workspace=?1 AND (p.last_activity_at,p.asset_id)<(?3,?2)
  AND EXISTS(SELECT 1 FROM ticket_metadata m WHERE m.workspace=p.workspace AND m.asset_id=p.asset_id)
  ORDER BY p.last_activity_at DESC,p.asset_id DESC LIMIT ?4`
+				} else if indexed_title {
+					source = `SELECT asset_id FROM ticket_metadata INDEXED BY ticket_title_order
+ WHERE workspace=?1 ORDER BY title_key,asset_id DESC LIMIT ?4`
+					// Bound both ranges before merging: a large title tie must not
+					// make a deep cursor scan the preceding IDs again.
+					if cursor != 0 do source = `SELECT asset_id FROM (
+ SELECT asset_id,title_key FROM (SELECT asset_id,title_key FROM ticket_metadata INDEXED BY ticket_title_order
+  WHERE workspace=?1 AND title_key=?3 AND asset_id<?2 ORDER BY asset_id DESC LIMIT ?4)
+ UNION ALL
+ SELECT asset_id,title_key FROM (SELECT asset_id,title_key FROM ticket_metadata INDEXED BY ticket_title_order
+  WHERE workspace=?1 AND title_key>?3 ORDER BY title_key,asset_id DESC LIMIT ?4)
+ ) ORDER BY title_key,asset_id DESC LIMIT ?4`
 				} else if ranked_page {
 					join := " CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id"
 					key := `max(a.created_at,coalesce((SELECT e.created_at FROM ticket_entry_metadata e
  WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id ORDER BY e.created_at DESC LIMIT 1),a.created_at))`
 					switch q.sort {
 					case "title":
-						join = ""; key = "nrc_lower(m.title)"
+						join = ""; key = "m.title_key"
 					case "priority":
 						join = ""; key = "CASE CAST(m.priority AS TEXT) WHEN '' THEN 1 WHEN 'normal' THEN 1 WHEN 'high' THEN 2 WHEN 'urgent' THEN 3 ELSE 0 END"
 					case "follow_up_at":
