@@ -160,12 +160,12 @@ worker_db_test_overview :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring
 	for text, mode in ([3]string{"Access denied", "Server too busy", "Failed to read workspace overview"}) {
 		c.authenticated = mode != 0
 		td.database.stopping = mode == 1
-		if mode == 2 do testing.expect_value(t, sql.exec(store.db, "ALTER TABLE slice_metadata RENAME TO unavailable_slice_metadata", nil, nil, nil), sql.OK)
+		if mode == 2 do testing.expect_value(t, sql.exec(store.db, "ALTER TABLE overview_counts RENAME TO unavailable_overview_counts", nil, nil, nil), sql.OK)
 		endian.put_u32(request[10:], .Big, u32(321 + mode))
 		process_protocol_payload(c, request[:])
 		c.authenticated = true; td.database.stopping = false
 		worker_db_test_pump(t)
-		if mode == 2 do testing.expect_value(t, sql.exec(store.db, "ALTER TABLE unavailable_slice_metadata RENAME TO slice_metadata", nil, nil, nil), sql.OK)
+		if mode == 2 do testing.expect_value(t, sql.exec(store.db, "ALTER TABLE unavailable_overview_counts RENAME TO overview_counts", nil, nil, nil), sql.OK)
 		if !testing.expect_value(t, send_queue_len(c), 1) do continue
 		failed := send_queue_pop(c); defer frame_lease_dispose(&failed.lease)
 		data := frame_lease_data(failed.lease); _, header, _ := ws.readFrameHeader(data)
@@ -185,7 +185,7 @@ test_workspace_overview_membership_and_bucket_boundaries :: proc(t: ^testing.T) 
 	overview_test_state(&conv)
 	defer overview_test_destroy(&conv)
 	day :: i64(24 * 60 * 60 * 1_000_000_000)
-	now :: 200 * day
+	now :: 200 * day + day / 48 // Age boundaries fall halfway through an hour.
 	previews := [10]string {
 		`{"version":1,"name":"Empty"}`,
 		`{"version":1,"name":"One"}`,
@@ -217,7 +217,9 @@ test_workspace_overview_membership_and_bucket_boundaries :: proc(t: ^testing.T) 
 			if member == 0 && i != 8 {
 				task.status = i == 9 ? .Todo : .Backlog
 				task.created_at = now - ages[i] * day
-				if i == 1 do task.created_at -= day / 2 // 7.5 completed days still belongs to ≤7.
+				if i == 1 do task.created_at -= day - 1 // One ns younger than the exclusive cutoff.
+				if i == 3 do task.created_at -= day - 1
+				if i == 5 do task.created_at -= day - 1
 			}
 			if member < blocked[i] do task.blocked_by = 999
 			overview_test_add_task(&conv, task)

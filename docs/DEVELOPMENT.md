@@ -121,7 +121,32 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 29
+## SQLite schema 30
+
+Workspace overview reads fixed slice counters and UTC-hour age counts. The
+three partial hours are checked against exact timestamps at request time.
+
+Do not use `docker/deploy.sh` for the 29 → 30 cutover: it requires a running
+server at preflight and starts the new image immediately after the backup,
+without applying the migration.
+
+1. Prepare the new `websocket-server` image without starting it. Verify that
+   the prepared Compose configuration mounts the same named volume at
+   `/app/data` as the running server and locate the active shard generation.
+2. Stop all writers and back up that volume. Bring older shards to schema 29
+   first. For each existing schema-29 shard in the active generation, stream
+   `BEGIN IMMEDIATE;`, `workspace_db/overview_hours.sql`, and `COMMIT;` to the
+   prepared image's `/opt/sqlite/bin/sqlite3 -batch -bail`, mounted on the
+   verified data volume. Each shard is committed separately. On interruption,
+   check `PRAGMA user_version` and resume with only the remaining schema-29 shards.
+3. Verify `user_version=30`, `integrity_check` and `foreign_key_check` on all
+   256 shards. Start the prepared image directly with the verified Compose
+   configuration and check server health before resuming traffic.
+
+To roll back, stop all writers and restore the pre-migration volume backup
+before starting the schema-29 image. Restarting the old binary alone is not sufficient.
+
+## Historical SQLite schema 29
 
 The ticket register uses an index on the Unicode-lowercased title for
 unfiltered ascending title pages. The sort key is stored in `ticket_metadata`

@@ -249,7 +249,9 @@ sqlite_rebuild_projections :: proc(store: ^db.Store) -> c.int {
 	if rc = sql.exec(store.db, `DELETE FROM slice_register_totals;
  INSERT INTO slice_register_totals SELECT workspace,closed,count(*) FROM slice_metadata GROUP BY workspace,closed;
  DELETE FROM slice_register_issues;
- INSERT INTO slice_register_issues SELECT * FROM slice_register_detected_issues;`, nil, nil, nil); rc != sql.OK do return rc
+ INSERT INTO slice_register_issues SELECT * FROM slice_register_detected_issues;
+ DELETE FROM overview_counts;
+ INSERT INTO overview_counts SELECT * FROM overview_backfill;`, nil, nil, nil); rc != sql.OK do return rc
 	statement: ^sql.Statement
 	rc = sql.prepare_v2(
 		store.db,
