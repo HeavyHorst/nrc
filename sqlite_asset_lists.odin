@@ -194,25 +194,48 @@ sqlite_list_assets :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 sqlite_list_note_facets :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	req, err := pr.parseListNoteProjectsRequest(request.body)
 	if err != nil || req.conv_id != 0 do return sql.CONSTRAINT
-	query: cstring = "SELECT DISTINCT project FROM note_metadata INDEXED BY note_project_order WHERE workspace=?1 AND project>x'' ORDER BY project"
+	// Seek past duplicates, but cap the probe so high-cardinality workspaces
+	// can use the sequential DISTINCT scan without paying for a seek per name.
+	seek_limit :: 64
+	seek_sql: cstring = `WITH RECURSIVE names(name) AS (
+ SELECT (SELECT project FROM note_metadata INDEXED BY note_project_order WHERE workspace=?1 AND project>x'' ORDER BY project LIMIT 1)
+ UNION ALL
+ SELECT (SELECT project FROM note_metadata INDEXED BY note_project_order WHERE workspace=?1 AND project>names.name ORDER BY project LIMIT 1)
+ FROM names WHERE name IS NOT NULL LIMIT ?2
+) SELECT name FROM names WHERE name IS NOT NULL ORDER BY name`
+	distinct_sql: cstring = "SELECT DISTINCT project FROM note_metadata INDEXED BY note_project_order WHERE workspace=?1 AND project>x'' ORDER BY project"
 	opcode := pr.Opcode.S_NoteProjectList
 	if request.opcode == .C_ListNoteTags {
-		query = "SELECT DISTINCT tag FROM note_tags INDEXED BY note_tag_order WHERE workspace=?1 AND tag>x'' ORDER BY tag"
+		seek_sql = `WITH RECURSIVE names(name) AS (
+ SELECT (SELECT tag FROM note_tags INDEXED BY note_tag_order WHERE workspace=?1 AND tag>x'' ORDER BY tag LIMIT 1)
+ UNION ALL
+ SELECT (SELECT tag FROM note_tags INDEXED BY note_tag_order WHERE workspace=?1 AND tag>names.name ORDER BY tag LIMIT 1)
+ FROM names WHERE name IS NOT NULL LIMIT ?2
+) SELECT name FROM names WHERE name IS NOT NULL ORDER BY name`
+		distinct_sql = "SELECT DISTINCT tag FROM note_tags INDEXED BY note_tag_order WHERE workspace=?1 AND tag>x'' ORDER BY tag"
 		opcode = .S_NoteTagList
 	}
 	s: ^sql.Statement
-	rc := sql.prepare_v2(store.db, query, -1, &s, nil); if rc != sql.OK do return rc
 	defer sql.finalize(s)
-	if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
 	// This protocol has no continuation flag. Count bytes in the same snapshot,
 	// then encode straight into one admitted frame without retaining all names.
-	size, count := 16, 0
-	for {
-		rc = sql.step(s); if rc == sql.DONE do break
-		if rc != sql.ROW do return rc
-		length := len(sql.column_bytes_view(s, 0))
-		if length > int(max(u16)) || count == int(max(u16)) || length + 2 > pr.MAX_PROTOCOL_PAYLOAD_SIZE - size do return sql.TOOBIG
-		size += 2 + length; count += 1
+	size, count: int
+	rc: c.int
+	for probe := true;; probe = false {
+		query := probe ? seek_sql : distinct_sql
+		rc = sql.prepare_v2(store.db, query, -1, &s, nil); if rc != sql.OK do return rc
+		if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
+		if probe {if rc = sql.bind_int64(s, 2, seek_limit + 1); rc != sql.OK do return rc}
+		size, count = 16, 0
+		for {
+			rc = sql.step(s); if rc == sql.DONE do break
+			if rc != sql.ROW do return rc
+			length := len(sql.column_bytes_view(s, 0))
+			if length > int(max(u16)) || count == int(max(u16)) || length + 2 > pr.MAX_PROTOCOL_PAYLOAD_SIZE - size do return sql.TOOBIG
+			size += 2 + length; count += 1
+		}
+		if !probe || count <= seek_limit do break
+		sql.finalize(s); s = nil
 	}
 	if rc = sql.reset(s); rc != sql.OK do return rc
 	buf, frame_rc := db.command_frame(output, size); if frame_rc != sql.OK do return frame_rc
