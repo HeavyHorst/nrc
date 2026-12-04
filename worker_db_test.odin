@@ -1057,14 +1057,16 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 	defer db.close(&store)
 	byte_order_names := [3]string{"A", "a", "a\x00é"}
 	// At 64 notes the projects fit the index probe; the shared tag creates a 65th tag.
-	for rows in ([5]int{3, 64, 129, 0, 257}) {
+	for rows in ([9]int{3, 64, 129, 0, 257, 1024, 1025, 1026, 1027}) {
+		// In the final two cases, only one calendar source exceeds the cutoff.
+		name_format := rows >= 1024 ? "%s%04d" : "%s%03d"
 		testing.expect_value(t, db.begin(&store), sql.OK)
 		testing.expect_value(t, sql.exec(store.db, "DELETE FROM tasks", nil, nil, nil), sql.OK)
 		testing.expect_value(t, sql.exec(store.db, "DELETE FROM assets", nil, nil, nil), sql.OK)
 		for i in 0 ..< rows + 3 {
 			workspace := i == rows + 1 ? "foreign-facets" : c.workspace_id
 			scope: u64 = i == rows + 2 ? 77 : 0
-			{
+			if rows < 1024 {
 				name := fmt.aprintf("n%03d", i); defer delete(name)
 				project := fmt.aprintf(rows == 257 ? "note-project-%07d" : "n%03d", i); defer delete(project)
 				note_tag, note_project := name, project
@@ -1086,9 +1088,11 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 				testing.expect_value(t, sqlite_put_asset(&store, workspace, &a), scope == 0 ? sql.OK : sql.CONSTRAINT)
 			}
 			for kind in ([3]pr.AssetType{.Slice, .Ticket, .Appointment}) {
+				if rows >= 1024 && kind != .Appointment do continue
 				if kind == .Appointment && i == 0 do continue // A task-only calendar person.
+				if kind == .Appointment && rows == 1026 && 3 <= i && i < rows do continue
 				prefix := kind == .Slice ? "s" : kind == .Ticket ? "t" : "u"
-				name := i == rows ? strings.clone("") : fmt.aprintf("%s%03d", prefix, i); defer delete(name)
+				name := i == rows ? strings.clone("") : fmt.aprintf(name_format, prefix, i); defer delete(name)
 				preview := fmt.aprint(
 					kind == .Slice ? `{"version":1,"name":"Work","owner":"` : kind == .Ticket ? `{"version":1,"title":"Ticket","status":"open","priority":"high","company_id":"","contact_id":"","requester":"","requester_name":"","assignee":"` : `{"version":1,"title":"Meet","start_at":"100","end_at":"200","assignee":"`,
 					name,
@@ -1117,8 +1121,8 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 			testing.expect_value(t, sqlite_put_asset(&store, c.workspace_id, &a), sql.OK)
 		}
 		for i in 0 ..< rows {
-			project := fmt.aprintf(rows == 257 ? "project-%07d" : "p%03d", rows - 1 - i); defer delete(project)
-			assignee := fmt.aprintf("u%03d", i); defer delete(assignee)
+			project := rows == 257 ? fmt.aprintf("project-%07d", rows - 1 - i) : fmt.aprintf(name_format, "p", rows - 1 - i); defer delete(project)
+			assignee := fmt.aprintf(name_format, "u", rows == 1027 ? i % 3 : i); defer delete(assignee)
 			task := pr.Task {
 				id          = u64(i + 1),
 				status      = pr.TaskStatus(i % 5),
@@ -1129,7 +1133,7 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 			}
 			testing.expect_value(t, db.put_task(&store, c.workspace_id, &task), sql.OK)
 			// Duplicates across statuses disappear; empty names and other scopes do not leak.
-			task.id += 1000; task.status = .Done
+			task.id += rows >= 1024 ? 2000 : 1000; task.status = .Done
 			testing.expect_value(t, db.put_task(&store, c.workspace_id, &task), sql.OK)
 		}
 		task := pr.Task {
@@ -1142,6 +1146,7 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 		testing.expect_value(t, db.put_task(&store, c.workspace_id, &task), sql.CONSTRAINT)
 		testing.expect_value(t, db.commit(&store), sql.OK)
 		for opcode in ([5]pr.Opcode{.C_ListTaskProjects, .C_ListTaskAssignees, .C_ListSliceOwners, .C_ListTicketAssignees, .C_ListCalendarPeople}) {
+			if rows >= 1024 && opcode != .C_ListCalendarPeople do continue
 			buffer: [32]byte
 			n := pr.serializeListTaskProjectsRequest(0, 601, buffer[:], opcode); assert(n > 0)
 			process_protocol_payload(c, buffer[:n]); mem.zero(raw_data(buffer[:]), len(buffer)); worker_db_test_pump(t)
@@ -1170,7 +1175,7 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 				for _ in 0 ..< int(count) {
 					length, _ := endian.get_u16(body[pos:], .Big); pos += 2
 					expected :=
-						rows == 257 && opcode == .C_ListTaskProjects ? fmt.aprintf("project-%07d", seen) : fmt.aprintf("%s%03d", prefix, seen); defer delete(expected)
+						rows == 257 && opcode == .C_ListTaskProjects ? fmt.aprintf("project-%07d", seen) : fmt.aprintf(name_format, prefix, seen); defer delete(expected)
 					testing.expect_value(t, string(body[pos:pos + int(length)]), expected); pos += int(length); seen += 1
 				}
 				testing.expect_value(t, body[pos], u8(chunk + 1 < expected_frames ? 1 : 0))
@@ -1179,6 +1184,7 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 			}
 			testing.expect_value(t, seen, expected_rows)
 		}
+		if rows >= 1024 do continue
 		for opcode in ([2]pr.Opcode{.C_ListNoteProjects, .C_ListNoteTags}) {
 			buffer: [32]byte
 			n := pr.serializeListTaskProjectsRequest(0, 603, buffer[:], opcode); assert(n > 0)

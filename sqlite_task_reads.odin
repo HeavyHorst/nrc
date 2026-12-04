@@ -197,6 +197,8 @@ sqlite_get_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Com
 	return pr.serializeTaskListResponse(msg, buf) == len(buf) ? sql.OK : sql.CONSTRAINT
 }
 
+SQLITE_CALENDAR_PEOPLE_PROBE_LIMIT :: 1024 + 1
+
 sqlite_list_task_facets :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	req, err := pr.parseListTaskProjectsRequest(request.body)
 	if err != nil || req.conv_id != 0 do return sql.CONSTRAINT
@@ -213,8 +215,29 @@ sqlite_list_task_facets :: proc(store: ^db.Store, request: ^db.Request, output: 
 		query = "SELECT DISTINCT assignee FROM ticket_metadata INDEXED BY ticket_assignee WHERE workspace=?1 AND assignee>x'' ORDER BY assignee"
 		opcode = .S_TicketAssignees
 	case .C_ListCalendarPeople:
-		query = `SELECT person FROM appointment_people INDEXED BY appointment_person WHERE workspace=?1 AND person>x''
- UNION SELECT assignee FROM tasks INDEXED BY tasks_assignee WHERE workspace=?1 AND assignee>x'' ORDER BY 1`
+		// Probe up to 1024 distinct names plus one per source. If the probe fills, scan
+		// only that source; the other can still skip its duplicate index entries.
+		query = `WITH RECURSIVE
+ people(name) AS (
+  SELECT (SELECT person FROM appointment_people INDEXED BY appointment_person WHERE workspace=?1 AND person>x'' ORDER BY person LIMIT 1)
+  UNION ALL SELECT (SELECT person FROM appointment_people INDEXED BY appointment_person WHERE workspace=?1 AND person>people.name ORDER BY person LIMIT 1)
+  FROM people WHERE name IS NOT NULL LIMIT ?2
+ ),
+ assignees(name) AS (
+  SELECT (SELECT assignee FROM tasks INDEXED BY tasks_assignee WHERE workspace=?1 AND assignee>x'' ORDER BY assignee LIMIT 1)
+  UNION ALL SELECT (SELECT assignee FROM tasks INDEXED BY tasks_assignee WHERE workspace=?1 AND assignee>assignees.name ORDER BY assignee LIMIT 1)
+  FROM assignees WHERE name IS NOT NULL LIMIT ?2
+ ),
+ full_probe(people,assignees) AS (
+  SELECT (SELECT count(name)=?2 FROM people), (SELECT count(name)=?2 FROM assignees)
+ )
+ SELECT name FROM people WHERE name IS NOT NULL AND NOT (SELECT people FROM full_probe)
+ UNION SELECT person FROM appointment_people INDEXED BY appointment_person
+  WHERE workspace=(SELECT CASE WHEN people THEN ?1 END FROM full_probe) AND person>x''
+ UNION SELECT name FROM assignees WHERE name IS NOT NULL AND NOT (SELECT assignees FROM full_probe)
+ UNION SELECT assignee FROM tasks INDEXED BY tasks_assignee
+  WHERE workspace=(SELECT CASE WHEN assignees THEN ?1 END FROM full_probe) AND assignee>x''
+ ORDER BY 1`
 		opcode = .S_CalendarPeople
 	}
 	s: ^sql.Statement
@@ -222,6 +245,9 @@ sqlite_list_task_facets :: proc(store: ^db.Store, request: ^db.Request, output: 
 	if rc != sql.OK do return rc
 	defer sql.finalize(s)
 	if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
+	if opcode == .S_CalendarPeople {
+		if rc = sql.bind_int64(s, 2, SQLITE_CALENDAR_PEOPLE_PROBE_LIMIT); rc != sql.OK do return rc
+	}
 	// SQL supplies distinct byte-ordered names. Only one bounded chunk is copied
 	// at a time; prepared frames remain covered by the admission result credit.
 	names: [128]string
