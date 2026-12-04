@@ -870,6 +870,25 @@ PRAGMA foreign_keys=ON;`,
 	)
 	testing.expect(t, pending_rc == sql.OK && pending == 1)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 32)
+	due_migration :: #load("task_due_page.sql", string)
+	for retry in 0 ..< 2 {
+		if !testing.expect_value(t, begin(&store), sql.OK) do return
+		if !testing.expect_value(t, execute(&store, due_migration), sql.OK) do return
+		if retry == 0 {
+			if !testing.expect_value(t, rollback(&store), sql.OK) do return
+			version, version_rc = scalar(&store, "PRAGMA user_version")
+			testing.expect(t, version_rc == sql.OK && version == 32)
+		} else if !testing.expect_value(t, commit(&store), sql.OK) do return
+	}
+	for query in ([2]cstring{
+		"SELECT count(*) FROM tasks INDEXED BY tasks_due_page_asc WHERE workspace=x'75706772616465' AND (due_at=0)=1 AND id=x'ffffffffffffffff'",
+		"SELECT count(*) FROM tasks INDEXED BY tasks_due_page_desc WHERE workspace=x'75706772616465' AND (due_at=0)=1 AND id=x'ffffffffffffffff'",
+	}) {
+		rows, rows_rc := scalar(&store, query)
+		testing.expect(t, rows_rc == sql.OK && rows == 1)
+	}
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
  WHERE workspace=x'77' AND asset_id=x'0000000000000031' AND title_key=CAST('äpfel' AS BLOB)`)
