@@ -121,7 +121,23 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 30
+## SQLite schema 31
+
+Chronicle status uses a partial index for acknowledged inputs, including
+existing rows. The 30 → 31 cutover is offline; do not use `docker/deploy.sh`,
+which would start the new server before applying the migration.
+
+Prepare the new image without starting it, verify its data volume and active
+shard generation, then stop all writers and back up the volume. Apply
+`workspace_db/chronicle_status.sql` to each schema-30 shard inside its own
+`BEGIN IMMEDIATE` / `COMMIT` using the prepared image's
+`/opt/sqlite/bin/sqlite3 -batch -bail`. After interruption, resume only on
+schema-30 shards. Before starting the new image, verify `user_version=31`,
+`integrity_check` and `foreign_key_check` on all 256 shards. To roll back,
+stop all writers and restore the pre-migration backup before restarting the
+schema-30 image.
+
+## Historical SQLite schema 30
 
 Workspace overview reads fixed slice counters and UTC-hour age counts. The
 three partial hours are checked against exact timestamps at request time.

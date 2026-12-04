@@ -509,6 +509,12 @@ test_chronicle_service_order_attempts_budget_and_exact_sources :: proc(t: ^testi
 		status.calls,
 		i64(7),
 	); testing.expect_value(t, status.input_tokens, i64(700)); testing.expect_value(t, status.output_tokens, i64(7000))
+	scoped, status_rc := sqlite_chronicle_service_call(t, &store, pr.Chronicle_Request{op = "status", note_id = r.note_id})
+	testing.expect_value(t, status_rc, sql.OK)
+	testing.expect_value(t, scoped.acknowledged, i64(1))
+	scoped, status_rc = sqlite_chronicle_service_call(t, &store, pr.Chronicle_Request{op = "status", note_id = "999"})
+	testing.expect_value(t, status_rc, sql.OK)
+	testing.expect_value(t, scoped.acknowledged, i64(0))
 	r, _ = sqlite_chronicle_service_call(t, &store, claim)
 	testing.expect_value(t, r.status, "empty")
 	sqlite_chronicle_service_seed(t, &store)
@@ -775,7 +781,13 @@ test_chronicle_service_status_live_failure_and_scope :: proc(t: ^testing.T) {
 			store.db,
 			`UPDATE chronicle_inputs SET attempts=5 WHERE note_id IN (x'0000000000000001',x'0000000000000003');
  UPDATE chronicle_inputs SET retry_at=expires_at WHERE note_id=x'0000000000000002';
- UPDATE chronicle_inputs SET captured_at=1,expires_at=2 WHERE note_id=x'0000000000000004'`,
+ UPDATE chronicle_inputs SET captured_at=1,expires_at=2 WHERE note_id=x'0000000000000004';
+ INSERT INTO chronicle_jobs(workspace,generation,note_id,epoch,owner,consumer,lease_until,state,source_key,created_at,first_at,last_at)
+ SELECT workspace,x'fffffffffffffffe',note_id,epoch,owner,consumer,lease_until,0,zeroblob(32),created_at,first_at,last_at
+ FROM chronicle_jobs WHERE state=0;
+ INSERT INTO chronicle_job_inputs(workspace,generation,ordinal,source_id,before_hash,after_hash)
+ SELECT workspace,x'fffffffffffffffe',ordinal,source_id,before_hash,after_hash
+ FROM chronicle_job_inputs;`,
 			nil,
 			nil,
 			nil,
