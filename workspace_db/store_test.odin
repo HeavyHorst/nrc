@@ -330,6 +330,7 @@ test_slice_schema_upgrade_is_explicit_and_atomic :: proc(t: ^testing.T) {
 		id     = max(u64),
 		title  = transmute([]byte)string("preserved"),
 		status = .Todo,
+		due_at = 10,
 	}
 	testing.expect_value(t, begin(&store), sql.OK)
 	testing.expect_value(t, put_task(&store, "upgrade", &task), sql.OK)
@@ -882,12 +883,30 @@ PRAGMA foreign_keys=ON;`,
 		} else if !testing.expect_value(t, commit(&store), sql.OK) do return
 	}
 	for query in ([2]cstring{
-		"SELECT count(*) FROM tasks INDEXED BY tasks_due_page_asc WHERE workspace=x'75706772616465' AND (due_at=0)=1 AND id=x'ffffffffffffffff'",
-		"SELECT count(*) FROM tasks INDEXED BY tasks_due_page_desc WHERE workspace=x'75706772616465' AND (due_at=0)=1 AND id=x'ffffffffffffffff'",
+		"SELECT count(*) FROM tasks INDEXED BY tasks_due_page_asc WHERE workspace=x'75706772616465' AND (due_at=0)=0 AND id=x'ffffffffffffffff'",
+		"SELECT count(*) FROM tasks INDEXED BY tasks_due_page_desc WHERE workspace=x'75706772616465' AND (due_at=0)=0 AND id=x'ffffffffffffffff'",
 	}) {
 		rows, rows_rc := scalar(&store, query)
 		testing.expect(t, rows_rc == sql.OK && rows == 1)
 	}
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 33)
+	overdue_migration :: #load("task_overdue.sql", string)
+	for retry in 0 ..< 2 {
+		if !testing.expect_value(t, begin(&store), sql.OK) do return
+		if !testing.expect_value(t, execute(&store, overdue_migration), sql.OK) do return
+		if retry == 0 {
+			if !testing.expect_value(t, rollback(&store), sql.OK) do return
+			version, version_rc = scalar(&store, "PRAGMA user_version")
+			testing.expect(t, version_rc == sql.OK && version == 33)
+		} else if !testing.expect_value(t, commit(&store), sql.OK) do return
+	}
+	overdue, overdue_rc := scalar(
+		&store,
+		`SELECT count(*) FROM tasks INDEXED BY tasks_overdue
+ WHERE workspace=x'75706772616465' AND +status BETWEEN 0 AND 2 AND due_at>0 AND due_at<20 AND id=x'ffffffffffffffff'`,
+	)
+	testing.expect(t, overdue_rc == sql.OK && overdue == 1)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
