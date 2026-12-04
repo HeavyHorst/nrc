@@ -122,6 +122,25 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 		req.descending = true
 		worker_db_test_query_expect(t, c, req, fixtures[:], descending[i][:])
 	}
+	// Page through date ties and the undated bucket one row at a time. The
+	// status mask excludes Done and Note, even from the total on later pages.
+	due := [?]pr.Task{fixtures[0], fixtures[1], fixtures[2], fixtures[3], {id = 5, status = .InProgress, due_at = 10}, {id = 6, status = .Backlog}}
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	for &task in due[4:] do testing.expect_value(t, db.put_task(&store, c.workspace_id, &task), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	req.sort = .DueAt; req.status_mask = 7; req.limit = 1; req.descending = false
+	worker_db_test_query_expect(t, c, req, due[:], {4, 3, 1, 0, 5})
+	req.status_mask = 15
+	worker_db_test_query_expect(t, c, req, due[:], {2, 4, 3, 1, 0, 5})
+	req.status_mask = 7
+	req.descending = true
+	worker_db_test_query_expect(t, c, req, due[:], {1, 4, 3, 0, 5})
+	req.overdue_before = 20
+	worker_db_test_query_expect(t, c, req, due[:], {4, 3})
+	req.overdue_before = 0
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	for task in due[4:] do testing.expect_value(t, db.remove_task(&store, c.workspace_id, 0, task.id), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
 	req.sort = .Priority; req.descending = false
 	req.status_mask = 7; req.limit = 1
 	worker_db_test_query_expect(t, c, req, fixtures[:], {0, 3, 1})
