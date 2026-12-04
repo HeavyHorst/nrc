@@ -827,6 +827,18 @@ PRAGMA foreign_keys=ON;`,
 	if !testing.expect_value(t, begin(&store), sql.OK) do return
 	if !testing.expect_value(t, execute(&store, title_migration), sql.OK) do return
 	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	overview_migration :: #load("overview_hours.sql", string)
+	for retry in 0 ..< 2 {
+		if !testing.expect_value(t, begin(&store), sql.OK) do return
+		if !testing.expect_value(t, execute(&store, overview_migration), sql.OK) do return
+		rows, rows_rc := scalar(&store, "SELECT count(*) FROM overview_counts WHERE workspace=x'77' AND n=1 AND ((kind=0 AND bucket IN (0,5)) OR (kind=1 AND bucket=-1))")
+		testing.expect(t, rows_rc == sql.OK && rows == 3)
+		if retry == 0 {
+			if !testing.expect_value(t, rollback(&store), sql.OK) do return
+			version, version_rc = scalar(&store, "PRAGMA user_version")
+			testing.expect(t, version_rc == sql.OK && version == 29)
+		} else if !testing.expect_value(t, commit(&store), sql.OK) do return
+	}
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
@@ -837,6 +849,27 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect_value(t, close(&store), sql.OK)
 	store, rc = open(path)
 	if !testing.expect_value(t, rc, sql.OK) do return
+	// Exercise the projection across both sides of the join, including FK
+	// cascade deletion, then verify rollback restores the backfilled counts.
+	overview_matches :: `SELECT NOT EXISTS(SELECT * FROM overview_counts EXCEPT SELECT * FROM overview_backfill)
+ AND NOT EXISTS(SELECT * FROM overview_backfill EXCEPT SELECT * FROM overview_counts)`
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	for change in ([?]cstring{
+		"UPDATE slice_summaries SET work=31,blocked=3,oldest=7200000000001 WHERE workspace=x'77' AND slice_id=x'0000000000000051'",
+		"UPDATE slice_summaries SET oldest=7200000000002 WHERE workspace=x'77' AND slice_id=x'0000000000000051'",
+		"UPDATE slice_metadata SET closed=1 WHERE workspace=x'77' AND asset_id=x'0000000000000051'",
+		"UPDATE slice_metadata SET closed=0 WHERE workspace=x'77' AND asset_id=x'0000000000000051'",
+		"DELETE FROM slice_summaries WHERE workspace=x'77' AND slice_id=x'0000000000000051'",
+		"INSERT INTO slice_summaries(workspace,slice_id,oldest) VALUES(x'77',x'0000000000000051',3600000000000)",
+		"DELETE FROM assets WHERE workspace=x'77' AND id=x'0000000000000051'",
+	}) {
+		if !testing.expect_value(t, execute(&store, string(change)), sql.OK) do return
+		matches, matches_rc := scalar(&store, overview_matches)
+		testing.expect(t, matches_rc == sql.OK && matches == 1, string(change))
+	}
+	if !testing.expect_value(t, rollback(&store), sql.OK) do return
+	matches, matches_rc := scalar(&store, overview_matches)
+	testing.expect(t, matches_rc == sql.OK && matches == 1)
 	revision_rows, revision_rc := scalar(&store, "SELECT count(*) FROM work_order_revision")
 	testing.expect(t, revision_rc == sql.OK && revision_rows == 0)
 	testing.expect_value(t, execute(&store, "UPDATE tasks SET priority=priority+1 WHERE workspace=x'75706772616465'"), sql.OK)
