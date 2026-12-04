@@ -625,32 +625,51 @@ sqlite_chronicle_status :: proc(
 	r: ^SQLite_Chronicle_Response,
 ) -> c.int {
 	note, _ := strconv.parse_u64(q.note_id)
-	// CASE skips the correlated lookup for terminal or expired inputs; AND in
-	// the aggregate expressions does not guarantee short-circuit evaluation.
-	s, rc := sqlite_chronicle_statement(
-		store,
-		`WITH classified AS (
- SELECT i.state,
- (i.expires_at<=?2 OR i.epoch<=?3) AS expired,
- CASE WHEN i.state=0 AND i.expires_at>?2 AND i.epoch>?3 THEN EXISTS(
- SELECT 1 FROM chronicle_jobs j INDEXED BY chronicle_active_job JOIN chronicle_job_inputs ji USING(workspace,generation)
- WHERE j.workspace=i.workspace AND ji.source_id=i.source_id AND j.state=0 AND j.epoch=?4 AND j.lease_until>?2
- ) ELSE 0 END AS active,
- (i.attempts>=5 OR i.retry_at=i.expires_at) AS failed
- FROM chronicle_inputs i WHERE i.workspace=?1 AND (?5=zeroblob(8) OR i.note_id=?5)
- ) SELECT coalesce(sum(state=0 AND NOT expired),0),
- coalesce(sum(state=0 AND NOT expired AND active),0),
- coalesce(sum(state=0 AND NOT expired AND NOT active AND failed),0),
- coalesce(sum(state=2),0),coalesce(sum(state=0 AND expired),0)
- FROM classified`,
-		workspace,
-		{now, w.disabled, w.epoch, note},
-	)
-	if rc != sql.OK do return rc
-	defer sql.finalize(s)
-	if rc = sql.step(s); rc != sql.ROW do return rc
-	r.pending = sql.column_int64(s, 0); r.processing = sql.column_int64(s, 1)
-	r.failed = sql.column_int64(s, 2); r.acknowledged = sql.column_int64(s, 3); r.expired = sql.column_int64(s, 4)
+	// All counters use the caller's transaction and the same execution time.
+	{
+		pending_query :: `SELECT count(*) FILTER (WHERE expires_at>?2 AND epoch>?3),
+ count(*) FILTER (WHERE expires_at>?2 AND epoch>?3 AND (attempts>=5 OR retry_at=expires_at)),
+ count(*) FILTER (WHERE expires_at<=?2 OR epoch<=?3)
+ FROM chronicle_inputs INDEXED BY chronicle_pending_order WHERE workspace=?1 AND state=0`
+		query: cstring = note == 0 ? pending_query : pending_query + " AND note_id=?4"
+		values := [3]SQLite_Projection_Value{now, w.disabled, note}
+		s, rc := sqlite_chronicle_statement(store, query, workspace, values[:note == 0 ? 2 : 3])
+		if rc != sql.OK do return rc
+		defer sql.finalize(s)
+		if rc = sql.step(s); rc != sql.ROW do return rc
+		r.pending = sql.column_int64(s, 0)
+		r.failed = sql.column_int64(s, 1)
+		r.expired = sql.column_int64(s, 2)
+	}
+	{
+		// A source can occur in more than one job; count it once, scoped by
+		// the input's note. Live attempts being processed are not failures.
+		active_query :: `WITH active_sources AS MATERIALIZED (
+ SELECT DISTINCT ji.source_id FROM chronicle_jobs j INDEXED BY chronicle_active_job
+ CROSS JOIN chronicle_job_inputs ji ON ji.workspace=j.workspace AND ji.generation=j.generation
+ WHERE j.workspace=?1 AND j.state=0 AND j.epoch=?4 AND j.lease_until>?2
+ ) SELECT count(*),count(*) FILTER (WHERE i.attempts>=5 OR i.retry_at=i.expires_at)
+ FROM active_sources a CROSS JOIN chronicle_inputs i ON i.workspace=?1 AND i.source_id=a.source_id
+ WHERE i.state=0 AND i.expires_at>?2 AND i.epoch>?3`
+		query: cstring = note == 0 ? active_query : active_query + " AND i.note_id=?5"
+		values := [4]SQLite_Projection_Value{now, w.disabled, w.epoch, note}
+		s, rc := sqlite_chronicle_statement(store, query, workspace, values[:note == 0 ? 3 : 4])
+		if rc != sql.OK do return rc
+		defer sql.finalize(s)
+		if rc = sql.step(s); rc != sql.ROW do return rc
+		r.processing = sql.column_int64(s, 0)
+		r.failed -= sql.column_int64(s, 1)
+	}
+	{
+		ack_query :: `SELECT count(*) FROM chronicle_inputs INDEXED BY chronicle_ack_note WHERE workspace=?1 AND state=2`
+		query: cstring = note == 0 ? ack_query : ack_query + " AND note_id=?2"
+		values := [1]SQLite_Projection_Value{note}
+		s, rc := sqlite_chronicle_statement(store, query, workspace, values[:note == 0 ? 0 : 1])
+		if rc != sql.OK do return rc
+		defer sql.finalize(s)
+		if rc = sql.step(s); rc != sql.ROW do return rc
+		r.acknowledged = sql.column_int64(s, 0)
+	}
 	gaps, gap_rc := sqlite_chronicle_statement(
 		store,
 		`SELECT coalesce(sum(input_count),0) FROM chronicle_gaps
@@ -660,7 +679,7 @@ sqlite_chronicle_status :: proc(
 	)
 	if gap_rc != sql.OK do return gap_rc
 	defer sql.finalize(gaps)
-	if rc = sql.step(gaps); rc != sql.ROW do return rc
+	if rc := sql.step(gaps); rc != sql.ROW do return rc
 	r.gap_count = sql.column_int64(gaps, 0)
 	return sql.OK
 }

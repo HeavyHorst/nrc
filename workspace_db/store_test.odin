@@ -840,6 +840,21 @@ PRAGMA foreign_keys=ON;`,
 		} else if !testing.expect_value(t, commit(&store), sql.OK) do return
 	}
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 30)
+	seed_ack :: `INSERT INTO chronicle_inputs(workspace,source_id,note_id,epoch,captured_at,expires_at,actor_id,actor_name,operation,
+ before_present,after_present,before_version,after_version,before_bytes,after_bytes,before_hash,after_hash,state,reason)
+ VALUES(x'77',x'0000000000000003',x'0000000000000002',1,1,2,x'',x'',1,0,1,0,1,0,0,x'',x'',2,x'');`
+	if !testing.expect_value(t, execute(&store, seed_ack), sql.OK) do return
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, #load("chronicle_status.sql", string)), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	ack, ack_rc := scalar(
+		&store,
+		`SELECT count(*) FROM chronicle_inputs INDEXED BY chronicle_ack_note
+ WHERE workspace=x'77' AND note_id=x'0000000000000002' AND state=2`,
+	)
+	testing.expect(t, ack_rc == sql.OK && ack == 1)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
  WHERE workspace=x'77' AND asset_id=x'0000000000000031' AND title_key=CAST('äpfel' AS BLOB)`)
