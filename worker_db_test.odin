@@ -1055,7 +1055,9 @@ worker_db_test_task_page :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstrin
 worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) {
 	store, rc := db.open(path); if !testing.expect_value(t, rc, sql.OK) do return
 	defer db.close(&store)
-	for rows in ([4]int{3, 129, 0, 257}) {
+	byte_order_names := [3]string{"A", "a", "a\x00é"}
+	// At 64 notes the projects fit the index probe; the shared tag creates a 65th tag.
+	for rows in ([5]int{3, 64, 129, 0, 257}) {
 		testing.expect_value(t, db.begin(&store), sql.OK)
 		testing.expect_value(t, sql.exec(store.db, "DELETE FROM tasks", nil, nil, nil), sql.OK)
 		testing.expect_value(t, sql.exec(store.db, "DELETE FROM assets", nil, nil, nil), sql.OK)
@@ -1065,8 +1067,14 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 			{
 				name := fmt.aprintf("n%03d", i); defer delete(name)
 				project := fmt.aprintf(rows == 257 ? "note-project-%07d" : "n%03d", i); defer delete(project)
+				note_tag, note_project := name, project
+				if rows == 3 && i < rows {
+					// JSON escapes the NUL; the facet must still return the original bytes.
+					note_tag = i == 2 ? `a\u0000é` : byte_order_names[i]
+					note_project = note_tag
+				}
 				preview :=
-					i == rows ? strings.clone("{}") : fmt.aprint(`{"project":"`, project, `","tags":["tag","`, name, `"]}`, sep = ""); defer delete(preview)
+					i == rows ? strings.clone("{}") : fmt.aprint(`{"project":"`, note_project, `","tags":["tag","`, note_tag, `"]}`, sep = ""); defer delete(preview)
 				a := pr.Asset {
 					asset_id   = u64(i * 32 + 1),
 					conv_id    = scope,
@@ -1197,7 +1205,7 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 			if testing.expect_value(t, len(names), rows + (opcode == .C_ListNoteTags && rows > 0 ? 1 : 0)) {
 				for name, i in names {
 					expected := i == rows ? strings.clone("tag") : fmt.aprintf("n%03d", i); defer delete(expected)
-					testing.expect_value(t, name, expected)
+					testing.expect_value(t, name, rows == 3 && i < rows ? byte_order_names[i] : expected)
 				}
 			}
 		}
