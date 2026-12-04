@@ -283,9 +283,19 @@ test_review_teams_guests_revision_fence_and_frozen_report :: proc(t: ^testing.T)
 		)
 		testing.expect_value(t, r.status, "ok")
 	}
-	listed, _ := sqlite_review_test_call(t, &store, {op = "run_list", source = "portal", identity = "a@example.test"}, portal = true)
-	testing.expect_value(t, listed.status, "ok"); testing.expect_value(t, len(listed.runs), 1)
-	testing.expect_value(t, listed.runs[0].id, aid)
+	for filtered in ([2]bool{false, true}) {
+		q := pr.Review_Request{op = "run_list", source = "portal", identity = "a@example.test"}
+		if filtered {q.form_id = form_id; q.cursor = form_id}
+		listed, _ := sqlite_review_test_call(t, &store, q, portal = true)
+		if !testing.expect_value(t, listed.status, "ok") || !testing.expect_value(t, len(listed.runs), 1) do return
+		testing.expect_value(t, listed.runs[0].id, aid)
+	}
+	// The membership-first path must still honor the requested form and cursor.
+	for q in ([2]pr.Review_Request{{op = "run_list", source = "portal", identity = "a@example.test", form_id = aid}, {op = "run_list", source = "portal", identity = "a@example.test", form_id = form_id, cursor = aid}}) {
+		listed, _ := sqlite_review_test_call(t, &store, q, portal = true)
+		testing.expect_value(t, listed.status, "ok")
+		testing.expect_value(t, len(listed.runs), 0)
+	}
 	r, _ = sqlite_review_test_call(t, &store, {op = "run_get", run_id = aid, source = "portal", identity = "b@example.test"}, portal = true)
 	testing.expect_value(t, r.status, "forbidden")
 	// Two guests named exactly alike still get distinct participants and answers.
