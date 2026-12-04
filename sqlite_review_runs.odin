@@ -283,14 +283,22 @@ sqlite_review_run_command :: proc(
 		if source == "guest" {r.status = "forbidden"; return sqlite_review_reply(output, correlation, r, backing)}
 		cursor, _ := pr.chronicle_decimal(q.cursor)
 		form_filter, _ := pr.chronicle_decimal(q.form_id)
-		query: cstring = `SELECT id FROM review_runs WHERE workspace=?1 AND id>?2 AND (?3=zeroblob(8) OR form_id=?3) ORDER BY id LIMIT 51`
-		if !staff do query = `SELECT r.id FROM review_participants p JOIN review_runs r ON r.workspace=p.workspace AND r.id=p.run_id WHERE p.workspace=?1 AND r.id>?2 AND (?3=zeroblob(8) OR r.form_id=?3) AND p.source='portal' AND p.identity=?4 ORDER BY r.id LIMIT 51`
-		s, rc := sqlite_chronicle_statement(
-			store,
-			query,
-			request.workspace,
-			staff ? []SQLite_Projection_Value{cursor, form_filter} : []SQLite_Projection_Value{cursor, form_filter, identity},
-		)
+		query: cstring = `SELECT id FROM review_runs WHERE workspace=?1 AND id>?2 ORDER BY id LIMIT 51`
+		values := [3]SQLite_Projection_Value{cursor, form_filter, identity}
+		args := values[:1]
+		if !staff {
+			// Seek this viewer's memberships before reading runs. Starting from
+			// runs makes a sparse viewer scan unrelated rows before the first page.
+			query = `SELECT p.run_id FROM review_participants p INDEXED BY review_participants_identity
+ CROSS JOIN review_runs r ON r.workspace=p.workspace AND r.id=p.run_id
+ WHERE p.workspace=?1 AND p.run_id>?2 AND (?3=zeroblob(8) OR r.form_id=?3)
+ AND p.source='portal' AND p.identity=?4 ORDER BY p.run_id LIMIT 51`
+			args = values[:]
+		} else if form_filter != 0 {
+			query = `SELECT id FROM review_runs WHERE workspace=?1 AND form_id=?3 AND id>?2 ORDER BY id LIMIT 51`
+			args = values[:2]
+		}
+		s, rc := sqlite_chronicle_statement(store, query, request.workspace, args)
 		if rc != sql.OK do return rc
 		defer sql.finalize(s)
 		runs: [dynamic]pr.Review_Run
