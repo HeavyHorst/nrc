@@ -122,6 +122,16 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 		req.descending = true
 		worker_db_test_query_expect(t, c, req, fixtures[:], descending[i][:])
 	}
+	// One row per page crosses a timestamp tie with ascending IDs in both
+	// directions. Mask 7 excludes the Done task even after the cursor advances.
+	req.sort = .CreatedAt; req.limit = 1
+	for desc in ([2]bool{false, true}) {
+		req.descending = desc; req.status_mask = 15
+		worker_db_test_query_expect(t, c, req, fixtures[:], desc ? descending[4][:] : ascending[4][:])
+		req.status_mask = 7
+		open_order := desc ? [3]int{0, 3, 1} : [3]int{1, 3, 0}
+		worker_db_test_query_expect(t, c, req, fixtures[:], open_order[:])
+	}
 	// Page through date ties and the undated bucket one row at a time. The
 	// status mask excludes Done and Note, even from the total on later pages.
 	due := [?]pr.Task{fixtures[0], fixtures[1], fixtures[2], fixtures[3], {id = 5, status = .InProgress, due_at = 10}, {id = 6, status = .Backlog}}
