@@ -121,7 +121,22 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 27
+## SQLite schema 28
+
+The task register uses a covering index for descending priority pages filtered
+by color and status. Exact totals for color and status alone come from counters
+backfilled from existing tasks and updated by triggers in the same transaction
+as task writes.
+
+Stop writers and back up the data directory. Apply
+`workspace_db/task_color_page.sql` to each schema-27 shard with `sqlite3 -bail`
+inside `BEGIN IMMEDIATE` / `COMMIT`. Apply preceding migrations in order on older
+shards. Verify `PRAGMA user_version` (28), `PRAGMA integrity_check`, and
+`PRAGMA foreign_key_check` on all 256 shards of the active generation before
+restarting. Deployment does not run this migration. To roll back, restore the
+stopped backup before starting the schema-27 binary.
+
+## Historical SQLite schema 27
 
 Work Order queries without a Slice use a per-workspace revision. SQLite triggers
 advance it in the same transaction as task inserts, deletes, and changes to

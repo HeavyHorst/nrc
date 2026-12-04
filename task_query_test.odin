@@ -132,6 +132,44 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 	worker_db_test_query_expect(t, c, req, fixtures[:], {1})
 	req.status_mask = 15
 	worker_db_test_query_expect(t, c, req, fixtures[:], {1, 2})
+	// Exercise both priority ranges: tied ascending IDs, then lower priorities.
+	// Only this workspace and the selected statuses contribute to the total.
+	color_tasks := fixtures
+	color_tasks[3].color = .Cyan
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	testing.expect_value(t, db.put_task(&store, "foreign-query", &color_tasks[3]), sql.OK)
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &color_tasks[3]), sql.OK)
+	note.color = .Cyan
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &note), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	req.descending = true; req.limit = 1
+	req.color = u8(pr.TaskColor.None)
+	worker_db_test_query_expect(t, c, req, color_tasks[:], nil)
+	req.color = u8(pr.TaskColor.Cyan)
+	worker_db_test_query_expect(t, c, req, color_tasks[:], {1, 2, 3})
+	req.status_mask = 7
+	worker_db_test_query_expect(t, c, req, color_tasks[:], {1, 3})
+	req.has_project = true; req.project = task_query_test_bytes("a")
+	worker_db_test_query_expect(t, c, req, color_tasks[:], {1})
+	req.has_project = false; req.project = nil
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	color_tasks[1].status = .Done
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &color_tasks[1]), sql.OK)
+	testing.expect_value(t, db.rollback(&store), sql.OK)
+	color_tasks[1] = fixtures[1]
+	worker_db_test_query_expect(t, c, req, color_tasks[:], {1, 3})
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	color_tasks[1].status = .Done
+	testing.expect_value(t, db.put_task(&store, c.workspace_id, &color_tasks[1]), sql.OK)
+	testing.expect_value(t, db.remove_task(&store, c.workspace_id, 0, color_tasks[3].id), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	worker_db_test_query_expect(t, c, req, color_tasks[:], nil)
+	req.status_mask = 15
+	worker_db_test_query_expect(t, c, req, color_tasks[:], {1, 2})
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	for i in ([2]int{1, 3}) do testing.expect_value(t, db.put_task(&store, c.workspace_id, &fixtures[i]), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
+	req.descending = false; req.limit = 2
 	req.color = 255
 	req.has_assignee = true; req.assignee = task_query_test_bytes("a"); req.overdue_before = 21
 	worker_db_test_query_expect(t, c, req, fixtures[:], {1}) // Done excluded by overdue.

@@ -805,6 +805,15 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect_value(t, begin(&store), sql.OK)
 	if !testing.expect_value(t, execute(&store, revision_migration), sql.OK) do return
 	testing.expect_value(t, commit(&store), sql.OK)
+	color_migration :: #load("task_color_page.sql", string)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, color_migration), sql.OK) do return
+	testing.expect_value(t, rollback(&store), sql.OK)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 27)
+	testing.expect_value(t, begin(&store), sql.OK)
+	if !testing.expect_value(t, execute(&store, color_migration), sql.OK) do return
+	testing.expect_value(t, commit(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	integrity, integrity_rc := scalar(&store, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'")
@@ -828,6 +837,8 @@ PRAGMA foreign_keys=ON;`,
 		"SELECT id=x'ffffffffffffffff' FROM tasks INDEXED BY tasks_priority_desc WHERE workspace=x'75706772616465' AND status BETWEEN 0 AND 3 ORDER BY priority DESC,id LIMIT 1",
 		"SELECT id=x'ffffffffffffffff' FROM tasks INDEXED BY tasks_blocked_page WHERE workspace=x'75706772616465' AND status BETWEEN 0 AND 3 AND blocked_by!=x'0000000000000000' ORDER BY priority DESC,id LIMIT 1",
 		"SELECT total FROM workspace_task_counts WHERE workspace=x'75706772616465' AND status=1",
+		`SELECT c.total FROM workspace_task_color_counts c JOIN tasks t USING(workspace,color,status)
+ WHERE c.workspace=x'75706772616465' AND t.id=x'ffffffffffffffff'`,
 	}) {
 		value, status := scalar(&store, query)
 		testing.expect_value(t, status, sql.OK)
