@@ -127,12 +127,14 @@ sqlite_query_calendar :: proc(store: ^db.Store, request: ^db.Request, output: ^d
 	}
 	// The existing interval buckets include long events and recurrence exceptions.
 	// Reuse their exact overlap test and canonical recurrence expansion.
+	// Use an inclusive bound on the last in-window instant so SQLite stops
+	// before series that start exactly at the exclusive window end.
 	s: ^sql.Statement
 	rc := sql.prepare_v2(
 		store.db,
 		`SELECT m.asset_id,a.owner,a.preview
  FROM appointment_metadata m INDEXED BY appointment_interval CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id
- WHERE m.workspace=?1 AND m.bucket=?2 AND m.slot>=?3 AND m.slot<=?4 AND m.start_at<?5
+ WHERE m.workspace=?1 AND m.bucket=?2 AND m.slot>=?3 AND (m.slot,m.start_at)<=(?4,?5-1) AND m.start_at<?5
  AND ((m.end_at!=0 AND m.end_at>?6) OR (m.end_at=0 AND m.start_at>=?6))
  AND (?7=x'' OR m.project=?7)
  AND (?8=x'' OR EXISTS(SELECT 1 FROM appointment_people p WHERE p.workspace=m.workspace AND p.asset_id=m.asset_id AND p.person=?8))
