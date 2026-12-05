@@ -939,6 +939,21 @@ PRAGMA foreign_keys=ON;`,
 		testing.expect(t, rows_rc == sql.OK && rows == 1)
 	}
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 36)
+	priority_migration :: #load("ticket_priority_page.sql", string)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, priority_migration), sql.OK) do return
+	if !testing.expect_value(t, rollback(&store), sql.OK) do return
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 36)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, priority_migration), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	for query in ([2]cstring{`SELECT count(*) FROM ticket_metadata INDEXED BY ticket_priority_order WHERE workspace=x'77' AND priority_key=3`, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_priority_filtered_order WHERE workspace=x'77' AND status=x'' AND assignee=x'' AND priority_key=3`}) {
+		rows, rows_rc := scalar(&store, query)
+		testing.expect(t, rows_rc == sql.OK && rows == 1)
+	}
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
  WHERE workspace=x'77' AND asset_id=x'0000000000000031' AND title_key=CAST('äpfel' AS BLOB)`)

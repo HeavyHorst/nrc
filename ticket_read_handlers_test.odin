@@ -289,6 +289,139 @@ test_sqlite_ticket_title_page_seeks_across_unicode_ties :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_sqlite_ticket_priority_cursor_seeks_ties_and_rank_boundaries :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-priority-*", context.allocator)
+	assert(err == nil)
+	defer {os.remove_all(dir); delete(dir)}
+	path := fmt.caprintf("%s/shard.sqlite3", dir); defer delete(path)
+	store, rc := db.open(path, create = true)
+	assert(rc == sql.OK)
+	defer db.close(&store)
+	assert(db.begin(&store) == sql.OK)
+	for priority, i in ([?]string{"low", "", "high", "normal", "urgent", "high", "urgent", "urgent"}) {
+		preview := fmt.aprintf(
+			`%s"title":"Ticket","status":"open","assignee":"%s","priority":"%s","follow_up_at":"1"}`,
+			"{",
+			"bob" if i == 6 else "alice",
+			priority,
+		)
+		defer delete(preview)
+		id := u64(i + 1) if i != 3 else max(u64)
+		ticket := pr.Asset {
+			asset_type = .Ticket,
+			asset_id   = id,
+			preview    = task_query_test_bytes(preview),
+			owner      = task_query_test_bytes("bob"),
+			created_at = -5,
+		}
+		assert(sqlite_put_asset(&store, "elsewhere" if i == 7 else "tickets", &ticket, insert_only = true) == sql.OK)
+	}
+	entry := pr.Asset {
+		asset_type  = .TicketEntry,
+		asset_id    = 20,
+		parent_type = .Asset,
+		parent_id   = 5,
+		created_at  = 7,
+		preview     = task_query_test_bytes(`{"version":1,"kind":"customer_reply","author":"Bob"}`),
+	}
+	assert(sqlite_put_asset(&store, "tickets", &entry, insert_only = true) == sql.OK)
+	check :: proc(
+		t: ^testing.T,
+		store: ^db.Store,
+		q: Ticket_Query,
+		ids: []u64,
+		rank: string,
+		more: bool,
+		budget := pr.MAX_PROTOCOL_PAYLOAD_SIZE,
+	) -> (
+		cursor: Ticket_Cursor,
+		bytes: int,
+	) {
+		arena: virtual.Arena
+		assert(virtual.arena_init_growing(&arena) == nil)
+		defer virtual.arena_destroy(&arena)
+		a := virtual.arena_allocator(&arena)
+		query, err := json.marshal(q, allocator = a)
+		assert(err == nil)
+		wire: [1024]byte
+		n := pr.serializeTicketQueryRequest(1, query, wire[:])
+		assert(n > 2)
+		reads := [1]db.Ticket_Read_Cursor{{id = 5, through = 20}}
+		request := db.Request {
+			opcode       = .C_QueryTickets,
+			workspace    = "tickets",
+			actor        = "alice",
+			body         = wire[2:n],
+			ticket_reads = reads[:],
+			timestamp    = 2_000_000,
+		}
+		output := db.Command_Output {
+			limit = budget + size_of(db.Command_Frame),
+		}
+		defer db.destroy_command_output(&output)
+		assert(sqlite_query_tickets(store, &request, &output) == sql.OK && output.count == 1)
+		frame := output.frames[0].payload
+		assert(pr.get_opcode(frame) == .S_TicketPage)
+		length, _ := endian.get_u32(frame[6:], .Big)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(frame[10:][:length], &page, allocator = a) == nil)
+		testing.expect_value(t, page.total_count, 7 if q.assignee == "" else 6)
+		testing.expect_value(t, page.has_more, more)
+		pos := 10 + int(length)
+		rows, _ := endian.get_u16(frame[pos:], .Big)
+		assert(int(rows) == len(ids) && len(page.activity) == len(ids))
+		pos += 3
+		for id, i in ids {
+			asset, next, parse_err := pr.parseAssetFromPayload(frame, pos)
+			assert(parse_err == nil)
+			testing.expect_value(t, asset.asset_id, id)
+			testing.expect_value(
+				t,
+				page.activity[i],
+				Ticket_Activity{1, true, true, fmt.aprint(id, allocator = a), "-5"} if id != 5 else Ticket_Activity{0, true, true, "20", "7"},
+			)
+			pos = next
+		}
+		if len(ids) == 0 {
+			testing.expect_value(t, page.cursor, Ticket_Cursor{})
+			return {}, len(frame)
+		}
+		last := fmt.aprint(ids[len(ids) - 1])
+		testing.expect_value(t, page.cursor, Ticket_Cursor{last, rank, ""})
+		return {last, rank, ""}, len(frame)
+	}
+	q := Ticket_Query {
+		sort  = "priority",
+		limit = 2,
+	}
+	cursor, size := check(t, &store, q, {1, max(u64)}, "1", true); defer delete(cursor.id)
+	short, _ := check(t, &store, q, {1}, "0", true, size - 2); defer delete(short.id)
+	q.cursor = short
+	resume, _ := check(t, &store, q, {max(u64), 2}, "1", true); defer delete(resume.id)
+	q.cursor = cursor
+	next, _ := check(t, &store, q, {2, 6}, "2", true); defer delete(next.id)
+	q.cursor = next
+	last, _ := check(t, &store, q, {3, 7}, "3", true); defer delete(last.id)
+	q.cursor = last
+	end, _ := check(t, &store, q, {5}, "3", false); defer delete(end.id)
+	q = {
+		sort       = "priority",
+		status     = "open",
+		assignee   = "alice",
+		descending = true,
+		limit      = 2,
+	}
+	first_desc, _ := check(t, &store, q, {5, 6}, "2", true); defer delete(first_desc.id)
+	q.cursor = first_desc
+	next_desc, _ := check(t, &store, q, {3, max(u64)}, "1", true); defer delete(next_desc.id)
+	q.cursor = next_desc
+	end_desc, _ := check(t, &store, q, {2, 1}, "0", false); defer delete(end_desc.id)
+	q.cursor = {"1", "-1", ""}
+	check(t, &store, q, {}, "", false)
+	assert(db.commit(&store) == sql.OK)
+}
+
+@(test)
 test_sqlite_ticket_attention_byte_boundary :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-attention-budget-*", context.allocator)
 	assert(err == nil)
