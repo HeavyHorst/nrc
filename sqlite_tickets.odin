@@ -716,9 +716,10 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				key := pr.Asset {
 					asset_id = parent,
 				}
+				// Restrict the scan to this parent's children, not all workspace assets.
 				rc = sqlite_projection_write(
 					store,
-					`INSERT INTO temp.nrc_ticket_candidates SELECT id,created_at,0,0,0,x'',x'',x'' FROM assets
+					`INSERT INTO temp.nrc_ticket_candidates SELECT id,created_at,0,0,0,x'',x'',x'' FROM assets INDEXED BY assets_parent
  WHERE workspace=?1 AND parent_id=?2 AND parent_type=?3 AND asset_type=?4`,
 					request.workspace,
 					&key,
