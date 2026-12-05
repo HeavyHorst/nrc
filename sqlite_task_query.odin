@@ -214,6 +214,7 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 	priority_page := (priority_sort && req.color == 255 && req.blocked == 0) || blocked_page || color_page
 	due_page := flat && req.sort == .DueAt && req.color == 255 && req.blocked == 0 && (!req.has_cursor || len(req.cursor_text) == 0)
 	age_page := flat && req.sort == .CreatedAt && req.color == 255 && req.blocked == 0 && (!req.has_cursor || len(req.cursor_text) == 0)
+	title_page := flat && req.sort == .Title && req.color == 255 && req.blocked == 0
 	overdue_page :=
 		req.overdue_before != 0 &&
 		req.sort == .Priority &&
@@ -256,7 +257,7 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 				req,
 				"SELECT coalesce(sum(total),0) FROM workspace_task_color_counts WHERE workspace=?1 AND color=?3 AND status BETWEEN 0 AND 3 AND (?2 & (1 << status))!=0",
 			)
-		} else if priority_page || due_page || age_page {
+		} else if priority_page || due_page || age_page || title_page {
 			s, rc = sqlite_prepare_task_query(
 				store,
 				request.workspace,
@@ -298,8 +299,10 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 	comparison := req.descending ? "<" : ">"
 	due_cursor := due_page && req.has_cursor
 	age_cursor := age_page && req.has_cursor
-	range_count := age_cursor ? 2 : due_cursor ? (req.cursor_number == 0 ? 1 : 3) : 0
+	title_cursor := title_page && req.has_cursor
+	range_count := (age_cursor || title_cursor) ? 2 : due_cursor ? (req.cursor_number == 0 ? 1 : 3) : 0
 	age_index := req.descending ? "tasks_created_desc" : "tasks_created_asc"
+	title_index := req.descending ? "tasks_title_desc" : "tasks_title_asc"
 	query: string
 	if overdue_page {
 		query = strings.clone(
@@ -325,6 +328,13 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
  UNION ALL SELECT * FROM (%s AND priority%s?17 ORDER BY n %s,id LIMIT ?20)
  ORDER BY n %s,id LIMIT ?20`, base, direction, base, comparison, direction, direction)
 		}
+	} else if title_page && !title_cursor {
+		query = fmt.aprintf(
+			`SELECT id,0,title FROM tasks INDEXED BY %s
+ WHERE workspace=?1 AND (?2 & (1 << status))!=0 ORDER BY title %s,id LIMIT ?20`,
+			title_index,
+			direction,
+		)
 	} else if age_page && !age_cursor {
 		query = fmt.aprintf(
 			`SELECT id,created_at,x'' FROM tasks INDEXED BY %s
@@ -372,7 +382,7 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		if rc == sql.OK {rc = sql.bind_id(s, 2, req.cursor_task_id)}
 		if rc == sql.OK {rc = sql.bind_int64(s, 3, req.cursor_number)}
 		if rc == sql.OK {rc = sql.bind_int64(s, 4, i64(req.limit) + 1)}
-	} else if range_count == 0 && (priority_page || due_page || overdue_page || age_page) {
+	} else if range_count == 0 && (priority_page || due_page || overdue_page || age_page || title_page) {
 		s, rc = sqlite_prepare_task_query(store, request.workspace, req, query)
 		if rc == sql.OK && overdue_page {rc = sql.bind_int64(s, 15, req.has_cursor ? 1 : 0)}
 		if rc == sql.OK && req.has_cursor {rc = sql.bind_int64(s, 17, req.cursor_number)}
@@ -398,15 +408,22 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 		if range_count != 0 && s == nil {
 			// Open the next range only when this page still needs a row or lookahead.
 			if next_range == range_count do break
-			index, column := age_index, "created_at"
+			index, keys := age_index, "id,created_at,x''"
 			predicate := "created_at=?17 AND id>?19 ORDER BY id"
-			if age_cursor {
+			if title_cursor {
+				index, keys = title_index, "id,0,title"
+				// IDs advance in the same direction inside a title tie, even in DESC.
+				predicate = "title=?18 AND id>?19 ORDER BY id"
+				if next_range == 1 {
+					predicate = req.descending ? "title<?18 ORDER BY title DESC,id" : "title>?18 ORDER BY title ASC,id"
+				}
+			} else if age_cursor {
 				if next_range == 1 {
 					predicate = req.descending ? "created_at<?17 ORDER BY created_at DESC,id" : "created_at>?17 ORDER BY created_at ASC,id"
 				}
 			} else {
 				index = req.descending ? "tasks_due_page_desc" : "tasks_due_page_asc"
-				column = "due_at"
+				keys = "id,due_at,x''"
 				switch next_range {
 				case 0:
 					predicate = "(due_at=0)=?16 AND due_at=?17 AND id>?19 ORDER BY id"
@@ -416,17 +433,13 @@ sqlite_query_tasks :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 					predicate = "(due_at=0)=1 AND due_at=0 ORDER BY id"
 				}
 			}
-			seek := fmt.aprintf(
-				`SELECT id,%s,x'' FROM tasks INDEXED BY %s
- WHERE workspace=?1 AND (?2 & (1 << status))!=0 AND %s LIMIT ?20`,
-				column,
-				index,
-				predicate,
-			)
+			seek := fmt.aprintf(`SELECT %s FROM tasks INDEXED BY %s
+ WHERE workspace=?1 AND (?2 & (1 << status))!=0 AND %s LIMIT ?20`, keys, index, predicate)
 			defer delete(seek)
 			s, rc = sqlite_prepare_task_query(store, request.workspace, req, seek)
 			if rc == sql.OK && due_cursor && next_range == 0 {rc = sql.bind_int64(s, 16, req.cursor_number == 0 ? 1 : 0)}
-			if rc == sql.OK && next_range < 2 {rc = sql.bind_int64(s, 17, req.cursor_number)}
+			if rc == sql.OK && title_cursor {rc = sql.bind_bytes(s, 18, req.cursor_text)}
+			if rc == sql.OK && !title_cursor && next_range < 2 {rc = sql.bind_int64(s, 17, req.cursor_number)}
 			if rc == sql.OK && next_range == 0 {rc = sql.bind_id(s, 19, req.cursor_task_id)}
 			if rc == sql.OK {rc = sql.bind_int64(s, 20, i64(req.limit) + 1 - i64(len(tasks)))}
 			if rc != sql.OK do return rc
