@@ -199,15 +199,23 @@ test('ticket register sends filters and sort before paging and ignores an obsole
   assert.equal(pending[1].query.sort, 'title');
   assert.equal(pending[1].query.descending, false);
   assert.equal(pending[1].query.limit, 50);
-  pending[1].resolve({ assets: [f.records[1]], total_count: 61, has_more: true, cursor: { id: '2' } });
+  assert.equal(pending[1].query.omit_total_count, true);
+  pending[1].resolve({ assets: [f.records[1]], total_count: 0, total_count_omitted: true, has_more: true, cursor: { id: '2' } });
   await current;
   pending[0].resolve({ assets: [f.records[0]], total_count: 1, has_more: false, cursor: { id: '1' } });
   await old;
   assert.deepEqual(Array.from(f.api.state.rows, a => a.assetId), [2n]);
-  assert.equal(f.api.state.total, 61);
+  assert.equal(f.elements.get('ticketsStatus').textContent, '1 TICKETS LOADED');
   assert.equal(f.api.state.hasMore, true);
   assert.equal(f.api.state.cursor.id, '2');
   assert.equal(f.api.state.entries.length, 0);
+
+  f.api.state.filters = {};
+  const unfiltered = f.api.reload();
+  assert.equal(pending[2].query.omit_total_count, false);
+  pending[2].resolve({ assets: [], total_count: 0, total_count_omitted: false, has_more: false });
+  await unfiltered;
+  assert.equal(f.elements.get('ticketsStatus').textContent, '0 / 0 TICKETS');
 });
 
 test('a read acknowledgement supersedes an initial page that captured older unread state', async () => {

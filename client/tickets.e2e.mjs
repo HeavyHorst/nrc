@@ -184,7 +184,7 @@ try {
   await page.locator('#ticketsPanel [data-filter="follow_up"]').selectOption('due');
   await page.waitForFunction(() => !NRCTickets.state.loading && NRCTickets.state.rows.length === 1);
   await page.locator('#ticketsPanel [data-filter="search"]').fill('Original request');
-  await page.waitForFunction(() => !NRCTickets.state.loading && document.querySelector('#ticketsStatus').textContent.includes('DUE · SERVER TEXT SEARCH'));
+  await page.waitForFunction(() => document.querySelector('#ticketsStatus').textContent === '1 TICKETS LOADED · DUE · SERVER TEXT SEARCH');
   assert.equal(await page.locator('#ticketsList [data-ticket]').count(), 1);
   await page.locator('#ticketsPanel [data-filter="search"]').fill('');
   await page.locator('#ticketsPanel [data-filter="priority"]').selectOption('');
@@ -552,7 +552,7 @@ try {
     await route.fulfill({ headers: { 'Content-Type': 'application/json', 'X-NRC-Search-Version': 'typed-v1' }, body: JSON.stringify({ results: [result], stale: true }) });
   });
   await search.fill('  semantic synonym  ');
-  await page.waitForFunction(() => document.querySelector('#ticketsStatus').textContent.includes('INDEX STALE'));
+  await page.waitForFunction(() => document.querySelector('#ticketsStatus').textContent === '1 TICKETS LOADED · TOP 100 · INDEX STALE');
   assert.deepEqual(await page.locator('#ticketsList [data-ticket]').evaluateAll(rows => rows.map(r => r.dataset.ticket)), [id]);
   const statusFilter = page.locator('#ticketsPanel [data-filter="status"]');
   await statusFilter.selectOption('open');
@@ -576,7 +576,7 @@ try {
   await page.locator('#ticketsPanel [data-filter="owner"]').selectOption('');
   await page.locator('#ticketsPanel [data-filter="company"]').selectOption('');
   await search.fill('Private diagnosis');
-  await page.waitForFunction(() => document.querySelector('#ticketsStatus').textContent.includes('SERVER TEXT FALLBACK'));
+  await page.waitForFunction(() => document.querySelector('#ticketsStatus').textContent === '1 TICKETS LOADED · SERVER TEXT FALLBACK');
   assert.deepEqual(await page.locator('#ticketsList [data-ticket]').evaluateAll(rows => rows.map(r => r.dataset.ticket)), [id], 'fallback also searches internal entry bodies');
   if (process.env.NRC_TICKETS_SCREENSHOTS) await page.screenshot({ path: `${process.env.NRC_TICKETS_SCREENSHOTS}/ticket-search-fallback.png` });
   await page.unroute('**/search');
@@ -633,11 +633,11 @@ try {
   await page.locator('#ticketsPanel [data-filter="owner"]').selectOption('Paging staff');
   await page.locator('#ticketsPanel [data-filter="company"]').selectOption(customer.a);
   await page.evaluate(() => { NRCTickets.state.sort = 'id'; NRCTickets.state.direction = 'desc'; return NRCTickets.reload(); });
-  await page.waitForFunction(() => !NRCTickets.state.loading && NRCTickets.state.total === 61);
+  await page.waitForFunction(() => document.querySelector('#ticketsStatus').textContent === '50 TICKETS LOADED');
   assert.deepEqual(await page.locator('#ticketsList [data-ticket]').evaluateAll(rows => rows.map(r => r.dataset.ticket)), pagingIds.slice(0, 50));
   assert.equal(await page.evaluate(() => NRCTickets.state.entries.length), 0, 'register must not fetch all conversations');
   await page.locator('#ticketsPager').scrollIntoViewIfNeeded();
-  await page.waitForFunction(() => !NRCTickets.state.loading && NRCTickets.state.rows.length === 61);
+  await page.waitForFunction(() => document.querySelector('#ticketsStatus').textContent === '61 TICKETS LOADED');
   assert.deepEqual(await page.locator('#ticketsList [data-ticket]').evaluateAll(rows => rows.map(r => r.dataset.ticket)), pagingIds);
   assert.equal(await page.locator('#ticketsPager').isVisible(), false);
   await page.locator(`#ticketsList [data-ticket="${pagingIds.at(-1)}"] .col-status`).click();
@@ -675,7 +675,10 @@ try {
     await NRCTickets.reload();
     if (NRCTickets.state.error) throw new Error(NRCTickets.state.error);
   });
-  assert.equal(await page.evaluate(() => NRCTickets.state.total), 61, 'historical read state larger than 64 KiB still permits filtered queries');
+  await page.waitForFunction(() => {
+    const loaded = document.querySelectorAll('#ticketsList [data-ticket]').length;
+    return loaded >= 50 && document.querySelector('#ticketsStatus').textContent === `${loaded} TICKETS LOADED`;
+  }); // Historical read state larger than 64 KiB still permits filtered queries.
   await page.evaluate(() => NRCInspector.close());
   const tableTitle = page.locator(`#ticketsList [data-ticket="${pagingIds[0]}"] nrc-inline-field button`);
   await tableTitle.click();
