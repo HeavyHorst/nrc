@@ -272,7 +272,7 @@ sqlite_ticket_candidate :: proc(
 	}
 	// The ordered scan already supplies the filter fields, so the combined
 	// asset and activity statement only runs for candidates that pass them.
-	combined := projected != nil
+	combined := projected != nil && q.mode == "attention"
 	asset: pr.Asset
 	found: bool
 	rc: c.int
@@ -331,7 +331,7 @@ sqlite_ticket_candidate :: proc(
  coalesce(max(CASE WHEN kind=x'7075626c69635f7265706c79' THEN asset_id END),x'0000000000000000'),
  coalesce(sum(kind=x'637573746f6d65725f7265706c79' AND asset_id>coalesce(?4,(SELECT through FROM temp.nrc_ticket_reads WHERE id=?2),zeroblob(8))),0)
  FROM ticket_entry_metadata INDEXED BY ticket_entry_time WHERE workspace=?1 AND ticket_id=?2`
-			if q.mode == "attention" || indexed_title do query = "SELECT ?4,coalesce(" + SQLITE_TICKET_LATEST_TIME + ",?3)," + SQLITE_TICKET_REPLY_ACTIVITY
+			if q.mode == "attention" || indexed_title || projected != nil do query = "SELECT ?4,coalesce(" + SQLITE_TICKET_LATEST_TIME + ",?3)," + SQLITE_TICKET_REPLY_ACTIVITY
 			if indexed_activity {
 				query = "SELECT ?4" +
 					",coalesce((SELECT last_activity_at FROM ticket_activity WHERE workspace=?1 AND asset_id=?2),?3)," +
@@ -348,7 +348,7 @@ sqlite_ticket_candidate :: proc(
 	if !combined {
 		if rc = sql.bind_int64(s, 3, asset.created_at); rc != sql.OK do return rc
 	}
-	if q.mode == "attention" || indexed_activity || indexed_title {
+	if q.mode == "attention" || indexed_activity || indexed_title || projected != nil {
 		if rc = sql.bind_id(s, 4, read_through); rc != sql.OK do return rc
 	}
 	if rc = sql.step(s); rc != sql.ROW do return sql.CORRUPT if combined && rc == sql.DONE else rc
@@ -618,7 +618,8 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		limit := q.limit == 0 ? 50 : q.limit
 		indexed_title := ranked_page && title_key && !q.descending && filter == "m.workspace=?1"
 		indexed_activity := ranked_page && (q.sort == "activity" || q.sort == "") && q.descending && filter == "m.workspace=?1"
-		if !indexed_activity && !indexed_title {
+		indexed_priority := ranked_page && q.sort == "priority" && (filter == "m.workspace=?1" || filter == "m.workspace=?1 AND m.status=?5 AND m.assignee=?6")
+		if !indexed_activity && !indexed_title && !indexed_priority {
 			rc = sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID", nil, nil, nil)
 			if rc != sql.OK do return rc
 		}
@@ -674,7 +675,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			}
 		}
 		attention := q.mode == "attention"
-		direct_reads := attention || indexed_activity || indexed_title
+		direct_reads := attention || indexed_activity || indexed_title || indexed_priority
 		if !direct_reads {
 			if rc = sqlite_load_ticket_reads(store, request.ticket_reads, candidates); rc != sql.OK do return rc
 		}
@@ -687,9 +688,10 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			sql.finalize(prepared.header)
 		}
 		fast := attention && q.sort == "id" && q.descending && (cursor == 0 || (number == i64(cursor) && q.cursor.text == ""))
-		ordered := fast || indexed_title
+		ordered := fast || indexed_title || indexed_priority
 		direct_activity: []Ticket_Activity
 		title_keys: [250]string
+		priority_keys: [250]i64
 		matched := 0
 		rows: ^sql.Statement
 		defer sql.finalize(rows)
@@ -767,6 +769,40 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
  SELECT asset_id,title_key FROM (SELECT asset_id,title_key FROM ticket_metadata INDEXED BY ticket_title_order
   WHERE workspace=?1 AND title_key>?3 ORDER BY title_key,asset_id DESC LIMIT ?4)
  ) ORDER BY title_key,asset_id DESC LIMIT ?4`
+				} else if indexed_priority {
+					index := "ticket_priority_order" if filter == "m.workspace=?1" else "ticket_priority_filtered_order"
+					parts: [4]string
+					n := 0
+					// Within a rank, IDs descend in both directions. Seek past
+					// the cursor only in its own rank, and bound each range before merging.
+					for rank in 0 ..< 4 {
+						if cursor != 0 && (q.descending ? i64(rank) > number : i64(rank) < number) do continue
+						bound := " AND m.asset_id<?2" if cursor != 0 && i64(rank) == number else ""
+						parts[n] = fmt.aprintf(
+							`SELECT * FROM (SELECT m.asset_id id,%d rank FROM ticket_metadata m INDEXED BY %s
+ WHERE %s AND m.priority_key=%d%s ORDER BY m.asset_id DESC LIMIT ?4)`,
+							rank,
+							index,
+							filter,
+							rank,
+							bound,
+							allocator = a,
+						)
+						n += 1
+					}
+					if n == 0 {
+						source = fmt.caprintf(`SELECT m.asset_id FROM ticket_metadata m WHERE %s AND 0 LIMIT ?4`, filter, allocator = a)
+					} else {
+						source = fmt.caprintf(
+							`WITH page AS MATERIALIZED (SELECT id,rank FROM (%s) ORDER BY rank %s,id DESC LIMIT ?4)
+ SELECT p.id,m.status,m.assignee,m.company_id,m.priority,m.follow_up_at,p.rank FROM page p CROSS JOIN ticket_metadata m
+ WHERE m.workspace=?1 AND m.asset_id=p.id ORDER BY p.rank %s,p.id DESC`,
+							strings.join(parts[:n], " UNION ALL ", a),
+							direction,
+							direction,
+							allocator = a,
+						)
+					}
 				} else if ranked_page {
 					join := " CROSS JOIN assets a ON a.workspace=m.workspace AND a.id=m.asset_id"
 					key := `max(a.created_at,coalesce((SELECT e.created_at FROM ticket_entry_metadata e
@@ -775,7 +811,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					case "title":
 						join = ""; key = "m.title_key"
 					case "priority":
-						join = ""; key = "CASE CAST(m.priority AS TEXT) WHEN '' THEN 1 WHEN 'normal' THEN 1 WHEN 'high' THEN 2 WHEN 'urgent' THEN 3 ELSE 0 END"
+						join = ""; key = "m.priority_key"
 					case "follow_up_at":
 						join = ""; key = "m.follow_up_at"
 					case "unread":
@@ -868,12 +904,13 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 							&arena,
 							page_asset,
 							page_activity,
-							s if fast else nil,
+							s if fast || indexed_priority else nil,
 							indexed_activity,
 						)
 						if rc != sql.OK do return rc
 						if accepted {
 							if indexed_title do title_keys[matched] = strings.clone(string(sql.column_bytes_view(s, 1)), a)
+							if indexed_priority && matched < limit do priority_keys[matched] = sql.column_int64(s, 6)
 							matched += 1
 						}
 						if ordered && matched > limit do break
@@ -931,7 +968,8 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		if empty_cursor_err != nil do return sql.CONSTRAINT
 		base_size := pr.getSizeTicketPage({metadata = base_json}) - len(empty_cursor)
 		empty_activity_size := 0
-		if fast {
+		decimal_cursor := fast || indexed_priority
+		if decimal_cursor {
 			empty_activity, activity_err := json.marshal(Ticket_Activity{}, allocator = a)
 			if activity_err != nil do return sql.CONSTRAINT
 			empty_activity_size = len(empty_activity)
@@ -1001,13 +1039,13 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				}
 			}
 			cursor_size, activity_size: int
-			if fast {
+			if decimal_cursor {
 				// The ID cursor and activity strings contain only decimal digits
 				// and optional minus signs, so none require JSON escaping.
 				id_digits := sqlite_ticket_decimal_digits(id)
-				number_digits := id_digits
+				number_digits := 1 if indexed_priority else id_digits // Priority ranks are 0–3.
 				// The wire sort key is signed. Take its magnitude in u64 so min(i64) fits.
-				if i64(id) < 0 do number_digits = 1 + sqlite_ticket_decimal_digits(max(u64) - id + 1)
+				if fast && i64(id) < 0 do number_digits = 1 + sqlite_ticket_decimal_digits(max(u64) - id + 1)
 				cursor_size = len(empty_cursor) + id_digits + number_digits
 				activity_size = empty_activity_size + len(activity.latest) + len(activity.timestamp)
 				// The zero value already accounts for one digit and two `false` values.
@@ -1030,13 +1068,14 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				if count == 0 do return sqlite_command_error(output, .C_QueryTickets, req.correlation_id, "Ticket exceeds page byte limit")
 				break
 			}
-			if !fast do page.cursor = candidate_cursor
+			if !decimal_cursor do page.cursor = candidate_cursor
 			append(&page.activity, activity)
 			count += 1
 		}
-		if fast && count > 0 {
+		if decimal_cursor && count > 0 {
 			id := assets[count - 1].asset_id
-			page.cursor = {fmt.aprint(id, allocator = a), fmt.aprint(i64(id), allocator = a), ""}
+			cursor_number := priority_keys[count - 1] if indexed_priority else i64(id)
+			page.cursor = {fmt.aprint(id, allocator = a), fmt.aprint(cursor_number, allocator = a), ""}
 		}
 	}
 	if count == 0 do page.activity = nil
