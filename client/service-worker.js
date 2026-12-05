@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261202historyticket1";
+const CACHE_NAME = "nrc-terminal-20261205filteredcount1";
 
 const APP_SHELL = [
   "./",
@@ -71,7 +71,7 @@ const APP_SHELL = [
   "./calls.js?v=20261124personlabels1",
   "./newsletter.js?v=20261022cancel1",
   "./customers.js?v=20261124personlabels1",
-  "./tickets.js?v=20261202searchmin1",
+  "./tickets.js?v=20261205filteredcount1",
   "./reviews.js?v=20261126guestlinks2",
   "./mobile-shell.js?v=20261019registers1",
   "./latency-worker.js",

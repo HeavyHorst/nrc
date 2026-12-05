@@ -185,6 +185,8 @@
         search_results: searchState.mode === 'results', ids: [...searchState.ids],
         search: ['fallback', 'due-text'].includes(searchState.mode) ? state.filters.search || '' : '',
       };
+      query.omit_total_count = Boolean(query.status || query.assignee || query.company || query.priority ||
+        query.follow_up || query.search_results || query.search);
       let page, rows = [];
       do {
         page = await window.NRCAssets.requestTicketPage(query, { isCancelled: () => token !== listGeneration || scope !== generation });
@@ -200,7 +202,8 @@
         if (index < 0) state.tickets.push(selected);
         else state.tickets[index] = { ...selected, ticketActivity: state.tickets[index].ticketActivity };
       }
-      state.cursor = page.cursor; state.hasMore = page.has_more; state.total = page.total_count;
+      state.cursor = page.cursor; state.hasMore = page.has_more;
+      state.total = page.total_count_omitted ? null : page.total_count;
       renderList();
       if (preserve && scroller) scroller.scrollTop = scrollTop;
       const links = rows.flatMap(a => { const m = metadata(a); return [m.company_id, m.contact_id].filter(Boolean); });
@@ -370,10 +373,11 @@
   function renderStatus() {
     const el = document.getElementById('ticketsStatus');
     const searchStatus = searchState.mode === 'loading' ? 'SEARCHING' : searchState.mode === 'results'
-      ? `${searchState.ids.size} RESULTS · TOP 100${searchState.stale ? ' · INDEX STALE' : ''}`
+      ? `TOP 100${searchState.stale ? ' · INDEX STALE' : ''}`
       : searchState.mode === 'fallback' ? 'SERVER TEXT FALLBACK' : searchState.mode === 'due-text' ? 'DUE · SERVER TEXT SEARCH' : '';
     if (el) {
-      el.textContent = searchState.mode === 'too-short' ? 'Enter at least 3 characters to search' : state.error || (state.pending ? 'SAVING · awaiting NRC acknowledgement' : state.loading ? 'LOADING PAGE' : `${state.rows.length} / ${state.total} TICKETS${searchStatus ? ` · ${searchStatus}` : ''}`);
+      const count = state.total === null ? `${state.rows.length} TICKETS LOADED` : `${state.rows.length} / ${state.total} TICKETS`;
+      el.textContent = searchState.mode === 'too-short' ? 'Enter at least 3 characters to search' : state.error || (state.pending ? 'SAVING · awaiting NRC acknowledgement' : state.loading ? 'LOADING PAGE' : searchState.mode === 'loading' ? searchStatus : `${count}${searchStatus ? ` · ${searchStatus}` : ''}`);
       el.title = searchState.mode === 'due-text' ? 'Due follow-ups: server text search applies before pagination, without ranked search truncation.' : searchState.mode === 'fallback' ? 'Search service unavailable. Server searches ticket metadata, requests and conversations before paging.' : searchState.mode === 'results' ? 'Search service: up to 100 ticket results. Index updates are asynchronous.' : '';
     }
     document.getElementById('ticketsPager')?.setState({ hasMore: state.hasMore, loading: state.loading, error: state.error,
