@@ -132,12 +132,25 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 		open_order := desc ? [3]int{0, 3, 1} : [3]int{1, 3, 0}
 		worker_db_test_query_expect(t, c, req, fixtures[:], open_order[:])
 	}
-	// Page through date ties and the undated bucket one row at a time. The
-	// status mask excludes Done and Note, even from the total on later pages.
-	due := [?]pr.Task{fixtures[0], fixtures[1], fixtures[2], fixtures[3], {id = 5, status = .InProgress, due_at = 10}, {id = 6, status = .Backlog}}
+	due := [?]pr.Task {
+		fixtures[0],
+		fixtures[1],
+		fixtures[2],
+		fixtures[3],
+		{id = 5, status = .InProgress, due_at = 10, title = task_query_test_bytes("Z")},
+		{id = 6, status = .Backlog},
+	}
 	testing.expect_value(t, db.begin(&store), sql.OK)
 	for &task in due[4:] do testing.expect_value(t, db.put_task(&store, c.workspace_id, &task), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
+	// Cross an empty BLOB cursor and a title tie between ID 5 and max(u64).
+	// Mask 7 excludes the Done task in the A tie from both pages and totals.
+	req.sort = .Title; req.limit = 1; req.status_mask = 7; req.descending = false
+	worker_db_test_query_expect(t, c, req, due[:], {5, 1, 0, 4, 3})
+	req.descending = true
+	worker_db_test_query_expect(t, c, req, due[:], {4, 3, 0, 1, 5})
+	// Page through date ties and the undated bucket one row at a time. The
+	// status mask excludes Done and Note, even from the total on later pages.
 	req.sort = .DueAt; req.status_mask = 7; req.limit = 1; req.descending = false
 	worker_db_test_query_expect(t, c, req, due[:], {4, 3, 1, 0, 5})
 	req.status_mask = 15
