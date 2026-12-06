@@ -18,9 +18,11 @@ function fixture(uploadFile = async () => { throw new Error('upload unavailable'
   elements.set('[data-ticket-recipient]', element());
   let success, failure;
   const sent = [], pages = [];
+  let readInvalidations = 0;
   const window = {
     NRCViewManager: { setActiveView() {} },
     NRCAssets: {
+      invalidateTicketReadSnapshot() { readInvalidations++; },
       requestPersonList: async () => [],
       requestAllAssets: async (room, type, options) => { pages.push([room, type, options]); return { assets: type === 13 ? records : entries }; },
       requestTicketPage: async query => {
@@ -50,6 +52,7 @@ function fixture(uploadFile = async () => { throw new Error('upload unavailable'
   const submit = async form => { elements.get(form).onsubmit({ preventDefault() {} }); await Promise.resolve(); };
   const input = (name, value) => elements.get('ticketEditor').oninput({ target: { name, value } });
   return { api: window.NRCTickets, window, document, elements, records, entries, sent, pages, submit, input,
+    get readInvalidations() { return readInvalidations; },
     event: (name, detail) => listeners.get(name)?.forEach(callback => callback({ detail })),
     edit: (name, value) => controls.get(name).save(value), ack: value => success(value), fail: message => failure({ message }) };
 }
@@ -355,8 +358,23 @@ test('create adopts acknowledged ID; a later save updates instead of duplicating
   assert.equal(f.sent[1][3], null, 'metadata edits leave the original request untouched');
   f.records[2] = { ...asset, preview: f.sent[1][2] };
   f.input('message', 'Reply written while saving'); f.ack({ asset }); await update;
+  assert.equal(f.readInvalidations, 1, 'the initiating tab revalidates after the confirmed close');
+  f.window.NRCRecordActivity = { observe() {}, cursor: () => 0n, cursors: () => ({}), forget: () => assert.fail('a delayed status event must not erase local read state') };
+  f.event('nrc:asset-updated', { asset: f.records[2] });
+  assert.equal(f.readInvalidations, 2);
   assert.equal(f.api.state.drafts.get('3').message, 'Reply written while saving');
   assert.match(f.elements.get('ticketConversation').innerHTML, />Original<\/p>/);
+});
+
+test('reply mutations revalidate uploaded ticket markers', () => {
+  const f = fixture();
+  const asset = { assetType: 14, assetId: 11n };
+  f.event('nrc:asset-created', { asset });
+  assert.equal(f.readInvalidations, 0);
+  f.event('nrc:asset-updated', { asset });
+  f.event('nrc:asset-deleted', { asset });
+  f.event('nrc:asset-deleted', { convId: 0n });
+  assert.equal(f.readInvalidations, 3);
 });
 
 test('ticket scheduling defaults legacy priority and saves local follow-up timestamps without changing the request', async () => {
@@ -540,7 +558,7 @@ test('refreshing ticket metadata keeps live reply upload completion and errors v
   assert.doesNotMatch(text, /UPLOADING BLOB/);
 });
 
-test('incoming replies resurface waiting/closed tickets; reading and internal notes never answer the customer', async () => {
+test('closed tickets have no unread count; reading and internal notes never answer the customer', async () => {
   const f = fixture(); await f.api.reload();
   const a = f.records[0]; a.createdAt = 10n; a.updatedAt = 90n;
   a.preview = JSON.stringify({ ...f.api.metadata(a), status: 'waiting_customer', assignee: 'Staff' });
@@ -558,6 +576,8 @@ test('incoming replies resurface waiting/closed tickets; reading and internal no
   assert.equal(f.api.activity(a).waiting, false);
   f.entries.push(entry(14n, 'customer_reply', 60n));
   assert.equal(f.api.activity(a).waiting, true);
+  assert.equal(f.api.activity(a).unread, 0);
+  a.preview = JSON.stringify({ ...f.api.metadata(a), status: 'open' });
   assert.equal(f.api.activity(a).unread, 1);
   assert.equal(f.api.activity(a).timestamp, 60n, 'metadata update time is not conversation activity');
   await f.api.reload();

@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261205filteredcount1";
+const CACHE_NAME = "nrc-terminal-20261206ticketread5";
 
 const APP_SHELL = [
   "./",
@@ -29,7 +29,7 @@ const APP_SHELL = [
   "./protocol.js?v=20261023protocol2",
   "./frames.js?v=20261130incidentpriority1",
   "./db-retry.js?v=20261119incidentretry1",
-  "./assets.js?v=20261126slicegroups4",
+  "./assets.js?v=20261206ticketread3",
   "./transactions.js?v=20261114overload1",
   "./edges.js?v=20261114overload1",
   "./files.js?v=20261022cancel1",
@@ -46,7 +46,7 @@ const APP_SHELL = [
   "./task-search.js?v=20260917taskscroll1",
   "./detail-ui.js?v=20261125datetime3",
   "./column-resize.js?v=20261028fit2",
-  "./record-activity.js?v=20261019ticketpages1",
+  "./record-activity.js?v=20261206ticketread5",
   "./tasks.js?v=20261125datetime2",
   "./attention.js?v=20261120projects3",
   "./calendar.js?v=20261124personlabels1",
@@ -71,7 +71,7 @@ const APP_SHELL = [
   "./calls.js?v=20261124personlabels1",
   "./newsletter.js?v=20261022cancel1",
   "./customers.js?v=20261124personlabels1",
-  "./tickets.js?v=20261205filteredcount1",
+  "./tickets.js?v=20261206ticketread4",
   "./reviews.js?v=20261126guestlinks2",
   "./mobile-shell.js?v=20261019registers1",
   "./latency-worker.js",

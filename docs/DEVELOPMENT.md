@@ -121,7 +121,19 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 37
+## SQLite schema 38
+
+Ticket reopening boundaries keep the old conversation out of unread counts.
+The 37 → 38 migration is offline and needs no backfill. Stop all writers and
+back up the verified data volume. For each shard in the active generation,
+apply any missing migrations through 37, then apply
+`workspace_db/ticket_read_floor.sql` inside its own `BEGIN IMMEDIATE` / `COMMIT`
+with the prepared image's `/opt/sqlite/bin/sqlite3 -batch -bail`.
+Verify `user_version=38`, `integrity_check`, and `foreign_key_check` on all
+256 shards before starting the new image. Do not use `docker/deploy.sh` to
+apply the migration; it starts the new server before migrating.
+
+## Historical SQLite schema 37
 
 Ticket pages sorted by priority use two indexes: one for the workspace and one
 for the combined status and assignee filter. Exact totals are unchanged. The

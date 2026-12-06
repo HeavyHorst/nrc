@@ -20,7 +20,7 @@ function fixture(storage = new Map()) {
   ];
   const tasks = [{ id: 1n, assignee: 'rene', title: 'Assigned' }, { id: 2n, assignee: 'mara', title: 'Other' }];
   const window = { addEventListener, removeEventListener,
-    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key),
       get length() { return storage.size; }, key: i => [...storage.keys()][i] },
     NRCAssets: { requestAllAssets: async () => ({ assets: records }) },
     NRCTasks: { requestTasksByIds: async () => tasks } };
@@ -55,6 +55,39 @@ test('assigned comments exclude own writes; read cursors survive reload without 
   assert.equal(f.api.snapshot().length, 2, 'partial status events retain the assignee');
   f.event('nrc:task-changed', { task: { id: 1n }, reason: 'deleted' });
   assert.equal(f.api.snapshot().length, 1);
+});
+
+test('a rejected snapshot marker does not erase a newer acknowledgement', () => {
+  const f = fixture();
+  f.api.markRead('ticket', 1n, 11n);
+  f.api.forget('ticket', 1n, '10');
+  assert.equal(f.api.cursor('ticket', 1n), 11n);
+  f.api.forget('ticket', 1n, '11');
+  assert.equal(f.api.cursor('ticket', 1n), 0n);
+  assert.equal(fixture(f.storage).api.cursor('ticket', 1n), 0n);
+});
+
+test('discarding a deleted reply acknowledges an older reply already visible', () => {
+  const f = fixture(), node = { isConnected: true, getClientRects: () => [{}], appendChild() {} };
+  f.api.markRead('ticket', 1n, 30n);
+  f.api.observe('ticket', node, 'ticket', 1n, 20n);
+  f.visible();
+  assert.equal(f.api.cursor('ticket', 1n), 30n);
+  f.api.forget('ticket', 1n, '30');
+  assert.equal(f.api.cursor('ticket', 1n), 20n);
+  f.api.forget('ticket', 1n, '20');
+  assert.equal(f.api.cursor('ticket', 1n), 0n, 'the discarded reply cannot acknowledge itself again');
+});
+
+test('a forward-referenced reply supersedes the original read marker across tabs', () => {
+  const first = fixture(), second = fixture(first.storage);
+  first.api.markRead('ticket', 42n, 42n);
+  second.api.markRead('ticket', 42n, 41n);
+  assert.equal(first.api.cursor('ticket', 42n), 41n);
+  first.api.markRead('ticket', 42n, 42n);
+  first.api.forget('ticket', 42n, '42');
+  assert.equal(first.api.cursor('ticket', 42n), 41n);
+  assert.equal(fixture(first.storage).api.cursor('ticket', 42n), 41n);
 });
 
 test('only a visible message end in a focused tab acknowledges the captured record', () => {

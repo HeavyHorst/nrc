@@ -5,13 +5,22 @@ window.NRCRecordActivity = (() => {
   const identity = () => typeof currentWorkspaceId === 'string' && typeof myNickname === 'string' && myNickname
     ? JSON.stringify([currentWorkspaceId, myNickname]) : '';
   const keyFor = (kind, id) => identity() ? `nrc:record-read:${identity()}:${kind}:${id}` : '';
+  function newer(kind, id, a, b) {
+    if (kind === 'ticket') {
+      // Forward-referenced replies can have a lower ID than the original.
+      const root = BigInt(id);
+      if (a === root) return b === 0n;
+      if (b === root) return a !== 0n;
+    }
+    return a > b;
+  }
   function cursor(kind, id) {
     const key = keyFor(kind, id);
     if (!key) return 0n;
     let saved = 0n;
     try { saved = BigInt(window.localStorage.getItem(key) || '0'); } catch {}
     const local = memory.get(key) || 0n;
-    return saved > local ? saved : local;
+    return newer(kind, id, saved, local) ? saved : local;
   }
   function changed(detail = { kind: 'task' }) {
     const badge = document.getElementById('tasksUnreadCount'), total = snapshot().length;
@@ -32,10 +41,20 @@ window.NRCRecordActivity = (() => {
   }
   function markRead(kind, id, through) {
     const key = keyFor(kind, id);
-    if (!key || through <= cursor(kind, id)) return;
+    if (!key || !newer(kind, id, through, cursor(kind, id))) return;
     memory.set(key, through);
     try { window.localStorage.setItem(key, String(through)); } catch {}
     changed({ kind, id: String(id) });
+  }
+  function forget(kind, id, through) {
+    const key = keyFor(kind, id);
+    if (!key || (through !== undefined && String(cursor(kind, id)) !== through)) return;
+    memory.delete(key);
+    try { window.localStorage.removeItem(key); } catch {}
+    if (kind === 'ticket') {
+      const watch = watches.get('ticket');
+      if (watch?.key === key && String(watch.through) !== through) watch.acknowledge();
+    }
   }
   // A hidden inspector, collapsed messages or background tab is not a read.
   // Capture the exact last incoming record, not an ID looked up after scrolling.
@@ -61,7 +80,7 @@ window.NRCRecordActivity = (() => {
     observer.observe(end);
     window.addEventListener('focus', acknowledge);
     document.addEventListener('visibilitychange', acknowledge);
-    watches.set(slot, { acknowledge, stop() {
+    watches.set(slot, { key: keyFor(kind, id), through, acknowledge, stop() {
       observer.disconnect(); end.remove(); window.removeEventListener('focus', acknowledge);
       document.removeEventListener('visibilitychange', acknowledge);
     } });
@@ -128,5 +147,5 @@ window.NRCRecordActivity = (() => {
     if (prefix && e.key?.startsWith(prefix)) changed({ kind: 'ticket' });
     else if (e.key?.startsWith('nrc:record-read:')) changed();
   });
-  return { cursor, cursors, markRead, observe, watchTask, snapshot, refresh, disconnect };
+  return { cursor, cursors, markRead, forget, observe, watchTask, snapshot, refresh, disconnect };
 })();

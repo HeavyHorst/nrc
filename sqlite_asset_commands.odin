@@ -5,12 +5,31 @@ import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strconv"
+import "core:strings"
 import pr "protocol"
 import sql "sqlite"
 import db "workspace_db"
 
-sqlite_put_asset :: proc(store: ^db.Store, workspace: string, a: ^pr.Asset, insert_only := false) -> c.int {
+sqlite_put_asset :: proc(store: ^db.Store, workspace: string, a: ^pr.Asset, insert_only := false, reopening_reply: u64 = 0) -> c.int {
 	if sql.get_autocommit(store.db) != 0 do return sql.MISUSE
+	if !insert_only && a.asset_type == .Ticket {
+		fields, object, valid := json_metadata_fields(a.preview, [1]string{"status"}, context.allocator, bound_integers = false)
+		if object && valid && fields[0].kind == .String {
+			status := json_metadata_string(fields[0], context.allocator)
+			defer if strings.contains(fields[0].text, "\\") do delete(status)
+			if status == "open" || status == "in_progress" || status == "waiting_customer" {
+				// The metadata still contains the previous status. A reopen starts
+				// after the old conversation, but before the reply that caused it.
+				rc := sqlite_projection_write(store, `INSERT INTO ticket_read_floor
+ SELECT m.workspace,m.asset_id,coalesce((SELECT e.asset_id FROM ticket_entry_metadata e
+ WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id AND e.kind=x'637573746f6d65725f7265706c79'
+ AND (?3=zeroblob(8) OR e.asset_id<?3) ORDER BY e.asset_id DESC LIMIT 1),zeroblob(8))
+ FROM ticket_metadata m WHERE m.workspace=?1 AND m.asset_id=?2 AND m.status IN (x'7265736f6c766564',x'636c6f736564')
+ ON CONFLICT(workspace,asset_id) DO UPDATE SET through=max(through,excluded.through)`, workspace, a, {reopening_reply})
+				if rc != sql.OK do return rc
+			}
+		}
+	}
 	query: cstring = `INSERT INTO assets VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
  ON CONFLICT(workspace,id) DO UPDATE SET preview=excluded.preview,payload=excluded.payload,
  payload_encoding=excluded.payload_encoding,payload_raw_len=excluded.payload_raw_len,updated_at=excluded.updated_at`
@@ -95,6 +114,7 @@ sqlite_asset_history :: proc(store: ^db.Store, request: ^db.Request, old, a: ^pr
 
 SQLite_Asset_Mutation :: struct {
 	asset:              pr.Asset,
+	reopened:           pr.Asset,
 	created, broadcast: bool,
 	correlation:        u32,
 	error:              string,
@@ -279,11 +299,43 @@ sqlite_mutate_asset :: proc(store: ^db.Store, request: ^db.Request, allocator: m
 	}
 	if result.rc = sqlite_put_asset(store, request.workspace, &a, insert_only = creating); result.rc != sql.OK do return
 	if result.rc = sqlite_asset_history(store, request, &old, &a, creating); result.rc != sql.OK do return
+	if creating && a.asset_type == .TicketEntry {
+		result.reopened, result.rc = sqlite_reopen_ticket_for_reply(store, request, &a)
+		if result.rc != sql.OK do return
+	}
 	result.asset = a
 	// Request attachments were parsed on this procedure's stack.
 	result.asset.attachments = make([]pr.Attachment, len(a.attachments)); copy(result.asset.attachments, a.attachments)
 	result.created = creating
 	return
+}
+
+sqlite_reopen_ticket_for_reply :: proc(store: ^db.Store, request: ^db.Request, reply: ^pr.Asset) -> (pr.Asset, c.int) {
+	entry, valid := parse_ticket_entry_preview(reply.preview, context.allocator, strict = true)
+	if !valid || entry.kind != "customer_reply" do return {}, sql.OK
+	old, found, rc := sqlite_read_asset(store, request.workspace, request.actor, reply.parent_id, true)
+	if rc != sql.OK do return {}, rc
+	if !found || old.asset_type != .Ticket do return {}, sql.CONSTRAINT
+	fields, object, parsed := json_metadata_fields(old.preview, [1]string{"status"}, context.allocator, bound_integers = false)
+	if !parsed || !object || fields[0].kind != .String do return {}, sql.OK
+	status := json_metadata_string(fields[0], context.allocator)
+	if status != "resolved" && status != "closed" do return {}, sql.OK
+	if old.updated_at == max(i64) do return {}, sql.FULL
+	updated := old
+	updated.updated_at = max(request.timestamp, old.updated_at + 1)
+	token := fields[0]
+	updated.preview = transmute([]byte)fmt.aprint(string(old.preview[:token.offset]), `"open"`, string(old.preview[token.offset + len(token.text):]), sep = "")
+	if rc = sqlite_put_asset(store, request.workspace, &updated, reopening_reply = reply.asset_id); rc != sql.OK do return {}, rc
+	if rc = sqlite_asset_history(store, request, &old, &updated, false); rc != sql.OK do return {}, rc
+	return updated, sql.OK
+}
+
+sqlite_emit_ticket_reopened :: proc(output: ^db.Command_Output, a: pr.Asset) -> c.int {
+	if a.asset_id == 0 do return sql.OK
+	msg := pr.AssetUpdatedMessage{asset = a}
+	buf, rc := db.command_frame(output, pr.getSizeAssetUpdatedMessage(msg), .Subscribers)
+	if rc != sql.OK do return rc
+	return pr.serializeAssetUpdatedMessage(msg, buf) == len(buf) ? sql.OK : sql.CONSTRAINT
 }
 
 sqlite_validate_slice_asset :: proc(store: ^db.Store, request: ^db.Request, old, a: ^pr.Asset, batch := false) -> (string, c.int) {
@@ -374,7 +426,7 @@ sqlite_execute_asset_write :: proc(store: ^db.Store, request: ^db.Request, outpu
 			if pr.serializeAssetUpdatedMessage(msg, buf) != len(buf) do return sql.CONSTRAINT
 		}
 	}
-	return sql.OK
+	return sqlite_emit_ticket_reopened(output, r.reopened)
 }
 
 sqlite_asset_parent :: proc(store: ^db.Store, workspace: string, id: u64) -> (u64, c.int) {

@@ -314,7 +314,7 @@ sqlite_delete_record :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		buf, frame_rc := db.command_frame(
 			output,
 			pr.getSizeAssetDeletedMessage(msg),
-			transaction_batch || !task_root && id == root_id ? .Other_Subscribers : .Subscribers,
+			(transaction_batch ? a.asset_type != .TicketEntry : !task_root && id == root_id) ? .Other_Subscribers : .Subscribers,
 			0,
 			owner,
 		)

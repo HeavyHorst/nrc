@@ -171,6 +171,12 @@ sqlite_transaction_assets :: proc(
 	if virtual.arena_init_growing(&arena) != nil do return sql.NOMEM
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
+	// Allocated asset IDs are monotonic. A status patch must not mark a
+	// customer reply from the same atomic batch as historical.
+	first_new_asset: u64
+	for op, i in operations {
+		if op.op_type == .AssetCreate {first_new_asset = results[i].entity_id; break}
+	}
 	for op, i in operations {
 		if op.op_type != .AssetCreate && op.op_type != .AssetPatch do continue
 		virtual.arena_free_all(&arena); failed^ = u16(i)
@@ -224,7 +230,7 @@ sqlite_transaction_assets :: proc(
 		if !monitoring_asset_mutation_valid(&a, context.allocator) do return sql.CONSTRAINT
 		if !creating && (monitoring_is_webhook_route(&old) || monitoring_is_webhook_route(&a)) do return sql.CONSTRAINT
 		// Parent checks follow after all post-images exist, allowing forward refs.
-		if rc := sqlite_put_asset(store, request.workspace, &a, insert_only = creating); rc != sql.OK do return rc
+		if rc := sqlite_put_asset(store, request.workspace, &a, insert_only = creating, reopening_reply = first_new_asset); rc != sql.OK do return rc
 		if rc := sqlite_asset_history(store, request, &old, &a, creating); rc != sql.OK do return rc
 		owner := reminder_is_personal(&a) ? string(a.owner) : ""
 		{
@@ -239,7 +245,9 @@ sqlite_transaction_assets :: proc(
 				msg := pr.AssetUpdatedMessage {
 					asset = a,
 				}
-				buf, rc := db.command_frame(output, pr.getSizeAssetUpdatedMessage(msg), .Other_Subscribers, 0, owner); if rc != sql.OK do return rc
+				// The browser also needs to revalidate its own ticket read snapshot.
+				audience: db.Command_Audience = .Subscribers if a.asset_type == .TicketEntry else .Other_Subscribers
+				buf, rc := db.command_frame(output, pr.getSizeAssetUpdatedMessage(msg), audience, 0, owner); if rc != sql.OK do return rc
 				if pr.serializeAssetUpdatedMessage(msg, buf) != len(buf) do return sql.CONSTRAINT
 			}
 		}
@@ -264,6 +272,13 @@ sqlite_transaction_assets :: proc(
 			parent, parent_found, parent_rc := sqlite_read_asset(store, request.workspace, request.actor, a.parent_id, false)
 			if parent_rc != sql.OK do return parent_rc
 			if !parent_found || parent.asset_type == .SliceGroup || reminder_is_personal(&parent) || a.asset_type == .TicketEntry && parent.asset_type != .Ticket do return sql.CONSTRAINT
+			if a.asset_type == .TicketEntry {
+				reopened, reopen_rc := sqlite_reopen_ticket_for_reply(store, request, &a)
+				if reopen_rc != sql.OK do return reopen_rc
+				context.allocator = backing
+				if rc = sqlite_emit_ticket_reopened(output, reopened); rc != sql.OK do return rc
+				context.allocator = virtual.arena_allocator(&arena)
+			}
 			slow, fast := a.asset_id, a.asset_id
 			for {
 				slow, rc = sqlite_asset_parent(store, request.workspace, slow); if rc != sql.OK do return rc

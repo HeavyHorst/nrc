@@ -96,14 +96,17 @@ test('large ticket read snapshots are chunked, acknowledged and rebuilt after re
     const w = writer(); w.u16(169); w.u32(correlation); w.u32(metadata.length); w.bytes(metadata); w.u16(0); w.u8(0);
     f.api.handleTicketPage(w.done());
   };
-  await f.api.requestTicketPage({ read, status: 'closed', sort: 'unread' });
+  await f.api.requestTicketPage({ read, status: 'closed', sort: 'activity' });
   assert.equal(uploads, 6);
   await f.api.requestTicketPage({ read, mode: 'attention' });
   assert.equal(uploads, 6, 'same connection snapshot is reused');
+  f.api.invalidateTicketReadSnapshot();
+  await f.api.requestTicketPage({ read, mode: 'attention' });
+  assert.equal(uploads, 12, 'closing a ticket revalidates even an unchanged set of markers');
   f.context.ws = { readyState: 1 };
   await f.api.requestTicketPage({ read, status: 'open' });
-  assert.equal(uploads, 12, 'a replacement connection cannot reuse the previous server snapshot');
-  assert.equal(queries, 3);
+  assert.equal(uploads, 18, 'a replacement connection cannot reuse the previous server snapshot');
+  assert.equal(queries, 4);
 });
 
 function assetPage(correlation, assets, { room = 0n, more = false, cursorTime = 0n, cursorId = 0n } = {}) {

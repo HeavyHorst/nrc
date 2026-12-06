@@ -108,12 +108,17 @@ try {
   });
   await page.waitForFunction(id => NRCTickets.state.tickets.some(a => String(a.assetId) === id), scheduled);
   assert.equal(await page.locator(`[data-attention-key="TICKET:${scheduled}"]`).count(), 0);
+  await page.evaluate(async id => {
+    NRCRecordActivity.markRead('ticket', BigInt(id), BigInt(id)); // A marker left by an older client.
+    await NRCAssets.requestTicketPage({ status: 'closed', read: NRCRecordActivity.cursors('ticket') });
+  }, scheduled);
+  assert.equal(await page.evaluate(id => NRCRecordActivity.cursor('ticket', BigInt(id)), scheduled), 0n);
   await page.waitForFunction(id => NRCAttention.getState().rows.some(r => r.key === `TICKET:${id}` && r.chip.label === 'FOLLOW-UP DUE'), scheduled, { timeout: 40000 });
   const incoming = await author.evaluate(async id => {
     const result = await new Promise((resolve, reject) => NRCAssets.sendCreateAsset(0n, 14, 2, BigInt(id), JSON.stringify({ version: 1, kind: 'customer_reply', author: 'Ada' }), 'Please check again.', 0, { onSuccess: resolve, onError: reject }));
     return String(result.asset.assetId);
   }, scheduled);
-  await page.waitForFunction(id => NRCTickets.snapshot().some(r => String(r.asset.assetId) === id && r.followUpDue && r.waiting && r.unread > 0), scheduled);
+  await page.waitForFunction(id => NRCTickets.snapshot().some(r => String(r.asset.assetId) === id && r.followUpDue && r.waiting && r.unread === 1 && NRCTickets.metadata(r.asset).status === 'open'), scheduled);
   await page.locator(`[data-attention-key="TICKET:${scheduled}"] .attention-title`).click();
   await page.waitForSelector('#ticketMetadata');
   await page.locator('#ticketConversation article').last().scrollIntoViewIfNeeded();

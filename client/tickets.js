@@ -1,6 +1,7 @@
 // Workspace tickets are NRC assets, not a second helpdesk database.
 (function () {
   const statuses = ['open', 'in_progress', 'waiting_customer', 'resolved', 'closed'];
+  const isDone = asset => ['resolved', 'closed'].includes(metadata(asset).status);
   const statusLabels = { open: 'OPEN', in_progress: 'IN PROGRESS', waiting_customer: 'WAITING ON CUSTOMER', resolved: 'RESOLVED', closed: 'CLOSED' };
   const priorities = ['low', 'normal', 'high', 'urgent'];
   const categories = { '': 'NOT CLASSIFIED', bug: 'BUG', support: 'SUPPORT', feature: 'FEATURE', unclear: 'UNCLEAR' };
@@ -99,18 +100,20 @@
   function activity(asset) {
     if (asset.ticketActivity) {
       const summary = asset.ticketActivity;
-      return { unread: summary.unread, waiting: summary.waiting, followUpDue: summary.follow_up_due === true, latest: { assetId: BigInt(summary.latest) }, timestamp: BigInt(summary.timestamp) };
+      return { unread: isDone(asset) ? 0 : summary.unread, waiting: summary.waiting, followUpDue: summary.follow_up_due === true, latest: { assetId: BigInt(summary.latest) }, timestamp: BigInt(summary.timestamp) };
     }
     const entries = state.entries.filter(a => a.parentType === 2 && a.parentId === asset.assetId);
     const publicEntries = entries.filter(a => ['customer_reply', 'public_reply'].includes(metadata(a).kind));
     const incoming = [asset, ...publicEntries.filter(a => metadata(a).kind === 'customer_reply')];
-    const latest = incoming.reduce((last, a) => a.assetId > last.assetId ? a : last, asset);
+    const latest = incoming.slice(1).reduce((last, a) => !last || a.assetId > last.assetId ? a : last, null) || asset;
     const answered = publicEntries.some(a => metadata(a).kind === 'public_reply' && a.assetId > latest.assetId);
     // Once the customer follows up, metadata edits must not hide the reply debt.
     // Explicit workflow state and the unanswered conversation are independent.
     const paused = latest === asset && ['waiting_customer', 'resolved', 'closed'].includes(metadata(asset).status);
     const cursor = window.NRCRecordActivity?.cursor('ticket', asset.assetId) || 0n;
-    const unread = incoming.filter(a => a.assetId > cursor && (a !== asset || a.owner !== (typeof myNickname === 'string' ? myNickname : ''))).length;
+    const unread = isDone(asset) ? 0 : incoming.filter(a => a === asset
+      ? !cursor && a.owner !== (typeof myNickname === 'string' ? myNickname : '')
+      : cursor === asset.assetId || a.assetId > cursor).length;
     const last = [asset, ...entries].reduce((last, a) => (a.createdAt || 0n) > (last.createdAt || 0n) ? a : last, asset);
     return { unread, waiting: !answered && !paused, latest, timestamp: last.createdAt || 0n };
   }
@@ -485,9 +488,11 @@
       return labels.length ? ` / ${esc(labels.join(' · '))}` : '';
     };
     el.innerHTML = [false, true].map(internal => `<section class="customer-section${internal ? ' ticket-internal' : ''}"><div class="panel-header"><div><span>${internal ? 'INTERNAL NOTES · NEVER PUBLIC' : 'PUBLIC CONVERSATION'}</span></div></div>${!internal && selected ? `<article class="customer-event" data-ticket-entry="${selected.assetId}"><span class="customer-meta">ORIGINAL REQUEST / ${esc(metadata(selected).requester_name || metadata(selected).requester)}${mailMeta(selected)}</span><p class="customer-activity-body">${esc(selected.payload)}</p></article>` : ''}${conversation(state.selected, internal).map(a => `<article class="customer-event" data-ticket-entry="${a.assetId}"><span class="customer-meta">${esc(kindLabels[metadata(a).kind])} / ${esc(metadata(a).author)} / ${esc(window.NRCDetailUI.formatHeaderDate(a.createdAt))}${mailMeta(a)}</span><p class="customer-activity-body">${esc(a.payload)}</p></article>`).join('') || (internal || !selected ? '<p class="customer-empty">No entries.</p>' : '')}</section>`).join('');
-    if (selected && el.querySelector) {
+    if (selected && !isDone(selected) && el.querySelector) {
       const { latest } = activity(selected);
       window.NRCRecordActivity?.observe('ticket', el.querySelector(`[data-ticket-entry="${latest.assetId}"]`), 'ticket', selected.assetId, latest.assetId);
+    } else {
+      window.NRCRecordActivity?.observe('ticket', null);
     }
   }
   function renderSavedAttachments() {
@@ -518,6 +523,10 @@
       const { asset } = await write(options => window.NRCAssets.sendGetAsset(0n, base.assetId, options));
       if (token !== generation) throw new Error('Connection changed. Save not confirmed; refresh and reopen this field.');
       if (asset.preview !== preview || asset.payload !== base.payload) throw new Error('Ticket changed again. Refresh and reopen this field.');
+      if (isDone(asset) && !isDone(base)) {
+        window.NRCRecordActivity?.observe('ticket', null);
+        window.NRCAssets.invalidateTicketReadSnapshot();
+      }
       const savedDraft = state.drafts.get(String(base.assetId));
       if (savedDraft) Object.assign(savedDraft, patch);
       state.notice = 'SAVED · NRC ACKNOWLEDGED';
@@ -944,8 +953,15 @@
     });
     for (const type of ['nrc:asset-created', 'nrc:asset-updated', 'nrc:asset-deleted']) document.addEventListener(type, e => {
       const asset = e.detail?.asset;
+      if (asset?.assetType === 13 && (type === 'nrc:asset-deleted' || isDone(asset))) {
+        if (String(asset.assetId) === state.selected) window.NRCRecordActivity?.observe('ticket', null);
+        // An event may arrive after another tab read a reopening reply. Let
+        // the server check the submitted marker against the current ticket.
+        window.NRCAssets.invalidateTicketReadSnapshot();
+      }
       if (type === 'nrc:asset-deleted' && asset?.assetType === 13) window.NRCInspector?.entityDeleted({ type: 'ticket', id: asset.assetId });
       const unknownDeletion = type === 'nrc:asset-deleted' && !asset && e.detail?.convId === 0n;
+      if (unknownDeletion || (asset?.assetType === 14 && type !== 'nrc:asset-created')) window.NRCAssets.invalidateTicketReadSnapshot();
       const renamedSortDependency = [8, 9].includes(asset?.assetType) && ['company_id', 'contact_id'].includes(state.sort);
       if ([13, 14].includes(asset?.assetType) || unknownDeletion || renamedSortDependency) scheduleRefresh();
       else { renderWork(); renderList(); }
