@@ -104,19 +104,24 @@ sqlite_ticket_read_through :: proc(reads: []db.Ticket_Read_Cursor, id: u64) -> u
 }
 
 sqlite_ticket_upload :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
-	// Return only still-existing canonical tickets, matching legacy upload pruning.
+	// Closed tickets have no personal read state.
 	if len(request.ticket_reads) > (output.limit - output.bytes) / size_of(db.Ticket_Read_Cursor) do return sql.TOOBIG
 	output.ticket_reads = make([]db.Ticket_Read_Cursor, len(request.ticket_reads))
 	output.bytes += len(output.ticket_reads) * size_of(db.Ticket_Read_Cursor)
 	s: ^sql.Statement
-	rc := sql.prepare_v2(store.db, "SELECT 1 FROM assets WHERE workspace=?1 AND id=?2 AND asset_type=?3", -1, &s, nil)
+	rc := sql.prepare_v2(store.db, `SELECT 1 FROM ticket_metadata m
+ LEFT JOIN ticket_read_floor f ON f.workspace=m.workspace AND f.asset_id=m.asset_id
+ WHERE m.workspace=?1 AND m.asset_id=?2 AND m.status NOT IN ` + SQLITE_TICKET_DONE + `
+ AND ((?3=m.asset_id AND f.through IS NULL) OR
+ (?3>coalesce(f.through,zeroblob(8)) AND EXISTS(SELECT 1 FROM ticket_entry_metadata e
+ WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id AND e.asset_id=?3 AND e.kind=x'637573746f6d65725f7265706c79')))`, -1, &s, nil)
 	if rc != sql.OK do return rc
 	defer sql.finalize(s)
 	if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
-	if rc = sql.bind_int64(s, 3, i64(pr.AssetType.Ticket)); rc != sql.OK do return rc
 	count := 0
 	for read in request.ticket_reads {
 		if rc = sql.bind_id(s, 2, read.id); rc != sql.OK do return rc
+		if rc = sql.bind_id(s, 3, read.through); rc != sql.OK do return rc
 		rc = sql.step(s)
 		if rc != sql.ROW && rc != sql.DONE do return rc
 		if rc == sql.ROW {output.ticket_reads[count] = read; count += 1}
@@ -224,6 +229,20 @@ sqlite_ticket_search_ids :: proc(store: ^db.Store, request: ^db.Request, source:
 	}
 }
 
+SQLITE_TICKET_DONE :: `(x'7265736f6c766564',x'636c6f736564')`
+SQLITE_TICKET_READ_FLOOR :: `(SELECT through FROM ticket_read_floor WHERE workspace=?1 AND asset_id=?2)`
+// Recheck cached markers only for tickets being evaluated: their reply may
+// have been deleted or reclassified since the connection uploaded its snapshot.
+SQLITE_TICKET_MARKER :: `(SELECT r.through FROM temp.nrc_ticket_reads r WHERE r.id=?2 AND (r.through=?2 OR EXISTS(
+ SELECT 1 FROM ticket_entry_metadata e WHERE e.workspace=?1 AND e.asset_id=r.through AND e.ticket_id=?2 AND e.kind=x'637573746f6d65725f7265706c79')))`
+SQLITE_TICKET_DIRECT_MARKER :: `(CASE WHEN ?4=?2 OR (?4!=zeroblob(8) AND EXISTS(
+ SELECT 1 FROM ticket_entry_metadata e WHERE e.workspace=?1 AND e.asset_id=?4 AND e.ticket_id=?2 AND e.kind=x'637573746f6d65725f7265706c79')) THEN ?4 END)`
+SQLITE_TICKET_ROOT_READ :: `(` + SQLITE_TICKET_DIRECT_MARKER + ` IS NOT NULL OR ` + SQLITE_TICKET_READ_FLOOR + ` IS NOT NULL)`
+// A marker on the original request acknowledges no replies, even when a
+// forward reference gives a reply a lower ID than its ticket.
+SQLITE_TICKET_DIRECT_READ :: `max(coalesce(nullif(` + SQLITE_TICKET_DIRECT_MARKER + `,?2),zeroblob(8)),coalesce(` + SQLITE_TICKET_READ_FLOOR + `,zeroblob(8)))`
+SQLITE_TICKET_TEMP_READ :: `max(coalesce(nullif(` + SQLITE_TICKET_MARKER + `,?2),zeroblob(8)),coalesce(` + SQLITE_TICKET_READ_FLOOR + `,zeroblob(8)))`
+
 // Seek the newest values; only unread customer replies need a range scan.
 SQLITE_TICKET_LATEST_TIME :: `(SELECT created_at FROM ticket_entry_metadata INDEXED BY ticket_entry_time
  WHERE workspace=?1 AND ticket_id=?2 ORDER BY created_at DESC LIMIT 1)`
@@ -233,7 +252,7 @@ SQLITE_TICKET_REPLY_ACTIVITY :: `
  coalesce((SELECT asset_id FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
  WHERE workspace=?1 AND ticket_id=?2 AND kind=x'7075626c69635f7265706c79' ORDER BY asset_id DESC LIMIT 1),zeroblob(8)),
  (SELECT count(*) FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
- WHERE workspace=?1 AND ticket_id=?2 AND kind=x'637573746f6d65725f7265706c79' AND asset_id>?4)`
+ WHERE workspace=?1 AND ticket_id=?2 AND kind=x'637573746f6d65725f7265706c79' AND asset_id>` + SQLITE_TICKET_DIRECT_READ + `)`
 
 sqlite_ticket_candidate :: proc(
 	store: ^db.Store,
@@ -311,7 +330,7 @@ sqlite_ticket_candidate :: proc(
 			query ::
 				"SELECT " +
 				SQLITE_ASSET_HEADER_COLUMNS +
-				",x'',?4,coalesce(" +
+				",x''," + SQLITE_TICKET_ROOT_READ + ",coalesce(" +
 				SQLITE_TICKET_LATEST_TIME +
 				",created_at)," +
 				SQLITE_TICKET_REPLY_ACTIVITY +
@@ -325,15 +344,15 @@ sqlite_ticket_candidate :: proc(
 		statement := prepared_activity if prepared_activity != nil else &local
 		if statement^ == nil {
 			query: cstring = `SELECT
- coalesce(?4,(SELECT through FROM temp.nrc_ticket_reads WHERE id=?2),zeroblob(8)),
+ (` + SQLITE_TICKET_MARKER + ` IS NOT NULL OR ` + SQLITE_TICKET_READ_FLOOR + ` IS NOT NULL),
  coalesce(max(created_at),?3),
  coalesce(max(CASE WHEN kind=x'637573746f6d65725f7265706c79' THEN asset_id END),x'0000000000000000'),
  coalesce(max(CASE WHEN kind=x'7075626c69635f7265706c79' THEN asset_id END),x'0000000000000000'),
- coalesce(sum(kind=x'637573746f6d65725f7265706c79' AND asset_id>coalesce(?4,(SELECT through FROM temp.nrc_ticket_reads WHERE id=?2),zeroblob(8))),0)
+ coalesce(sum(kind=x'637573746f6d65725f7265706c79' AND asset_id>` + SQLITE_TICKET_TEMP_READ + `),0)
  FROM ticket_entry_metadata INDEXED BY ticket_entry_time WHERE workspace=?1 AND ticket_id=?2`
-			if q.mode == "attention" || indexed_title || projected != nil do query = "SELECT ?4,coalesce(" + SQLITE_TICKET_LATEST_TIME + ",?3)," + SQLITE_TICKET_REPLY_ACTIVITY
+			if q.mode == "attention" || indexed_title || projected != nil do query = "SELECT " + SQLITE_TICKET_ROOT_READ + ",coalesce(" + SQLITE_TICKET_LATEST_TIME + ",?3)," + SQLITE_TICKET_REPLY_ACTIVITY
 			if indexed_activity {
-				query = "SELECT ?4" +
+				query = "SELECT " + SQLITE_TICKET_ROOT_READ +
 					",coalesce((SELECT last_activity_at FROM ticket_activity WHERE workspace=?1 AND asset_id=?2),?3)," +
 					SQLITE_TICKET_REPLY_ACTIVITY
 			}
@@ -358,11 +377,12 @@ sqlite_ticket_candidate :: proc(
 		if rc != sql.OK do return rc
 		if !found do return sql.CORRUPT
 	}
-	read, id_rc := sql.column_id(s, activity_column); if id_rc != sql.OK do return id_rc
 	latest, latest_rc := sql.column_id(s, activity_column + 2); if latest_rc != sql.OK do return latest_rc
 	reply, reply_rc := sql.column_id(s, activity_column + 3); if reply_rc != sql.OK do return reply_rc
-	latest = max(latest, id); timestamp := max(asset.created_at, sql.column_int64(s, activity_column + 1))
-	unread := sql.column_int64(s, activity_column + 4) + (id > read && string(asset.owner) != request.actor ? 1 : 0)
+	if latest == 0 do latest = id
+	timestamp := max(asset.created_at, sql.column_int64(s, activity_column + 1))
+	unread := sql.column_int64(s, activity_column + 4) + (sql.column_int64(s, activity_column) == 0 && string(asset.owner) != request.actor ? 1 : 0)
+	if m.status == "closed" || m.status == "resolved" do unread = 0
 	paused := latest == id && (m.status == "waiting_customer" || m.status == "resolved" || m.status == "closed")
 	waiting := reply <= latest && !paused
 	if q.mode == "attention" && !waiting && unread == 0 && !due do return sql.OK
@@ -385,8 +405,6 @@ sqlite_ticket_candidate :: proc(
 	switch q.sort {
 	case "id":
 		number = i64(id) // Preserve the existing signed value cursor.
-	case "unread":
-		number = unread
 	case "priority":
 		switch m.priority {case "low":
 			number = 0; case "normal":
@@ -481,7 +499,7 @@ sqlite_ticket_indexed_page_sql :: proc(sort: string, descending, continued: bool
 	return strings.clone_to_cstring(
 		fmt.aprintf(
 			`WITH page AS MATERIALIZED (%s)
- SELECT p.asset_id,p.sort_key,coalesce(r.through,zeroblob(8)),
+ SELECT p.asset_id,p.sort_key,(r.through IS NOT NULL OR f.through IS NOT NULL),
  coalesce((SELECT created_at FROM ticket_entry_metadata INDEXED BY ticket_entry_time
  WHERE workspace=?1 AND ticket_id=p.asset_id ORDER BY created_at DESC LIMIT 1),-9223372036854775808),
  coalesce((SELECT asset_id FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
@@ -489,10 +507,12 @@ sqlite_ticket_indexed_page_sql :: proc(sort: string, descending, continued: bool
  coalesce((SELECT asset_id FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
  WHERE workspace=?1 AND ticket_id=p.asset_id AND kind=x'7075626c69635f7265706c79' ORDER BY asset_id DESC LIMIT 1),zeroblob(8)),
  (SELECT count(*) FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
- WHERE workspace=?1 AND ticket_id=p.asset_id AND kind=x'637573746f6d65725f7265706c79' AND asset_id>coalesce(r.through,zeroblob(8))),
+ WHERE workspace=?1 AND ticket_id=p.asset_id AND kind=x'637573746f6d65725f7265706c79' AND asset_id>max(coalesce(nullif(r.through,p.asset_id),zeroblob(8)),coalesce(f.through,zeroblob(8)))),
  m.status,m.follow_up_at
  FROM page p CROSS JOIN ticket_metadata m ON m.workspace=?1 AND m.asset_id=p.asset_id
- LEFT JOIN temp.nrc_ticket_reads r ON r.id=p.asset_id
+ LEFT JOIN temp.nrc_ticket_reads r ON r.id=p.asset_id AND (r.through=p.asset_id OR EXISTS(
+ SELECT 1 FROM ticket_entry_metadata e WHERE e.workspace=?1 AND e.asset_id=r.through AND e.ticket_id=p.asset_id AND e.kind=x'637573746f6d65725f7265706c79'))
+ LEFT JOIN ticket_read_floor f ON f.workspace=?1 AND f.asset_id=p.asset_id
  ORDER BY p.sort_key %s,p.asset_id DESC`,
 			source,
 			direction,
@@ -548,6 +568,15 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 	count := 0
 	if q.mode == "read" {
 		if rc := sqlite_ticket_upload(store, request, output); rc != sql.OK do return rc
+		if len(output.ticket_reads) < len(request.ticket_reads) {
+			discarded := make([dynamic]string, 0, len(request.ticket_reads) - len(output.ticket_reads), a)
+			kept := 0
+			for read in request.ticket_reads {
+				if kept < len(output.ticket_reads) && read == output.ticket_reads[kept] {kept += 1; continue}
+				append(&discarded, fmt.aprint(read.id, allocator = a))
+			}
+			page.discarded_reads = discarded[:]
+		}
 	} else {
 		defer sql.exec(
 			store.db,
@@ -586,7 +615,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			q.mode == "" &&
 			!q.search_results &&
 			(title_key ? q.cursor.number == "0" || q.cursor.number == "" : q.cursor.text == "" &&
-			 (due_order || q.sort == "activity" || q.sort == "" || q.sort == "priority" || q.sort == "unread"))
+			 (due_order || q.sort == "activity" || q.sort == "" || q.sort == "priority"))
 		filter := "m.workspace=?1"
 		if q.mode != "entries" {
 			filter = fmt.aprintf(
@@ -814,11 +843,6 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 						join = ""; key = "m.priority_key"
 					case "follow_up_at":
 						join = ""; key = "m.follow_up_at"
-					case "unread":
-						join = fmt.aprint(join, " LEFT JOIN temp.nrc_ticket_reads r ON r.id=m.asset_id", allocator = a)
-						key = `((m.asset_id>coalesce(r.through,zeroblob(8)) AND a.owner!=?10) +
- (SELECT count(*) FROM ticket_entry_metadata e WHERE e.workspace=m.workspace AND e.ticket_id=m.asset_id
- AND e.kind=x'637573746f6d65725f7265706c79' AND e.asset_id>coalesce(r.through,zeroblob(8))))`
 					}
 					cursor_filter := q.descending ? "?2=zeroblob(8) OR sort_key<?3 OR (sort_key=?3 AND id<?2)" :
 					                                "?2=zeroblob(8) OR sort_key>?3 OR (sort_key=?3 AND id<?2)"
@@ -856,7 +880,6 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					if rc = sql.bind_id(s, 2, cursor); rc != sql.OK do return rc
 					if title_key {rc = sql.bind_bytes(s, 3, transmute([]byte)q.cursor.text)} else {rc = sql.bind_int64(s, 3, number)}
 					if rc != sql.OK do return rc
-					if q.sort == "unread" {if rc = sql.bind_bytes(s, 10, transmute([]byte)request.actor); rc != sql.OK do return rc}
 					if rc = sql.bind_int64(s, 4, i64(limit + 1)); rc != sql.OK do return rc
 				}
 				if q.mode == "attention" {
@@ -1009,15 +1032,16 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				activity = direct_activity[count]
 				if indexed_title do candidate_cursor = {fmt.aprint(id, allocator = a), "0", title_keys[count]}
 			} else if indexed_page {
-				read, read_rc := sql.column_id(s, 2); if read_rc != sql.OK do return read_rc
 				latest, latest_rc := sql.column_id(s, 4); if latest_rc != sql.OK do return latest_rc
 				reply, reply_rc := sql.column_id(s, 5); if reply_rc != sql.OK do return reply_rc
-				latest = max(latest, id)
+				if latest == 0 do latest = id
 				status := string(sql.column_bytes_view(s, 7))
 				paused := latest == id && (status == "waiting_customer" || status == "resolved" || status == "closed")
+				unread := 0
+				if status != "resolved" && status != "closed" do unread = int(sql.column_int64(s, 6)) + (sql.column_int64(s, 2) == 0 && string(assets[count].owner) != request.actor ? 1 : 0)
 				follow_up := sql.column_int64(s, 8)
 				activity = {
-					unread        = int(sql.column_int64(s, 6)) + (id > read && string(assets[count].owner) != request.actor ? 1 : 0),
+					unread        = unread,
 					waiting       = reply <= latest && !paused,
 					follow_up_due = follow_up > 0 && follow_up <= request.timestamp / 1_000_000,
 					latest        = fmt.aprint(latest, allocator = a),

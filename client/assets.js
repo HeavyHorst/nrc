@@ -984,6 +984,11 @@ function requestAllAssets(convId, assetType, options = {}) {
 
 let ticketReadSnapshot = null, ticketReadSequence = 0;
 let ticketQueryQueue = Promise.resolve();
+let ticketReadRevision = 0;
+
+function invalidateTicketReadSnapshot() {
+  ticketReadRevision++;
+}
 
 function requestTicketPage(query = {}, options = {}) {
   const { read, ...request } = query;
@@ -993,17 +998,25 @@ function requestTicketPage(query = {}, options = {}) {
   const run = async () => {
     const cancelled = () => options.isCancelled?.() || ws !== socket || scope !== JSON.stringify([currentWorkspaceId, myNickname]);
     if (cancelled()) throw new Error('Ticket query cancelled');
-    if (ticketReadSnapshot?.socket !== socket || ticketReadSnapshot.scope !== scope || ticketReadSnapshot.key !== key) {
+    const revision = ticketReadRevision;
+    if (ticketReadSnapshot?.socket !== socket || ticketReadSnapshot.scope !== scope || ticketReadSnapshot.key !== key || ticketReadSnapshot.revision !== revision) {
       ticketReadSnapshot = null;
       const snapshot = ++ticketReadSequence, entries = Object.entries(read);
+      const accepted = { ...read };
       // Each chunk fits independently; old/deleted ticket cursors never make
       // a register request exceed its wire limit. The final ACK commits it.
       for (let start = 0; start < Math.max(1, entries.length); start += 512) {
-        await sendTicketPage({ mode: 'read', read_snapshot: snapshot, read_start: start === 0,
-          read_end: start + 512 >= entries.length, read: Object.fromEntries(entries.slice(start, start + 512)) }, { isCancelled: cancelled });
+        const chunk = Object.fromEntries(entries.slice(start, start + 512));
+        const ack = await sendTicketPage({ mode: 'read', read_snapshot: snapshot, read_start: start === 0,
+          read_end: start + 512 >= entries.length, read: chunk }, { isCancelled: cancelled });
         if (cancelled()) throw new Error('Ticket query cancelled');
+        for (const id of ack.discarded_reads || []) {
+          if (!Object.hasOwn(chunk, id)) continue;
+          delete accepted[id];
+          window.NRCRecordActivity?.forget('ticket', id, chunk[id]);
+        }
       }
-      ticketReadSnapshot = { socket, scope, key, snapshot };
+      ticketReadSnapshot = { socket, scope, key: JSON.stringify(accepted), snapshot, revision };
     }
     return sendTicketPage({ ...request, read_snapshot: ticketReadSnapshot.snapshot }, { isCancelled: cancelled });
   };
@@ -2083,6 +2096,7 @@ window.NRCAssets = {
   requestAllAssets,
   requestCustomerPage,
   requestTicketPage,
+  invalidateTicketReadSnapshot,
   sendListAssetsPagedByProject,
   sendListNoteProjects,
   sendListAssetsPagedByTag,

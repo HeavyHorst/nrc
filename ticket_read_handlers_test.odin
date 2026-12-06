@@ -13,6 +13,128 @@ import ws "websocket"
 import db "workspace_db"
 
 @(test)
+test_sqlite_ticket_reply_reopens :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-reopen-*", context.allocator)
+	if !testing.expect(t, err == nil) do return
+	defer {os.remove_all(dir); delete(dir)}
+	name := fmt.aprintf("%s/shard.sqlite3", dir); defer delete(name)
+	path := strings.clone_to_cstring(name); defer delete(path)
+	store, rc := db.open(path, create = true)
+	if !testing.expect_value(t, rc, sql.OK) do return
+	defer db.close(&store)
+
+	for status, i in ([?]string{"closed", "resolved"}) {
+		workspace := status
+		preview := fmt.aprintf(`%s"version":1,"title":"Network","status":"%s","assignee":"bob","company_id":"","contact_id":"","requester":"","requester_name":"","channel":"email"}`, "{", status); defer delete(preview)
+		ticket := pr.Asset{asset_id = u64(100 + i), asset_type = .Ticket, preview = task_query_test_bytes(preview), updated_at = 9}
+		old_reply := pr.Asset{asset_id = u64(777 + i), asset_type = .TicketEntry, parent_type = .Asset, parent_id = ticket.asset_id, preview = task_query_test_bytes(`{"kind":"customer_reply"}`)}
+		assert(db.begin(&store) == sql.OK)
+		assert(sqlite_put_asset(&store, workspace, &ticket, insert_only = true) == sql.OK)
+		assert(sqlite_put_asset(&store, workspace, &old_reply, insert_only = true) == sql.OK)
+		assert(db.commit(&store) == sql.OK)
+
+		for kind in ([?]string{"internal_note", "customer_reply"}) {
+			wire: [512]byte
+			entry := fmt.aprintf(`%s"version":1,"kind":"%s","author":"Customer"}`, "{", kind); defer delete(entry)
+			length := pr.serializeCreateAssetRequest({asset_type = .TicketEntry, parent_type = .Asset, parent_id = ticket.asset_id, preview = task_query_test_bytes(entry), payload = task_query_test_bytes("Reply"), payload_raw_len = 5}, wire[:])
+			assert(length > 2)
+			req := db.Request{opcode = .C_CreateAsset, workspace = workspace, actor = "customer", timestamp = 10, body = wire[2:length]}
+			out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&out)
+			reopened := kind == "customer_reply"
+			if !testing.expect_value(t, out.count, 3 if reopened else 2) do return
+			if reopened {
+				msg, parse_err := pr.parseAssetUpdatedMessage(out.frames[2].payload)
+				testing.expect(t, parse_err == nil && msg.asset.asset_id == ticket.asset_id)
+				testing.expect_value(t, string(msg.asset.preview), `{"version":1,"title":"Network","status":"open","assignee":"bob","company_id":"","contact_id":"","requester":"","requester_name":"","channel":"email"}`)
+			}
+			for sort in ([?]string{"title", "status", "activity"}) {
+				filtered := fmt.aprintf(`%s"sort":"%s","status":"%s"}`, "{", sort, "open" if reopened else status); defer delete(filtered)
+				// The unfiltered status path has a different response assembly path.
+				query := `{"sort":"status"}` if sort == "status" else filtered
+				length = pr.serializeTicketQueryRequest(1, task_query_test_bytes(query), wire[:])
+				req.opcode, req.actor, req.body = .C_QueryTickets, "bob", wire[2:length]
+				page_out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&page_out)
+				frame := page_out.frames[0].payload
+				metadata_size, _ := endian.get_u32(frame[6:], .Big)
+				arena: virtual.Arena
+				assert(virtual.arena_init_growing(&arena) == nil)
+				defer virtual.arena_destroy(&arena)
+				page: Ticket_Page_Metadata
+				assert(json.unmarshal(frame[10:][:metadata_size], &page, allocator = virtual.arena_allocator(&arena)) == nil)
+				if !testing.expectf(t, len(page.activity) == 1, "%s / %s / %s: %s", workspace, kind, sort, frame[10:][:metadata_size]) do return
+				testing.expect_value(t, page.activity[0].unread, 1 if reopened else 0)
+			}
+		}
+	}
+}
+
+@(test)
+test_sqlite_ticket_batch_reply_reopens :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-batch-*", context.allocator)
+	if !testing.expect(t, err == nil) do return
+	defer {os.remove_all(dir); delete(dir)}
+	name := fmt.aprintf("%s/shard.sqlite3", dir); defer delete(name)
+	path := strings.clone_to_cstring(name); defer delete(path)
+	store, rc := db.open(path, create = true)
+	if !testing.expect_value(t, rc, sql.OK) do return
+	defer db.close(&store)
+	closed :: `{"version":1,"title":"Network","status":"closed","assignee":"bob","company_id":"","contact_id":"","requester":"","requester_name":"","channel":"email"}`
+	opened :: `{"version":1,"title":"Network","status":"open","assignee":"bob","company_id":"","contact_id":"","requester":"","requester_name":"","channel":"email"}`
+	entry :: `{"version":1,"kind":"customer_reply","author":"Customer"}`
+	for workspace, i in ([?]string{"reply-first", "patch-first", "forward-parent"}) {
+		forward := i == 2
+		base := u64(100 * (i + 1))
+		seed := pr.Asset{asset_id = base, asset_type = .Ticket, preview = task_query_test_bytes(closed)}
+		assert(db.begin(&store) == sql.OK)
+		assert(sqlite_put_asset(&store, workspace, &seed, insert_only = true) == sql.OK)
+		assert(db.commit(&store) == sql.OK)
+		root := base + 2 if forward else base
+		parent := pr.TransactionReference{.Existing, .Asset, root}
+		if forward do parent = {.CreatedBy, .Asset, 1}
+		reply, other, wire: [512]byte
+		n := pr.serializeTransactionAssetCreate({asset_type = .TicketEntry, parent_type = .Asset, parent = parent, preview = task_query_test_bytes(entry), payload = task_query_test_bytes("Reply"), payload_raw_len = 5}, reply[:])
+		m := pr.serializeTransactionAssetCreate({asset_type = .Ticket, preview = task_query_test_bytes(closed)}, other[:]) if forward else pr.serializeTransactionAssetPatch({asset = parent, present = pr.TRANSACTION_ASSET_PATCH_PREVIEW, preview = task_query_test_bytes(opened)}, other[:])
+		ops := [2]pr.TransactionOperation{{.AssetCreate, reply[:n]}, {.AssetCreate if forward else .AssetPatch, other[:m]}}
+		if i == 1 do ops[0], ops[1] = ops[1], ops[0]
+		length := pr.serializeApplyTransactionRequest(1, ops[:], wire[:])
+		req := db.Request{opcode = .C_ApplyTransaction, workspace = workspace, actor = "bob", timestamp = 10, body = wire[2:length]}
+		out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&out)
+		result: []byte
+		for frame in out.frames[:out.count] {
+			if pr.get_opcode(frame.payload) == .S_TransactionResult {result = frame.payload; break}
+		}
+		if !testing.expectf(t, len(result) >= 12, "%s missing transaction result", workspace) do return
+		failed, _ := endian.get_u16(result[8:], .Big)
+		if !testing.expectf(t, result[3] == u8(pr.TransactionResultStatus.Committed), "%s rejected at operation %d", workspace, failed) do return
+		latest := fmt.aprint(base + 1); defer delete(latest)
+		for through, unread in ([?]u64{base + 99, base + 1}) {
+			marker := [1]db.Ticket_Read_Cursor{{id = root, through = through}}
+			length = pr.serializeTicketQueryRequest(2, task_query_test_bytes(`{"mode":"read","read_snapshot":1,"read_start":true,"read_end":true}`), wire[:])
+			req.opcode, req.body, req.ticket_reads = .C_QueryTickets, wire[2:length], marker[:]
+			upload := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&upload)
+			testing.expect_value(t, len(upload.ticket_reads), unread)
+			for sort in ([?]string{"title", "status", "activity", "priority"}) {
+				query := fmt.aprintf(`%s"sort":"%s","search_results":true,"ids":["%d"]}`, "{", sort, root); defer delete(query)
+				length = pr.serializeTicketQueryRequest(3, task_query_test_bytes(query), wire[:])
+				req.body, req.ticket_reads = wire[2:length], upload.ticket_reads
+				page_out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&page_out)
+				frame := page_out.frames[0].payload
+				if !testing.expect_value(t, pr.get_opcode(frame), .S_TicketPage) do return
+				metadata_size, _ := endian.get_u32(frame[6:], .Big)
+				arena: virtual.Arena
+				assert(virtual.arena_init_growing(&arena) == nil)
+				defer virtual.arena_destroy(&arena)
+				page: Ticket_Page_Metadata
+				assert(json.unmarshal(frame[10:][:metadata_size], &page, allocator = virtual.arena_allocator(&arena)) == nil)
+				if !testing.expectf(t, len(page.activity) == 1, "%s / %s: %s", workspace, sort, frame[10:][:metadata_size]) do return
+				testing.expect_value(t, page.activity[0].latest, latest)
+				testing.expect_value(t, page.activity[0].unread, 1 - unread)
+			}
+		}
+	}
+}
+
+@(test)
 test_sqlite_ticket_company_page_tracks_link_changes :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-ticket-company-*", context.allocator)
 	if !testing.expect(t, err == nil) do return
@@ -44,11 +166,12 @@ test_sqlite_ticket_company_page_tracks_link_changes :: proc(t: ^testing.T) {
 		total: int,
 		activity := Ticket_Activity{waiting = true, latest = "10", timestamp = "-5"},
 		sort := "company_id",
+		through := u64(10),
 	) {
 		wire: [128]byte
 		query := fmt.aprintf(`%s"sort":"%s","limit":1}`, "{", sort); defer delete(query)
 		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(query), wire[:])
-		reads := [1]db.Ticket_Read_Cursor{{id = 10, through = 11}}
+		reads := [1]db.Ticket_Read_Cursor{{id = 10, through = through}}
 		request := db.Request {
 			opcode       = .C_QueryTickets,
 			workspace    = "tickets",
@@ -129,8 +252,8 @@ test_sqlite_ticket_company_page_tracks_link_changes :: proc(t: ^testing.T) {
 		entry.preview = task_query_test_bytes(kind)
 		assert(sqlite_put_asset(&store, "foreign" if i == 3 else workspace, &entry, insert_only = true) == sql.OK)
 	}
-	check(t, &store, "zebra", 1, {unread = 1, latest = "12", timestamp = "-2"})
-	check(t, &store, "zebra", 1, {unread = 1, latest = "12", timestamp = "-2"}, sort = "contact_id")
+	check(t, &store, "zebra", 1, {unread = 1, latest = "12", timestamp = "-2"}, through = 11)
+	check(t, &store, "zebra", 1, {unread = 1, latest = "12", timestamp = "-2"}, sort = "contact_id", through = 11)
 	db.rollback(&store)
 	assert(db.begin(&store) == sql.OK)
 	check(t, &store, "äpfel", 1)
@@ -140,6 +263,82 @@ test_sqlite_ticket_company_page_tracks_link_changes :: proc(t: ^testing.T) {
 	assert(sqlite_projection_write(&store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, &ticket, nil) == sql.OK)
 	check(t, &store, "", 0)
 	assert(db.commit(&store) == sql.OK)
+}
+
+@(test)
+test_sqlite_ticket_marker_reconnect :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-marker-reconnect-*", context.allocator)
+	assert(err == nil)
+	defer {os.remove_all(dir); delete(dir)}
+	path := fmt.caprintf("%s/shard.sqlite3", dir); defer delete(path)
+	store, rc := db.open(path, create = true)
+	assert(rc == sql.OK)
+	defer db.close(&store)
+	assert(db.begin(&store) == sql.OK)
+	ticket := pr.Asset{asset_id = 1, asset_type = .Ticket, preview = task_query_test_bytes(`{"title":"Ticket","status":"open"}`)}
+	assert(sqlite_put_asset(&store, "tickets", &ticket, insert_only = true) == sql.OK)
+	for id in 2 ..= 3 {
+		entry := pr.Asset{asset_id = u64(id), asset_type = .TicketEntry, parent_type = .Asset, parent_id = 1,
+		                 preview = task_query_test_bytes(`{"version":1,"kind":"customer_reply","author":"Customer"}`),
+		                 payload = task_query_test_bytes("Reply"), payload_raw_len = 5}
+		assert(sqlite_put_asset(&store, "tickets", &entry, insert_only = true) == sql.OK)
+	}
+	assert(db.commit(&store) == sql.OK)
+	call :: proc(store: ^db.Store, body: string, reads: []db.Ticket_Read_Cursor) -> db.Command_Output {
+		wire: [256]byte
+		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:]); assert(n > 2)
+		req := db.Request{opcode = .C_QueryTickets, workspace = "tickets", actor = "reader", body = wire[2:n], ticket_reads = reads}
+		return sqlite_ticket_bench_call(store, &req)
+	}
+	marker := [1]db.Ticket_Read_Cursor{{id = 1, through = 3}}
+	upload :: `{"mode":"read","read_snapshot":1,"read_start":true,"read_end":true}`
+	old := call(&store, upload, marker[:]); defer db.destroy_command_output(&old)
+	if !testing.expect_value(t, len(old.ticket_reads), 1) do return
+	queries := [?]string{
+		`{"sort":"title"}`,
+		`{"search_results":true,"ids":["1"],"sort":"activity","descending":true}`,
+		`{"sort":"status"}`,
+	}
+	check :: proc(t: ^testing.T, out: ^db.Command_Output, unread: int) {
+		if !testing.expect_value(t, out.count, 1) do return
+		frame := out.frames[0].payload
+		if !testing.expect_value(t, pr.get_opcode(frame), .S_TicketPage) do return
+		length, _ := endian.get_u32(frame[6:], .Big)
+		arena: virtual.Arena; assert(virtual.arena_init_growing(&arena) == nil)
+		defer virtual.arena_destroy(&arena)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(frame[10:][:length], &page, allocator = virtual.arena_allocator(&arena)) == nil)
+		if testing.expect_value(t, len(page.activity), 1) do testing.expect_value(t, page.activity[0].unread, unread)
+	}
+	for query in queries {
+		before := call(&store, query, old.ticket_reads); defer db.destroy_command_output(&before)
+		check(t, &before, 0)
+	}
+	ref := pr.TransactionReference{.Existing, .Asset, 3}
+	patch, deletion, wire: [256]byte
+	patch_len := pr.serializeTransactionAssetPatch({asset = ref, present = pr.TRANSACTION_ASSET_PATCH_PREVIEW, preview = task_query_test_bytes(`{"version":1,"kind":"internal_note","author":"Reader"}`)}, patch[:])
+	delete_len := pr.serializeTransactionDelete({entity = ref}, deletion[:], .Asset)
+	ops := [?]pr.TransactionOperation{{.AssetPatch, patch[:patch_len]}, {.AssetDelete, deletion[:delete_len]}}
+	for op, i in ops {
+		n := pr.serializeApplyTransactionRequest(1, {op}, wire[:])
+		req := db.Request{opcode = .C_ApplyTransaction, workspace = "tickets", actor = "reader", timestamp = i64(i + 1), body = wire[2:n]}
+		out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&out)
+		want := pr.Opcode.S_AssetUpdated if i == 0 else pr.Opcode.S_AssetDeleted
+		notified := false
+		for frame in out.frames[:out.count] {
+			if pr.get_opcode(frame.payload) == want do notified = frame.audience == .Subscribers
+		}
+		if !testing.expectf(t, notified, "transaction %v did not notify all subscribers", op.op_type) do return
+	}
+	fresh := call(&store, upload, marker[:]); defer db.destroy_command_output(&fresh)
+	testing.expect_value(t, len(fresh.ticket_reads), 0)
+	for query in queries {
+		live := call(&store, query, old.ticket_reads); defer db.destroy_command_output(&live)
+		reconnected := call(&store, query, fresh.ticket_reads); defer db.destroy_command_output(&reconnected)
+		check(t, &live, 2) // The original and the remaining reply have no valid marker.
+		check(t, &reconnected, 2)
+		if live.count == 1 && reconnected.count == 1 do testing.expect_value(t, string(live.frames[0].payload), string(reconnected.frames[0].payload))
+	}
 }
 
 @(test)
@@ -619,8 +818,6 @@ worker_db_test_ticket_fact :: proc(id: u64, q: Ticket_Query) -> (activity: Ticke
 	switch q.sort {
 	case "id":
 		number = i64(id)
-	case "unread":
-		number = i64(unread[index])
 	case "priority":
 		number = priorities[index]
 	case "follow_up_at":
@@ -831,7 +1028,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	for f in ([?]struct {
 			sort:                  string,
 			ascending, descending: [5]u64,
-		}{{"id", {M, 1, 2, 3, 4}, {4, 3, 2, 1, M}}, {"activity", {2, 3, 4, M, 1}, {M, 1, 4, 3, 2}}, {"unread", {2, M, 4, 3, 1}, {1, M, 4, 3, 2}}, {"priority", {4, M, 2, 3, 1}, {1, 3, M, 2, 4}}, {"follow_up_at", {M, 4, 1, 2, 3}, {3, 2, M, 4, 1}}, {"title", {3, 2, 4, M, 1}, {1, M, 4, 3, 2}}, {"status", {2, M, 3, 1, 4}, {4, M, 3, 1, 2}}, {"assignee", {M, 4, 2, 1, 3}, {3, 2, 1, M, 4}}, {"company_id", {M, 4, 2, 3, 1}, {1, 3, 2, M, 4}}, {"contact_id", {M, 3, 2, 4, 1}, {1, 4, 2, M, 3}}}) {
+		}{{"id", {M, 1, 2, 3, 4}, {4, 3, 2, 1, M}}, {"activity", {2, 3, 4, M, 1}, {M, 1, 4, 3, 2}}, {"priority", {4, M, 2, 3, 1}, {1, 3, M, 2, 4}}, {"follow_up_at", {M, 4, 1, 2, 3}, {3, 2, M, 4, 1}}, {"title", {3, 2, 4, M, 1}, {1, M, 4, 3, 2}}, {"status", {2, M, 3, 1, 4}, {4, M, 3, 1, 2}}, {"assignee", {M, 4, 2, 1, 3}, {3, 2, 1, M, 4}}, {"company_id", {M, 4, 2, 3, 1}, {1, 3, 2, M, 4}}, {"contact_id", {M, 3, 2, 4, 1}, {1, 4, 2, M, 3}}}) {
 		ascending, descending := f.ascending, f.descending
 		worker_db_test_ticket_pages(t, c, fixtures[:], {sort = f.sort, limit = 2}, ascending[:])
 		worker_db_test_ticket_pages(t, c, fixtures[:], {sort = f.sort, descending = true, limit = 2}, descending[:])
@@ -846,7 +1043,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	if testing.expect_value(t, send_queue_len(c), 2) {
 		for _ in 0 ..< 2 {item := send_queue_pop(c); frame_lease_dispose(&item.lease)}
 	}
-	testing.expect_value(t, c.ticket_read_snapshot, u32(7)); testing.expect_value(t, len(c.ticket_read_cursors), 3)
+	testing.expect_value(t, c.ticket_read_snapshot, u32(7)); testing.expect_value(t, len(c.ticket_read_cursors), 2)
 	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "title", limit = 2, read_snapshot = 7}, {3, 2, 4, M, 1})
 	for omit_total in ([?]bool{false, true}) {
 		worker_db_test_ticket_pages(
@@ -857,7 +1054,9 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 			{2, 1, M},
 		)
 	}
-	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "unread", limit = 2, read_snapshot = 7}, {4, 2, 1, M, 3})
+	worker_db_test_ticket_send(c, `{"sort":"unread","read_snapshot":7}`, 1300)
+	worker_db_test_pump(t)
+	worker_db_test_ticket_error(t, c, 1300, "Invalid ticket query")
 	// The tied timestamps straddle the cursor; IDs break the tie in unsigned descending order.
 	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "activity", descending = true, limit = 1, read_snapshot = 7}, {M, 1, 4, 3, 2})
 	// The second upload supersedes the first before either completion reaches the worker.
@@ -870,15 +1069,14 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 		testing.expect_value(t, string(data[h:]), string(encoded[:n])); frame_lease_dispose(&item.lease)
 		item = send_queue_pop(c); frame_lease_dispose(&item.lease)
 	}
-	testing.expect_value(t, c.ticket_read_snapshot, u32(8)); testing.expect_value(t, len(c.ticket_read_cursors), 1)
-	if len(c.ticket_read_cursors) == 1 do testing.expect_value(t, c.ticket_read_cursors[0], db.Ticket_Read_Cursor{2, 2})
+	testing.expect_value(t, c.ticket_read_snapshot, u32(8)); testing.expect_value(t, len(c.ticket_read_cursors), 0)
 	errors := [3]string{"Ticket read snapshot unavailable", "Invalid ticket read upload", "Invalid ticket query"}
 	for query, i in ([3]string{`{"read_snapshot":7}`, `{"mode":"read","read_snapshot":8,"read":{"1":"5"}}`, `{"priority":null}`}) {
 		worker_db_test_ticket_send(c, query, u32(1310 + i)); worker_db_test_pump(t)
 		worker_db_test_ticket_error(t, c, u32(1310 + i), errors[i])
 	}
 	// A failed upload chunk must prevent a queued end from certifying it.
-	testing.expect_value(t, sql.exec(store.db, "ALTER TABLE assets RENAME TO unavailable_assets", nil, nil, nil), sql.OK)
+	testing.expect_value(t, sql.exec(store.db, "ALTER TABLE ticket_metadata RENAME TO unavailable_ticket_metadata", nil, nil, nil), sql.OK)
 	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":9,"read_start":true,"read":{"1":"12"}}`, 1320)
 	worker_db_test_ticket_send(c, `{"mode":"read","read_snapshot":9,"read_end":true}`, 1321)
 	worker_db_test_pump(t)
@@ -894,7 +1092,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	}
 	testing.expect_value(t, c.ticket_read_snapshot, u32(0))
 	testing.expect_value(t, c.ticket_read_upload, u32(0))
-	testing.expect_value(t, sql.exec(store.db, "ALTER TABLE unavailable_assets RENAME TO assets", nil, nil, nil), sql.OK)
+	testing.expect_value(t, sql.exec(store.db, "ALTER TABLE unavailable_ticket_metadata RENAME TO ticket_metadata", nil, nil, nil), sql.OK)
 
 	// A single entry larger than the admitted result cannot produce a looping
 	// empty page; the next successful query also proves temporary-table cleanup.

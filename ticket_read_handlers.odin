@@ -32,6 +32,7 @@ Ticket_Page_Metadata :: struct {
 	has_more:            bool,
 	total_count:         int,
 	total_count_omitted: bool `json:"total_count_omitted,omitempty"`,
+	discarded_reads:     []string `json:"discarded_reads,omitempty"`,
 	cursor:              Ticket_Cursor,
 	activity:            [dynamic]Ticket_Activity,
 }
@@ -74,7 +75,6 @@ parse_ticket_query :: proc(data: []byte, allocator: mem.Allocator) -> (q: Ticket
 	   (q.sort != "" &&
 			   q.sort != "id" &&
 			   q.sort != "activity" &&
-			   q.sort != "unread" &&
 			   q.sort != "priority" &&
 			   q.sort != "follow_up_at" &&
 			   q.sort != "title" &&

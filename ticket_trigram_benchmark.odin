@@ -51,7 +51,7 @@ benchmark_ticket_trigram :: proc(t: ^testing.T) {
 		if seed {
 			assert(db.begin(&st) == sql.OK); for i in 1 ..= n {put(&st, i, n, "bench")}; assert(db.commit(&st) == sql.OK)
 		}
-		for sort in ([5]string{"activity", "title", "priority", "unread", "attention"}) {
+		for sort in ([4]string{"activity", "title", "priority", "attention"}) {
 			for term in ([4]string{"request", "late needle", "no-such-term", ""}) {
 				if term == "" && sort != "attention" do continue
 				suffix :=

@@ -954,6 +954,13 @@ PRAGMA foreign_keys=ON;`,
 		testing.expect(t, rows_rc == sql.OK && rows == 1)
 	}
 	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 37)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, #load("ticket_read_floor.sql", string)), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	floors, floors_rc := scalar(&store, "SELECT count(*) FROM ticket_read_floor")
+	testing.expect(t, floors_rc == sql.OK && floors == 0)
+	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
  WHERE workspace=x'77' AND asset_id=x'0000000000000031' AND title_key=CAST('äpfel' AS BLOB)`)

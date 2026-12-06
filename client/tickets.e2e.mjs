@@ -25,6 +25,8 @@ try {
     return Object.fromEntries(Object.entries({ a, b, ada, bea, shared }).map(([key, id]) => [key, String(id)]));
   });
   await page.click('#ticketsBtn');
+  assert.equal(await page.inputValue('#ticketsSort'), 'activity:desc');
+  assert.equal(await page.locator('#ticketsSort option[value^="unread:"]').count(), 0);
   assert.equal(await page.locator('#ticketEditor').count(), 0, 'register starts full-width without an embedded editor');
   await page.click('#ticketNew');
   await page.waitForSelector('#inspectorEntityHost #ticketFields');
@@ -671,7 +673,6 @@ try {
   await page.evaluate(async () => {
     const prefix = `nrc:record-read:${JSON.stringify([currentWorkspaceId, myNickname])}:ticket:`;
     for (let i = 0; i < 3000; i++) localStorage.setItem(prefix + String(9007199254740993n + BigInt(i)), '9007199254749999');
-    NRCTickets.state.sort = 'unread';
     await NRCTickets.reload();
     if (NRCTickets.state.error) throw new Error(NRCTickets.state.error);
   });

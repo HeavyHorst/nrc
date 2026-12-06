@@ -257,14 +257,13 @@ sqlite_ticket_bench_query :: proc(q: Ticket_Query, buffer: []byte) -> db.Request
 sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read", markers := 0) {
 	// Continuations use the actual first-page cursor, then check each returned
 	// row against the fixture formula rather than trusting that cursor blindly.
-	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "unread", "unread_snapshot", "unread_snapshot_first", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "follow_up_due_next", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
+	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "follow_up_due_next", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
 		q := Ticket_Query {
 			sort       = "activity",
 			descending = true,
 			limit      = 25,
 		}
 		first, stride, total, parent := n, -1, n, 0
-		reads: [1]db.Ticket_Read_Cursor
 		arena: virtual.Arena
 		assert(virtual.arena_init_growing(&arena) == nil)
 		defer virtual.arena_destroy(&arena)
@@ -280,14 +279,6 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 			q.descending = strings.has_prefix(label, "contact")
 			q.sort = "contact_id" if q.descending else "company_id"
 			q.limit = 7 // At 1k the continuation crosses from rare to regular customers.
-		case "unread", "unread_snapshot", "unread_snapshot_first":
-			q.sort = "unread"
-			if label != "unread" {
-				q.read_snapshot = 1
-				reads[0] = {u64(n), sqlite_ticket_bench_entry_id(n, n, 1)}
-				q.descending = label == "unread_snapshot"
-				if q.descending do first = n - 1
-			}
 		case "follow_up_due", "follow_up_due_next":
 			q.sort, q.follow_up, q.priority = "follow_up_at", "due", "urgent"
 			stride, total = -4, n / 4
@@ -334,8 +325,6 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 				i := n - ((j * 37) % markers) * n / markers
 				read = {u64(i), sqlite_ticket_bench_entry_id(n, i, 1)}
 			}
-		} else if q.read_snapshot != 0 {
-			snapshot = reads[:]
 		}
 		if q.mode == "attention" || mode == "activity_snapshot" do slice.sort_by(snapshot, proc(a, b: db.Ticket_Read_Cursor) -> bool {return a.id < b.id})
 		wire: [2048]byte
@@ -439,8 +428,8 @@ sqlite_ticket_bench_validate_page :: proc(
 			assert(err == nil && asset.asset_type == .Ticket, label)
 			// Invert the spacing, rounding up to the first possible marker.
 			marker := ((n - i) * markers + n - 1) / n
-			marked := marker < markers && marker * n / markers == n - i if markers > 0 else q.read_snapshot != 0 && i == n
-			unread := 0 if marked else 2
+			marked := markers > 0 && marker < markers && marker * n / markers == n - i
+			unread := 0 if marked || i % 4 >= 2 else 2
 			timestamp := sqlite_ticket_bench_time(i, sqlite_ticket_bench_fanout(i, n))
 			latest := sqlite_ticket_bench_entry_id(n, i, 1)
 			activity := page.activity[idx]
@@ -475,8 +464,6 @@ sqlite_ticket_bench_validate_page :: proc(
 				text = fmt.aprintf("request %06d", i)
 			case "priority":
 				number = 3
-			case "unread":
-				number = i64(unread)
 			case "follow_up_at":
 				number = 1
 			case "status", "assignee", "company_id", "contact_id":
@@ -553,17 +540,33 @@ sqlite_ticket_bench_read_upload :: proc(store: ^db.Store, n: int) {
 	}
 	req.ticket_reads = reads[:]
 	req.read_generation = 1
+	accepted: [dynamic]db.Ticket_Read_Cursor
+	discarded: [dynamic]string
+	{
+		context.allocator = virtual.arena_allocator(&arena)
+		for r, i in reads {
+			if i < len(reads) - 1 && (n - i) % 4 < 2 {append(&accepted, r)} else {append(&discarded, fmt.aprint(r.id))}
+		}
+	}
 	sample: SQLite_Ticket_Bench_Sample
 	for warmup := true; sample.elapsed < SQLITE_TICKET_BENCH_SAMPLE_NS; warmup = false {
 		output := sqlite_ticket_bench_call(store, &req, nil if warmup else &sample); defer db.destroy_command_output(&output)
-		assert(output.count == 1 && len(output.ticket_reads) == len(reads) - 1)
-		for r, i in output.ticket_reads do assert(r == reads[i])
+		assert(output.count == 1 && len(output.ticket_reads) == len(accepted))
+		for r, i in output.ticket_reads do assert(r == accepted[i])
 		frame := output.frames[0].payload
 		assert(len(frame) >= 13 && pr.get_opcode(frame) == .S_TicketPage)
 		meta_len, _ := endian.get_u32(frame[6:], .Big)
 		assert(len(frame) == int(meta_len) + 13)
 		count, _ := endian.get_u16(frame[10 + int(meta_len):], .Big)
 		assert(count == 0)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(frame[10:][:meta_len], &page) == nil)
+		defer {
+			for id in page.discarded_reads do delete(id)
+			delete(page.discarded_reads)
+		}
+		assert(len(page.discarded_reads) == len(discarded))
+		for id, i in page.discarded_reads do assert(id == discarded[i])
 	}
 	// Applying these watermarks is connection-local, not a durable SQLite write.
 	sqlite_ticket_bench_print("read_upload_64", n, "warm_read", sample)
