@@ -114,6 +114,7 @@ Executor :: struct {
 	wakes:                                       [2]Wake,
 	threads:                                     [2]^thread.Thread,
 	allocator:                                   mem.Allocator, // Must support concurrent allocation and cross-thread free.
+	logger:                                      log.Logger,
 	capacity, byte_budget, max_result_bytes:     int,
 	read_reserved_requests, read_reserved_bytes: int,
 	create_databases:                            bool,
@@ -165,6 +166,7 @@ start_executor :: proc(
 	e, allocation_error = new(Executor)
 	if allocation_error != .None do return nil, .Allocation
 	e.allocator = allocator
+	e.logger = context.logger
 	for &wake in e.wakes do wake.fd = -1
 	success := false
 	owned := e
@@ -619,6 +621,7 @@ take_lane_job :: proc(port: ^Worker_Lane, group: []^Completion = nil, bytes_left
 @(private)
 executor_run :: proc(e: ^Executor, lane: int) {
 	context.allocator = e.allocator
+	context.logger = e.logger
 	if lane == 0 && e.startup.impl != nil {
 		valid := true
 		for path in e.paths {
@@ -652,6 +655,9 @@ executor_run :: proc(e: ^Executor, lane: int) {
 				store := &stores[shard]
 				rc := sql.OK
 				if store.db == nil do store^, rc = open(e.paths[shard])
+				// This background pass has no submitting worker. A reused handle
+				// must not attribute its transaction to the preceding job's port.
+				store.metrics = nil
 				if rc == sql.OK do rc = cleanup_chronicle(store, time.to_unix_nanoseconds(clock.now()))
 				if rc != sql.OK do log.warnf("Chronicle cleanup failed: shard=%d status=%d", shard, rc)
 				break
@@ -757,7 +763,7 @@ execute_job :: proc(store: ^Store, job: ^Completion, max_result_bytes: int, hand
 			job.result.task, job.result.found, rc = get_task(store, r.workspace, r.scope, r.task_id, max_bytes = max_result_bytes)
 		}
 		metrics_observe(store.metrics, job.lane * 3 + 1, started)
-		if rc == sql.OK do rc = grouped ? execute(store, "RELEASE nrc_group_job") : commit(store)
+		if rc == sql.OK do rc = grouped ? execute(store, "RELEASE nrc_group_job") : commit(store, r.shard, 1)
 		if rc == sql.OK && !grouped && r.operation == .Create_Task {
 			// Move the already charged input into the committed result. No second
 			// task copy or fallible result allocation occurs after commit.
@@ -900,7 +906,7 @@ execute_group :: proc(store: ^Store, port: ^Worker_Lane, first: ^Completion) {
 	}
 	sync.atomic_add(&port.owner.metrics.counters[.Group_Transactions], 1)
 	sync.atomic_add(&port.owner.metrics.counters[.Group_Jobs], u64(count))
-	if rc == sql.OK do rc = commit(store)
+	if rc == sql.OK do rc = commit(store, first.request.shard, count)
 	if rc != sql.OK && store.db != nil && sql.get_autocommit(store.db) == 0 {
 		if rollback(store) != sql.OK {close_rc := close(store); assert(close_rc == sql.OK)}
 	}

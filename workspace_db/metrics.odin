@@ -10,8 +10,11 @@ import "core:time"
 metrics_now :: proc() -> i64 {return time.to_unix_nanoseconds(clock.now_monotonic())}
 
 metrics_observe :: proc(stats: ^pr.DatabaseStats, index: int, started: i64) {
+	if stats != nil do metrics_record(stats, index, u64(max(0, metrics_now() - started)))
+}
+
+metrics_record :: proc(stats: ^pr.DatabaseStats, index: int, ns: u64) {
 	if stats == nil do return
-	ns := u64(max(0, metrics_now() - started))
 	bucket := pr.DB_STATS_BUCKETS - 1
 	for bound, i in pr.DB_STATS_BOUNDS_NS {
 		if ns <= bound {bucket = i; break}

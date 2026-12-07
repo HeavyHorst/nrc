@@ -5,7 +5,9 @@ package workspace_db
 import pr "../protocol"
 import sql "../sqlite"
 import "core:c"
+import "core:log"
 import "core:strings"
+import "core:time"
 
 Store :: struct {
 	metrics:               ^pr.DatabaseStats, // Executor-owned handle; atomic port counters only.
@@ -133,16 +135,20 @@ close :: proc(store: ^Store) -> c.int {
 }
 
 begin :: proc(store: ^Store) -> c.int {return execute(store, store.read_only ? "BEGIN" : "BEGIN IMMEDIATE")}
-commit :: proc(store: ^Store) -> c.int {
-	if !store.read_only {
-		started := metrics_now()
-		rc := finalize_slices(store)
-		metrics_observe(store.metrics, 6, started)
-		if rc != sql.OK do return rc
-	}
+commit :: proc(store: ^Store, shard := -1, jobs := 0) -> c.int {
+	if store.read_only do return execute(store, "COMMIT")
 	started := metrics_now()
-	defer if !store.read_only do metrics_observe(store.metrics, 7, started)
-	return execute(store, "COMMIT")
+	rc := finalize_slices(store)
+	metrics_observe(store.metrics, 6, started)
+	if rc != sql.OK do return rc
+	started = metrics_now()
+	rc = execute(store, "COMMIT")
+	ns := u64(max(0, metrics_now() - started))
+	metrics_record(store.metrics, 7, ns)
+	if shard >= 0 && ns > u64(100 * time.Millisecond) {
+		log.warnf("sqlite_slow_commit shard=%d jobs=%d duration_ns=%d status=%d", shard, jobs, ns, rc)
+	}
+	return rc
 }
 rollback :: proc(store: ^Store) -> c.int {return execute(store, "ROLLBACK")}
 
