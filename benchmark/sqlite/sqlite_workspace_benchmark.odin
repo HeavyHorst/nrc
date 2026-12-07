@@ -156,7 +156,7 @@ sqlite_workspace_bench_validate :: proc(t: ^testing.T, store: ^db.Store, request
 	}
 	defer db.destroy_command_output(&output)
 	assert(db.begin(store) == sql.OK)
-	if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, request, &output), sql.OK) {db.rollback(store); return false}
+	if !testing.expect_value(t, nrc.sqlite_execute_command(store, request, &output), sql.OK) {db.rollback(store); return false}
 	assert(db.commit(store) == sql.OK)
 	if !testing.expect_value(t, output.count, 1) do return false
 	p := output.frames[0].payload

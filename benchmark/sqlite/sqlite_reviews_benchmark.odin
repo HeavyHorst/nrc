@@ -157,7 +157,7 @@ sqlite_review_bench_call :: proc(store: ^db.Store, q: pr.Review_Request, timing:
 	start: time.Time
 	if measure do start = clock.now_monotonic()
 	begin_rc := db.begin(store)
-	command_rc := nrc.sqlite_execute_task_command(store, &request, &output) if begin_rc == sql.OK else begin_rc
+	command_rc := nrc.sqlite_execute_command(store, &request, &output) if begin_rc == sql.OK else begin_rc
 	commit_rc := db.commit(store) if command_rc == sql.OK else command_rc
 	if measure {
 		timing.elapsed += i64(time.diff(start, clock.now_monotonic()))

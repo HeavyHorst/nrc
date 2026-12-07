@@ -99,7 +99,7 @@ sqlite_tasks_bench_command :: proc(opcode: pr.Opcode, buf: []byte, size: int) ->
 
 sqlite_tasks_bench_execute :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if rc := db.begin(store); rc != sql.OK do return rc
-	rc := nrc.sqlite_execute_task_command(store, request, output)
+	rc := nrc.sqlite_execute_command(store, request, output)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK && sql.get_autocommit(store.db) == 0 do db.rollback(store)
 	return rc

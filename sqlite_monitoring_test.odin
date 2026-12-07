@@ -65,7 +65,7 @@ test_webhook_route_immutable :: proc(t: ^testing.T) {
 			body      = wire[2:n],
 		}
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 		testing.expect_value(t, db.commit(&store), sql.OK)
 		testing.expect(t, output.count == 1 && pr.get_opcode(output.frames[0].payload) == .S_ErrorResponse)
 	}
@@ -94,7 +94,7 @@ test_sqlite_monitor_source_revision_fence :: proc(t: ^testing.T) {
 			body      = wire[2:],
 		}
 		if rc := db.begin(store); rc != sql.OK do return rc
-		rc := sqlite_execute_task_command(store, &r, output)
+		rc := sqlite_execute_command(store, &r, output)
 		if rc != sql.OK {db.rollback(store); return rc}
 		return db.commit(store)
 	}
@@ -235,7 +235,7 @@ test_sqlite_monitor_route_discovery :: proc(t: ^testing.T) {
 		body      = wire[2:n],
 	}
 	testing.expect_value(t, db.begin(&store), sql.OK)
-	testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+	testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 	for i in 0 ..< 34 {
 		route := fmt.aprintf("old-%02d", i)
 		testing.expect_value(t, db.enqueue_monitor_delivery(&store, "w", 1, 1, route, 101, transmute([]byte)payload), sql.OK)
@@ -276,7 +276,7 @@ test_sqlite_monitor_route_discovery :: proc(t: ^testing.T) {
 		}
 		db.destroy_command_output(output); output.limit = 1024 * 1024
 		if status = db.begin(store); status != sql.OK do return
-		status = sqlite_execute_task_command(store, &req, output)
+		status = sqlite_execute_command(store, &req, output)
 		if status != sql.OK {db.rollback(store); return}
 		if status = db.commit(store); status != sql.OK do return
 		if output.count != 1 || json.unmarshal(output.frames[0].payload[6:], &result) != nil do return {}, sql.CORRUPT
@@ -441,7 +441,7 @@ test_sqlite_monitor_run_assets_and_guards :: proc(t: ^testing.T) {
 		body      = wire[2:n],
 	}
 	testing.expect_value(t, db.begin(&store), sql.OK)
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK) do return
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	if !testing.expect(t, output.count == 2 && pr.get_opcode(output.frames[0].payload) == .S_AssetCreated) do return
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
@@ -465,7 +465,7 @@ test_sqlite_monitor_run_assets_and_guards :: proc(t: ^testing.T) {
 		}
 		db.destroy_command_output(output); output.limit = 1024 * 1024
 		if rc := db.begin(store); rc != sql.OK do return rc
-		rc := sqlite_execute_task_command(store, &r, output)
+		rc := sqlite_execute_command(store, &r, output)
 		if rc != sql.OK {db.rollback(store); db.destroy_command_output(output); return rc}
 		return db.commit(store)
 	}
@@ -549,7 +549,7 @@ test_sqlite_monitor_run_assets_and_guards :: proc(t: ^testing.T) {
 				actor     = actor,
 				body      = state_body[:],
 			}
-			status := sqlite_execute_task_command(&store, &query, &output)
+			status := sqlite_execute_command(&store, &query, &output)
 			if actor == "intruder" {testing.expect_value(t, status, sql.CONSTRAINT); testing.expect_value(t, output.count, 0); continue}
 			if !testing.expect(t, status == sql.OK && output.count == 1) do return
 			frame := output.frames[0].payload
@@ -558,7 +558,7 @@ test_sqlite_monitor_run_assets_and_guards :: proc(t: ^testing.T) {
 			sequence, _ := endian.get_u64(frame[22:], .Big)
 			testing.expect(t, revision == 100 && sequence == 2)
 			query.workspace = "other"
-			testing.expect_value(t, sqlite_execute_task_command(&store, &query, &output), sql.CONSTRAINT)
+			testing.expect_value(t, sqlite_execute_command(&store, &query, &output), sql.CONSTRAINT)
 		}
 		after_state, after_error := sqlite_command_snapshot(&store); defer delete(after_state)
 		testing.expect(t, after_error == "" && string(before_state[:]) == string(after_state[:]))
@@ -585,7 +585,7 @@ test_sqlite_monitor_run_assets_and_guards :: proc(t: ^testing.T) {
 				body      = delivery_wire[2:delivery_n],
 			}
 			testing.expect_value(t, db.begin(&store), sql.OK)
-			result := sqlite_execute_task_command(&store, &req, &output)
+			result := sqlite_execute_command(&store, &req, &output)
 			if actor == "intruder" {
 				testing.expect_value(t, result, sql.CONSTRAINT)
 				testing.expect_value(t, db.rollback(&store), sql.OK)
@@ -647,7 +647,7 @@ test_sqlite_monitor_run_assets_and_guards :: proc(t: ^testing.T) {
 	request.opcode = .C_CreateAsset; request.body = wire[2:n]
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
 	testing.expect_value(t, db.begin(&store), sql.OK)
-	testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+	testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	testing.expect(t, output.count == 1 && pr.get_opcode(output.frames[0].payload) == .S_ErrorResponse)
 	n = pr.serializeTransactionAssetPatch(
@@ -776,7 +776,7 @@ test_sqlite_monitor_instance_controls :: proc(t: ^testing.T) {
 		}
 		db.destroy_command_output(output); output.limit = 1024 * 1024
 		if rc := db.begin(store); rc != sql.OK do return rc
-		rc := sqlite_execute_task_command(store, &request, output)
+		rc := sqlite_execute_command(store, &request, output)
 		if rc != sql.OK {db.rollback(store); db.destroy_command_output(output); return rc}
 		return db.commit(store)
 	}
@@ -994,7 +994,7 @@ test_sqlite_incident_human_actions :: proc(t: ^testing.T) {
 		}
 		db.destroy_command_output(output); output.limit = 1024 * 1024
 		if rc := db.begin(store); rc != sql.OK do return rc
-		rc := sqlite_execute_task_command(store, &request, output)
+		rc := sqlite_execute_command(store, &request, output)
 		if rc != sql.OK {db.rollback(store); db.destroy_command_output(output); return rc}
 		return db.commit(store)
 	}
@@ -1138,7 +1138,7 @@ test_sqlite_monitor_maintenance :: proc(t: ^testing.T) {
 		db.destroy_command_output(output); output.limit = 1024 * 1024
 		if rc := db.begin(store); rc != sql.OK do return rc
 		r := request
-		rc := sqlite_execute_task_command(store, &r, output)
+		rc := sqlite_execute_command(store, &r, output)
 		if rc != sql.OK {db.rollback(store); db.destroy_command_output(output); return rc}
 		return db.commit(store)
 	}
@@ -1345,7 +1345,7 @@ test_sqlite_monitor_maintenance_growing_scan :: proc(t: ^testing.T) {
 		db.destroy_command_output(&output)
 		testing.expect_value(t, db.begin(&store), sql.OK)
 		if step > 0 do request.timestamp = 133
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 		testing.expect_value(t, db.commit(&store), sql.OK)
 		if step == 0 do testing.expect(t, output.monitor_cursor == 64 && output.monitor_through == 65)
 		if step == 1 do testing.expect(t, output.monitor_cursor == 0 && output.monitor_through == 0)

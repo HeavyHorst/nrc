@@ -15,7 +15,7 @@ import db "workspace_db"
 ticket_test_call :: proc(store: ^db.Store, req: ^db.Request) -> db.Command_Output {
 	out := db.Command_Output{limit = 1024 * 1024, reading = store.read_only}
 	assert(db.begin(store) == sql.OK)
-	assert(sqlite_execute_task_command(store, req, &out) == sql.OK)
+	assert(sqlite_execute_command(store, req, &out) == sql.OK)
 	assert(db.commit(store) == sql.OK)
 	return out
 }

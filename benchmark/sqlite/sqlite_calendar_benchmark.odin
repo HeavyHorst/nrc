@@ -223,7 +223,7 @@ sqlite_calendar_bench_sample :: proc(t: ^testing.T, store: ^db.Store, request: ^
 
 sqlite_calendar_bench_dispatch :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> bool {
 	if db.begin(store) != sql.OK do return false
-	if nrc.sqlite_execute_task_command(store, request, output) != sql.OK {
+	if nrc.sqlite_execute_command(store, request, output) != sql.OK {
 		db.rollback(store)
 		return false
 	}

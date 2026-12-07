@@ -138,6 +138,8 @@ close :: proc(store: ^Store) -> c.int {
 }
 
 begin :: proc(store: ^Store) -> c.int {return execute(store, store.read_only ? "BEGIN" : "BEGIN IMMEDIATE")}
+// Writers finalize Slice projections and clear pending ticket ranks in the same
+// transaction as the records. On failure, the caller must roll back if still active.
 commit :: proc(store: ^Store, shard := -1, jobs := 0) -> c.int {
 	if store.read_only do return execute(store, "COMMIT")
 	started := metrics_now()

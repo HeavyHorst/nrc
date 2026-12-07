@@ -31,7 +31,7 @@ individual SQL statements. For each new benchmark, record which filters, sorts,
 cursors or mutation sizes it covers and what should scale: a fixed page should
 not track unrelated workspace rows; an exact aggregate may track its input
 rows. Measure writes with commit and keep durability settings fixed. The entry
-points are `sqlite_execute_task_command` in `sqlite_task_commands.odin` and
+points are `sqlite_execute_command` in `sqlite_task_commands.odin` and
 `Operation` plus the maintenance loop in `workspace_db/executor_linux.odin`.
 An existing benchmark marks partial coverage only, not every variant in a row.
 

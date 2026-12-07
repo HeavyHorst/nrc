@@ -26,7 +26,7 @@ sqlite_chronicle_test_apply :: proc(store: ^db.Store, workspace: string, at: i64
 		opcode    = pr.get_opcode(wire),
 		body      = wire[2:],
 	}
-	rc = sqlite_execute_task_command(store, &r, &out)
+	rc = sqlite_execute_command(store, &r, &out)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK do db.rollback(store)
 	return rc

@@ -59,7 +59,7 @@ test_sqlite_task_mutation_timestamps_follow_execution_order :: proc(t: ^testing.
 				timestamp = f.admitted,
 			}
 			testing.expect_value(t, db.begin(&store), sql.OK)
-			testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+			testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 			testing.expect_value(t, db.commit(&store), sql.OK)
 			actual, found, read_rc := db.get_task(&store, "w", 0, 7)
 			defer db.destroy_task(&actual)
@@ -75,7 +75,7 @@ test_sqlite_task_mutation_timestamps_follow_execution_order :: proc(t: ^testing.
 				testing.expect_value(t, db.commit(&store), sql.OK)
 				testing.expect_value(t, db.begin(&store), sql.OK)
 				frames_before := output.count
-				testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.FULL)
+				testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.FULL)
 				testing.expect_value(t, output.count, frames_before)
 				unchanged, exists, unchanged_rc := db.get_task(&store, "w", 0, 7)
 				defer db.destroy_task(&unchanged)

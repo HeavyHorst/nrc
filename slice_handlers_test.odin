@@ -104,7 +104,7 @@ test_slice_groups_dissolve_without_deleting_slices :: proc(t: ^testing.T) {
 			timestamp = 42,
 			body      = wire[2:],
 		}
-		if !testing.expect_value(t, sqlite_execute_task_command(store, &request, output), sql.OK) {db.rollback(store); return false}
+		if !testing.expect_value(t, sqlite_execute_command(store, &request, output), sql.OK) {db.rollback(store); return false}
 		if !testing.expect_value(t, db.commit(store), sql.OK) do return false
 		if !testing.expect(t, output.count > 0) do return false
 		if pr.get_opcode(output.frames[0].payload) == .S_ErrorResponse && opcode != .S_ErrorResponse {
@@ -351,7 +351,7 @@ test_slice_name_search_keeps_cursor_across_probe_and_fts :: proc(t: ^testing.T) 
 			output := db.Command_Output{limit=4096}; defer db.destroy_command_output(&output)
 			used_fts = false
 			assert(db.begin(&store) == sql.OK)
-			if !testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK) do return
+			if !testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK) do return
 			assert(db.commit(&store) == sql.OK)
 			// Only the broad first page needs FTS. Continuing that page must
 			// switch to the narrow range without changing cursor order.
@@ -384,7 +384,7 @@ test_slice_name_search_keeps_cursor_across_probe_and_fts :: proc(t: ^testing.T) 
 		output := db.Command_Output{limit=4096}; defer db.destroy_command_output(&output)
 		used_fts = false
 		assert(db.begin(&store) == sql.OK)
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK) do return
+		if !testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK) do return
 		assert(db.commit(&store) == sql.OK)
 		testing.expect_value(t, used_fts, false)
 		if !testing.expect_value(t, output.count, 1) do return
@@ -469,7 +469,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 				}; defer db.destroy_command_output(&output)
 				work = {}
 				testing.expect_value(t, db.begin(&store), sql.OK)
-				testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+				testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 				testing.expect_value(t, db.rollback(&store), sql.OK)
 				testing.expect_value(t, work[0], 1)
 				testing.expect(t, work[1] < 1000, fmt.tprintf("page selection executed %d VM steps", work[1]))
@@ -539,7 +539,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 		}; defer db.destroy_command_output(&output)
 		work = {}
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 		testing.expect_value(t, db.rollback(&store), sql.OK)
 		if mode == 3 {
 			testing.expect(t, work[3] > 0 && work[3] < 1000, fmt.tprintf("group name candidates: %d VM steps", work[3]))
@@ -577,7 +577,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 			}; defer db.destroy_command_output(&output)
 			work = {}
 			testing.expect_value(t, db.begin(&store), sql.OK)
-			testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+			testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 			testing.expect_value(t, db.rollback(&store), sql.OK)
 			testing.expect_value(t, work[0], 1)
 			testing.expect(t, work[1] < 1000, fmt.tprintf("project page executed %d VM steps", work[1]))
@@ -625,7 +625,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 				)
 			}
 			testing.expect_value(t, sqlite_projection_write(&store, "DELETE FROM slice_summaries WHERE workspace=?1 AND slice_id=?2", "w", &key, nil), sql.OK)
-			testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), scope < 2 ? sql.CORRUPT : sql.OK)
+			testing.expect_value(t, sqlite_execute_command(&store, &request, &output), scope < 2 ? sql.CORRUPT : sql.OK)
 			if scope < 2 {
 				testing.expect_value(t, output.count, 0)
 			} else {
@@ -1014,7 +1014,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 			limit = budget,
 		}; defer db.destroy_command_output(&output)
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
 		testing.expect_value(t, output.count, budget == 1 ? 0 : 1)
 		// Indexed pages must not materialize the whole register, even on failure.
 		sqlite_projection_test_assert(t, &store, "SELECT count(*)=0 FROM sqlite_temp_master WHERE name='nrc_slices'")
@@ -1082,7 +1082,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 	output := db.Command_Output {
 		limit = 4096,
 	}; defer db.destroy_command_output(&output)
-	testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+	testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 	testing.expect_value(t, output.count, 1)
 	testing.expect_value(t, db.rollback(&store), sql.OK)
 	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
@@ -1283,7 +1283,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 
 worker_db_test_slice_reopen :: proc(t: ^testing.T, path: cstring, workspace: string, req: pr.ListTaskSlicesRequest, want: pr.TaskSliceList) {
 	paths := [1]cstring{path}
-	e, err := db.start_executor(paths[:], 1, 2, 65536, 4096, td.backing_allocator, command_handler = sqlite_execute_task_command)
+	e, err := db.start_executor(paths[:], 1, 2, 65536, 4096, td.backing_allocator, command_handler = sqlite_execute_command)
 	if !testing.expect_value(t, err, .None) do return
 	defer db.destroy_executor(e)
 	p := &e.ports[0]

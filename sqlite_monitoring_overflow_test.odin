@@ -39,7 +39,7 @@ test_sqlite_monitor_overflow_and_resync :: proc(t: ^testing.T) {
 		}
 		db.destroy_command_output(output); output.limit = 1024 * 1024
 		if e := db.begin(store); e != sql.OK do return e
-		e := sqlite_execute_task_command(store, &r, output)
+		e := sqlite_execute_command(store, &r, output)
 		if e != sql.OK {db.rollback(store); return e}
 		return db.commit(store)
 	}

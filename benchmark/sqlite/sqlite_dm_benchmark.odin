@@ -49,7 +49,7 @@ benchmark_sqlite_dm :: proc(t: ^testing.T) {
 				limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE,
 			}
 			defer db.destroy_command_output(&output)
-			assert(nrc.sqlite_execute_task_command(&store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_command(&store, &request, &output) == sql.OK)
 			assert(len(output.dm_states) == 1 && output.dm_states[0].id == id && output.dm_states[0].members == 3)
 		}
 		assert(db.commit(&store) == sql.OK)
@@ -112,7 +112,7 @@ benchmark_sqlite_dm :: proc(t: ^testing.T) {
 				defer db.destroy_command_output(&output)
 				start := clock.now_monotonic()
 				assert(db.begin(&store) == sql.OK)
-				assert(nrc.sqlite_execute_task_command(&store, &request, &output) == sql.OK)
+				assert(nrc.sqlite_execute_command(&store, &request, &output) == sql.OK)
 				assert(db.commit(&store) == sql.OK)
 				elapsed += i64(time.diff(start, clock.now_monotonic()))
 				if label == "authorize_denied" {
@@ -153,7 +153,7 @@ benchmark_sqlite_dm :: proc(t: ^testing.T) {
 					}
 					defer db.destroy_command_output(&restored)
 					assert(db.begin(&store) == sql.OK)
-					assert(nrc.sqlite_execute_task_command(&store, &reopen, &restored) == sql.OK)
+					assert(nrc.sqlite_execute_command(&store, &reopen, &restored) == sql.OK)
 					assert(db.commit(&store) == sql.OK)
 					if !testing.expect(t, len(restored.dm_states) == 1 && restored.dm_states[0].previous_members == 1 && restored.dm_states[0].members == 3) do return
 				}

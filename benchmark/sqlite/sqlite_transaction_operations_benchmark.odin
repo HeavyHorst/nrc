@@ -178,7 +178,7 @@ sqlite_transaction_bench_case :: proc(
 		defer db.destroy_command_output(&output)
 		start := clock.now_monotonic()
 		assert(db.begin(store) == sql.OK)
-		assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+		assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 		assert(db.commit(store) == sql.OK)
 		if rounds > 0 do elapsed += i64(time.diff(start, clock.now_monotonic()))
 		want: [4096]byte

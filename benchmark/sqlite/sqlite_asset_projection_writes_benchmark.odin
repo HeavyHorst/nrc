@@ -185,7 +185,7 @@ sqlite_assets_bench_projections :: proc(t: ^testing.T, store, reader: ^db.Store,
 				defer db.destroy_command_output(&output)
 				start := clock.now_monotonic()
 				assert(db.begin(store) == sql.OK)
-				assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+				assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 				assert(db.commit(store) == sql.OK)
 				if rounds > 0 do elapsed[phase] += i64(time.diff(start, clock.now_monotonic()))
 				live := phase < 2 || f.kind == .Monitor
@@ -286,7 +286,7 @@ sqlite_assets_bench_special_creates :: proc(t: ^testing.T, store, reader: ^db.St
 					defer db.destroy_command_output(&output)
 					start := clock.now_monotonic()
 					assert(db.begin(store) == sql.OK)
-					assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+					assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 					assert(db.commit(store) == sql.OK)
 					if iteration != 0 && elapsed[phase] < 600_000_000 {
 						elapsed[phase] += i64(time.diff(start, clock.now_monotonic()))

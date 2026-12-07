@@ -179,7 +179,7 @@ worker_db_test_calendar :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring
 			limit = budget + size_of(db.Command_Frame),
 		}; defer db.destroy_command_output(&output)
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), budget == 34 ? sql.TOOBIG : sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), budget == 34 ? sql.TOOBIG : sql.OK)
 		testing.expect_value(t, db.rollback(&store), sql.OK)
 		if budget == 34 {testing.expect_value(t, output.count, 0)} else if testing.expect_value(t, output.count, 1) {
 			encoded: [8192]byte; count := budget == 8192 ? 100 : 1

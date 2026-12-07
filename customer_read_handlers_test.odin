@@ -113,7 +113,7 @@ worker_db_test_customer_search :: proc(t: ^testing.T, c: ^NRC_Connection, path: 
 			body      = buffer[2:n],
 		}
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &job, &output), sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &job, &output), sql.OK)
 		testing.expect_value(t, db.commit(&store), sql.OK)
 		if !testing.expect_value(t, output.count, 1) do continue
 		testing.expect(t, output.bytes <= output.limit)
@@ -154,7 +154,7 @@ worker_db_test_customer_search :: proc(t: ^testing.T, c: ^NRC_Connection, path: 
 		output := db.Command_Output{limit = 1024 * 1024}
 		defer db.destroy_command_output(&output)
 		if !testing.expect_value(t, db.begin(&store), sql.OK) do return
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &job, &output), sql.OK) do return
+		if !testing.expect_value(t, sqlite_execute_command(&store, &job, &output), sql.OK) do return
 		if !testing.expect_value(t, db.commit(&store), sql.OK) do return
 		if !testing.expect(t, output.count == 1 && pr.get_opcode(output.frames[0].payload) == .S_CustomerSearchPage) do return
 		p := output.frames[0].payload

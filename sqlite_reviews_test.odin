@@ -45,7 +45,7 @@ sqlite_review_test_call :: proc(
 	defer db.destroy_command_output(&output)
 	rc = db.begin(store)
 	if rc != sql.OK do return
-	rc = sqlite_execute_task_command(store, &request, &output)
+	rc = sqlite_execute_command(store, &request, &output)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK {db.rollback(store); return}
 	if !testing.expect(t, output.count >= 1) do return

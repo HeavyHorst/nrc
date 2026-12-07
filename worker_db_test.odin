@@ -141,7 +141,7 @@ worker_db_test_fixture :: proc(t: ^testing.T, budget_case: bool, task_handler_ca
 		4096,
 		backing,
 		create_databases = true,
-		command_handler = fault != .None ? worker_db_test_spool_command : sqlite_execute_task_command,
+		command_handler = fault != .None ? worker_db_test_spool_command : sqlite_execute_command,
 	)
 	if !testing.expect_value(t, start_err, .None) do return
 	defer db.destroy_executor(executor)
@@ -643,7 +643,7 @@ test_worker_db_monitor_maintenance_without_clients :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, db.commit(&store), sql.OK)
 	}
-	e, start_err := db.start_executor(paths[:], 1, 2, mem.Megabyte, 4096, context.allocator, command_handler = sqlite_execute_task_command)
+	e, start_err := db.start_executor(paths[:], 1, 2, mem.Megabyte, 4096, context.allocator, command_handler = sqlite_execute_command)
 	if !testing.expect_value(t, start_err, .None) do return
 	defer db.destroy_executor(e)
 	worker_db_attach(&e.ports[0])

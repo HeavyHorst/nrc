@@ -47,7 +47,7 @@ sqlite_portal_test_call :: proc(
 	}
 	defer db.destroy_command_output(&output)
 	if !testing.expect_value(t, db.begin(store), sql.OK) do return
-	rc := sqlite_execute_task_command(store, &request, &output)
+	rc := sqlite_execute_command(store, &request, &output)
 	if rc == sql.OK do rc = db.commit(store)
 	if !testing.expect(t, rc == sql.OK, fmt.aprintf("%s storage code %d: %s", q.op, rc, sql.errmsg(store.db))) {db.rollback(store); return}
 	if !testing.expect_value(t, output.count, 1) do return
