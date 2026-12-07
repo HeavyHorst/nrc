@@ -121,7 +121,19 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 38
+## SQLite schema 39
+
+The Slice register maintains exact open and closed totals for the “No group”
+filter. The offline 38 → 39 migration backfills these totals from slice metadata.
+Stop all writers and back up the verified data volume. For each shard in the
+active generation, apply any missing migrations through 38, then apply
+`workspace_db/slice_ungrouped_counts.sql` inside its own `BEGIN IMMEDIATE` /
+`COMMIT` with `/opt/sqlite/bin/sqlite3 -batch -bail` from the prepared image.
+Verify `user_version=39`, `integrity_check`, and `foreign_key_check` on all
+256 shards before starting the new image. Do not use `docker/deploy.sh` to
+apply the migration; it starts the new server before migrating.
+
+## Historical SQLite schema 38
 
 Ticket reopening boundaries keep the old conversation out of unread counts.
 The 37 → 38 migration is offline and needs no backfill. Stop all writers and

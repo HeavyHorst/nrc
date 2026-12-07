@@ -318,7 +318,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 		testing.expect_value(t, sqlite_put_asset(&store, "w", &asset), sql.OK)
 	}
 	testing.expect_value(t, db.commit(&store), sql.OK)
-	work: [4]int // Page statements, page VM steps, grouped count and name VM steps.
+	work: [4]int // Page statements, page VM steps, filtered count and group name VM steps.
 	testing.expect_value(
 		t,
 		slice_test_trace(
@@ -332,7 +332,10 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 				if strings.has_prefix(query, "WITH page AS MATERIALIZED") {
 					work[0] += 1
 					work[1] += int(slice_test_status(s, 4, 0)) // SQLITE_STMTSTATUS_VM_STEP
-				} else if strings.has_prefix(query, "SELECT\n coalesce(sum") && strings.contains(query, "m.group_id=?10") {
+				} else if strings.has_prefix(query, "SELECT\n coalesce(sum") &&
+				   (strings.contains(query, "m.group_id=?10") || strings.contains(query, "FROM slice_projects p INDEXED BY slice_projects_filter")) {
+					work[2] += int(slice_test_status(s, 4, 0))
+				} else if strings.has_prefix(query, "SELECT\n coalesce((SELECT sum(ungrouped)") {
 					work[2] += int(slice_test_status(s, 4, 0))
 				} else if strings.has_prefix(query, "SELECT m.asset_id,m.name,m.owner,m.closed,m.sort_at") && strings.contains(query, "m.group_id=?6") {
 					work[3] += int(slice_test_status(s, 4, 0))
@@ -418,7 +421,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, sqlite_projection_write(&store, "INSERT INTO edges VALUES(?1,?2,2,?2,1,?3,7,0,x'')", "w", &edge, {u64(10000)}), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
-	for mode in 0 ..< 5 {
+	for mode in 0 ..< 6 {
 		req := pr.ListTaskSlicesRequest {
 			limit          = 1,
 			include_closed = true,
@@ -430,6 +433,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 		if mode == 2 do req.project = slice_test_bytes("rare")
 		if mode == 3 {req.has_name = true; req.name = slice_test_bytes("los")}
 		if mode == 4 {req.has_owner = true; req.include_closed = false}
+		if mode == 5 do req.group_id = 0
 		buffer: [1024]byte
 		n := pr.serializeListTaskSlicesRequest(req, buffer[:])
 		request := db.Request {
@@ -453,10 +457,10 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, output.count, 1) do return
 		page, err := pr.parseTaskSliceList(output.frames[0].payload); defer delete(page.slices)
 		if !testing.expect_value(t, err, nil) || !testing.expect_value(t, len(page.slices), 1) do return
-		testing.expect_value(t, page.total_count, mode < 2 ? u32(2) : 1)
-		testing.expect_value(t, page.has_more, mode == 0)
-		testing.expect_value(t, page.slices[0].slice_id, mode == 0 || mode == 4 ? u64(10001) : 10000)
-		testing.expect_value(t, page.slices[0].group_id, u64(10002))
+		testing.expect_value(t, page.total_count, mode == 5 ? u32(9999) : (mode < 2 ? 2 : 1))
+		testing.expect_value(t, page.has_more, mode == 0 || mode == 5)
+		testing.expect_value(t, page.slices[0].slice_id, mode == 5 ? u64(1) : (mode == 0 || mode == 4 ? 10001 : 10000))
+		testing.expect_value(t, page.slices[0].group_id, mode == 5 ? u64(0) : 10002)
 	}
 	for project in ([2]string{"rare", "absent"}) {
 		for cursor in ([2]bool{false, true}) {
@@ -484,6 +488,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 			testing.expect_value(t, db.rollback(&store), sql.OK)
 			testing.expect_value(t, work[0], 1)
 			testing.expect(t, work[1] < 1000, fmt.tprintf("project page executed %d VM steps", work[1]))
+			testing.expect(t, work[2] > 0 && work[2] < 1000, fmt.tprintf("project count executed %d VM steps", work[2]))
 			want := pr.TaskSliceList {
 				success     = true,
 				total_count = project == "rare" ? 1 : 0,

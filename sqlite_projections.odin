@@ -247,7 +247,8 @@ sqlite_rebuild_projections :: proc(store: ^db.Store) -> c.int {
 	if rc = sql.exec(store.db, "DELETE FROM ticket_workspace_counts WHERE total=0", nil, nil, nil); rc != sql.OK do return rc
 	// Rebase the register triggers on the metadata we are about to replay.
 	if rc = sql.exec(store.db, `DELETE FROM slice_register_totals;
- INSERT INTO slice_register_totals SELECT workspace,closed,count(*) FROM slice_metadata GROUP BY workspace,closed;
+ INSERT INTO slice_register_totals(workspace,closed,total,ungrouped)
+ SELECT workspace,closed,count(*),sum(group_id=zeroblob(8)) FROM slice_metadata GROUP BY workspace,closed;
  DELETE FROM slice_register_issues;
  INSERT INTO slice_register_issues SELECT * FROM slice_register_detected_issues;
  DELETE FROM overview_counts;

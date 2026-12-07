@@ -960,6 +960,35 @@ PRAGMA foreign_keys=ON;`,
 	if !testing.expect_value(t, commit(&store), sql.OK) do return
 	floors, floors_rc := scalar(&store, "SELECT count(*) FROM ticket_read_floor")
 	testing.expect(t, floors_rc == sql.OK && floors == 0)
+	// One grouped open slice and one ungrouped closed slice before migration.
+	if !testing.expect_value(t, execute(&store, "UPDATE slice_metadata SET group_id=x'0000000000000053' WHERE workspace=x'77' AND closed=0"), sql.OK) do return
+	migration :: #load("slice_ungrouped_counts.sql", string)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, migration), sql.OK) do return
+	if !testing.expect_value(t, rollback(&store), sql.OK) do return
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, migration), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	for query in ([?]cstring{
+		"SELECT count(*) FROM slice_register_totals WHERE workspace=x'77' AND closed=0 AND total=1 AND ungrouped=0",
+		"SELECT count(*) FROM slice_register_totals WHERE workspace=x'77' AND closed=1 AND total=1 AND ungrouped=1",
+	}) {
+		rows, status := scalar(&store, query)
+		testing.expect(t, status == sql.OK && rows == 1)
+	}
+	testing.expect_value(t, begin(&store), sql.OK)
+	for edit in ([?]string{
+		"UPDATE slice_metadata SET closed=0,group_id=x'0000000000000053' WHERE workspace=x'77' AND closed=1",
+		"UPDATE slice_metadata SET group_id=zeroblob(8) WHERE workspace=x'77'",
+		"DELETE FROM slice_metadata WHERE workspace=x'77' AND asset_id=x'0000000000000051'",
+	}) {
+		if !testing.expect_value(t, execute(&store, edit), sql.OK) do return
+		mismatches, status := scalar(&store, `SELECT count(*) FROM slice_register_totals t
+ WHERE t.workspace=x'77' AND (t.total!=(SELECT count(*) FROM slice_metadata m WHERE m.workspace=t.workspace AND m.closed=t.closed)
+ OR t.ungrouped!=(SELECT count(*) FROM slice_metadata m WHERE m.workspace=t.workspace AND m.closed=t.closed AND m.group_id=zeroblob(8)))`)
+		testing.expect(t, status == sql.OK && mismatches == 0)
+	}
+	testing.expect_value(t, rollback(&store), sql.OK)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
