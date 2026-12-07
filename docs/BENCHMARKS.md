@@ -111,8 +111,8 @@ flag below to measure one domain.
 | `benchmark_sqlite_chronicle_processing` | `BENCH_SQLITE_CHRONICLE_PROCESSING=1` | Queue and lease handling, chunk/reserve/commit/retry, fixed/growing delete, TTL cleanup and capture |
 | `benchmark_sqlite_reviews` | `BENCH_SQLITE_REVIEWS=1` | Form lifecycle, staff and portal run reads, accounts and invite pages, run/participant/answer/guest writes |
 | `benchmark_sqlite_asset_writes` | `BENCH_SQLITE_ASSET_WRITES=1` | Notes, attachments, recurring appointments, slices, contacts and monitor configuration; fixed and growing note cascades; room-name insert/reuse and agenda insert/replace |
-| `benchmark_sqlite_slice_register` | `BENCH_SQLITE_SLICE_REGISTER=1` | First and midpoint pages, fixed 64-match filters, group filter, closed continuation, growing member count and owner facet |
-| `benchmark_sqlite_tickets` | `BENCH_SQLITE_TICKETS=1` | Ticket and entry pages, search, linked customer sort keys, assignees, 64-marker validation, staff and portal writes with commit, growing cascade |
+| `benchmark_sqlite_slice_register` | `BENCH_SQLITE_SLICE_REGISTER=1` | First and midpoint pages, fixed 64-match filters, grouped and closed slices, growing member count, owner facet, selective and broad name search with real continuation cursors |
+| `benchmark_sqlite_tickets` | `BENCH_SQLITE_TICKETS=1` | Ticket and entry pages, selective and broad text search, linked customer sort keys, assignees, 64-marker validation, staff and portal writes with commit, growing cascade |
 | `benchmark_sqlite_calendar` | `BENCH_SQLITE_CALENDAR=1` | One-off and recurring appointment windows, recurrence cursor, fixed/growing people facet |
 | `benchmark_sqlite_monitoring_maintenance` | `BENCH_SQLITE_MONITORING_MAINTENANCE=1` | Idle with empty or not-yet-due index; 64-row expiry and 16-row continuation commit |
 | `benchmark_sqlite_monitoring_transitions` | `BENCH_SQLITE_MONITORING_TRANSITIONS=1` | Run transitions, instance controls, incident actions and delivery queue |
@@ -130,14 +130,69 @@ BENCH_SQLITE_WORKSPACE=1 ./test/run_odin_tests.sh . -o:speed \
 ```
 
 The final two fields of each timing CSV sample are operation count and elapsed
-nanoseconds. For a baseline, build once and run ten independent processes as
-shown for Chronicle below. Do not compare timing runs with the full correctness
-suite running alongside them. The read-marker upload benchmark measures
+nanoseconds. The read-marker upload benchmark measures
 validation in the executor; applying validated markers to the connection is
 outside SQL. The shard executor keeps opened handles until shutdown, so
 there is no LRU eviction path to measure. Startup and shard fan-out cases
 scale the actual workspace/shard counts rather than using the row-count
 tiers. Legacy full task export is measured only where it fits one frame.
+
+#### Recording a comparable SQLite baseline
+
+Run this from the repository root in Bash on an idle machine, with no other
+builds or correctness suites running. `NRC_ODIN_TEST_RUNS=10` builds the test
+binary once and runs it in ten sequential processes, each with fresh fixtures.
+Omit the variable for a smoke run. It also works with the focused commands above.
+Leave the focused `BENCH_TICKET_*` overrides unset for a full baseline.
+
+```bash
+set -o pipefail
+out=$(mktemp -d "${TMPDIR:-/tmp}/nrc-sqlite-baseline.XXXXXXXX")
+{
+  date -u +%FT%TZ
+  git rev-parse HEAD
+  git status --short
+  "${ODIN_BIN:-odin}" version
+  pkg-config --modversion sqlite3 2>/dev/null || sqlite3 --version 2>/dev/null || true
+  uname -smr
+  lscpu | sed -n '/^Model name:/p'
+  stat -f -c 'fixture filesystem: %T' "$out"
+  printf 'NRC_ODIN_TEST_RUNS=10 BENCH_SQLITE_DIR=<output> SQLITE_TMPDIR=<output> ./test/run_sqlite_benchmarks.sh\n'
+} > "$out/environment.txt"
+NRC_ODIN_TEST_RUNS=10 BENCH_SQLITE_DIR="$out" SQLITE_TMPDIR="$out" \
+  ./test/run_sqlite_benchmarks.sh 2>&1 | tee "$out/raw.log" || exit 1
+printf 'Baseline saved in %s\n' "$out"
+```
+
+Use a clean checkout for a reference baseline. If measuring a patch, keep the
+patch with the results. Record any power policy, CPU affinity, or SQLite library
+override that affects the run. Save `environment.txt` and `raw.log` together;
+older one-off results in this document are not a complete historical baseline.
+`ODIN_TEST_SAMPLE` separates processes in the log. For each suite, case, size
+and variant, divide elapsed nanoseconds by operations, then report the median
+and min–max of those process averages. Compare matching cases on the same
+machine. A range of process averages is not per-request tail latency.
+
+For search comparisons, the default runner includes these cases at 1k, 10k and
+100k. Each `_next` case uses the cursor returned by page one. None of the cases
+below requests an exact total:
+
+- Slice `name` finds 64 adjacent matches; `name_sparse` finds 100 dispersed
+  matches and exercises the FTS fallback. `group_name` has 32 open matches
+  in one named group. All three use 16-row pages. `name_broad` uses
+  100-row pages; the owner, ungrouped and combined variants restrict the same
+  broad term to the corresponding scope.
+- Ticket `trigram_broad` searches `request`, which matches every ticket in the
+  fixture, in activity order with a 50-row limit. `warm_read` has no markers;
+  `trigram_broad_snapshot` has one marker per four tickets (25,000 at 100k).
+  Add `BENCH_TICKET_BROAD_100K=1` to the ticket benchmark command to run only
+  these two pages at 100k, with ten alternating measurement blocks per marker case.
+  On schema 41 these cases exercise ranked FTS, including the oversized
+  conversation in the overflow merge. The ticket create, edit, reply and
+  delete cases include rank maintenance and durable commit. The runner does
+  not measure concurrent writes, checkpoints, or queue admission.
+
+#### Other targeted workloads
 
 Three cases vary the data that matters to the request, or exercise a response limit:
 

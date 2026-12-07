@@ -30,7 +30,9 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 			// slice has one task, plus one unassigned task in the workspace.
 			owner := i > n - 64 ? "needle" : "background"
 			buf: [96]byte
-			preview := fmt.bprintf(buf[:], `%s"version":1,"name":"%s slice","owner":"%s"}`, "{", owner, owner)
+			// Exactly 100 scattered name hits, below the probe's 25% hit rate.
+			suffix := " scattered" if i % (n / 100) == 0 else ""
+			preview := fmt.bprintf(buf[:], `%s"version":1,"name":"%s slice%s","owner":"%s"}`, "{", owner, suffix, owner)
 			asset := slice_test_slice_asset(u64(i), preview, i64(i))
 			assert(sqlite_put_asset(&store, "bench", &asset, insert_only = true) == sql.OK)
 			task := pr.Task {
@@ -59,7 +61,7 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 		}
 		assert(db.put_task(&store, "bench", &unassigned) == sql.OK)
 		assert(db.commit(&store) == sql.OK)
-		for label in ([?]string{"first", "middle_cursor", "owner", "project", "name", "ungrouped", "owners_facet"}) {
+		for label in ([?]string{"first", "middle_cursor", "owner", "project", "name", "name_next", "name_sparse", "name_sparse_next", "ungrouped", "owners_facet"}) {
 			if !sqlite_slice_register_bench_case(t, &store, n, label) do return
 		}
 		assert(db.begin(&store) == sql.OK)
@@ -92,7 +94,7 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 			)
 		}
 		assert(db.commit(&store) == sql.OK)
-		for label in ([?]string{"group_open", "group_closed_cursor", "group_name"}) {
+		for label in ([?]string{"group_open", "group_closed_cursor", "group_name", "group_name_next", "name_broad", "name_broad_next", "name_broad_owner", "name_broad_owner_next", "name_broad_ungrouped", "name_broad_ungrouped_next", "name_broad_owner_group", "name_broad_owner_group_next"}) {
 			if !sqlite_slice_register_bench_case(t, &store, n, label) do return
 		}
 	}
@@ -102,6 +104,8 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 	wire: [128]byte
 	length: int
 	first, total := n, n
+	limit, stride := 16, 1
+	name_search := false
 	group_id: u64
 	closed := false
 	if label == "owners_facet" {
@@ -111,7 +115,8 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 			limit          = 16,
 			correlation_id = 71,
 		}
-		switch label {
+		case_name := strings.trim_suffix(label, "_next")
+		switch case_name {
 		case "first":
 		case "middle_cursor":
 			q.has_cursor = true; q.cursor_sort_at = i64(n / 2); q.cursor_slice_id = u64(n / 2)
@@ -122,6 +127,17 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 			q.project = transmute([]byte)string("needle"); total = 64
 		case "name":
 			q.has_name = true; q.name = transmute([]byte)string("NEEDLE"); total = 64
+		case "name_sparse":
+			q.has_name = true; q.name = transmute([]byte)string("SCATTERED")
+			stride, total = n / 100, 100
+		case "name_broad", "name_broad_owner", "name_broad_ungrouped", "name_broad_owner_group":
+			q.has_name = true; q.name = transmute([]byte)string("SLICE")
+			limit = 100; q.limit = 100
+			q.has_owner = case_name == "name_broad_owner" || case_name == "name_broad_owner_group"
+			if q.has_owner {q.owner = transmute([]byte)string("background")}
+			q.has_group = case_name == "name_broad_ungrouped" || case_name == "name_broad_owner_group"
+			first = n - (64 if q.has_owner || q.has_group else 32)
+			total = first
 		case "ungrouped":
 			q.has_group = true
 		case "group_open", "group_closed_cursor", "group_name":
@@ -133,9 +149,33 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 				q.cursor_sort_at = i64(n - 63); q.cursor_slice_id = u64(n - 63)
 				first, total, closed = n, 64, true
 			}
-			if label == "group_name" {q.has_name = true; q.name = transmute([]byte)string("NEEDLE")}
+			if case_name == "group_name" {q.has_name = true; q.name = transmute([]byte)string("NEEDLE")}
 		}
+		name_search = q.has_name
 		length = pr.serializeListTaskSlicesRequest(q, wire[:])
+		if strings.has_suffix(label, "_next") {
+			request := db.Request {
+				workspace = "bench",
+				opcode    = .C_ListTaskSlices,
+				body      = wire[2:length],
+			}
+			output := db.Command_Output {
+				limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE,
+			}
+			defer db.destroy_command_output(&output)
+			assert(db.begin(store) == sql.OK)
+			assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(db.commit(store) == sql.OK)
+			if !testing.expect_value(t, output.count, 1) do return false
+			page, err := pr.parseTaskSliceList(output.frames[0].payload); defer delete(page.slices)
+			if !testing.expect(t, err == nil && page.success && page.has_more && len(page.slices) == limit, label) do return false
+			if !testing.expect_value(t, page.next_cursor_slice_id, u64(first - (limit - 1) * stride)) do return false
+			q.has_cursor = true
+			q.cursor_sort_at = page.next_cursor_sort_at
+			q.cursor_slice_id = page.next_cursor_slice_id
+			first -= limit * stride; total -= limit
+			length = pr.serializeListTaskSlicesRequest(q, wire[:])
+		}
 	}
 	assert(length > 2)
 	request := db.Request {
@@ -159,12 +199,12 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 			if !testing.expect(t, count > 0 && string(p) == string(want[:count])) do return false
 		} else {
 			page, err := pr.parseTaskSliceList(p); defer delete(page.slices)
-			want_total := label == "name" || label == "group_name" ? u32(0) : u32(total)
-			if !testing.expect(t, err == nil && page.success && len(page.slices) == 16 && page.has_more && page.total_count == want_total, label) do return false
+			want_total := name_search ? u32(0) : u32(total)
+			if !testing.expect(t, err == nil && page.success && len(page.slices) == min(limit, total) && page.has_more == (total > limit) && page.total_count == want_total, label) do return false
 			if !testing.expect(t, page.assigned_tasks == (label == "first" ? u32(n) : 0) && page.unassigned_tasks == (label == "first" ? 1 : 0), label) do return false
 			for item, i in page.slices {
 				want_todo := 1 + (n / 10 if closed && i == 0 else 0)
-				if !testing.expect(t, item.slice_id == u64(first - i) && int(item.todo) == want_todo && item.group_id == group_id && (item.flags & pr.TaskSliceFlag_CLOSED != {}) == closed, label) do return false
+				if !testing.expect(t, item.slice_id == u64(first - i * stride) && int(item.todo) == want_todo && item.group_id == group_id && (item.flags & pr.TaskSliceFlag_CLOSED != {}) == closed, label) do return false
 			}
 		}
 	}
