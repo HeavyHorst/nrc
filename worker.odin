@@ -561,6 +561,14 @@ destroy_dm_participants :: proc(pair: ^DM_Participants) {
 	free(pair)
 }
 
+worker_destroy_deferred_queues :: proc() {
+	deferred_outboxes_destroy(&td.deferred_outboxes)
+	queue.destroy(&td.deferred_input_handles)
+	td.deferred_input_handles = {}
+	delete(td.inflight_send_handles)
+	td.inflight_send_handles = nil
+}
+
 // worker_state_destroy_core_for_test releases state created by worker_state_init_core
 // without touching real IO or persistence. Tests and the deterministic simulator can
 // use this to boot handler/runtime state without starting nbio.
@@ -579,11 +587,7 @@ worker_state_destroy_core_for_test :: proc() {
 		delete(td.active_sockets)
 		td.active_sockets = nil
 	}
-	deferred_outboxes_destroy(&td.deferred_outboxes)
-	queue.destroy(&td.deferred_input_handles)
-	td.deferred_input_handles = {}
-	delete(td.inflight_send_handles)
-	td.inflight_send_handles = nil
+	worker_destroy_deferred_queues()
 	td.defer_normal_outbox_pumps = 0
 	td.idle_scan_cursor = 0
 	td.next_send_watchdog_at = {}
@@ -705,11 +709,7 @@ _server_thread_shutdown :: proc(s: ^NRC_Server, loc := #caller_location) {
 	assert(deferred_outbox_pump_count() == 0, "worker shutdown with deferred outboxes")
 	assert(len(td.inflight_send_handles) == 0, "worker shutdown with indexed in-flight sends")
 	presence_discard()
-	deferred_outboxes_destroy(&td.deferred_outboxes)
-	queue.destroy(&td.deferred_input_handles)
-	td.deferred_input_handles = {}
-	delete(td.inflight_send_handles)
-	td.inflight_send_handles = nil
+	worker_destroy_deferred_queues()
 
 	// Connection handles and batch metadata are callback-owned. The loop above
 	// must retain this infrastructure until every close and transport pin retires.
