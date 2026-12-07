@@ -85,8 +85,8 @@ cached shell assets are deliberately served cache-first by the service worker.
 ## Adding New Commands
 
 When adding a new command to `COMMANDS` array in `app.js`:
-1. Add the command entry with `cmd`, `alias`, `desc`, and `group` fields
-2. **IMPORTANT**: Add the new group name to the `groupOrder` array in the autocomplete rendering function (search for `groupOrder`), otherwise the command won't appear in autocomplete
+1. Set `id`, `title`, `desc`, `group`, and `execute`. Use `arg` for a required argument and `keywords` for additional search terms.
+2. New groups appear after `GROUP_ORDER` in both the palette and help. Add a group to `GROUP_ORDER` only to give it a fixed position.
 
 ## Design System
 

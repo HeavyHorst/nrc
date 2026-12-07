@@ -6281,18 +6281,20 @@ function updateConnectionStatus(connected) {
 // USER INPUT & COMMAND PROCESSING
 // =============================================================================
 
-function showCommandHelp() {
-  const groups = new Map();
-  for (const command of COMMANDS) {
+function orderedCommandGroups(commands) {
+  const groups = new Map(GROUP_ORDER.map(group => [group, []]));
+  for (const command of commands) {
     const group = command.group || "Other";
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(command);
   }
+  return groups;
+}
 
+function showCommandHelp() {
   const lines = ["AVAILABLE PALETTE ACTIONS:", "---------------------------------------------------"];
-  for (const group of GROUP_ORDER) {
-    const commands = groups.get(group);
-    if (!commands || commands.length === 0) continue;
+  for (const [group, commands] of orderedCommandGroups(COMMANDS)) {
+    if (!commands.length) continue;
     lines.push("", `${group.toUpperCase()}:`);
     for (const command of commands) {
       const arg = command.arg ? ` ${command.arg.toUpperCase()}` : "";
@@ -7562,20 +7564,12 @@ const CommandPalette = (() => {
       return;
     }
 
-    // Group by category, preserving GROUP_ORDER
-    const groups = {};
-    for (const cmd of filteredCommands) {
-      const group = cmd.group || "Other";
-      if (!groups[group]) groups[group] = [];
-      groups[group].push(cmd);
-    }
+    const groups = orderedCommandGroups(filteredCommands);
+    filteredCommands = [...groups.values()].flat(); // Selection indexes follow display order.
 
     let idx = 0;
 
-    for (const groupName of GROUP_ORDER) {
-      const cmds = groups[groupName];
-      if (!cmds || cmds.length === 0) continue;
-
+    for (const [groupName, cmds] of groups) {
       for (const cmd of cmds) {
         const optionIndex = idx;
         const opt = document.createElement("div");

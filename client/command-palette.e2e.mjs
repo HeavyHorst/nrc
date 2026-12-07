@@ -269,6 +269,14 @@ async function main() {
       throw new Error(`Timed out waiting for browser log after ${startIndex}: ${match}`);
     }
 
+    // An unlisted group appears after known groups even if registered first.
+    await page.evaluate(() => COMMANDS.unshift({ id: "test.help", title: "Extra help", desc: "", group: "Extensions", execute: () => { window.extraHelpOpened = true; } }));
+    await openPaletteForCommand("help");
+    assert.equal(await page.locator("#paletteResults .palette-option-cmd").last().textContent(), "Extra help");
+    await page.locator("#paletteResults .palette-option-cmd").last().click();
+    assert.equal(await page.evaluate(() => window.extraHelpOpened), true);
+    await page.evaluate(() => COMMANDS.shift());
+
     const paletteCommands = [
       { title: "Show help" },
       { title: "Join room", arg: "room" },
