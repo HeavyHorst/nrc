@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261207slicenamesearch11";
+const CACHE_NAME = "nrc-terminal-20261207noteshare1";
 
 const APP_SHELL = [
   "./",
@@ -32,7 +32,7 @@ const APP_SHELL = [
   "./assets.js?v=20261206ticketread3",
   "./transactions.js?v=20261114overload1",
   "./edges.js?v=20261114overload1",
-  "./files.js?v=20261022cancel1",
+  "./files.js?v=20261207noteshare1",
   "./links-ui.js?v=20261125pickerhover1",
   "./inspector.js?v=20261207slicereopen1",
   "./view-manager.js?v=20261121reviews1",
@@ -59,7 +59,7 @@ const APP_SHELL = [
   "./chronicle.js?v=20261118chronicle1",
   "./history.js?v=20261117chronicle1",
   "./note-html.js?v=20261007fragments1",
-  "./notes.js?v=20261027columns2",
+  "./notes.js?v=20261207noteshare1",
   "./task-references.js?v=20260914workspace1",
   "./personal-memory.js?v=20261108memory9",
   "./ai.js?v=20261108memory9",

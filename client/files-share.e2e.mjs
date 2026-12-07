@@ -70,30 +70,77 @@ try {
       { edgeId: 1n, sourceType: 1, sourceId: 20n, targetType: 1, targetId: 40n, relation: 1 },
       { edgeId: 2n, sourceType: 1, sourceId: 40n, targetType: 1, targetId: 20n, relation: 2 },
       { edgeId: 3n, sourceType: 1, sourceId: 20n, targetType: 1, targetId: 50n, relation: 1 },
+      { edgeId: 4n, sourceType: 2, sourceId: 60n, targetType: 1, targetId: 20n, relation: 1 },
     ];
+    window.originalFileRead = NRCAssets.sendGetAsset;
+    NRCAssets.sendGetAsset = (_room, _id, options) => {
+      const asset = window.fixtureNote;
+      window.finishNoteLoad = () => options.onSuccess({ asset });
+      return 1;
+    };
+    NRCEdges.sendListEdges = (_room, _type, _id, options) => {
+      window.finishLinksLoad = () => options.onSuccess({ edges: fixtureEdges });
+      window.failLinksLoad = () => options.onError({ message: "Fixture link read failure" });
+      return 1;
+    };
+    NRCEdges.getEdgesForEntity = () => fixtureEdges;
+    NRCTasks.sendGetTask = (room, id, options) => {
+      window.finishTaskLoad = () => {
+        const task = { title: "Linked task" };
+        NRCTasks.roomTasks.set(room, new Map([[id, task]]));
+        options.onSuccess({ task });
+      };
+      window.failTaskLoad = () => options.onError({ message: "Fixture task read failure" });
+      return 1;
+    };
     NRCAssets.requestAsset = (room, id, options) => {
       window.finishFileLoad = () => { NRCAssets.roomAssets.get(room).set(id, file); options.onSuccess({ asset: file }); };
       window.failFileLoad = () => options.onError({ message: "Fixture read failure" });
       return 1;
     };
-    NRCViewManager.setActiveView("noteShare");
-    sharedNoteAsset = note;
-    sharedNoteEdges = fixtureEdges;
-    renderSharedNoteView();
+    const route = { assetId: note.assetId, convId: note.convId };
+    NRCNotes.showSharedNoteView(route);
+    NRCNotes.loadSharedNoteView(route);
   });
-  assert.match(await page.locator(".note-share-files").innerText(), /LOADING FILE RECORDS/);
+  const article = page.locator(".note-share-article");
+  await page.evaluate(() => finishNoteLoad());
+  await page.waitForFunction(() => window.finishLinksLoad);
+  await page.locator(".note-share-status").filter({ hasText: "LOADING NOTE…" }).waitFor();
+  assert.equal(await article.count(), 0, "note body waits for links");
+  assert.equal(await page.locator("#noteShareContent").getAttribute("aria-busy"), "true");
+  await page.evaluate(() => failLinksLoad());
+  await page.locator(".note-share-status").filter({ hasText: "NOTE LOAD FAILED" }).waitFor();
+  await page.locator("#noteSharePanel").screenshot({ path: ".amp/in/artifacts/note-share-error.png" });
+  await page.locator(".note-share-status button").click();
+  await page.evaluate(async () => { finishNoteLoad(); await Promise.resolve(); finishLinksLoad(); });
+  await page.waitForFunction(() => window.finishFileLoad && window.finishTaskLoad);
+  await page.evaluate(() => finishTaskLoad());
+  assert.equal(await article.count(), 0, "note body still waits for the last linked file");
+  await page.locator(".note-share-status").waitFor();
+  await page.locator("#noteSharePanel").screenshot({ path: ".amp/in/artifacts/note-share-loading.png" });
   await page.evaluate(() => {
-    window.originalFileRead = NRCAssets.sendGetAsset;
+    // Capture the replacement GET after the live update. The old generation
+    // was already waiting on the file and must not reveal the article.
+    const previous = fixtureNote;
+    window.fixtureNote = { ...previous, payload: previous.payload + "\n\nUpdated during loading." };
+    handleNoteChanged(fixtureNote, "updated", previous);
+  });
+  await page.evaluate(() => {
     NRCAssets.sendGetAsset = NRCAssets.requestAsset;
     failFileLoad();
   });
+  assert.equal(await article.count(), 0, "a superseded load cannot reveal the old note after a live update");
+  await page.evaluate(async () => { finishNoteLoad(); await Promise.resolve(); finishLinksLoad(); });
   await page.locator(".note-share-files .file-assets-error").waitFor();
+  assert.match(await article.innerText(), /Updated during loading\./);
   await page.locator(".note-share-files").screenshot({ path: ".amp/in/artifacts/files-share-retry.png" });
   await page.locator(".note-share-files").getByRole("button", { name: "RETRY", exact: true }).click();
   await page.locator(".note-share-files .file-assets-loading").waitFor();
   await page.evaluate(() => finishFileLoad());
   await page.evaluate(() => { NRCAssets.sendGetAsset = originalFileRead; });
   await page.locator(".note-share-files .file-assets-row").waitFor();
+  assert.equal(await page.locator("#noteShareContent").getAttribute("aria-busy"), "false");
+  assert.match(await page.locator(".note-share-links [data-type='TASK']").innerText(), /Linked task/);
   assert.equal(await page.locator(".note-share-files .file-assets-title").innerText(), "FILES (1)");
   assert.equal(await page.locator(".note-share-files .file-assets-row").count(), 1, "Both edge directions deduplicate the File");
   assert.equal(await page.locator(".note-share-links [data-type='NOTE']").count(), 1, "Files are not mislabeled as notes");
@@ -103,6 +150,21 @@ try {
   assert.ok(shareButtons.includes("Interface specification"), "the File record stays reachable through its title");
   assert.equal(shareButtons.includes("DETAILS"), false, "no duplicate Details action");
   assert.equal(await page.locator(".note-share-files a[download]").getAttribute("download"), "interface.pdf");
+  const taskLink = page.locator(".note-share-links [data-type='TASK']");
+  await page.evaluate(async () => {
+    NRCTasks.roomTasks.get(0n).delete(60n);
+    handleNoteEdgeChanged({ ...fixtureEdges[3], convId: 0n }, "created");
+    finishLinksLoad();
+    await Promise.resolve();
+    failTaskLoad();
+  });
+  const linkRetry = page.locator(".note-share-links").getByRole("button", { name: "RETRY", exact: true });
+  await linkRetry.waitFor();
+  assert.match(await taskLink.innerText(), /TASK #60/);
+  await linkRetry.click();
+  await page.evaluate(async () => { finishLinksLoad(); await Promise.resolve(); finishTaskLoad(); });
+  await linkRetry.waitFor({ state: "detached" });
+  assert.match(await taskLink.innerText(), /Linked task/);
   for (const theme of ["light", "dark"]) {
     for (const width of [1400, 390]) {
       await page.setViewportSize({ width, height: 900 });
@@ -150,6 +212,13 @@ try {
       }), `${theme}/${width}: the final action's whole frame is reachable`);
       await page.locator(".note-share-header").screenshot({ path: `.amp/in/artifacts/files-share-header-${theme}-${width}.png` });
       await page.locator(".note-share-sidebar").screenshot({ path: `.amp/in/artifacts/files-share-${theme}-${width}.png` });
+      if ((theme === "light" && width === 1400) || (theme === "dark" && width === 390)) {
+        await page.evaluate(() => {
+          document.getElementById("noteShareContent").scrollTop = 0;
+          document.querySelector(".note-share-header > .header-register-identity-row").scrollLeft = 0;
+        });
+        await page.locator("#noteSharePanel").screenshot({ path: `.amp/in/artifacts/note-share-ready-${theme}-${width}.png` });
+      }
     }
   }
   const standalone = await page.evaluate(() => {

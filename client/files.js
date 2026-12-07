@@ -3,7 +3,7 @@
   "use strict";
 
   const mounted = new Map();
-  const loads = new Map(); // room:id -> pending | failed; prevents render/request loops
+  const loads = new Map(); // room:id -> in-flight Promise | failed | retry
   const encoder = new TextEncoder();
   let refreshQueued = false;
 
@@ -91,19 +91,35 @@
 
   function hydrate(room, id) {
     const key = `${room}:${id}`;
-    const retry = loads.get(key) === "retry";
-    if ((!retry && loads.has(key)) || !window.NRCAssets?.requestAsset) return;
-    loads.set(key, "pending");
+    const load = loads.get(key);
+    const retry = load === "retry";
+    if ((!retry && load) || !window.NRCAssets?.requestAsset) return load;
+    let resolve;
+    const pending = new Promise(done => { resolve = done; });
+    loads.set(key, pending);
     sendAcknowledged(o => (retry ? window.NRCAssets.sendGetAsset : window.NRCAssets.requestAsset)(room, id, o),
       () => {
         loads.delete(key); refresh();
+        resolve();
         // The inspector can replace its DOM while this shared read is pending.
         // Notify surviving owners, not the owner that happened to start it.
         for (const [container, state] of [...mounted]) {
           if (container.isConnected && BigInt(state.entity.convId) === room) state.options.onHydrated?.();
         }
       },
-      () => { loads.set(key, "failed"); refresh(); });
+      () => { loads.set(key, "failed"); refresh(); resolve(); });
+    return pending;
+  }
+
+  function missingLinkedAsset(asset) {
+    return !asset || (asset.assetType === window.NRCAssets.AssetType.File && asset.payload == null);
+  }
+
+  function prepareLinkedAssets(entity, sourceType, edges) {
+    const room = BigInt(entity.convId), cache = window.NRCAssets.roomAssets.get(room);
+    return Promise.all(linkedFiles(entity, sourceType, edges)
+      .filter(({ assetId }) => missingLinkedAsset(cache?.get(assetId)))
+      .map(({ assetId }) => hydrate(room, assetId)));
   }
 
   function button(text, action, className = "btn") {
@@ -407,7 +423,11 @@
     const visible = [], unknown = [], failures = [];
     // requestAsset coalesces concurrent owner reads; this layer supplies bounded
     // failure state and explicit retry for unresolved endpoints.
-    for (const ref of refs) { const asset = cache?.get(ref.assetId); if (!asset) { unknown.push(ref); hydrate(room, ref.assetId); } else if (asset.assetType === window.NRCAssets.AssetType.File) { if (asset.payload == null) { unknown.push(ref); hydrate(room, ref.assetId); } else visible.push({ ...ref, asset }); } }
+    for (const ref of refs) {
+      const asset = cache?.get(ref.assetId);
+      if (missingLinkedAsset(asset)) { unknown.push(ref); hydrate(room, ref.assetId); }
+      else if (asset.assetType === window.NRCAssets.AssetType.File) visible.push({ ...ref, asset });
+    }
     for (const ref of unknown) if (loads.get(`${room}:${ref.assetId}`) === "failed") failures.push(ref);
     container.hidden = state.options.readOnly && state.options.hideWhenEmpty && visible.length === 0 && unknown.length === 0;
     updateResourceRegister(container, visible, state.options.partial);
@@ -451,5 +471,5 @@
     return container;
   }
 
-  window.NRCFiles = { renderSection, refresh, open, openUpload, showInspector, metadata, parseMetadata, editableMetadata, linkedFiles, escape };
+  window.NRCFiles = { renderSection, prepareLinkedAssets, refresh, open, openUpload, showInspector, metadata, parseMetadata, editableMetadata, linkedFiles, escape };
 })();
