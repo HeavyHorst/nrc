@@ -1,14 +1,16 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 // Small overlapping slices at the end of a much larger workspace. Unrelated
 // graph-chain edges give the membership probes a nonempty background graph.
@@ -42,7 +44,7 @@ benchmark_sqlite_slice_workorder :: proc(t: ^testing.T) {
 			}
 			testing.expect_value(
 				t,
-				sqlite_projection_write(
+				nrc.sqlite_projection_write(
 					&store,
 					"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 					"bench",
@@ -53,8 +55,8 @@ benchmark_sqlite_slice_workorder :: proc(t: ^testing.T) {
 			)
 		}
 		for count in ([3]int{10, 50, 200}) {
-			asset := slice_test_slice_asset(u64(count), `{"version":1,"name":"Benchmark slice"}`)
-			testing.expect_value(t, sqlite_put_asset(&store, "bench", &asset), sql.OK)
+			asset := nrc.slice_test_slice_asset(u64(count), `{"version":1,"name":"Benchmark slice"}`)
+			testing.expect_value(t, nrc.sqlite_put_asset(&store, "bench", &asset), sql.OK)
 			for i in 0 ..< count {
 				key := pr.Asset {
 					asset_id = u64(n + count * 1000 + i),
@@ -66,7 +68,7 @@ benchmark_sqlite_slice_workorder :: proc(t: ^testing.T) {
 				target := i % 2 == 0 ? u64(count) : first + u64(i)
 				testing.expect_value(
 					t,
-					sqlite_projection_write(
+					nrc.sqlite_projection_write(
 						&store,
 						"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 						"bench",
@@ -100,7 +102,7 @@ benchmark_sqlite_slice_workorder :: proc(t: ^testing.T) {
 				}
 				defer db.destroy_command_output(&output)
 				testing.expect_value(t, db.begin(&store), sql.OK)
-				testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+				testing.expect_value(t, nrc.sqlite_execute_task_command(&store, &request, &output), sql.OK)
 				testing.expect_value(t, db.commit(&store), sql.OK)
 				tasks: [50]pr.Task
 				for &task, i in tasks {id := first + u64(i); task = {
@@ -146,7 +148,7 @@ sqlite_graph_bench_once :: proc(store: ^db.Store, request: ^db.Request) -> u64 {
 	}
 	defer db.destroy_command_output(&output)
 	if db.begin(store) != sql.OK do return 0
-	if sqlite_execute_task_command(store, request, &output) != sql.OK {db.rollback(store); return 0}
+	if nrc.sqlite_execute_task_command(store, request, &output) != sql.OK {db.rollback(store); return 0}
 	if db.commit(store) != sql.OK || output.count != 1 do return 0
 	checksum: u64
 	for b in output.frames[0].payload do checksum = checksum * 31 + u64(b)
@@ -159,7 +161,7 @@ sqlite_graph_bench_validate :: proc(t: ^testing.T, store: ^db.Store, request: ^d
 	}
 	defer db.destroy_command_output(&output)
 	testing.expect_value(t, db.begin(store), sql.OK)
-	testing.expect_value(t, sqlite_execute_task_command(store, request, &output), sql.OK)
+	testing.expect_value(t, nrc.sqlite_execute_task_command(store, request, &output), sql.OK)
 	testing.expect_value(t, db.commit(store), sql.OK)
 	if !testing.expect_value(t, output.count, 1) do return
 	payload := output.frames[0].payload
@@ -244,7 +246,7 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 				target := kind == 0 ? u64(i + 2) : u64(i + 1)
 				testing.expect_value(
 					t,
-					sqlite_projection_write(
+					nrc.sqlite_projection_write(
 						&store,
 						"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 						"bench",
@@ -293,12 +295,12 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 				workspace, edge_count = "bench-reachable", u64(n)
 				assert(db.begin(&store) == sql.OK)
 				root := pr.Asset{asset_id = 1, asset_type = .Document}
-				assert(sqlite_put_asset(&store, workspace, &root, insert_only = true) == sql.OK)
+				assert(nrc.sqlite_put_asset(&store, workspace, &root, insert_only = true) == sql.OK)
 				for id in 1 ..= n {
 					task := pr.Task{id = u64(id), status = .Todo}
 					assert(db.put_task(&store, workspace, &task) == sql.OK)
 					key := pr.Asset{asset_id = u64(id)}
-					assert(sqlite_projection_write(&store, "INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')", workspace, &key,
+					assert(nrc.sqlite_projection_write(&store, "INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')", workspace, &key,
 						{i64(pr.TargetType.Asset), u64(1), i64(pr.TargetType.Task), u64(id), i64(pr.RelationType.References)}) == sql.OK)
 				}
 				assert(db.commit(&store) == sql.OK)

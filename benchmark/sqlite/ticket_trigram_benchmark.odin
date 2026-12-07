@@ -1,14 +1,16 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 // Set NRC_TICKET_BENCH to a disposable directory. Seed once per build and
 // reopen the same immutable fixture in each independent timing process.
@@ -32,7 +34,7 @@ benchmark_ticket_trigram :: proc(t: ^testing.T) {
 				asset_type = .Ticket,
 				created_at = i64(i),
 				preview    = transmute([]byte)title,
-			}; assert(sqlite_put_asset(st, workspace, &a, true) == sql.OK)
+			}; assert(nrc.sqlite_put_asset(st, workspace, &a, true) == sql.OK)
 			for j in 0 ..< 10 {
 				id := n + 10 * i + j; body := strings.repeat("Please check the network. ", 12); defer delete(body)
 				text := fmt.aprint(body, i % 100 == 0 && j == 9 ? "Late needle" : ""); defer delete(text)
@@ -42,10 +44,10 @@ benchmark_ticket_trigram :: proc(t: ^testing.T) {
 					parent_type     = .Asset,
 					parent_id       = u64(i),
 					created_at      = i64(id),
-					preview         = transmute([]byte)sqlite_command_asset_preview(.TicketEntry),
+					preview         = transmute([]byte)nrc.sqlite_command_asset_preview(.TicketEntry),
 					payload         = transmute([]byte)text,
 					payload_raw_len = u32(len(text)),
-				}; assert(sqlite_put_asset(st, workspace, &e, true) == sql.OK)
+				}; assert(nrc.sqlite_put_asset(st, workspace, &e, true) == sql.OK)
 			}
 		}
 		if seed {
@@ -68,7 +70,7 @@ benchmark_ticket_trigram :: proc(t: ^testing.T) {
 						limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE + size_of(db.Command_Frame),
 					}; defer db.destroy_command_output(
 						&o,
-					); assert(db.begin(st) == sql.OK); assert(sqlite_query_tickets(st, r, &o) == sql.OK); assert(db.commit(st) == sql.OK); assert(pr.get_opcode(o.frames[0].payload) == .S_TicketPage); h: u64 = 1; for v in o.frames[0].payload {h = h * 31 + u64(v)}; return h}
+					); assert(db.begin(st) == sql.OK); assert(nrc.sqlite_query_tickets(st, r, &o) == sql.OK); assert(db.commit(st) == sql.OK); assert(pr.get_opcode(o.frames[0].payload) == .S_TicketPage); h: u64 = 1; for v in o.frames[0].payload {h = h * 31 + u64(v)}; return h}
 				start := clock.now_monotonic()
 				h := once(&st, &r)
 				rounds := max(1, int(500000000 / max(i64(time.diff(start, clock.now_monotonic())), 1)))

@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:c"
 import "core:encoding/endian"
 import "core:fmt"
@@ -8,9 +10,9 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 SQLITE_TASKS_BENCH_PAGE :: 32
 SQLITE_TASKS_BENCH_CORRELATION :: 73
@@ -97,7 +99,7 @@ sqlite_tasks_bench_command :: proc(opcode: pr.Opcode, buf: []byte, size: int) ->
 
 sqlite_tasks_bench_execute :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if rc := db.begin(store); rc != sql.OK do return rc
-	rc := sqlite_execute_task_command(store, request, output)
+	rc := nrc.sqlite_execute_task_command(store, request, output)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK && sql.get_autocommit(store.db) == 0 do db.rollback(store)
 	return rc
@@ -559,7 +561,7 @@ sqlite_tasks_bench_reset :: proc(store: ^db.Store, n: int, seed: ^pr.Task, inser
 		key := pr.Asset {
 			asset_id = edge_id,
 		}
-		rc := sqlite_projection_write(
+		rc := nrc.sqlite_projection_write(
 			store,
 			"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 			workspace,

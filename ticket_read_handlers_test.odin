@@ -12,6 +12,14 @@ import sql "sqlite"
 import ws "websocket"
 import db "workspace_db"
 
+ticket_test_call :: proc(store: ^db.Store, req: ^db.Request) -> db.Command_Output {
+	out := db.Command_Output{limit = 1024 * 1024, reading = store.read_only}
+	assert(db.begin(store) == sql.OK)
+	assert(sqlite_execute_task_command(store, req, &out) == sql.OK)
+	assert(db.commit(store) == sql.OK)
+	return out
+}
+
 @(test)
 test_sqlite_ticket_rank_search_cursor_after_delete :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-ticket-rank-*", context.allocator)
@@ -25,8 +33,11 @@ test_sqlite_ticket_rank_search_cursor_after_delete :: proc(t: ^testing.T) {
 	check :: proc(t: ^testing.T, store: ^db.Store, cursor: Ticket_Cursor, want: string, more: bool) {
 		wire: [1024]byte
 		q := Ticket_Query{search="needle", sort="activity", descending=true, omit_total_count=true, limit=1, cursor=cursor}
-		req := sqlite_ticket_bench_query(q, wire[:]); req.workspace = "a"
-		out := sqlite_ticket_bench_call(store, &req); defer db.destroy_command_output(&out)
+		data, err := json.marshal(q); defer delete(data)
+		assert(err == nil)
+		length := pr.serializeTicketQueryRequest(1, data, wire[:]); assert(length > 2)
+		req := db.Request{opcode = .C_QueryTickets, workspace = "a", actor = "alice", body = wire[2:length]}
+		out := ticket_test_call(store, &req); defer db.destroy_command_output(&out)
 		assert(out.count == 1)
 		p := out.frames[0].payload
 		n, _ := endian.get_u32(p[6:], .Big)
@@ -101,7 +112,7 @@ test_sqlite_ticket_reply_reopens :: proc(t: ^testing.T) {
 			length := pr.serializeCreateAssetRequest({asset_type = .TicketEntry, parent_type = .Asset, parent_id = ticket.asset_id, preview = task_query_test_bytes(entry), payload = task_query_test_bytes("Reply"), payload_raw_len = 5}, wire[:])
 			assert(length > 2)
 			req := db.Request{opcode = .C_CreateAsset, workspace = workspace, actor = "customer", timestamp = 10, body = wire[2:length]}
-			out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&out)
+			out := ticket_test_call(&store, &req); defer db.destroy_command_output(&out)
 			reopened := kind == "customer_reply"
 			if !testing.expect_value(t, out.count, 3 if reopened else 2) do return
 			if reopened {
@@ -115,7 +126,7 @@ test_sqlite_ticket_reply_reopens :: proc(t: ^testing.T) {
 				query := `{"sort":"status"}` if sort == "status" else filtered
 				length = pr.serializeTicketQueryRequest(1, task_query_test_bytes(query), wire[:])
 				req.opcode, req.actor, req.body = .C_QueryTickets, "bob", wire[2:length]
-				page_out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&page_out)
+				page_out := ticket_test_call(&store, &req); defer db.destroy_command_output(&page_out)
 				frame := page_out.frames[0].payload
 				metadata_size, _ := endian.get_u32(frame[6:], .Big)
 				arena: virtual.Arena
@@ -160,7 +171,7 @@ test_sqlite_ticket_batch_reply_reopens :: proc(t: ^testing.T) {
 		if i == 1 do ops[0], ops[1] = ops[1], ops[0]
 		length := pr.serializeApplyTransactionRequest(1, ops[:], wire[:])
 		req := db.Request{opcode = .C_ApplyTransaction, workspace = workspace, actor = "bob", timestamp = 10, body = wire[2:length]}
-		out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&out)
+		out := ticket_test_call(&store, &req); defer db.destroy_command_output(&out)
 		result: []byte
 		for frame in out.frames[:out.count] {
 			if pr.get_opcode(frame.payload) == .S_TransactionResult {result = frame.payload; break}
@@ -173,13 +184,13 @@ test_sqlite_ticket_batch_reply_reopens :: proc(t: ^testing.T) {
 			marker := [1]db.Ticket_Read_Cursor{{id = root, through = through}}
 			length = pr.serializeTicketQueryRequest(2, task_query_test_bytes(`{"mode":"read","read_snapshot":1,"read_start":true,"read_end":true}`), wire[:])
 			req.opcode, req.body, req.ticket_reads = .C_QueryTickets, wire[2:length], marker[:]
-			upload := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&upload)
+			upload := ticket_test_call(&store, &req); defer db.destroy_command_output(&upload)
 			testing.expect_value(t, len(upload.ticket_reads), unread)
 			for sort in ([?]string{"title", "status", "activity", "priority"}) {
 				query := fmt.aprintf(`%s"sort":"%s","search_results":true,"ids":["%d"]}`, "{", sort, root); defer delete(query)
 				length = pr.serializeTicketQueryRequest(3, task_query_test_bytes(query), wire[:])
 				req.body, req.ticket_reads = wire[2:length], upload.ticket_reads
-				page_out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&page_out)
+				page_out := ticket_test_call(&store, &req); defer db.destroy_command_output(&page_out)
 				frame := page_out.frames[0].payload
 				if !testing.expect_value(t, pr.get_opcode(frame), .S_TicketPage) do return
 				metadata_size, _ := endian.get_u32(frame[6:], .Big)
@@ -350,7 +361,7 @@ test_sqlite_ticket_marker_reconnect :: proc(t: ^testing.T) {
 		wire: [256]byte
 		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:]); assert(n > 2)
 		req := db.Request{opcode = .C_QueryTickets, workspace = "tickets", actor = "reader", body = wire[2:n], ticket_reads = reads}
-		return sqlite_ticket_bench_call(store, &req)
+		return ticket_test_call(store, &req)
 	}
 	marker := [1]db.Ticket_Read_Cursor{{id = 1, through = 3}}
 	upload :: `{"mode":"read","read_snapshot":1,"read_start":true,"read_end":true}`
@@ -386,7 +397,7 @@ test_sqlite_ticket_marker_reconnect :: proc(t: ^testing.T) {
 	for op, i in ops {
 		n := pr.serializeApplyTransactionRequest(1, {op}, wire[:])
 		req := db.Request{opcode = .C_ApplyTransaction, workspace = "tickets", actor = "reader", timestamp = i64(i + 1), body = wire[2:n]}
-		out := sqlite_ticket_bench_call(&store, &req); defer db.destroy_command_output(&out)
+		out := ticket_test_call(&store, &req); defer db.destroy_command_output(&out)
 		want := pr.Opcode.S_AssetUpdated if i == 0 else pr.Opcode.S_AssetDeleted
 		notified := false
 		for frame in out.frames[:out.count] {

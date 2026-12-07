@@ -1,14 +1,16 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 SQLITE_CALENDAR_BENCH_START :: i64(1_800_000_000_000_000_000)
 SQLITE_CALENDAR_BENCH_SECOND :: i64(1_000_000_000)
@@ -48,12 +50,12 @@ benchmark_sqlite_calendar :: proc(t: ^testing.T) {
 sqlite_calendar_bench_seed :: proc(store: ^db.Store, workspace: string, n, distinct_task_names: int, recurring: bool) {
 	assert(db.begin(store) == sql.OK)
 	for i in 1 ..= n {
-		start := SQLITE_CALENDAR_BENCH_START + 3 * APPOINTMENT_DAY + i64(i) * SQLITE_CALENDAR_BENCH_SECOND
+		start := SQLITE_CALENDAR_BENCH_START + 3 * nrc.APPOINTMENT_DAY + i64(i) * SQLITE_CALENDAR_BENCH_SECOND
 		if i <= SQLITE_CALENDAR_BENCH_MATCHES {
 			// ID 1 spans the left edge. Daily series are anchored the day before
 			// the request, so their expected rows require recurrence expansion.
 			start = SQLITE_CALENDAR_BENCH_START + i64(i - 2) * SQLITE_CALENDAR_BENCH_SECOND
-			if recurring do start -= APPOINTMENT_DAY
+			if recurring do start -= nrc.APPOINTMENT_DAY
 		} else if i == n {
 			start = SQLITE_CALENDAR_BENCH_START
 		}
@@ -72,7 +74,7 @@ sqlite_calendar_bench_seed :: proc(store: ^db.Store, workspace: string, n, disti
 			owner      = transmute([]byte)string("host"),
 			preview    = transmute([]byte)preview,
 		}
-		assert(sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
 		name_buf: [16]byte
 		// "lead" is in both sources, so the facet must deduplicate the union.
 		assignee := i % 2 == 0 ? "lead" : fmt.bprintf(name_buf[:], "person-%04d", ((i - 1) / 2) % distinct_task_names)
@@ -137,7 +139,7 @@ sqlite_calendar_bench_window :: proc(t: ^testing.T, store: ^db.Store, workspace:
 	// ID 1's third occurrence starts exactly on the excluded right edge.
 	query := pr.CalendarRequest {
 		start          = base,
-		end            = base + 2 * APPOINTMENT_DAY - SQLITE_CALENDAR_BENCH_SECOND,
+		end            = base + 2 * nrc.APPOINTMENT_DAY - SQLITE_CALENDAR_BENCH_SECOND,
 		limit          = SQLITE_CALENDAR_BENCH_PAGE,
 		assignee       = transmute([]byte)string("guest"),
 		project        = transmute([]byte)string("ops"),
@@ -150,7 +152,7 @@ sqlite_calendar_bench_window :: proc(t: ^testing.T, store: ^db.Store, workspace:
 		// Skip the whole first in-window cohort and most of the second, then
 		// verify the final full page reports no further occurrence.
 		label = "recurring_deep_cursor"
-		day += APPOINTMENT_DAY
+		day += nrc.APPOINTMENT_DAY
 		first_id = SQLITE_CALENDAR_BENCH_MATCHES - SQLITE_CALENDAR_BENCH_PAGE + 1
 		query.has_cursor = true
 		query.cursor = {day + i64(first_id - 3) * SQLITE_CALENDAR_BENCH_SECOND, kind, u64(first_id - 1)}
@@ -221,7 +223,7 @@ sqlite_calendar_bench_sample :: proc(t: ^testing.T, store: ^db.Store, request: ^
 
 sqlite_calendar_bench_dispatch :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> bool {
 	if db.begin(store) != sql.OK do return false
-	if sqlite_execute_task_command(store, request, output) != sql.OK {
+	if nrc.sqlite_execute_task_command(store, request, output) != sql.OK {
 		db.rollback(store)
 		return false
 	}

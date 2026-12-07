@@ -44,7 +44,7 @@ export BENCH_SQLITE_PORTAL_ACCOUNTS=1 BENCH_SQLITE_PROJECTIONS=1 BENCH_SQLITE_RE
 export BENCH_SQLITE_SLICE=1 BENCH_SQLITE_SLICE_REGISTER=1 BENCH_SQLITE_TASKS=1
 export BENCH_SQLITE_TASK_WRITES=1 BENCH_SQLITE_TICKETS=1 BENCH_SQLITE_WORKSPACE=1
 
-names="$(printf 'main.%s,' "${tests[@]}")"
-exec "$repo_root/test/run_odin_tests.sh" . -o:speed \
+names="$(printf 'sqlite_bench.%s,' "${tests[@]}")"
+exec "$repo_root/test/run_odin_tests.sh" benchmark/sqlite -o:speed \
 	-define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false \
 	-define:ODIN_TEST_LOG_LEVEL=error "-define:ODIN_TEST_NAMES=${names%,}"

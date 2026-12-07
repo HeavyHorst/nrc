@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
@@ -10,9 +12,9 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 ASSETS_HISTORY_BENCH_WORKSPACE :: "bench-assets"
 ASSETS_HISTORY_BENCH_CORRELATION :: 74
@@ -100,7 +102,7 @@ sqlite_assets_bench_writes :: proc(t: ^testing.T, store, reader: ^db.Store, n: i
 								parent_id   = next,
 								owner       = transmute([]byte)string("alice"),
 							}
-							assert(sqlite_put_asset(store, workspace, &child, insert_only = true) == sql.OK)
+							assert(nrc.sqlite_put_asset(store, workspace, &child, insert_only = true) == sql.OK)
 						}
 						assert(db.advance_floor(store, next + u64(fanout), .Asset) == sql.OK)
 						assert(db.commit(store) == sql.OK)
@@ -122,7 +124,7 @@ sqlite_assets_bench_writes :: proc(t: ^testing.T, store, reader: ^db.Store, n: i
 				defer db.destroy_command_output(&output)
 				start := clock.now_monotonic()
 				assert(db.begin(store) == sql.OK)
-				assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+				assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 				assert(db.commit(store) == sql.OK)
 				elapsed[phase] += i64(time.diff(start, clock.now_monotonic()))
 				if !testing.expect(t, output.count > 0) do return false
@@ -189,7 +191,7 @@ sqlite_assets_history_bench_seed :: proc(store: ^db.Store, n: int) {
 			created_at      = i64(i / 4),
 			updated_at      = i64(i / 4), // Deliberate timestamp ties exercise the ID tie-break.
 		}
-		assert(sqlite_put_asset(store, ASSETS_HISTORY_BENCH_WORKSPACE, &asset, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(store, ASSETS_HISTORY_BENCH_WORKSPACE, &asset, insert_only = true) == sql.OK)
 	}
 	fields := [1]string{"preview"}
 	for i in 1 ..= n {
@@ -243,7 +245,7 @@ sqlite_assets_history_bench_seed :: proc(store: ^db.Store, n: int) {
 
 sqlite_assets_history_bench_read :: proc(t: ^testing.T, store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> bool {
 	if !testing.expect_value(t, db.begin(store), sql.OK) do return false
-	if !testing.expect_value(t, sqlite_execute_task_command(store, request, output), sql.OK) {
+	if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, request, output), sql.OK) {
 		db.rollback(store)
 		return false
 	}
