@@ -294,8 +294,10 @@ test_sqlite_ticket_marker_reconnect :: proc(t: ^testing.T) {
 	upload :: `{"mode":"read","read_snapshot":1,"read_start":true,"read_end":true}`
 	old := call(&store, upload, marker[:]); defer db.destroy_command_output(&old)
 	if !testing.expect_value(t, len(old.ticket_reads), 1) do return
+	indexed :: `{"sort":"activity","descending":true}`
 	queries := [?]string{
 		`{"sort":"title"}`,
+		indexed,
 		`{"search_results":true,"ids":["1"],"sort":"activity","descending":true}`,
 		`{"sort":"status"}`,
 	}
@@ -339,6 +341,19 @@ test_sqlite_ticket_marker_reconnect :: proc(t: ^testing.T) {
 		check(t, &reconnected, 2)
 		if live.count == 1 && reconnected.count == 1 do testing.expect_value(t, string(live.frames[0].payload), string(reconnected.frames[0].payload))
 	}
+	// The persisted reopening boundary acknowledges reply 2, but not reply 4.
+	// Neither a root marker nor the deleted marker may override that boundary.
+	assert(db.begin(&store) == sql.OK)
+	new_reply := pr.Asset{asset_id = 4, asset_type = .TicketEntry, parent_type = .Asset, parent_id = 1,
+	                      preview = task_query_test_bytes(`{"kind":"customer_reply"}`)}
+	assert(sqlite_put_asset(&store, "tickets", &new_reply, insert_only = true) == sql.OK)
+	assert(sqlite_projection_write(&store, "INSERT INTO ticket_read_floor VALUES(?1,?2,?3)", "tickets", &ticket, {u64(2)}) == sql.OK)
+	assert(db.commit(&store) == sql.OK)
+	for through in ([?]u64{0, 1, 3, 4}) {
+		reads := [1]db.Ticket_Read_Cursor{{id = 1, through = through}}
+		page := call(&store, indexed, reads[:] if through != 0 else nil); defer db.destroy_command_output(&page)
+		check(t, &page, 0 if through == 4 else 1)
+	}
 }
 
 @(test)
@@ -375,7 +390,7 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 		preview     = task_query_test_bytes(`{"version":1,"kind":"customer_reply","author":"Customer"}`),
 	}
 	assert(sqlite_put_asset(&store, "tickets", &reply, insert_only = true) == sql.OK)
-	query :: proc(t: ^testing.T, store: ^db.Store, body: string, budget, count: int, cursor: string, more: bool) -> int {
+	query :: proc(t: ^testing.T, store: ^db.Store, body: string, budget, count: int, cursor: string, more: bool, projected := false) -> int {
 		wire: [256]byte
 		n := pr.serializeTicketQueryRequest(1, task_query_test_bytes(body), wire[:])
 		reads := [1]db.Ticket_Read_Cursor{{id = 2, through = 3}}
@@ -393,6 +408,13 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, sqlite_query_tickets(store, &request, &output), sql.OK) do return 0
 		if !testing.expect_value(t, output.count, 1) do return 0
 		frame := output.frames[0].payload
+		if count == 0 {
+			if !testing.expect_value(t, pr.get_opcode(frame), .S_ErrorResponse) do return 0
+			response, parse_err := pr.parseErrorResponseMessage(frame)
+			testing.expect_value(t, parse_err, nil)
+			testing.expect_value(t, string(response.error_msg), "Ticket exceeds page byte limit")
+			return len(frame)
+		}
 		if pr.get_opcode(frame) == .S_ErrorResponse {
 			response, _ := pr.parseErrorResponseMessage(frame)
 			testing.expectf(t, false, "query %s (budget %d): %s", body, budget, string(response.error_msg))
@@ -409,12 +431,16 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 		testing.expect_value(t, int(rows), count)
 		testing.expect_value(t, len(page.activity), count)
 		for activity, i in page.activity {
-			testing.expect_value(t, activity.unread, 1 if i == 0 && (count == 2 || cursor == "1") else 0)
+			unread := i == 0 && (count == 2 || cursor == "1")
+			if projected do unread = i == 1 || (count == 1 && cursor == "1")
+			testing.expect_value(t, activity.unread, 1 if unread else 0)
 		}
 		testing.expect_value(t, page.cursor.id, cursor)
-		testing.expect_value(t, page.cursor.text, "a" if cursor == "1" else "z\"\\☃")
+		testing.expect_value(t, page.cursor.text, "" if projected else "a" if cursor == "1" else "z\"\\☃")
 		testing.expect_value(t, page.has_more, more)
-		testing.expect_value(t, page.total_count, 2)
+		testing.expect_value(t, page.total_count, 0 if projected else 2)
+		testing.expect_value(t, page.total_count_omitted, projected)
+		if projected do testing.expect_value(t, page.cursor.number, "0")
 		return len(frame)
 	}
 	for sort in ([?]string{"title", "company_id"}) {
@@ -427,6 +453,18 @@ test_sqlite_ticket_page_byte_boundary :: proc(t: ^testing.T) {
 			`{"sort":"title","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}` if sort == "title" else `{"sort":"company_id","limit":2,"cursor":{"id":"1","number":"0","text":"a"}}`
 		query(t, &store, next, full_size - 1, 1, "2", false)
 	}
+	// Both hits have activity time zero; descending ID breaks the tie.
+	hits :: `{"search_results":true,"ids":["1","2"],"sort":"activity","descending":true,"limit":2,"omit_total_count":true}`
+	full := query(t, &store, hits, pr.MAX_PROTOCOL_PAYLOAD_SIZE, 2, "1", false, projected = true)
+	if full == 0 do return
+	query(t, &store, hits, full, 2, "1", false, projected = true)
+	query(t, &store, hits, full - 1, 1, "2", true, projected = true)
+	next :: `{"search_results":true,"ids":["1","2"],"sort":"activity","descending":true,"limit":2,"omit_total_count":true,"cursor":{"id":"2","number":"0","text":""}}`
+	query(t, &store, next, full - 1, 1, "1", false, projected = true)
+	first :: `{"search_results":true,"ids":["2"],"sort":"activity","descending":true,"limit":2,"omit_total_count":true}`
+	first_size := query(t, &store, first, pr.MAX_PROTOCOL_PAYLOAD_SIZE, 1, "2", false, projected = true)
+	if first_size == 0 do return
+	query(t, &store, hits, first_size - 1, 0, "", false, projected = true)
 	assert(db.commit(&store) == sql.OK)
 }
 
@@ -909,6 +947,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 			preview = task_query_test_bytes(
 				`{"title":"beta","status":"closed","assignee":"alice","follow_up_at":"1","company_id":"22","requester_name":"Guest"}`,
 			),
+			payload = task_query_test_bytes("pageprobe"),
 		},
 		{
 			asset_id = 3,
@@ -917,6 +956,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 			preview = task_query_test_bytes(
 				`{"title":"beta","status":"open","assignee":"bob","priority":"high","follow_up_at":"9223372036854775807","company_id":"999"}`,
 			),
+			payload = task_query_test_bytes("pageprobe"),
 		},
 		{
 			asset_id = 4,
@@ -926,7 +966,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 				`{"title":"delta","status":"waiting_customer","priority":"low","follow_up_at":"01","requester":"visitor@example.test"}`,
 			),
 		},
-		{asset_id = max(u64), asset_type = .Ticket, created_at = 90, preview = task_query_test_bytes(`{"title":"omega","status":"open"}`)},
+		{asset_id = max(u64), asset_type = .Ticket, created_at = 90, preview = task_query_test_bytes(`{"title":"omega","status":"open"}`), payload = task_query_test_bytes("pageprobe")},
 		{asset_id = 6, asset_type = .Ticket, preview = task_query_test_bytes("invalid")},
 		{
 			asset_id = 10,
@@ -935,7 +975,7 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 			parent_id = 1,
 			created_at = 80,
 			preview = task_query_test_bytes(`{"kind":"customer_reply"}`),
-			payload = task_query_test_bytes("reply needle split\x00word afterzero"),
+			payload = task_query_test_bytes("reply needle split\x00word afterzero pageprobe"),
 		},
 		{
 			asset_id = 11,
@@ -1045,6 +1085,26 @@ worker_db_test_tickets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring)
 	}
 	testing.expect_value(t, c.ticket_read_snapshot, u32(7)); testing.expect_value(t, len(c.ticket_read_cursors), 2)
 	worker_db_test_ticket_pages(t, c, fixtures[:], {sort = "title", limit = 2, read_snapshot = 7}, {3, 2, 4, M, 1})
+	text_search := Ticket_Query{search = "pageprobe", sort = "activity", descending = true, limit = 1, omit_total_count = true, read_snapshot = 7}
+	// The first cursor splits a timestamp tie; ticket 1 matches through a reply.
+	worker_db_test_ticket_pages(t, c, fixtures[:], text_search, {M, 1, 3, 2})
+	// More recent FTS hits must not fill the page before the due filter runs.
+	text_search.follow_up = "due"
+	worker_db_test_ticket_pages(t, c, fixtures[:], text_search, {2})
+	text_search.follow_up, text_search.status = "", "open"
+	worker_db_test_ticket_pages(t, c, fixtures[:], text_search, {M, 1, 3})
+	text_search.search, text_search.status = "alpha body", ""
+	worker_db_test_ticket_pages(t, c, fixtures[:], text_search, {1})
+	text_search.search = "no-such-ticket-phrase"
+	worker_db_test_ticket_pages(t, c, fixtures[:], text_search, {})
+	// M and 1 tie at time 90 across the first page boundary. The snapshot
+	// changes the badges for 1 and 4, but not for the unmarked M and 3.
+	worker_db_test_ticket_pages(
+		t, c, fixtures[:],
+		{search_results = true, ids = {"1", "4", "3", "18446744073709551615", "6", "999", "0x1"}, sort = "activity", descending = true,
+		 limit = 1, omit_total_count = true, read_snapshot = 7},
+		{M, 1, 4, 3},
+	)
 	for omit_total in ([?]bool{false, true}) {
 		worker_db_test_ticket_pages(
 			t,
