@@ -166,7 +166,7 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 			}
 			defer db.destroy_command_output(&output)
 			assert(db.begin(store) == sql.OK)
-			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			if !testing.expect_value(t, output.count, 1) do return false
 			page, err := pr.parseTaskSliceList(output.frames[0].payload); defer delete(page.slices)
@@ -191,7 +191,7 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 		}
 		defer db.destroy_command_output(&output)
 		assert(db.begin(store) == sql.OK)
-		assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+		assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 		assert(db.commit(store) == sql.OK)
 		if !testing.expect_value(t, output.count, 1) do return false
 		p := output.frames[0].payload

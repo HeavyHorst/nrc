@@ -236,7 +236,7 @@ sqlite_ticket_bench_call :: proc(store: ^db.Store, req: ^db.Request, sample: ^SQ
 	}
 	start := clock.now_monotonic()
 	begin_rc := db.begin(store)
-	command_rc := nrc.sqlite_execute_task_command(store, req, &output) if begin_rc == sql.OK else begin_rc
+	command_rc := nrc.sqlite_execute_command(store, req, &output) if begin_rc == sql.OK else begin_rc
 	commit_rc := db.commit(store) if command_rc == sql.OK else command_rc
 	elapsed := time.diff(start, clock.now_monotonic())
 	if commit_rc != sql.OK {

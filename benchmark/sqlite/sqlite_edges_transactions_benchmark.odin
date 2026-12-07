@@ -104,7 +104,7 @@ sqlite_edge_bench_reads :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bool
 			}
 			defer db.destroy_command_output(&output)
 			assert(db.begin(store) == sql.OK)
-			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			if !testing.expect_value(t, output.count, 1) do return false
 			p := output.frames[0].payload
@@ -182,7 +182,7 @@ sqlite_edge_bench_writes :: proc(t: ^testing.T, store, reader: ^db.Store, n: int
 				defer db.destroy_command_output(&output)
 				start := clock.now_monotonic()
 				assert(db.begin(store) == sql.OK)
-				assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+				assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 				assert(db.commit(store) == sql.OK)
 				elapsed[i] += i64(time.diff(start, clock.now_monotonic()))
 				if !testing.expect_value(t, output.count, 2) do return false
@@ -250,7 +250,7 @@ sqlite_transaction_bench :: proc(t: ^testing.T, store, reader: ^db.Store, n: int
 			defer db.destroy_command_output(&output)
 			start := clock.now_monotonic()
 			assert(db.begin(store) == sql.OK)
-			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			elapsed += i64(time.diff(start, clock.now_monotonic()))
 			results := [3]pr.TransactionOperationResult {

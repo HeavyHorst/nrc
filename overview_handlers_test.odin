@@ -104,7 +104,7 @@ overview_test_sqlite :: proc(t: ^testing.T, conv: ^Overview_Test_Records, expect
 		}
 		defer db.destroy_command_output(&output)
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 		testing.expect_value(t, db.commit(&store), sql.OK)
 		want := workspace == "overview" ? expected : pr.WorkspaceOverview{success = true, sampled_at = expected.sampled_at}
 		want.correlation_id = 319

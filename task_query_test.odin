@@ -360,7 +360,7 @@ worker_db_test_task_queries :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 			limit = budget,
 		}; defer db.destroy_command_output(&output)
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
 		testing.expect_value(t, output.count, budget == 1 ? 0 : 1)
 		testing.expect_value(t, db.rollback(&store), sql.OK)
 		sqlite_projection_test_assert(t, &store, "SELECT count(*)=0 FROM sqlite_temp_master WHERE name LIKE 'nrc_work%'")
@@ -392,7 +392,7 @@ task_query_cache_expect :: proc(
 	out := db.Command_Output {
 		limit = 8192,
 	}; defer db.destroy_command_output(&out)
-	if !testing.expect_value(t, sqlite_execute_task_command(store, &r, &out), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(store, &r, &out), sql.OK) do return
 	if !testing.expect_value(t, out.count, 1) do return
 	want := pr.TaskQueryPage {
 		success            = true,

@@ -102,7 +102,7 @@ benchmark_sqlite_slice_workorder :: proc(t: ^testing.T) {
 				}
 				defer db.destroy_command_output(&output)
 				testing.expect_value(t, db.begin(&store), sql.OK)
-				testing.expect_value(t, nrc.sqlite_execute_task_command(&store, &request, &output), sql.OK)
+				testing.expect_value(t, nrc.sqlite_execute_command(&store, &request, &output), sql.OK)
 				testing.expect_value(t, db.commit(&store), sql.OK)
 				tasks: [50]pr.Task
 				for &task, i in tasks {id := first + u64(i); task = {
@@ -148,7 +148,7 @@ sqlite_graph_bench_once :: proc(store: ^db.Store, request: ^db.Request) -> u64 {
 	}
 	defer db.destroy_command_output(&output)
 	if db.begin(store) != sql.OK do return 0
-	if nrc.sqlite_execute_task_command(store, request, &output) != sql.OK {db.rollback(store); return 0}
+	if nrc.sqlite_execute_command(store, request, &output) != sql.OK {db.rollback(store); return 0}
 	if db.commit(store) != sql.OK || output.count != 1 do return 0
 	checksum: u64
 	for b in output.frames[0].payload do checksum = checksum * 31 + u64(b)
@@ -161,7 +161,7 @@ sqlite_graph_bench_validate :: proc(t: ^testing.T, store: ^db.Store, request: ^d
 	}
 	defer db.destroy_command_output(&output)
 	testing.expect_value(t, db.begin(store), sql.OK)
-	testing.expect_value(t, nrc.sqlite_execute_task_command(store, request, &output), sql.OK)
+	testing.expect_value(t, nrc.sqlite_execute_command(store, request, &output), sql.OK)
 	testing.expect_value(t, db.commit(store), sql.OK)
 	if !testing.expect_value(t, output.count, 1) do return
 	payload := output.frames[0].payload

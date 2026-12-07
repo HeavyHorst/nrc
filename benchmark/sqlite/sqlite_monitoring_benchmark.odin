@@ -174,7 +174,7 @@ sqlite_monitor_bench_apply :: proc(t: ^testing.T, writer, reader: ^db.Store, n: 
 
 sqlite_monitor_bench_commit :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if rc := db.begin(store); rc != sql.OK do return rc
-	rc := nrc.sqlite_execute_task_command(store, request, output)
+	rc := nrc.sqlite_execute_command(store, request, output)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK do db.rollback(store)
 	return rc
@@ -243,7 +243,7 @@ sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int, run_e
 				limit = MONITOR_BENCH_OUTPUT_LIMIT,
 			}
 			defer db.destroy_command_output(&output)
-			if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, &request, &output), sql.OK) do return false
+			if !testing.expect_value(t, nrc.sqlite_execute_command(store, &request, &output), sql.OK) do return false
 			if output.count > 0 && pr.get_opcode(output.frames[0].payload) == .S_ErrorResponse {
 				rejected, parse_err := pr.parseErrorResponseMessage(output.frames[0].payload)
 				return testing.expectf(
@@ -293,7 +293,7 @@ sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int, run_e
 					limit = MONITOR_BENCH_OUTPUT_LIMIT,
 				}
 				defer db.destroy_command_output(&output)
-				if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, &request, &output), sql.OK) do return false
+				if !testing.expect_value(t, nrc.sqlite_execute_command(store, &request, &output), sql.OK) do return false
 				if !testing.expect_value(t, output.count, MONITOR_BENCH_INSTANCES + 1) do return false
 				ack := output.frames[output.count - 1].payload
 				seq, _ := endian.get_u64(ack[14:], .Big)

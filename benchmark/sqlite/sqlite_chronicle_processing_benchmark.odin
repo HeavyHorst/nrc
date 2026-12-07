@@ -167,7 +167,7 @@ sqlite_chronicle_processing_reset :: proc(store: ^db.Store, kind: Chronicle_Proc
 sqlite_chronicle_processing_dispatch :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	rc := db.begin(store)
 	if rc != sql.OK do return rc
-	rc = nrc.sqlite_execute_task_command(store, request, output)
+	rc = nrc.sqlite_execute_command(store, request, output)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK do db.rollback(store)
 	return rc

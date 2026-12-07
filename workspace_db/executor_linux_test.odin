@@ -51,6 +51,52 @@ test_reader_writer_snapshot_barrier_and_spool :: proc(t: ^testing.T) {
 	for same_port in ([2]bool{false, true}) do exercise_reader_writer_snapshot(t, same_port)
 }
 
+@(test)
+test_monitor_commands_select_reader_or_writer :: proc(t: ^testing.T) {
+	dir, path := test_database_path(t)
+	defer test_remove_database(dir, path)
+	report_handle :: proc(store: ^Store, request: ^Request, output: ^Command_Output) -> c.int {
+		frame, rc := command_frame(output, 2)
+		if rc == sql.OK do frame[0] = u8(store.read_only)
+		return rc
+	}
+	paths := [1]cstring{path}
+	e, err := start_executor(paths[:], 1, 4, 64 * 1024, 1024, context.allocator, create_databases = true, command_handler = report_handle)
+	if !testing.expect_value(t, err, .None) do return
+	port := &e.ports[0]
+	defer {finish_submissions(port); join_executor(e); destroy_executor(e)}
+	check :: proc(t: ^testing.T, port: ^Worker_Port, opcode: pr.Opcode, body: []byte, read_only: bool) {
+		if !testing.expect(t, submit(port, {operation = .Command, opcode = opcode, body = body, workspace = "w"})) do return
+		job := await_completion(port)
+		defer release_completion(port, job)
+		if !testing.expect_value(t, job.result.status, sql.OK) do return
+		if !testing.expect_value(t, job.result.command.count, 1) do return
+		testing.expect_value(t, job.result.command.frames[0].payload[0], u8(read_only))
+	}
+	// First poll may capture state; continuation is immutable; ACK deletes it.
+	history: [37]byte
+	history[11] = 1 // monitor ID
+	check(t, port, .C_MonitorHistory, history[:], false)
+	history[19], history[27], history[35] = 1, 1, 1 // snapshot, cursor, timestamp
+	check(t, port, .C_MonitorHistory, history[:], true)
+	history[27], history[36] = 0, 1
+	check(t, port, .C_MonitorHistory, history[:], false)
+	for action in u8(0) ..= 7 {
+		r := pr.MonitorDeliveryRequest {
+			monitor_id = 1,
+			stream     = 1,
+			action     = action,
+			route      = "ops",
+		}
+		if action >= 2 && action <= 5 do r.id = 1
+		if r.id != 0 || action == 7 do r.generation = 1
+		wire: [64]byte
+		n := pr.serializeMonitorDeliveryRequest(r, wire[:])
+		if !testing.expect(t, n > 2) do return
+		check(t, port, .C_MonitorDelivery, wire[2:n], action == 0 || action == 6 || action == 7)
+	}
+}
+
 exercise_reader_writer_snapshot :: proc(t: ^testing.T, same_port: bool) {
 	dir, path := test_database_path(t)
 	defer test_remove_database(dir, path)

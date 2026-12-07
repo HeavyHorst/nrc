@@ -95,7 +95,7 @@ prop_sqlite_incident_pages :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 			actor     = "viewer",
 			body      = wire[2:],
 		}
-		if sqlite_execute_task_command(&store, &request, &output) != sql.OK || len(output.frames) != 1 do return hgl.interesting("execute incident model page")
+		if sqlite_execute_command(&store, &request, &output) != sql.OK || len(output.frames) != 1 do return hgl.interesting("execute incident model page")
 		page: Incident_Page
 		if json.unmarshal(output.frames[0].payload[6:], &page) != nil do return hgl.interesting("decode incident model page")
 		expected_count := min(int(limit), len(model) - consumed)
@@ -196,7 +196,7 @@ test_sqlite_incident_history_pages :: proc(t: ^testing.T) {
 			body      = wire[:],
 		}
 		if !db.read_eligible(request) do return {}, sql.MISUSE
-		rc := sqlite_execute_task_command(store, &request, output)
+		rc := sqlite_execute_command(store, &request, output)
 		if rc != sql.OK do return {}, rc
 		if len(output.frames) != 1 do return {}, sql.CORRUPT
 		frame := output.frames[0].payload
@@ -226,7 +226,7 @@ test_sqlite_incident_history_pages :: proc(t: ^testing.T) {
 		timestamp = 2000,
 		body      = wire[2:n],
 	}
-	testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
+	testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	second, second_rc := query(&store, &output, 300, 0x8000000000000001)
 	if !testing.expect(t, second_rc == sql.OK && len(second.rows) == 2 && second.has_more) do return
@@ -324,7 +324,7 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 			body      = wire[2:],
 		}
 		if rc := db.begin(store); rc != sql.OK do return rc
-		rc := sqlite_execute_task_command(store, &r, output)
+		rc := sqlite_execute_command(store, &r, output)
 		if rc != sql.OK {db.rollback(store); return rc}
 		return db.commit(store)
 	}
@@ -447,7 +447,7 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 	defer db.destroy_command_output(&maintenance_output)
 	maintenance_request := db.Request{operation = .Monitor_Maintenance, timestamp = at}
 	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &maintenance_request, &maintenance_output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &maintenance_request, &maintenance_output), sql.OK) do return
 	if !testing.expect_value(t, db.commit(&store), sql.OK) do return
 	pending: ^sql.Statement
 	if !testing.expect_value(t, sql.prepare_v2(store.db, "SELECT 1 FROM monitor_rank_backfill", -1, &pending, nil), sql.OK) do return
@@ -555,7 +555,7 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 		timestamp = base + 7_000_000_000,
 	}
 	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &pre_maintenance, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &pre_maintenance, &output), sql.OK) do return
 	if !testing.expect_value(t, db.commit(&store), sql.OK) do return
 	resumed, resumed_rc = query(&store, &output, 1, at, 1)
 	testing.expect(t, resumed_rc == sql.OK && resumed.rows[0].id == "1" && resumed.rows[0].status == "unknown")
@@ -573,7 +573,7 @@ test_sqlite_monitor_status_reads :: proc(t: ^testing.T) {
 		timestamp = base + 12_000_000_000,
 	}
 	if !testing.expect_value(t, db.begin(&store), sql.OK) do return
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &maintenance, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &maintenance, &output), sql.OK) do return
 	if !testing.expect_value(t, db.commit(&store), sql.OK) do return
 	continued, continued_rc := query(&store, &output, 1, at, 1, 1, 6)
 	testing.expect(t, continued_rc == sql.OK && len(continued.rows) == 1 && continued.rows[0].id == "2" && continued.rows[0].status == "healthy")

@@ -80,7 +80,7 @@ sqlite_command_model_apply :: proc(
 		timestamp = timestamp,
 		body      = wire[2:n],
 	}
-	if sqlite_execute_task_command(store, &request, &output) != sql.OK {db.rollback(store); return "execute command"}
+	if sqlite_execute_command(store, &request, &output) != sql.OK {db.rollback(store); return "execute command"}
 	if db.commit(store) != sql.OK {db.rollback(store); return "commit command"}
 	results: [8]pr.TransactionOperationResult
 	for id, i in ids {results[i] = {operations[i].op_type, id}}

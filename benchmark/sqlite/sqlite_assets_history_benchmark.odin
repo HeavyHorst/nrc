@@ -124,7 +124,7 @@ sqlite_assets_bench_writes :: proc(t: ^testing.T, store, reader: ^db.Store, n: i
 				defer db.destroy_command_output(&output)
 				start := clock.now_monotonic()
 				assert(db.begin(store) == sql.OK)
-				assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+				assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 				assert(db.commit(store) == sql.OK)
 				elapsed[phase] += i64(time.diff(start, clock.now_monotonic()))
 				if !testing.expect(t, output.count > 0) do return false
@@ -245,7 +245,7 @@ sqlite_assets_history_bench_seed :: proc(store: ^db.Store, n: int) {
 
 sqlite_assets_history_bench_read :: proc(t: ^testing.T, store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> bool {
 	if !testing.expect_value(t, db.begin(store), sql.OK) do return false
-	if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, request, output), sql.OK) {
+	if !testing.expect_value(t, nrc.sqlite_execute_command(store, request, output), sql.OK) {
 		db.rollback(store)
 		return false
 	}

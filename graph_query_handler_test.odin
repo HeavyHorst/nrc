@@ -89,7 +89,7 @@ worker_db_test_graph_walks :: proc(t: ^testing.T, c: ^NRC_Connection, edges: []p
 			limit = budget,
 		}; defer db.destroy_command_output(&output)
 		testing.expect_value(t, db.begin(store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
+		testing.expect_value(t, sqlite_execute_command(store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
 		testing.expect_value(t, output.count, budget == 1 ? 0 : 1)
 		sqlite_projection_test_assert(t, store, "SELECT count(*)=0 FROM sqlite_temp_master WHERE name IN ('nrc_graph_edges','nrc_rank_arcs')")
 		testing.expect_value(t, db.commit(store), sql.OK)
@@ -204,7 +204,7 @@ worker_db_test_graph_reads :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 			limit = budget + size_of(db.Command_Frame),
 		}; defer db.destroy_command_output(&output)
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), budget == 279 ? sql.TOOBIG : sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &request, &output), budget == 279 ? sql.TOOBIG : sql.OK)
 		testing.expect_value(t, output.count, budget == 279 ? 0 : 1)
 		sqlite_projection_test_assert(t, &store, "SELECT count(*)=0 FROM sqlite_temp_master WHERE name IN ('nrc_neighbors','nrc_common')")
 		testing.expect_value(t, db.rollback(&store), sql.OK)
@@ -314,7 +314,7 @@ test_sqlite_graph_visit_limits :: proc(t: ^testing.T) {
 				limit = budget,
 			}; defer db.destroy_command_output(&output)
 			testing.expect_value(t, db.begin(&store), sql.OK)
-			testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
+			testing.expect_value(t, sqlite_execute_command(&store, &request, &output), budget == 1 ? sql.TOOBIG : sql.OK)
 			testing.expect_value(t, output.count, budget == 1 ? 0 : 1)
 			sqlite_projection_test_assert(t, &store, "SELECT count(*)=0 FROM sqlite_temp_master WHERE name='nrc_graph_edges'")
 			testing.expect_value(t, db.commit(&store), sql.OK)
@@ -407,7 +407,7 @@ test_sqlite_graph_edge_scan_limit :: proc(t: ^testing.T) {
 			}; defer db.destroy_command_output(&output)
 			if !testing.expect_value(t, db.begin(&store), sql.OK) do return
 			over_limit := scan_rows > limit
-			testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), over_limit ? sql.INTERRUPT : sql.OK)
+			testing.expect_value(t, sqlite_execute_command(&store, &request, &output), over_limit ? sql.INTERRUPT : sql.OK)
 			sqlite_projection_test_assert(t, &store, "SELECT count(*)=0 FROM sqlite_temp_master WHERE name IN ('nrc_graph_edges','nrc_rank_arcs')")
 			if !testing.expect_value(t, db.rollback(&store), sql.OK) do return
 			if !testing.expect_value(t, output.count, over_limit ? 0 : 1) || over_limit do continue

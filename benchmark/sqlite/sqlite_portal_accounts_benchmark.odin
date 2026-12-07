@@ -100,7 +100,7 @@ sqlite_portal_bench_cases :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 			defer db.destroy_command_output(&output)
 			start := clock.now_monotonic()
 			assert(db.begin(store) == sql.OK)
-			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			elapsed += i64(time.diff(start, clock.now_monotonic()))
 			if !testing.expect(t, output.count == 1 && pr.get_opcode(output.frames[0].payload) == .S_PortalAccount) do return false

@@ -106,7 +106,7 @@ start_server_databases :: proc(server: ^NRC_Server, dir: string, generation: u64
 			SQLITE_PORT_BYTES,
 			SQLITE_RESULT_BYTES,
 			context.allocator,
-			command_handler = sqlite_execute_task_command,
+			command_handler = sqlite_execute_command,
 			validate_paths = true,
 			read_reserved_requests = 16,
 			read_reserved_bytes = 6 * mem.Megabyte,

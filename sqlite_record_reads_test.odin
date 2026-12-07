@@ -146,7 +146,7 @@ worker_db_test_record_reads :: proc(t: ^testing.T, c: ^NRC_Connection, path: cst
 	defer db.destroy_command_output(&output)
 	testing.expect_value(
 		t,
-		sqlite_execute_task_command(&store, &db.Request{workspace = c.workspace_id, actor = "alice", opcode = .C_GetAssetsByIDs, body = buffer[2:n]}, &output),
+		sqlite_execute_command(&store, &db.Request{workspace = c.workspace_id, actor = "alice", opcode = .C_GetAssetsByIDs, body = buffer[2:n]}, &output),
 		sql.OK,
 	)
 	testing.expect_value(t, db.commit(&store), sql.OK)

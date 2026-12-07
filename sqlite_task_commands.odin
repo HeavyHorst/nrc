@@ -175,7 +175,7 @@ sqlite_unblock_tasks :: proc(store: ^db.Store, request: ^db.Request, completed: 
 	}
 }
 
-sqlite_execute_task_command :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
+sqlite_execute_command :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if request.chronicle_access & pr.CHRONICLE_ACCESS_SERVICE != 0 && request.opcode != .C_Chronicle do return sql.CONSTRAINT
 	if request.operation == .Monitor_Maintenance do return sqlite_monitor_maintenance(store, request, output)
 	if request.opcode == .C_Chronicle do return sqlite_execute_chronicle(store, request, output)
@@ -222,7 +222,13 @@ sqlite_execute_task_command :: proc(store: ^db.Store, request: ^db.Request, outp
 		return sqlite_list_task_facets(store, request, output)
 	case .C_ListNoteProjects, .C_ListNoteTags:
 		return sqlite_list_note_facets(store, request, output)
+	case .C_UpdateTask, .C_MoveTask:
+		return sqlite_update_or_move_task(store, request, output)
 	}
+	return sql.MISUSE
+}
+
+sqlite_update_or_move_task :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	update: pr.UpdateTaskRequest
 	move: pr.MoveTaskRequest
 	attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment

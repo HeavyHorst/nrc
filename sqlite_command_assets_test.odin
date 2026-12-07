@@ -55,7 +55,7 @@ sqlite_command_special_asset_create :: proc(store: ^db.Store, kind: pr.AssetType
 		timestamp = 100,
 		body      = wire[2:n],
 	}
-	if sqlite_execute_task_command(store, &r, &output) != sql.OK {db.rollback(store); return "special asset command"}
+	if sqlite_execute_command(store, &r, &output) != sql.OK {db.rollback(store); return "special asset command"}
 	if db.commit(store) != sql.OK {db.rollback(store); return "special asset commit"}
 	seen := false
 	for frame in output.frames[:output.count] {

@@ -25,7 +25,7 @@ transaction_group_test_handler :: proc(store: ^db.Store, request: ^db.Request, o
 		chan.send(gate.entered, true); _, _ = chan.recv(gate.resume)
 	}
 	actual := request^; actual.body = request.body[size_of(pointer):]
-	return sqlite_execute_task_command(store, &actual, output)
+	return sqlite_execute_command(store, &actual, output)
 }
 
 @(test)

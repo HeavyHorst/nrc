@@ -209,7 +209,7 @@ sqlite_maintenance_bench_rearm :: proc(t: ^testing.T, writer: ^db.Store, s: ^sql
 
 sqlite_maintenance_bench_execute :: proc(writer: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if rc := db.begin(writer); rc != sql.OK do return rc
-	rc := nrc.sqlite_execute_task_command(writer, request, output)
+	rc := nrc.sqlite_execute_command(writer, request, output)
 	if rc == sql.OK do rc = db.commit(writer)
 	if rc != sql.OK && sql.get_autocommit(writer.db) == 0 do db.rollback(writer)
 	return rc

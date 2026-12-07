@@ -40,7 +40,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		body      = wire[2:n],
 	}
 	testing.expect_value(t, db.begin(&store), sql.OK)
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	rows: [18]pr.Monitor_Observation
 	for &row, i in rows {row = {fmt.aprintf("disk-%02d", i), 0, 42}}
@@ -56,7 +56,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 	}
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
 	testing.expect_value(t, db.begin(&store), sql.OK)
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	testing.expect_value(
 		t,
@@ -82,7 +82,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		body      = body[:],
 	}
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	frame := output.frames[0].payload
 	count, _ := endian.get_u16(frame[54:], .Big); next, _ := endian.get_u64(frame[46:], .Big)
 	testing.expect(t, count == 16 && next == 17)
@@ -100,7 +100,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 	}
 	endian.put_u64(body[12:], .Big, next)
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	frame = output.frames[0].payload
 	count, _ = endian.get_u16(frame[54:], .Big); next, _ = endian.get_u64(frame[46:], .Big)
 	id, _ := endian.get_u64(frame[56:], .Big)
@@ -108,7 +108,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 	// Exact staleness boundary, independent of whether maintenance has run.
 	endian.put_u64(body[36:], .Big, u64(base + 190_000_000_000))
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	frame = output.frames[0].payload
 	length, _ := endian.get_u16(frame[64:], .Big)
 	testing.expect_value(t, frame[66 + int(length)], 2)
@@ -125,7 +125,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 			endian.put_u64(body[20:], .Big, u64(base - 1)); endian.put_u64(body[28:], .Big, 2)
 		}
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
-		testing.expect_value(t, sqlite_execute_task_command(&store, &query, &output), sql.CONSTRAINT)
+		testing.expect_value(t, sqlite_execute_command(&store, &query, &output), sql.CONSTRAINT)
 		testing.expect_value(t, output.count, 0)
 	}
 	// Commit actual lifecycle commands/new runs between pages, rather than
@@ -139,7 +139,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		endian.put_u64(body[28:], .Big, sequence)
 		endian.put_u64(body[36:], .Big, u64(at - 1_000_000_000))
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+		if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 		cursor, _ := endian.get_u64(output.frames[0].payload[46:], .Big)
 		if !testing.expect(t, cursor != 0) do return
 		endian.put_u64(body[12:], .Big, cursor)
@@ -158,7 +158,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		}
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &mutation, &output), sql.OK) {db.rollback(&store); return}
+		if !testing.expect_value(t, sqlite_execute_command(&store, &mutation, &output), sql.OK) {db.rollback(&store); return}
 		testing.expect_value(t, db.commit(&store), sql.OK)
 		if change < 2 {
 			ack := output.frames[output.count - 1].payload
@@ -171,7 +171,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		}
 		// The old continuation must fail even if the affected row is on page two.
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
-		testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.CONSTRAINT)
+		testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.CONSTRAINT)
 		testing.expect_value(t, output.count, 0)
 		// Restart with the new fence, then read the second page and check the
 		// changed instance: paused, unknown after resume, healthy after a new run.
@@ -179,12 +179,12 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		endian.put_u64(body[20:], .Big, u64(revision))
 		endian.put_u64(body[28:], .Big, sequence)
 		endian.put_u64(body[36:], .Big, u64(at))
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+		if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 		cursor, _ = endian.get_u64(output.frames[0].payload[46:], .Big)
 		if !testing.expect(t, cursor != 0) do return
 		endian.put_u64(body[12:], .Big, cursor)
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+		if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 		page := output.frames[0].payload
 		page_count, _ := endian.get_u16(page[54:], .Big)
 		position, found := 56, false
@@ -216,7 +216,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		body      = history[:],
 	}
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	first := output.frames[0].payload
 	captured, _ := endian.get_i64(first[30:], .Big)
 	next_cursor, _ := endian.get_u64(first[46:], .Big)
@@ -237,7 +237,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 			4 * 1024 * 1024,
 			1024 * 1024,
 			context.allocator,
-			command_handler = sqlite_execute_task_command,
+			command_handler = sqlite_execute_command,
 		)
 		if !testing.expect_value(t, start_err, .None) do return
 		defer {db.finish_submissions(&executor.ports[0]); db.join_executor(executor); db.destroy_executor(executor)}
@@ -311,14 +311,14 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		for reversal in ([3]i64{1, 255_477, 304_914}) {
 			sim.world.now = time.Duration(captured - NRC_SIM_TIME_EPOCH_NANOS - reversal)
 			db.destroy_command_output(&output); output.limit = 1024 * 1024
-			testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK)
+			testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK)
 		}
 		sim.world.now = time.Duration(captured - NRC_SIM_TIME_EPOCH_NANOS + 600_000_000_000)
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
-		testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK)
+		testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK)
 	}
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	last := output.frames[0].payload
 	last_at, _ := endian.get_i64(last[30:], .Big)
 	last_count, _ := endian.get_u16(last[54:], .Big)
@@ -345,7 +345,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 			endian.put_u64(history[28:], .Big, u64(captured)); endian.put_u64(history[12:], .Big, 999)
 		}
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
-		testing.expect_value(t, sqlite_execute_task_command(&store, &query, &output), sql.CONSTRAINT)
+		testing.expect_value(t, sqlite_execute_command(&store, &query, &output), sql.CONSTRAINT)
 		testing.expect_value(t, output.count, 0)
 	}
 	endian.put_u64(history[12:], .Big, saved_id)
@@ -355,14 +355,14 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 	for _ in 0 ..< 2 {
 		db.destroy_command_output(&output); output.limit = 1024 * 1024
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
+		if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
 		testing.expect_value(t, db.commit(&store), sql.OK)
 	}
 	endian.put_u64(history[12:], .Big, 0)
 	endian.put_u64(history[28:], .Big, 0)
 	history[36] = 0
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 	remaining, _ := endian.get_u64(output.frames[0].payload[22:], .Big)
 	testing.expect_value(t, remaining, 2)
 	// Reject a capture on its second page, after earlier page/state writes.
@@ -388,7 +388,7 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 	}
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
 	testing.expect_value(t, db.begin(&store), sql.OK)
-	testing.expect_value(t, sqlite_execute_task_command(&store, &mutation, &output), sql.CONSTRAINT)
+	testing.expect_value(t, sqlite_execute_command(&store, &mutation, &output), sql.CONSTRAINT)
 	testing.expect_value(t, db.rollback(&store), sql.OK)
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
 	state_body := history[:12]
@@ -398,13 +398,13 @@ test_sqlite_monitor_availability_snapshot :: proc(t: ^testing.T) {
 		actor     = "checker",
 		body      = state_body,
 	}
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &state_request, &output), sql.OK) do return
+	if !testing.expect_value(t, sqlite_execute_command(&store, &state_request, &output), sql.OK) do return
 	remaining, _ = endian.get_u64(output.frames[0].payload[22:], .Big)
 	testing.expect_value(t, remaining, 2)
 	testing.expect_value(t, sql.exec(store.db, "DROP TRIGGER reject_snapshot", nil, nil, nil), sql.OK)
 	db.destroy_command_output(&output); output.limit = 1024 * 1024
 	testing.expect_value(t, db.begin(&store), sql.OK)
-	if !testing.expect_value(t, sqlite_execute_task_command(&store, &mutation, &output), sql.OK) {db.rollback(&store); return}
+	if !testing.expect_value(t, sqlite_execute_command(&store, &mutation, &output), sql.OK) {db.rollback(&store); return}
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	ack := output.frames[output.count - 1].payload
 	testing.expect(t, pr.get_opcode(ack) == .S_MonitorRunApplied && ack[22] == 0)
@@ -444,7 +444,7 @@ when NRC_SIMULATION {
 			body      = wire[2:n],
 		}
 		testing.expect_value(t, db.begin(&store), sql.OK)
-		if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
+		if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
 		testing.expect_value(t, db.commit(&store), sql.OK)
 		history: [37]byte
 		endian.put_u64(history[4:], .Big, 1)
@@ -460,7 +460,7 @@ when NRC_SIMULATION {
 			testing.expect_value(t, nrc_time_unix_nanos(), at)
 			db.destroy_command_output(&output); output.limit = 1024 * 1024
 			testing.expect_value(t, db.begin(&store), sql.OK)
-			if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
+			if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
 			testing.expect_value(t, db.commit(&store), sql.OK)
 			body := output.frames[0].payload
 			id, _ := endian.get_u64(body[len(body) - 9:], .Big)
@@ -471,18 +471,18 @@ when NRC_SIMULATION {
 				endian.put_u64(history[28:], .Big, u64(at)); history[36] = 1
 				db.destroy_command_output(&output); output.limit = 1024 * 1024
 				testing.expect_value(t, db.begin(&store), sql.OK)
-				if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
+				if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
 				testing.expect_value(t, db.commit(&store), sql.OK)
 				endian.put_u64(history[12:], .Big, 0); endian.put_u64(history[28:], .Big, 0); history[36] = 0
 				db.destroy_command_output(&output); output.limit = 1024 * 1024
-				if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) do return
+				if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) do return
 				retained, _ := endian.get_u64(output.frames[0].payload[len(output.frames[0].payload) - 9:], .Big)
 				testing.expect_value(t, retained, id)
 			}
 			endian.put_u64(history[12:], .Big, id); endian.put_u64(history[28:], .Big, u64(at)); history[36] = 1
 			db.destroy_command_output(&output); output.limit = 1024 * 1024
 			testing.expect_value(t, db.begin(&store), sql.OK)
-			if !testing.expect_value(t, sqlite_execute_task_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
+			if !testing.expect_value(t, sqlite_execute_command(&store, &r, &output), sql.OK) {db.rollback(&store); return}
 			testing.expect_value(t, db.commit(&store), sql.OK)
 			endian.put_u64(history[12:], .Big, 0); endian.put_u64(history[28:], .Big, 0); history[36] = 0
 			previous = id

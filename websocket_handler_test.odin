@@ -575,7 +575,7 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 			4096,
 			context.allocator,
 			create_databases = true,
-			command_handler = sqlite_execute_task_command,
+			command_handler = sqlite_execute_command,
 		)
 		if !testing.expect_value(t, start_err, .None) do return
 		defer db.destroy_executor(executor)
