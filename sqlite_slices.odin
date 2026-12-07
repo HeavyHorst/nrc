@@ -11,149 +11,17 @@ sqlite_list_slices :: proc(store: ^db.Store, request: ^db.Request, output: ^db.C
 	req, err := pr.parseListTaskSlicesRequest(request.body)
 	if err != nil || req.conv_id != 0 do return sql.CONSTRAINT
 	if rc := db.finalize_slices(store); rc != sql.OK do return rc
-	if !req.has_name do return sqlite_list_slices_indexed(store, request, output, req)
-	msg := pr.TaskSliceList {
-		success        = true,
-		correlation_id = req.correlation_id,
-	}
-	with_counts := !req.has_cursor && !req.has_owner && !req.has_name && !req.has_group && len(req.project) == 0
-	name := strings.to_lower(string(req.name)); defer delete(name)
-	// Sort derived rows on disk, not a workspace-sized array of member records.
-	defer sql.exec(store.db, "DELETE FROM temp.nrc_slices", nil, nil, nil)
-	rc := sql.exec(
-		store.db,
-		`CREATE TEMP TABLE IF NOT EXISTS nrc_slices(id BLOB PRIMARY KEY,name BLOB,owner BLOB,closed INTEGER,sort_at INTEGER,
- backlog INTEGER,todo INTEGER,in_progress INTEGER,done INTEGER,blocked INTEGER,notes INTEGER,files INTEGER,tickets INTEGER,oldest INTEGER,last_moved INTEGER) WITHOUT ROWID;
- CREATE INDEX IF NOT EXISTS temp.nrc_slices_order ON nrc_slices(closed,sort_at DESC,id);
- DELETE FROM temp.nrc_slices;`,
-		nil,
-		nil,
-		nil,
-	)
-	if rc != sql.OK do return rc
-	group := req.has_group ? " AND m.group_id=?6" : ""
-	index := req.has_group ? " INDEXED BY slice_group_page" : ""
-	closed_scope := " AND (?4 OR m.closed=0)"
-	if req.has_group && !req.include_closed do closed_scope = " AND m.closed=0"
-	query := fmt.aprintf(
-		`SELECT m.asset_id,m.name,m.owner,m.closed,m.sort_at FROM slice_metadata m%s
- WHERE m.workspace=?1 AND (NOT ?2 OR m.owner=?3)%s%s`,
-		index,
-		closed_scope,
-		group,
-	)
-	defer delete(query)
-	c_query := strings.clone_to_cstring(query); defer delete(c_query)
-	s: ^sql.Statement
-	rc = sql.prepare_v2(store.db, c_query, -1, &s, nil)
-	if rc != sql.OK do return rc
-	defer sql.finalize(s)
-	if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
-	if rc = sql.bind_int64(s, 2, req.has_owner ? 1 : 0); rc != sql.OK do return rc
-	if rc = sql.bind_bytes(s, 3, req.owner); rc != sql.OK do return rc
-	if rc = sql.bind_int64(s, 4, req.include_closed || with_counts ? 1 : 0); rc != sql.OK do return rc
-	if req.has_group {if rc = sql.bind_id(s, 6, req.group_id); rc != sql.OK do return rc}
-	summary: ^sql.Statement
-	rc = sql.prepare_v2(
-		store.db,
-		`SELECT backlog,todo,in_progress,done,blocked,notes,files,tickets,oldest,last_moved,
- max(backlog,todo,in_progress,done,blocked,notes,files,tickets)>65535,
- EXISTS(SELECT 1 FROM slice_projects WHERE workspace=?1 AND slice_id=?2 AND project=?3)
- FROM slice_summaries WHERE workspace=?1 AND slice_id=?2`,
-		-1,
-		&summary,
-		nil,
-	)
-	if rc != sql.OK do return rc
-	defer sql.finalize(summary)
-	if rc = sql.bind_bytes(summary, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
-	if rc = sql.bind_bytes(summary, 3, req.project); rc != sql.OK do return rc
-	insert: ^sql.Statement
-	rc = sql.prepare_v2(store.db, "INSERT INTO temp.nrc_slices VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", -1, &insert, nil)
-	if rc != sql.OK do return rc
-	defer sql.finalize(insert)
-	for {
-		rc = sql.step(s); if rc == sql.DONE do break
-		if rc != sql.ROW do return rc
-		id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
-		if req.has_name {
-			lower := strings.to_lower(string(sql.column_bytes_view(s, 1)))
-			matches := strings.contains(lower, name); delete(lower)
-			if !matches do continue
-		}
-		entry := pr.TaskSlice {
-			slice_id = id,
-			name     = sql.column_bytes_view(s, 1),
-			owner    = sql.column_bytes_view(s, 2),
-		}
-		closed := sql.column_int64(s, 3) != 0
-		if closed do entry.flags += pr.TaskSliceFlag_CLOSED
-		project_matches := len(req.project) == 0
-		if rc = sql.bind_id(summary, 2, id); rc != sql.OK do return rc
-		rc = sql.step(summary)
-		if rc != sql.ROW do return rc == sql.DONE ? sql.CORRUPT : rc
-		for dest, i in ([8]^u16{&entry.backlog, &entry.todo, &entry.in_progress, &entry.done, &entry.blocked, &entry.notes, &entry.files, &entry.tickets}) do dest^ = u16(sql.column_int64(summary, c.int(i)))
-		entry.oldest_active_at = sql.column_int64(summary, 8); entry.last_moved_at = sql.column_int64(summary, 9)
-		overflow := sql.column_int64(summary, 10) != 0
-		project_matches = project_matches || sql.column_int64(summary, 11) != 0
-		if rc = sql.reset(summary); rc != sql.OK do return rc
-		if !project_matches do continue
-		if overflow {
-			msg = pr.TaskSliceList {
-				correlation_id = req.correlation_id,
-				error          = transmute([]byte)string("Slice listing representation limit exceeded: member category exceeds 65535"),
-			}
-			buf, frame_rc := db.command_frame(output, pr.getSizeTaskSliceList(msg)); if frame_rc != sql.OK do return frame_rc
-			return pr.serializeTaskSliceList(msg, buf) == len(buf) ? sql.OK : sql.CONSTRAINT
-		}
-		if closed && !req.include_closed do continue
-		if msg.total_count == max(u32) do return sql.TOOBIG
-		msg.total_count += 1
-		if rc = sql.bind_id(insert, 1, id); rc != sql.OK do return rc
-		if rc = sql.bind_bytes(insert, 2, entry.name); rc != sql.OK do return rc
-		if rc = sql.bind_bytes(insert, 3, entry.owner); rc != sql.OK do return rc
-		for value, i in ([12]i64{closed ? 1 : 0, sql.column_int64(s, 4), i64(entry.backlog), i64(entry.todo), i64(entry.in_progress), i64(entry.done), i64(entry.blocked), i64(entry.notes), i64(entry.files), i64(entry.tickets), entry.oldest_active_at, entry.last_moved_at}) {
-			if rc = sql.bind_int64(insert, c.int(i + 4), value); rc != sql.OK do return rc
-		}
-		if rc = sql.step(insert); rc != sql.DONE do return rc
-		if rc = sql.reset(insert); rc != sql.OK do return rc
-	}
-	if with_counts {
-		counts: ^sql.Statement
-		rc = sql.prepare_v2(
-			store.db,
-			"SELECT coalesce(sum(total),0),coalesce(sum(covered),0) FROM workspace_task_counts WHERE workspace=?1 AND status!=?2",
-			-1,
-			&counts,
-			nil,
-		)
-		if rc != sql.OK do return rc
-		defer sql.finalize(counts)
-		if rc = sql.bind_bytes(counts, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
-		if rc = sql.bind_int64(counts, 2, i64(pr.TaskStatus.Note)); rc != sql.OK do return rc
-		if rc = sql.step(counts); rc != sql.ROW do return rc
-		total := sql.column_int64(counts, 0); covered := sql.column_int64(counts, 1)
-		if total > i64(max(u32)) do return sql.TOOBIG
-		msg.assigned_tasks = u32(covered); msg.unassigned_tasks = u32(total - covered)
-	}
-	rows: ^sql.Statement
-	rc = sql.prepare_v2(
-		store.db,
-		`SELECT * FROM temp.nrc_slices WHERE NOT ?1 OR closed>?2 OR
- (closed=?2 AND (sort_at<?3 OR (sort_at=?3 AND id>?4))) ORDER BY closed,sort_at DESC,id LIMIT ?5`,
-		-1,
-		&rows,
-		nil,
-	)
-	if rc != sql.OK do return rc
-	defer sql.finalize(rows)
-	if rc = sql.bind_int64(rows, 1, req.has_cursor ? 1 : 0); rc != sql.OK do return rc
-	if rc = sql.bind_int64(rows, 2, req.cursor_closed ? 1 : 0); rc != sql.OK do return rc
-	if rc = sql.bind_int64(rows, 3, req.cursor_sort_at); rc != sql.OK do return rc
-	if rc = sql.bind_id(rows, 4, req.cursor_slice_id); rc != sql.OK do return rc
-	if rc = sql.bind_int64(rows, 5, i64(req.limit) + 1); rc != sql.OK do return rc
-	return sqlite_slice_page(store, request, rows, req, msg, output)
+	if req.has_name do return sqlite_search_slices(store, request, output, req)
+	return sqlite_list_slices_indexed(store, request, output, req)
 }
+
+sqlite_slice_list_error :: proc(output: ^db.Command_Output, correlation: u32, message: string) -> c.int {
+	msg := pr.TaskSliceList{correlation_id=correlation, error=transmute([]byte)message}
+	buf, rc := db.command_frame(output, pr.getSizeTaskSliceList(msg)); if rc != sql.OK do return rc
+	return pr.serializeTaskSliceList(msg, buf) == len(buf) ? sql.OK : sql.CONSTRAINT
+}
+
+SLICE_SUMMARY_OVERFLOW :: "Slice listing representation limit exceeded: member category exceeds 65535"
 
 sqlite_slice_page :: proc(
 	store: ^db.Store,
@@ -205,7 +73,12 @@ sqlite_slice_page :: proc(
 		entry.slice_id, rc = sql.column_id(rows, 0); if rc != sql.OK do return rc
 		closed := sql.column_int64(rows, 3) != 0
 		if closed do entry.flags += pr.TaskSliceFlag_CLOSED
-		for dest, i in ([8]^u16{&entry.backlog, &entry.todo, &entry.in_progress, &entry.done, &entry.blocked, &entry.notes, &entry.files, &entry.tickets}) do dest^ = u16(sql.column_int64(rows, c.int(i + 5)))
+		if req.has_name && sql.column_int64(rows, 15) != 0 do return sql.CORRUPT
+		for dest, i in ([8]^u16{&entry.backlog, &entry.todo, &entry.in_progress, &entry.done, &entry.blocked, &entry.notes, &entry.files, &entry.tickets}) {
+			value := sql.column_int64(rows, c.int(i + 5))
+			if value > i64(max(u16)) do return sqlite_slice_list_error(output, req.correlation_id, SLICE_SUMMARY_OVERFLOW)
+			dest^ = u16(value)
+		}
 		entry.oldest_active_at = sql.column_int64(rows, 13); entry.last_moved_at = sql.column_int64(rows, 14)
 		entry_size := pr.getSizeTaskSlice(entry) + (req.include_reviews ? 4 : 0) + (req.include_groups ? 8 : 0)
 		if size + entry_size > budget {if len(entries) == 0 do return sql.TOOBIG; msg.has_more = true; break}
@@ -232,8 +105,7 @@ sqlite_slice_page :: proc(
 	return pr.serializeTaskSliceList(msg, buf) == len(buf) ? sql.OK : sql.CONSTRAINT
 }
 
-// Named substring searches retain the Unicode-aware path above. Ordinary
-// pages seek the durable ordering index before fetching record fields.
+// Ordinary pages seek the durable ordering index before fetching record fields.
 sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output, req: pr.ListTaskSlicesRequest) -> c.int {
 	msg := pr.TaskSliceList {
 		success        = true,
@@ -310,14 +182,7 @@ sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, outpu
 	if req.has_group {if rc = sql.bind_id(count, 10, req.group_id); rc != sql.OK do return rc}
 	if rc = sql.step(count); rc != sql.ROW do return rc
 	if sql.column_int64(count, 2) != 0 do return sql.CORRUPT
-	if sql.column_int64(count, 1) != 0 {
-		msg = {
-			correlation_id = req.correlation_id,
-			error          = transmute([]byte)string("Slice listing representation limit exceeded: member category exceeds 65535"),
-		}
-		buf, status := db.command_frame(output, pr.getSizeTaskSliceList(msg)); if status != sql.OK do return status
-		return pr.serializeTaskSliceList(msg, buf) == len(buf) ? sql.OK : sql.CONSTRAINT
-	}
+	if sql.column_int64(count, 1) != 0 do return sqlite_slice_list_error(output, req.correlation_id, SLICE_SUMMARY_OVERFLOW)
 	total := sql.column_int64(count, 0)
 	if total > i64(max(u32)) do return sql.TOOBIG
 	msg.total_count = u32(total)

@@ -115,3 +115,40 @@ test_slice_deltas_batch_savepoint_and_deleted_extrema :: proc(t: ^testing.T) {
 	value, status = scalar(&store, "SELECT sort_at=17 FROM slice_metadata")
 	testing.expect(t, status == sql.OK && value == 1)
 }
+
+@(test)
+test_slice_rebuild_repairs_search_without_moving_surviving_documents :: proc(t: ^testing.T) {
+	dir, path := test_database_path(t); if path == nil do return
+	defer test_remove_database(dir, path)
+	store, rc := open(path, create = true); if !testing.expect_value(t, rc, sql.OK) do return
+	defer close(&store)
+	assert(begin(&store) == sql.OK)
+	assert(execute(&store, `
+ INSERT INTO assets VALUES
+ (x'77',x'0000000000000001',11,0,zeroblob(8),x'',0,0,0,0,x'',x''),
+ (x'77',x'0000000000000002',11,0,zeroblob(8),x'',0,0,0,0,x'',x'');
+ INSERT INTO slice_metadata(workspace,asset_id,name,owner,outcome,closed,closed_at,closed_by) VALUES
+ (x'77',x'0000000000000001',CAST('Äpfel' AS BLOB),x'',x'',0,0,x''),
+ (x'77',x'0000000000000002',CAST('Birne' AS BLOB),x'',x'',0,0,x'');`) == sql.OK)
+	assert(commit(&store) == sql.OK)
+	apples :: "SELECT coalesce(max(rowid),0) FROM slice_name_trigrams WHERE slice_name_trigrams MATCH 'äpf'"
+	pears :: "SELECT coalesce(max(rowid),0) FROM slice_name_trigrams WHERE slice_name_trigrams MATCH 'bir'"
+	docid, status := scalar(&store, apples)
+	if !testing.expect(t, status == sql.OK && docid > 0) do return
+	old_pear, pear_status := scalar(&store, pears)
+	if !testing.expect(t, pear_status == sql.OK && old_pear > 0) do return
+	assert(begin(&store) == sql.OK)
+	assert(execute(&store, `DELETE FROM slice_name_docs WHERE asset_id=x'0000000000000002';
+ UPDATE slice_name_docs SET name_lower=CAST('stale' AS BLOB);
+ INSERT INTO slice_name_trigrams(slice_name_trigrams) VALUES('delete-all');`) == sql.OK)
+	missing, missing_status := scalar(&store, apples)
+	testing.expect(t, missing_status == sql.OK && missing == 0)
+	if !testing.expect_value(t, rebuild_slices(&store), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	repaired, repaired_status := scalar(&store, apples)
+	testing.expect(t, repaired_status == sql.OK && repaired == docid)
+	recreated, recreated_status := scalar(&store, pears)
+	testing.expect(t, recreated_status == sql.OK && recreated > old_pear)
+	value, value_status := scalar(&store, "SELECT count(*) FROM slice_name_docs WHERE name_lower=CAST('äpfel' AS BLOB)")
+	testing.expect(t, value_status == sql.OK && value == 1)
+}

@@ -4,6 +4,7 @@ import "core:encoding/endian"
 import "core:fmt"
 import "core:hash/xxhash"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import pr "protocol"
@@ -164,6 +165,84 @@ test_sqlite_storage_layout_gate_rejects_incomplete_generation :: proc(t: ^testin
 	testing.expect(t, os.remove(missing) == nil)
 	_, ok := sqlite_storage_layout_gate(dir, 4)
 	testing.expect(t, !ok)
+}
+
+@(test)
+test_slice_name_migration_preflights_entire_generation_and_resumes :: proc(t: ^testing.T) {
+	dir := storage_layout_test_setup("slice-name-migration")
+	defer os.remove_all(dir)
+	generation :: u64(13)
+	m := storage_layout_test_manifest(generation)
+	m.mode = .SQLite_V1
+	assert(storage_layout_test_write_manifest(dir, m))
+	root := sharded_generation_path(dir, generation); defer delete(root)
+	assert(os.make_directory(root) == nil)
+	first := sqlite_shard_path(dir, generation, 0); defer delete(first)
+	last := sqlite_shard_path(dir, generation, 255); defer delete(last)
+	extra := sqlite_shard_path(dir, generation, 256); defer delete(extra)
+	seed := strings.clone_to_cstring(first); defer delete(seed)
+	first_leaf := sharded_shard_path(root, 0); defer delete(first_leaf)
+	assert(os.make_directory(first_leaf) == nil)
+	database: ^sql.Database
+	assert(sql.open_v2(seed, &database, sql.OPEN_CREATE | sql.OPEN_READWRITE, nil) == sql.OK)
+	assert(sql.exec(database, `PRAGMA journal_mode=WAL; PRAGMA application_id=0x4e524351; PRAGMA user_version=39;
+ CREATE TABLE slice_metadata(workspace BLOB,asset_id BLOB,owner BLOB,group_id BLOB,closed INTEGER,name BLOB);
+ INSERT INTO slice_metadata VALUES(x'77',x'0000000000000001',x'',zeroblob(8),0,CAST('Äpfel' AS BLOB));`, nil, nil, nil) == sql.OK)
+	assert(sql.close(database) == sql.OK)
+	data, err := os.read_entire_file(first, context.allocator); defer delete(data)
+	assert(err == nil)
+	for shard in 1 ..= LOGICAL_SHARD_COUNT {
+		leaf := sharded_shard_path(root, shard); defer delete(leaf)
+		path := sqlite_shard_path(dir, generation, shard); defer delete(path)
+		assert(os.make_directory(leaf) == nil)
+		if shard != 255 do assert(os.write_entire_file(path, data) == nil)
+	}
+	// The old wildcard accepted 256 files but shard 255 was absent.
+	testing.expect(t, !sqlite_migrate_slice_name_search(dir))
+	testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true), i64(39))
+	assert(os.rename(extra, last) == nil)
+
+	manifest_path := storage_layout_path(dir, STORAGE_LAYOUT_MANIFEST_NAME); defer delete(manifest_path)
+	manifest, manifest_err := os.read_entire_file(manifest_path, context.allocator); defer delete(manifest)
+	assert(manifest_err == nil)
+	manifest[32] ~= 1
+	assert(os.write_entire_file(manifest_path, manifest) == nil)
+	testing.expect(t, !sqlite_migrate_slice_name_search(dir))
+	testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true), i64(39))
+	assert(storage_layout_test_write_manifest(dir, m))
+
+	last_name := strings.clone_to_cstring(last); defer delete(last_name)
+	assert(sql.open_v2(last_name, &database, sql.OPEN_READWRITE, nil) == sql.OK)
+	assert(sql.exec(database, "PRAGMA application_id=1", nil, nil, nil) == sql.OK)
+	assert(sql.close(database) == sql.OK)
+	testing.expect(t, !sqlite_migrate_slice_name_search(dir))
+	testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true), i64(39))
+	assert(os.write_entire_file(last, data) == nil)
+
+	lock, locked := acquire_data_directory_lock(dir)
+	assert(locked)
+	testing.expect(t, !sqlite_migrate_slice_name_search(dir))
+	testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true), i64(39))
+	release_data_directory_lock(&lock)
+
+	// A late shard marked 40 but missing any part of the search schema must
+	// not let the migration commit the earlier version-39 shards.
+	assert(sqlite_slice_name_migration_shard(last, upgrade = true) == 40)
+	assert(sql.open_v2(last_name, &database, sql.OPEN_READWRITE, nil) == sql.OK)
+	assert(sql.exec(database, "DROP TRIGGER slice_name_rename", nil, nil, nil) == sql.OK)
+	assert(sql.close(database) == sql.OK)
+	testing.expect(t, !sqlite_migrate_slice_name_search(dir))
+	testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true), i64(39))
+	assert(os.write_entire_file(last, data) == nil)
+
+	// Start with a mixed generation, as after an interrupted run.
+	assert(sqlite_slice_name_migration_shard(last, upgrade = true) == 40)
+	if !testing.expect(t, sqlite_migrate_slice_name_search(dir)) do return
+	if !testing.expect(t, sqlite_migrate_slice_name_search(dir)) do return
+	assert(sql.open_v2(last_name, &database, sql.OPEN_READONLY, nil) == sql.OK)
+	defer sql.close(database)
+	result, rc := sqlite_slice_name_migration_scalar(database, "SELECT count(*) FROM slice_name_trigrams WHERE slice_name_trigrams MATCH 'äpf'")
+	testing.expect(t, rc == sql.OK && result == 1)
 }
 
 @(test)

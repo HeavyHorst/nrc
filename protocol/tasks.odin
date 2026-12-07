@@ -1380,9 +1380,9 @@ ListTaskSlicesRequest :: struct {
 	has_name:        bool,
 	name:            []byte,
 	limit:           u16,
-	// The cursor is the last slice of the previous page, carried in the register's
-	// own order: closure, then movement, then ID. Closure is part of the key
-	// because closed slices sink below the active ones.
+	// Copy the last page's cursor with the same filters. The register orders
+	// by closure, movement and ID; name search uses a negated document ID
+	// in cursor_sort_at instead of movement.
 	has_cursor:      bool,
 	cursor_closed:   bool,
 	cursor_sort_at:  i64,

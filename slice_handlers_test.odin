@@ -303,6 +303,99 @@ test_slice_groups_dissolve_without_deleting_slices :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_slice_name_search_keeps_cursor_across_probe_and_fts :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-slice-name-*", context.allocator)
+	if !testing.expect(t, err == nil) do return
+	defer {os.remove_all(dir); delete(dir)}
+	name := fmt.aprintf("%s/shard.sqlite3", dir); defer delete(name)
+	path := strings.clone_to_cstring(name); defer delete(path)
+	store, rc := db.open(path, create = true)
+	if !testing.expect_value(t, rc, sql.OK) do return
+	defer db.close(&store)
+	assert(db.begin(&store) == sql.OK)
+	group := pr.Asset{asset_id=900, asset_type=.SliceGroup, preview=slice_test_bytes("Search group")}
+	assert(sqlite_put_asset(&store, "w", &group) == sql.OK)
+	for id in 1 ..= 50 {
+		preview := `{"version":2,"name":"Distractor","owner":"alice","group_id":"900"}`
+		if id <= 3 do preview = `{"version":2,"name":"ÄPF \"x\"","owner":"alice","group_id":"900"}`
+		if id == 4 do preview = `{"version":2,"name":"ÄPF \"x\"","owner":"alice","group_id":"900","closed":true}`
+		asset := slice_test_slice_asset(u64(id), preview, i64(1000 - id))
+		assert(sqlite_put_asset(&store, "w", &asset) == sql.OK)
+	}
+	other := slice_test_slice_asset(3, `{"version":1,"name":"ÄPF \"x\"","owner":"alice"}`)
+	assert(sqlite_put_asset(&store, "other", &other) == sql.OK)
+	assert(db.commit(&store) == sql.OK)
+	used_fts: bool
+	assert(slice_test_trace(store.db, 2, proc "c" (_: c.uint, data, statement, _: rawptr) -> c.int {
+		context = runtime.default_context()
+		if strings.contains(string(slice_test_sql((^sql.Statement)(statement))), "slice_name_trigrams MATCH") do (^bool)(data)^ = true
+		return 0
+	}, &used_fts) == sql.OK)
+	defer slice_test_trace(store.db, 0, nil, nil)
+	for mode in 0 ..< 3 {
+		// Keep the hits the same while making either owner or group selective.
+		if mode != 0 {
+			assert(db.begin(&store) == sql.OK)
+			edit := cstring(`UPDATE slice_metadata SET owner=x'626f62' WHERE workspace=x'77' AND asset_id>x'0000000000000004'`)
+			if mode == 2 do edit = `UPDATE slice_metadata SET owner=x'616c696365', group_id=zeroblob(8)
+ WHERE workspace=x'77' AND asset_id>x'0000000000000004'`
+			assert(sql.exec(store.db, edit, nil, nil, nil) == sql.OK)
+			assert(db.commit(&store) == sql.OK)
+		}
+		q := pr.ListTaskSlicesRequest{limit=2, has_name=true, name=slice_test_bytes(`äpf "x"`), has_owner=true,
+			owner=slice_test_bytes("alice"), has_group=true, group_id=900, include_groups=true}
+		for ids in ([2][]u64{{3, 2}, {1}}) {
+			wire: [128]byte
+			n := pr.serializeListTaskSlicesRequest(q, wire[:]); assert(n > 2)
+			request := db.Request{workspace="w", opcode=.C_ListTaskSlices, body=wire[2:n]}
+			output := db.Command_Output{limit=4096}; defer db.destroy_command_output(&output)
+			used_fts = false
+			assert(db.begin(&store) == sql.OK)
+			if !testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK) do return
+			assert(db.commit(&store) == sql.OK)
+			// Only the broad first page needs FTS. Continuing that page must
+			// switch to the narrow range without changing cursor order.
+			testing.expect_value(t, used_fts, mode == 0 && !q.has_cursor)
+			if !testing.expect_value(t, output.count, 1) do return
+			page, parse_err := pr.parseTaskSliceList(output.frames[0].payload); defer delete(page.slices)
+			if !testing.expect(t, parse_err == nil && page.success && page.total_count == 0 && len(page.slices) == len(ids)) do return
+			for id, i in ids {
+				testing.expect_value(t, page.slices[i].slice_id, id)
+				testing.expect_value(t, page.slices[i].group_id, u64(900))
+			}
+			testing.expect_value(t, page.has_more, !q.has_cursor)
+			testing.expect(t, page.next_cursor_sort_at < 0)
+			q.has_cursor = true
+			q.cursor_sort_at = page.next_cursor_sort_at
+			q.cursor_slice_id = page.next_cursor_slice_id
+		}
+	}
+	// Below this cursor, the owner has 31 candidates and the group has none.
+	// Both samples are short, but probing the owner would exhaust the budget.
+	for q, i in ([2]pr.ListTaskSlicesRequest{
+		{limit=1, has_name=true, name=slice_test_bytes("zzz"), has_owner=true, owner=slice_test_bytes("alice"),
+			has_group=true, group_id=901, has_cursor=true, cursor_sort_at=-32, cursor_slice_id=32},
+		{limit=1, has_name=true, name=slice_test_bytes("äpf")},
+	}) {
+		wire: [128]byte
+		n := pr.serializeListTaskSlicesRequest(q, wire[:]); assert(n > 2)
+		// A workspace-only search in a one-row workspace need not touch shard-wide FTS.
+		request := db.Request{workspace=i == 0 ? "w" : "other", opcode=.C_ListTaskSlices, body=wire[2:n]}
+		output := db.Command_Output{limit=4096}; defer db.destroy_command_output(&output)
+		used_fts = false
+		assert(db.begin(&store) == sql.OK)
+		if !testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK) do return
+		assert(db.commit(&store) == sql.OK)
+		testing.expect_value(t, used_fts, false)
+		if !testing.expect_value(t, output.count, 1) do return
+		page, parse_err := pr.parseTaskSliceList(output.frames[0].payload); defer delete(page.slices)
+		if !testing.expect(t, parse_err == nil && page.success && !page.has_more) do return
+		if !testing.expect_value(t, len(page.slices), i) do return
+		if i != 0 do testing.expect_value(t, page.slices[0].slice_id, u64(3))
+	}
+}
+
+@(test)
 test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-slice-page-*", context.allocator)
 	if !testing.expect(t, err == nil) do return
@@ -337,7 +430,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 					work[2] += int(slice_test_status(s, 4, 0))
 				} else if strings.has_prefix(query, "SELECT\n coalesce((SELECT sum(ungrouped)") {
 					work[2] += int(slice_test_status(s, 4, 0))
-				} else if strings.has_prefix(query, "SELECT m.asset_id,m.name,m.owner,m.closed,m.sort_at") && strings.contains(query, "m.group_id=?6") {
+				} else if strings.contains(query, "slice_name_docs d INDEXED BY slice_docs_group") {
 					work[3] += int(slice_test_status(s, 4, 0))
 				}
 				return 0
@@ -457,7 +550,7 @@ test_slice_page_skips_closed_index_range :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, output.count, 1) do return
 		page, err := pr.parseTaskSliceList(output.frames[0].payload); defer delete(page.slices)
 		if !testing.expect_value(t, err, nil) || !testing.expect_value(t, len(page.slices), 1) do return
-		testing.expect_value(t, page.total_count, mode == 5 ? u32(9999) : (mode < 2 ? 2 : 1))
+		testing.expect_value(t, page.total_count, mode == 3 ? u32(0) : mode == 5 ? 9999 : (mode < 2 ? 2 : 1))
 		testing.expect_value(t, page.has_more, mode == 0 || mode == 5)
 		testing.expect_value(t, page.slices[0].slice_id, mode == 5 ? u64(1) : (mode == 0 || mode == 4 ? 10001 : 10000))
 		testing.expect_value(t, page.slices[0].group_id, mode == 5 ? u64(0) : 10002)
@@ -621,6 +714,15 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 		)
 	}
 	testing.expect_value(t, db.commit(&store), sql.OK)
+	search_open, search_closed: i64
+	{
+		docs: ^sql.Statement
+		assert(sql.prepare_v2(store.db, "SELECT -docid FROM slice_name_docs WHERE workspace=?1 ORDER BY docid", -1, &docs, nil) == sql.OK)
+		defer sql.finalize(docs)
+		assert(sql.bind_bytes(docs, 1, slice_test_bytes(c.workspace_id)) == sql.OK)
+		assert(sql.step(docs) == sql.ROW); search_open = sql.column_int64(docs, 0)
+		assert(sql.step(docs) == sql.ROW); search_closed = sql.column_int64(docs, 0)
+	}
 	open := pr.TaskSlice {
 		slice_id         = 71,
 		name             = slice_test_bytes("Änderung"),
@@ -685,7 +787,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 		t,
 		c,
 		{limit = 10, include_reviews = true, has_name = true, name = slice_test_bytes("Änderung"), correlation_id = 932},
-		{success = true, include_reviews = true, slices = {with_reviews}, total_count = 1, next_cursor_sort_at = 60, next_cursor_slice_id = 71},
+		{success = true, include_reviews = true, slices = {with_reviews}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71},
 	)
 	req.has_cursor = true; req.cursor_sort_at = 60; req.cursor_slice_id = 71
 	worker_db_test_slice_expect(t, c, req, {success = true, slices = {empty}, total_count = 2, next_cursor_sort_at = 60, next_cursor_slice_id = max(u64)})
@@ -866,7 +968,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 		{success = true, slices = {empty, closed}, total_count = 2, next_cursor_closed = true, next_cursor_sort_at = 100, next_cursor_slice_id = 72},
 	)
 	req.has_owner = false; req.has_name = true; req.name = slice_test_bytes("ÄND")
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {open}, total_count = 1, next_cursor_sort_at = 60, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {open}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	req.has_name = false; req.name = nil; req.project = slice_test_bytes("NRC")
 	worker_db_test_slice_expect(t, c, req, {success = true, slices = {open}, total_count = 1, next_cursor_sort_at = 60, next_cursor_slice_id = 71})
 	req.project = slice_test_bytes("nrc")
@@ -893,7 +995,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	worker_db_test_slice_expect(t, c, req, {success = true})
 	req.project = nil; req.has_name = true; req.name = slice_test_bytes("ÄND")
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, total_count = 1, next_cursor_sort_at = 80, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	testing.expect_value(t, db.begin(&store), sql.OK)
 	testing.expect_value(t, sqlite_put_asset(&store, c.workspace_id, &assets[4]), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
@@ -960,7 +1062,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	changed.done = 0
 	req.has_name = true; req.name = slice_test_bytes("ÄND")
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, total_count = 1, next_cursor_sort_at = 60, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	// A previously dangling task becomes a real member without editing its edge.
 	late := pr.Task {
 		id         = 999,
@@ -972,7 +1074,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 	testing.expect_value(t, db.put_task(&store, c.workspace_id, &late), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	changed.backlog = 1; changed.oldest_active_at = 11; changed.last_moved_at = 110
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, total_count = 1, next_cursor_sort_at = 110, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	// Rebuilding inside a rolled-back transaction cannot publish derived state.
 	late.status = .Done; late.updated_at = 120
 	testing.expect_value(t, db.begin(&store), sql.OK)
@@ -983,12 +1085,12 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 	testing.expect_value(t, sqlite_execute_task_command(&store, &request, &output), sql.OK)
 	testing.expect_value(t, output.count, 1)
 	testing.expect_value(t, db.rollback(&store), sql.OK)
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, total_count = 1, next_cursor_sort_at = 110, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	testing.expect_value(t, db.begin(&store), sql.OK)
 	testing.expect_value(t, db.remove_task(&store, c.workspace_id, 0, 999), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	changed.backlog = 0; changed.oldest_active_at = 0; changed.last_moved_at = 60
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, total_count = 1, next_cursor_sort_at = 60, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	testing.expect_value(t, db.begin(&store), sql.OK)
 	testing.expect_value(
 		t,
@@ -997,7 +1099,7 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 	)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	changed.backlog = 1
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, total_count = 1, next_cursor_sort_at = 60, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	// Moving an edge invalidates both the old and new endpoints.
 	testing.expect_value(t, db.begin(&store), sql.OK)
 	testing.expect_value(
@@ -1013,21 +1115,20 @@ worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) 
 	)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	changed.backlog = 0
-	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, total_count = 1, next_cursor_sort_at = 60, next_cursor_slice_id = 71})
+	worker_db_test_slice_expect(t, c, req, {success = true, slices = {changed}, next_cursor_sort_at = search_open, next_cursor_slice_id = 71})
 	req.name = slice_test_bytes("Closed"); closed.backlog = 1
 	worker_db_test_slice_expect(
 		t,
 		c,
 		req,
-		{success = true, slices = {closed}, total_count = 1, next_cursor_closed = true, next_cursor_sort_at = 100, next_cursor_slice_id = 72},
+		{success = true, slices = {closed}, next_cursor_closed = true, next_cursor_sort_at = search_closed, next_cursor_slice_id = 72},
 	)
 	// A fresh executor reads summaries persisted by the writer's finalization.
 	want_closed := pr.TaskSliceList {
 		success              = true,
 		slices               = {closed},
-		total_count          = 1,
 		next_cursor_closed   = true,
-		next_cursor_sort_at  = 100,
+		next_cursor_sort_at  = search_closed,
 		next_cursor_slice_id = 72,
 	}
 	// Reject any rebuild to distinguish persisted reuse from recomputation.

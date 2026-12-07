@@ -286,6 +286,11 @@
     if (!ref) return false;
     const existing = current();
     if (existing && key(existing) === key(ref)) {
+      if (options.isCancelled?.()) return false;
+      if (ref.type === "slice" && window.NRCSlices?.refreshInspector?.(ref)) {
+        setDrawer(true);
+        return true;
+      }
       if (!(await canDispose(existing))) return false;
       if (!isIntentCurrent(intent) || options.isCancelled?.()) return false;
       Object.assign(existing, ref);

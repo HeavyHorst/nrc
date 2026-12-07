@@ -159,7 +159,8 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 			if !testing.expect(t, count > 0 && string(p) == string(want[:count])) do return false
 		} else {
 			page, err := pr.parseTaskSliceList(p); defer delete(page.slices)
-			if !testing.expect(t, err == nil && page.success && len(page.slices) == 16 && page.has_more && page.total_count == u32(total), label) do return false
+			want_total := label == "name" || label == "group_name" ? u32(0) : u32(total)
+			if !testing.expect(t, err == nil && page.success && len(page.slices) == 16 && page.has_more && page.total_count == want_total, label) do return false
 			if !testing.expect(t, page.assigned_tasks == (label == "first" ? u32(n) : 0) && page.unassigned_tasks == (label == "first" ? 1 : 0), label) do return false
 			for item, i in page.slices {
 				want_todo := 1 + (n / 10 if closed && i == 0 else 0)

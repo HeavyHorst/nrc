@@ -1142,6 +1142,12 @@ test("a refresh keeps text the record's fields hold unsaved", async () => {
   assert.equal(fields.sliceOutcome.value, "Typed but unsaved.");
 
   // The new name can fall outside a name filter or off the first listing page.
+  const beforePrefix = slices.__sent.length;
+  await slices.setQuery("ÄÖ");
+  assert.equal(slices.__sent.length, beforePrefix, "short queries stay local");
+  assert.equal(slices.getState().slices.length, 0);
+  assert.equal(slices.selectedSlice()?.sliceId, 5n);
+  assert.equal(fields.sliceOutcome.value, "Typed but unsaved.");
   slices.setQuery("Alpha");
   slices.handleSliceList(encodeSliceList({ slices: [] }));
   await settleMicrotasks();
@@ -1337,6 +1343,39 @@ test("an explicitly linked off-page ID survives a clean background refresh", asy
   slices.handleSliceList(encodeSliceList({ correlationId: 4, slices: [{ name: "Same", sliceId: 5n }] }));
   await settleMicrotasks();
   assert.equal(slices.getState().selected, 5n);
+});
+
+test("a linked slice stays open on short search refresh and is writable after reconnect", async () => {
+  let correlation = 0;
+  const asset = { assetId: 40n, assetType: 11, preview: '{"version":1,"name":"Linked"}' };
+  const reads = [], writes = [];
+  const slices = loadSlices({ window: { NRCAssets: {
+    generateCorrelationId: () => ++correlation,
+    roomAssets: new Map([[0n, new Map([[40n, asset]])]]),
+    requestAsset: (_, id, { force, onSuccess }) => { reads.push([id, force]); onSuccess({ asset }); return 1; },
+    sendUpdateAsset: (_, id) => { writes.push(id); return 1; },
+  } } });
+  await slices.setQuery("ÄÖ");
+  const selection = slices.select(40n);
+  slices.handleSliceList(encodeSliceList({ correlationId: 1, slices: [{ name: "Linked", sliceId: 40n }] }));
+  assert.equal(await selection, true);
+  await settleMicrotasks();
+  assert.equal(slices.selectedSlice()?.sliceId, 40n);
+  assert.equal(slices.getState().detailSliceId, 40n);
+
+  await slices.requestList({ force: true });
+  assert.equal(correlation, 1, "the short search does not issue a list request");
+  assert.equal(slices.selectedSlice()?.sliceId, 40n);
+  assert.equal(slices.getState().detailSliceId, 40n);
+  assert.deepEqual(reads, [[40n, false]], "an ordinary refresh does not reload a fresh record");
+
+  slices.disconnect();
+  await slices.requestList({ force: true });
+  await settleMicrotasks();
+  assert.equal(correlation, 1);
+  assert.deepEqual(reads, [[40n, false], [40n, true]]);
+  slices.saveRecord();
+  assert.deepEqual(writes, [40n]);
 });
 
 test("a retained slice keeps its closure when saved after disappearing from the open register", async () => {
@@ -1833,6 +1872,89 @@ test("a headless read ends when a page cannot advance the cursor", async () => {
   assert.deepEqual(Array.from(listing.slices), []);
   assert.equal(listing.total, 5);
   assert.equal(slices.__sent.length, 1, "a page that cannot advance the cursor ends the walk");
+});
+
+test("a direct link stops on the matching page and hides totals invalidated in flight", async () => {
+  const element = registerElements();
+  const row = { name: "Linked slice", sliceId: 5n, todo: 1 };
+  const asset = { assetId: 5n, assetType: 11, preview: JSON.stringify({ version: 1, name: row.name }) };
+  const slices = loadSlices({
+    document: { getElementById: element, addEventListener() {}, querySelectorAll: () => [] },
+    window: { NRCAssets: {
+      roomAssets: new Map([[0n, new Map([[5n, asset]])]]),
+      requestAsset: (_room, _id, options) => options.onSuccess({ asset }),
+    } },
+  });
+  slices.setQuery("ÄÖ");
+  const open = slices.select(5n);
+  slices.handleSliceList(encodeSliceList({
+    hasMore: true,
+    nextCursor: { closed: false, sortAt: 10n, sliceId: 6n },
+    slices: [{ name: "Other slice", sliceId: 6n }],
+  }));
+  await settleMicrotasks();
+  assert.equal(sliceRequest(new DataView(slices.__sent[1])).cursor.sliceId, 6n);
+  slices.handleSliceList(encodeSliceList({
+    hasMore: true,
+    nextCursor: { closed: false, sortAt: 9n, sliceId: 5n },
+    slices: [row],
+  }));
+  slices.onEdgeChanged({ convId: 0n, relation: 7, sourceType: 2, sourceId: 42n,
+    targetType: 1, targetId: 5n }, "created");
+  await settleMicrotasks();
+  assert.equal(slices.__sent.length, 2, "the direct link must not fetch a page after the match");
+  assert.equal(await open, true);
+  assert.match(element("sliceRecord").innerHTML, /MEMBER TOTALS UNAVAILABLE/);
+});
+
+for (const reason of ["updated", "deleted"]) test(`direct-link totals handle a task ${reason} before the first membership reply`, async () => {
+  const element = registerElements();
+  const listeners = new Map();
+  const row = { name: "Linked slice", sliceId: 5n, todo: 1 };
+  const asset = { assetId: 5n, assetType: 11, preview: JSON.stringify({ version: 1, name: row.name }) };
+  const membershipReads = [];
+  let edges = [];
+  const slices = loadSlices({
+    document: { getElementById: element, addEventListener: (name, fn) => listeners.set(name, fn), querySelectorAll: () => [] },
+    window: {
+      NRCAssets: {
+        roomAssets: new Map([[0n, new Map([[5n, asset]])]]),
+        requestAsset: (_room, _id, options) => options.onSuccess({ asset }),
+      },
+      NRCEdges: {
+        requestEdgePage: () => new Promise((resolve, reject) => { membershipReads.push({ resolve, reject }); }),
+        getEdgesForEntity: () => edges,
+      },
+      NRCTasks: { requestTasksByIds: async (_room, ids) => ids.map(id => ({ id, status: 3, title: "Moved member" })) },
+    },
+  });
+  const changeTask = (id, reason) => listeners.get("nrc:task-changed")({ detail: { task: { convId: 0n, id }, reason } });
+  slices.setQuery("ÄÖ");
+  const open = slices.select(5n);
+  slices.handleSliceList(encodeSliceList({ slices: [row] }));
+  assert.equal(await open, true);
+  changeTask(42n, reason);
+  // A local cascade only reports the task deletion to this connection. The
+  // membership response already omits the edge and cannot identify the task.
+  if (reason === "updated") edges = [{ edgeId: 1n, relation: 7, sourceType: 2, sourceId: 42n, targetType: 1, targetId: 5n }];
+  for (const read of membershipReads) read.resolve({});
+  await settleMicrotasks();
+  if (reason === "updated") assert.match(element("sliceRecord").innerHTML, /Moved member/);
+  assert.match(element("sliceRecord").innerHTML, /MEMBER TOTALS UNAVAILABLE/);
+
+  const reopen = slices.select(5n);
+  const total = reason === "updated" ? 1 : 0;
+  slices.handleSliceList(encodeSliceList({ slices: [{ ...row, todo: 0, done: total }] }));
+  assert.equal(await reopen, true);
+  changeTask(99n, "updated");
+  slices.onEdgeChanged({ convId: 0n, edgeId: 999n }, "deleted");
+  const displayedTotal = new RegExp(`TASKS / ${total}`);
+  assert.match(element("sliceRecord").innerHTML, displayedTotal);
+  membershipReads.at(-1).reject(new Error("Edge read failed"));
+  await settleMicrotasks();
+  assert.match(element("sliceRecord").innerHTML, /Slice could not be refreshed/);
+  assert.match(element("sliceRecord").innerHTML, displayedTotal);
+  assert.doesNotMatch(element("sliceRecord").innerHTML, /MEMBER TOTALS UNAVAILABLE/);
 });
 
 test("a headless read that fails answers nothing rather than an empty listing", async () => {

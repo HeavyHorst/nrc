@@ -106,7 +106,7 @@ try {
       };
     }
 
-    // The register's order, and the only one.
+    // The ordinary register orders by closure, movement and slice ID.
     function less(left, right) {
       if (left.closed !== right.closed) return !left.closed;
       if (left.sortAt !== right.sortAt) return left.sortAt > right.sortAt;
@@ -135,6 +135,18 @@ try {
       slices[2].name = "Customer Records";
       slices[0].groupId = slices[1].groupId = 321n;
       slices[0].todo = 0;
+      window.__fixtureAssignTask = (count = 1) => {
+        const edges = Array.from({ length: count }, (_, i) => ({
+          convId: 0n, edgeId: BigInt(i + 1), relation: 7, sourceType: 2, sourceId: BigInt(42 + i),
+          targetType: 1, targetId: slices[0].sliceId,
+        }));
+        slices[0].todo = count;
+        NRCEdges.getEdgesForEntity = (_room, _type, id) => id === slices[0].sliceId ? edges : [];
+        NRCTasks.requestTasksByIds = async (_room, ids) => ids.map(id => ({
+          id, title: id === 42n ? "Remotely assigned task" : "Second assigned task", status: 1, priority: 3, createdAt: 1n,
+        }));
+        NRCSlices.onEdgeChanged(edges.at(-1), "created");
+      };
       slices[1].inProgress = 3;
       slices[2].done = 5;
       slices.splice(3);
@@ -189,25 +201,32 @@ try {
       if (view.getUint16(0, false) !== 56) { send(buffer); return; }
       const request = requestOf(view);
       window.__fixtureRequests.push(request);
+      const pageKey = request.hasName ? slice => ({ ...key(slice), sortAt: -slice.sliceId }) : key;
+      const before = request.hasName ? (left, right) => left.sortAt < right.sortAt : less;
       let matching = slices.slice()
         .filter((slice) => (request.includeClosed || !slice.closed) &&
           (request.group === null || request.group === (slice.groupId ?? 0n)) &&
           (!request.hasOwner || slice.owner === request.owner) &&
           (!request.project || slice.projects.includes(request.project)) &&
           (!request.hasName || slice.name.toLowerCase().includes(request.name.toLowerCase())))
-        .sort((left, right) => (less(key(left), key(right)) ? -1 : 1));
-      const total = matching.length;
-      if (request.cursor) matching = matching.filter((slice) => less(request.cursor, key(slice)));
+        .sort((left, right) => (before(pageKey(left), pageKey(right)) ? -1 : 1));
+      const total = request.hasName ? 0 : matching.length;
+      if (request.cursor) matching = matching.filter((slice) => before(request.cursor, pageKey(slice)));
       const page = matching.slice(0, request.limit);
       const hasMore = matching.length > page.length;
       const last = page[page.length - 1];
-      window.NRCSlices.handleSliceList(sliceListFrame({
+      const frame = sliceListFrame({
         correlationId: request.correlationId,
         slices: page,
         total,
         hasMore,
-        nextCursor: hasMore && last ? key(last) : null,
-      }));
+        nextCursor: hasMore && last ? pageKey(last) : null,
+      });
+      if (window.__failNextSliceList) {
+        window.__failNextSliceList = false;
+        frame.setUint8(10, 0);
+      }
+      window.NRCSlices.handleSliceList(frame);
     };
     setTaskGrouping("slices");
     showKanban();
@@ -277,10 +296,14 @@ try {
   // The name query searches display labels, not identity.
   await page.locator("#filterReset").click();
   await page.waitForFunction(() => document.querySelectorAll("#sliceRegisterList .slice-row").length >= 100);
+  const beforeShortQuery = await page.evaluate(() => window.__fixtureRequests.length);
+  await page.locator("#sliceQuery").fill("ÄÖ");
+  await page.getByText("ENTER AT LEAST 3 CHARACTERS TO SEARCH", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeShortQuery);
   await page.locator("#sliceQuery").fill("anke work");
   await page.waitForFunction(() => document.querySelectorAll("#sliceRegisterList .slice-row").length === 20);
   assert.equal(await head(), "20 SLICES / 20 OPEN");
-  assert.equal(await page.locator("#sliceRegisterList .slice-row").first().getAttribute("data-slice-id"), "2000");
+  assert.equal(await page.locator("#sliceRegisterList .slice-row").first().getAttribute("data-slice-id"), "2019");
 
   // A filter that matches nothing says so instead of reading as an empty workspace.
   await page.locator("#sliceQuery").fill("zzz");
@@ -460,6 +483,164 @@ try {
   await page.locator("#sliceGroup").selectOption("321");
   await page.locator('#sliceRecord [data-slice-action="save"]').click();
   await page.locator("#sliceGroupRows-321").getByText("Sharded Persistence").waitFor();
+  const outcome = page.locator("#sliceOutcome");
+  const savedOutcome = await outcome.inputValue();
+  const record = page.locator("#sliceRecord");
+  await record.getByText("TASKS / 0", { exact: true }).waitFor();
+  const summaryScreens = process.env.NRC_SLICE_SUMMARY_SCREENSHOTS;
+  const sliceId = await page.evaluate(() => NRCSlices.getState().selected.toString());
+  const otherId = await page.evaluate(id => {
+    const other = NRCSlices.getState().slices.find(slice => slice.sliceId !== BigInt(id)).sliceId;
+    void NRCSlices.select(other);
+    return other.toString();
+  }, sliceId);
+  await page.waitForFunction(id => NRCSlices.getState().detailSliceId === BigInt(id), otherId);
+  await page.locator("#sliceQuery").fill("ÄÖ");
+  await page.getByText("ENTER AT LEAST 3 CHARACTERS TO SEARCH", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => NRCSlices.getState().selected), null);
+  await page.evaluate(id => {
+    const link = document.createElement("a");
+    link.href = `#/inspect/${currentWorkspaceId}/slice/${id}`;
+    link.textContent = "Open Slice link";
+    link.style.cssText = "position:fixed;bottom:8px;left:8px;z-index:1000";
+    document.body.append(link);
+  }, sliceId);
+  const sliceLink = page.getByRole("link", { name: "Open Slice link" });
+  await page.evaluate(() => {
+    const read = NRCEdges.requestEdgePage;
+    NRCEdges.requestEdgePage = () => {
+      NRCEdges.requestEdgePage = read;
+      return Promise.reject(new Error("Fixture membership read failed"));
+    };
+  });
+  await sliceLink.click();
+  await page.locator("#inspectorEntityHost #sliceRecord").waitFor();
+  await record.getByText("Fixture membership read failed", { exact: true }).waitFor();
+  if (summaryScreens) await record.screenshot({ path: `${summaryScreens}/slice-detail-error.png` });
+  await sliceLink.click();
+  await record.getByText("TASKS / 0", { exact: true }).waitFor();
+  if (summaryScreens) await record.screenshot({ path: `${summaryScreens}/slice-summary-current.png` });
+  await outcome.fill("Unsaved while narrowing the register");
+  assert.equal(await outcome.inputValue(), "Unsaved while narrowing the register");
+  const clockStart = new Date();
+  await page.clock.install({ time: clockStart });
+  await page.clock.pauseAt(new Date(clockStart.getTime() + 1000));
+  const beforeAssignment = await page.evaluate(() => window.__fixtureRequests.length);
+  await page.evaluate(() => NRCSlices.invalidate());
+  await page.clock.runFor(150);
+  await record.getByText("TASKS / 0", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeAssignment);
+  await page.evaluate(() => window.__fixtureAssignTask());
+  await page.clock.runFor(150);
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeAssignment,
+    "the debounced membership refresh must not send a list request for the short query");
+  await record.getByText("Remotely assigned task", { exact: true }).waitFor();
+  await record.getByText("MEMBER TOTALS UNAVAILABLE", { exact: true }).waitFor();
+  assert.equal(await record.locator(".slice-section .panel-header span").allTextContents().then(x => x.join(",")),
+    "TASKS,NOTES,FILES,TICKETS,REVIEWS");
+  assert.equal(await record.getByText("NO TASK MEMBERS", { exact: true }).count(), 0);
+  if (summaryScreens) await record.screenshot({ path: `${summaryScreens}/slice-summary-unavailable.png` });
+  await page.evaluate(() => {
+    window.__failNextSliceList = true;
+    window.__sliceInspectorHeaderRow = document.querySelector("#inspectorHeader .inspector-identity-row");
+  });
+  if (summaryScreens) await page.screencast.start({ path: `${summaryScreens}/slice-reopen.webm`, size: { width: 1280, height: 800 } });
+  await page.mouse.move(90, 940, { steps: 8 });
+  await sliceLink.hover();
+  await sliceLink.click();
+  await record.getByText("Slice totals could not be refreshed. Reopen the link to retry.", { exact: true }).waitFor();
+  if (summaryScreens) await record.screenshot({ path: `${summaryScreens}/slice-totals-error.png` });
+  assert.equal(await outcome.inputValue(), "Unsaved while narrowing the register");
+  await sliceLink.click();
+  await record.getByText("TASKS / 1", { exact: true }).waitFor();
+  if (summaryScreens) await page.screencast.stop();
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeAssignment + 2,
+    "each explicit reopen makes one summary request, including the failed attempt");
+  assert.equal(await page.evaluate(() => window.__sliceInspectorHeaderRow ===
+    document.querySelector("#inspectorHeader .inspector-identity-row")), true, "retry must not remount the Inspector");
+  assert.equal(await outcome.inputValue(), "Unsaved while narrowing the register");
+  if (summaryScreens) await record.screenshot({ path: `${summaryScreens}/slice-summary-refreshed.png` });
+  await page.locator("#sliceQuery").fill("WebSocket");
+  await page.waitForFunction(() => document.querySelectorAll("#sliceRegisterList .slice-row").length === 1);
+  assert.deepEqual(await rowNames(), ["WebSocket Send Path"]);
+  const beforeControl = await page.evaluate(() => window.__fixtureRequests.length);
+  await page.evaluate(() => window.__fixtureAssignTask());
+  await page.clock.runFor(119);
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeControl,
+    "the valid query does not refresh before the debounce expires");
+  await page.clock.runFor(1);
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeControl + 1,
+    "the same membership event refreshes a valid query after the debounce");
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.at(-1).name), "WebSocket");
+  assert.equal(await outcome.inputValue(), "Unsaved while narrowing the register");
+  await page.locator("#sliceQuery").fill("");
+  await page.locator("#sliceGroupRows-321").getByText("Sharded Persistence").waitFor();
+  await record.getByText("TASKS / 1", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.__failNextSliceList = true;
+    window.__fixtureAssignTask(2);
+  });
+  await page.clock.runFor(120);
+  assert.equal(await page.evaluate(id => {
+    const { mode, slices } = NRCSlices.getState();
+    return mode === "error" && slices.some(row => row.sliceId === BigInt(id) && row.todo === 1);
+  }, sliceId), true, "a failed register refresh leaves the old row in place");
+  await record.getByText("Second assigned task", { exact: true }).waitFor();
+  await record.getByText("MEMBER TOTALS UNAVAILABLE", { exact: true }).waitFor();
+  assert.equal(await record.getByText("TASKS / 1", { exact: true }).count(), 0);
+  if (summaryScreens) await record.screenshot({ path: `${summaryScreens}/slice-register-stale.png` });
+  const beforeRegisterRetry = await page.evaluate(() => window.__fixtureRequests.length);
+  if (summaryScreens) await page.screencast.start({ path: `${summaryScreens}/slice-register-retry.webm`, size: { width: 1280, height: 800 } });
+  await page.mouse.move(90, 940, { steps: 8 });
+  await sliceLink.hover();
+  await sliceLink.click();
+  await record.getByText("TASKS / 2", { exact: true }).waitFor();
+  if (summaryScreens) await page.screencast.stop();
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeRegisterRetry + 1);
+  assert.equal(await page.evaluate(() => window.__sliceInspectorHeaderRow ===
+    document.querySelector("#inspectorHeader .inspector-identity-row")), true);
+  assert.equal(await outcome.inputValue(), "Unsaved while narrowing the register");
+  if (summaryScreens) await record.screenshot({ path: `${summaryScreens}/slice-register-refreshed.png` });
+  await outcome.fill(savedOutcome);
+  await page.locator("#sliceInspectorClose").click();
+  await sliceLink.evaluate(link => link.remove());
+  await page.setViewportSize({ width: 390, height: 740 });
+  const mobileBack = page.locator('#sliceRecord [data-slice-action="back"]');
+  if (await mobileBack.isVisible()) await mobileBack.click();
+  const mobileRow = page.locator(`#sliceRegisterList [data-slice-id="${sliceId}"]`);
+  await page.evaluate(() => {
+    window.__failNextSliceList = true;
+    window.__fixtureAssignTask(3);
+  });
+  await page.clock.runFor(120);
+  assert.equal(await page.evaluate(() => NRCSlices.getState().mode), "error");
+  await mobileRow.waitFor();
+  const beforeMobileOpen = await page.evaluate(() => {
+    window.__failNextSliceList = true;
+    return window.__fixtureRequests.length;
+  });
+  if (summaryScreens) {
+    await page.screenshot({ path: `${summaryScreens}/slice-mobile-register.png` });
+    await page.screencast.start({ path: `${summaryScreens}/slice-mobile-open.webm`, size: { width: 390, height: 740 } });
+    const { x, y, width, height } = await mobileRow.boundingBox();
+    await page.mouse.move(x + width / 2, y + height + 12);
+    await page.waitForTimeout(500);
+    await page.mouse.move(x + width / 2, y + height / 2, { steps: 10 });
+  }
+  await mobileRow.click();
+  await mobileBack.waitFor();
+  await record.getByText("MEMBER TOTALS UNAVAILABLE", { exact: true }).waitFor();
+  assert.equal(await record.getByText("TASKS / 2", { exact: true }).count(), 0);
+  assert.equal(await page.evaluate(() => window.__fixtureRequests.length), beforeMobileOpen,
+    "opening a listed row does not depend on a summary retry");
+  if (summaryScreens) {
+    await page.waitForTimeout(500);
+    await record.getByText("MEMBER TOTALS UNAVAILABLE", { exact: true }).evaluate(node => node.scrollIntoView({ block: "center" }));
+    await page.waitForTimeout(500);
+    await page.screencast.stop();
+    await page.screenshot({ path: `${summaryScreens}/slice-mobile-detail.png` });
+  }
+  await page.evaluate(() => { window.__failNextSliceList = false; });
   if (process.env.NRC_GROUP_SCREENSHOTS) {
     const dir = process.env.NRC_GROUP_SCREENSHOTS;
     await page.setViewportSize({ width: 1440, height: 760 });

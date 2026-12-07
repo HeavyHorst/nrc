@@ -106,9 +106,13 @@
   let detailLoading = false;
   let recordRefreshRequired = false;
   let selectionGeneration = 0;
+  let selectionLookup = null;
+  let summaryMembership = null;
   let explicitSelection = false;
   // A dirty record can outlive its filtered register row.
   let retainedSlice = null;
+  // Fresh register and direct-link reads return new summary objects.
+  const staleSummaries = new WeakSet();
   let inspectorRecord = null;
   let recordHome = null;
   // What the record's fields were last painted with, so a later render can tell
@@ -494,6 +498,23 @@
       return Promise.resolve(false);
     }
     if (pendingList) return Promise.resolve(false);
+    const name = queryText();
+    if (name && [...name].length < 3) {
+      // A background refresh must keep explicitly opened records and drafts.
+      retainedSlice = recordDirty() || explicitSelection ? selectedSlice() : null;
+      if (!retainedSlice) state.selected = null;
+      state.mode = "error";
+      state.error = "ENTER AT LEAST 3 CHARACTERS TO SEARCH";
+      state.slices = [];
+      state.total = 0;
+      state.assignedTasks = 0;
+      state.unassignedTasks = 0;
+      state.hasMore = false;
+      state.cursor = null;
+      if (retainedSlice && recordRefreshRequired && !detailLoading) loadDetail();
+      else render();
+      return Promise.resolve(false);
+    }
     const correlationId = window.NRCAssets.generateCorrelationId();
     const timer = setTimeout(() => {
       if (pendingList?.correlationId !== correlationId) return;
@@ -634,6 +655,35 @@
   function afterRender(callback) {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(callback);
     else setTimeout(callback, 0);
+  }
+
+  function invalidateSummary(affects) {
+    const selected = selectedSlice();
+    const affected = selected != null && affects(selected.sliceId);
+    if (affected) staleSummaries.add(selected);
+    if (selectionLookup?.generation === selectionGeneration && affects(selectionLookup.id)) {
+      selectionLookup.stale = true;
+    }
+    return affected;
+  }
+
+  function invalidateMemberSummary(type, memberId, { deleted = false } = {}) {
+    const key = `${type}:${memberId}`;
+    const affected = invalidateSummary(id => {
+      // A deleted member may already be absent from an outstanding edge page.
+      // Until we have a confirmed membership list, absence cannot clear it.
+      if (summaryMembership?.id !== id || !summaryMembership.refs) return deleted;
+      return summaryMembership.refs.some(ref => ref.type === type && ref.id === memberId);
+    });
+    const selected = selectedSlice();
+    if (!deleted && selected && summaryMembership?.id === selected.sliceId && !summaryMembership.refs) {
+      summaryMembership.changes.add(key);
+    }
+    if (!deleted && selectionLookup?.generation === selectionGeneration &&
+        (summaryMembership?.id !== selectionLookup.id || !summaryMembership.refs)) {
+      selectionLookup.changes.add(key);
+    }
+    return affected;
   }
 
   function invalidate({ debounce = true } = {}) {
@@ -804,16 +854,46 @@
     return state.slices.find((slice) => slice.sliceId === state.selected) ?? null;
   }
 
-  async function select(sliceId, { focusDetail = false } = {}) {
+  async function select(sliceId, { focusDetail = false, retryDetail = false, refreshSummary = true } = {}) {
     const id = BigInt(sliceId);
     const generation = ++selectionGeneration;
-    // Linked or newly created records need not be on the current filtered page.
-    if (!state.slices.some((slice) => slice.sliceId === id) && retainedSlice?.sliceId !== id) {
-      const listing = await readAll({ includeClosed: true });
-      if (generation !== selectionGeneration) return false;
-      const slice = listing?.slices.find((slice) => slice.sliceId === id);
-      if (!slice) return false;
-      retainedSlice = slice;
+    let refreshedSummary = false;
+    // A failed register refresh can leave a stale row in the current page.
+    const current = retainedSlice?.sliceId === id ? retainedSlice : state.slices.find(slice => slice.sliceId === id);
+    if (!current || (refreshSummary && staleSummaries.has(current))) {
+      const lookup = { id, generation, stale: false, changes: new Set() };
+      selectionLookup = lookup;
+      try {
+        let cursor = null;
+        for (let page = 0; page < MAX_READ_PAGES; page++) {
+          lookup.stale = false;
+          lookup.changes.clear();
+          const result = await readPage({ includeClosed: true }, cursor);
+          if (generation !== selectionGeneration || lookup.deleted || !result?.success) return false;
+          const slice = result.slices.find((row) => row.sliceId === id);
+          if (slice) {
+            // A mutation can arrive after the page's snapshot but before we
+            // install it. Load the record, but don't advertise those totals.
+            if (lookup.stale) staleSummaries.add(slice);
+            const refs = summaryMembership?.id === id ? summaryMembership.refs : null;
+            summaryMembership = { id, refs, changes: lookup.changes };
+            const index = state.slices.findIndex(row => row.sliceId === id);
+            if (index === -1) {
+              retainedSlice = slice;
+            } else {
+              state.slices[index] = slice;
+              retainedSlice = null;
+            }
+            refreshedSummary = true;
+            break;
+          }
+          if (!result.hasMore || !result.cursor || result.slices.length === 0) break;
+          cursor = result.cursor;
+        }
+        if (!refreshedSummary) return false;
+      } finally {
+        if (selectionLookup === lookup) selectionLookup = null;
+      }
     }
     explicitSelection = true;
     const view = document.getElementById("sliceView");
@@ -829,6 +909,9 @@
       state.createOpen = false;
       state.writeError = "";
       state.refreshError = "";
+      loadDetail();
+    } else if (refreshedSummary || (retryDetail && !detailLoading &&
+        (state.detail.mode === "error" || state.refreshError))) {
       loadDetail();
     }
     if (focusDetail) view?.querySelector(".slice-record")?.focus?.({ preventScroll: true });
@@ -852,6 +935,18 @@
     record.addEventListener("change", syncInspectorState);
     document.getElementById("sliceInspectorClose").onclick = () => window.NRCInspector.close();
     render();
+    return true;
+  }
+
+  function refreshInspector(ref) {
+    if (!inspectorRecord || state.selected !== ref.id) return false;
+    const refresh = select(ref.id, { retryDetail: true });
+    const generation = selectionGeneration;
+    void refresh.then(found => {
+      if (found || generation !== selectionGeneration) return;
+      state.refreshError = "Slice totals could not be refreshed. Reopen the link to retry.";
+      render();
+    });
     return true;
   }
 
@@ -911,15 +1006,12 @@
   // question is open cannot apply a second time.
   async function selectGuarded(sliceId) {
     const id = BigInt(sliceId);
-    if (id === state.selected) {
-      await select(id);
-      return true;
-    }
+    // Opening a listed row must not wait on an optional summary read.
+    if (id === state.selected) return select(id, { refreshSummary: false });
     const generation = ++selectionGeneration;
     if (!(await confirmDiscardRecordEdits())) return false;
     if (generation !== selectionGeneration) return false;
-    await select(id);
-    return true;
+    return select(id, { refreshSummary: false });
   }
 
   // ---------------------------------------------------------------------------
@@ -991,6 +1083,7 @@
     const slice = selectedSlice();
     if (!slice) {
       detailLoading = false;
+      summaryMembership = null;
       recordRefreshRequired = false;
       state.detailSliceId = null;
       state.detail = { mode: "idle", error: "" };
@@ -1009,6 +1102,9 @@
     // the press lands on the old node, the release on the new one, and the click
     // is dispatched at the container, where it means nothing.
     const showing = state.detailSliceId === slice.sliceId && state.members.mode === "ready";
+    if (summaryMembership?.id !== slice.sliceId) {
+      summaryMembership = { id: slice.sliceId, refs: null, changes: new Set() };
+    }
     const cachedName = sliceRecordData(slice)?.name;
     recordRefreshRequired = recordRefreshRequired || Boolean(cachedName && cachedName !== slice.name);
     detailLoading = true;
@@ -1093,6 +1189,14 @@
     } while (page?.hasMore);
 
     const refs = memberRefs(slice.sliceId);
+    // A direct-link summary can arrive before we know which task events apply.
+    // Reconcile those events before hydrating and painting the member rows.
+    if (summaryMembership?.id === slice.sliceId) {
+      const { changes } = summaryMembership;
+      if (refs.some(ref => changes.has(`${ref.type}:${ref.id}`))) staleSummaries.add(slice);
+      summaryMembership.refs = refs;
+      changes.clear();
+    }
     const workOrder = taskSort === "workOrder";
     const [result, assets] = await Promise.all([
       workOrder ? window.NRCTaskQuery.requestPage({ sort: "workOrder", sliceId: slice.sliceId })
@@ -1445,6 +1549,8 @@
   // on screen as a record that no longer exists.
   function onAssetDeleted(convId, assetId) {
     if (convId !== state.roomId) return;
+    if (selectionLookup?.id === assetId) selectionLookup.deleted = true;
+    const affectedMember = invalidateMemberSummary(edgeTargets().Asset, assetId, { deleted: true });
     if (groups.delete(String(assetId))) {
       for (const slice of state.slices) if (slice.groupId === assetId) slice.groupId = 0n;
       collapsedGroups.delete(String(assetId));
@@ -1467,7 +1573,8 @@
     state.tickets.assets = state.tickets.assets.filter(ticket => ticket.assetId !== assetId);
     state.reviews.assets = state.reviews.assets.filter(review => review.assetId !== assetId);
     invalidate({ debounce: false });
-    render();
+    if (affectedMember && selectedSlice()) loadDetail();
+    else render();
   }
 
   // Slice records arrive through the shared asset stream. A mutation changes the
@@ -1543,7 +1650,8 @@
       task.orderIndex = orderIndex;
       changed = true;
     }
-    if (changed) render();
+    const affected = invalidateMemberSummary(edgeTargets().Task, taskId);
+    if (changed || affected) render();
   }
 
   // Membership is represented by MemberOf edges. Edge broadcasts are stored
@@ -1556,9 +1664,14 @@
     const relationUnknown = reason === "deleted" && edge.relation == null;
     if (!relationUnknown && edge.relation !== edgeRelations().MemberOf) return;
 
+    const affected = invalidateSummary(id => (relationUnknown &&
+      (summaryMembership?.id !== id || !summaryMembership.refs ||
+        summaryMembership.refs.some(ref => ref.edgeId === edge.edgeId))) ||
+      (edge.sourceType === edgeTargets().Asset && edge.sourceId === id) ||
+      (edge.targetType === edgeTargets().Asset && edge.targetId === id));
     invalidate();
-    const selectedId = selectedSlice()?.sliceId;
-    if (selectedId != null && (relationUnknown || edge.sourceId === selectedId || edge.targetId === selectedId)) {
+    if (affected) {
+      if (summaryMembership) summaryMembership.refs = null;
       loadDetail();
     }
   }
@@ -1666,10 +1779,8 @@
     list?.setAttribute("aria-busy", String(loading));
     if (count) {
       const open = state.slices.reduce((sum, slice) => sum + openCount(slice), 0);
-      // The server says how many slices the filters match; the register draws the
-      // pages it has asked for, so the head says how many of them those are. The
-      // open count is folded from the drawn rows, like the task register's alerts.
-      const scope = state.hasMore ? `${loaded} / ${state.total} SLICES` : `${state.total} SLICES`;
+      // Name searches omit the total; the open count always describes drawn rows.
+      const scope = queryText() ? `${loaded} SLICES` : state.hasMore ? `${loaded} / ${state.total} SLICES` : `${state.total} SLICES`;
       const unassigned = state.unassignedTasks ? ` · ${state.unassignedTasks} TASKS WITHOUT A SLICE` : "";
       if (state.mode !== "loading" || loaded || showLoading) {
         count.textContent = state.mode === "loading" && !loaded ? "LOADING SLICES…" : `${scope} / ${open} OPEN${unassigned}`;
@@ -1784,6 +1895,9 @@
     const members = state.members;
     const notes = state.notes;
     const files = state.files;
+    // Members can refresh even when the register summary has not.
+    const hasSummary = !staleSummaries.has(slice);
+    const sectionTitle = (label, count) => hasSummary ? `${label} / ${count}` : label;
     const closed = isClosed(slice);
     // The record carries the owner, the outcome and the closure, so the write
     // buttons stay out of reach until it is loaded: saving an empty form would
@@ -1826,10 +1940,10 @@
         <button class="btn btn--danger" data-slice-action="delete" ${locked ? "disabled" : ""}>DELETE SLICE</button>
       </div>`}
       <div class="slice-record-shape" role="group" aria-label="Task progress">
-        ${renderShape(slice, { wide: true })}
+        ${hasSummary ? renderShape(slice, { wide: true }) : '<p class="slice-note">MEMBER TOTALS UNAVAILABLE</p>'}
       </div>
       <section class="slice-section">
-        <div class="panel-header"><div><span>TASKS / ${taskCount(slice)}</span><button class="btn" data-slice-action="assign" data-slice-kind="task" ${state.writePending ? "disabled" : ""}>+ ASSIGN TASK</button></div></div>
+        <div class="panel-header"><div><span>${sectionTitle("TASKS", taskCount(slice))}</span><button class="btn" data-slice-action="assign" data-slice-kind="task" ${state.writePending ? "disabled" : ""}>+ ASSIGN TASK</button></div></div>
         <label class="slice-note">SORT <nrc-select><select class="filter-select" data-slice-task-sort aria-label="Sort slice tasks"><option value="createdAt" ${taskSort === "createdAt" ? "selected" : ""}>CREATED</option><option value="workOrder" ${taskSort === "workOrder" ? "selected" : ""}>WORK ORDER</option></select></nrc-select></label>
         ${taskSort === "workOrder" ? '<p class="slice-note">DEPENDENCIES FIRST · THEN PRIORITY / DUE / ID. EXTERNAL BLOCKERS AND CYCLES REMAIN UNRESOLVED; UNRESOLVED AND DONE LAST.</p>' : ""}
         ${renderMembers(members)}
@@ -1837,19 +1951,19 @@
         ${taskSort === "workOrder" && members.hasMore ? `<button class="btn" data-slice-action="load-more-tasks" ${members.loadingMore || detailLoading ? "disabled" : ""}>${members.loadingMore ? "LOADING…" : "LOAD MORE"}</button>` : ""}
       </section>
       <section class="slice-section">
-        <div class="panel-header"><div><span>NOTES / ${slice.notes}</span><button class="btn" data-slice-action="assign" data-slice-kind="note" ${state.writePending ? "disabled" : ""}>+ ASSIGN NOTE</button></div></div>
+        <div class="panel-header"><div><span>${sectionTitle("NOTES", slice.notes)}</span><button class="btn" data-slice-action="assign" data-slice-kind="note" ${state.writePending ? "disabled" : ""}>+ ASSIGN NOTE</button></div></div>
         ${renderNotes(notes)}
       </section>
       <section class="slice-section">
-        <div class="panel-header"><div><span>FILES / ${slice.files}</span><button class="btn" data-slice-action="assign" data-slice-kind="file" ${state.writePending ? "disabled" : ""}>+ ASSIGN FILE</button></div></div>
+        <div class="panel-header"><div><span>${sectionTitle("FILES", slice.files)}</span><button class="btn" data-slice-action="assign" data-slice-kind="file" ${state.writePending ? "disabled" : ""}>+ ASSIGN FILE</button></div></div>
         ${renderFiles(files)}
       </section>
       <section class="slice-section">
-        <div class="panel-header"><div><span>TICKETS / ${slice.tickets ?? 0}</span><button class="btn" data-slice-action="assign" data-slice-kind="ticket" ${state.writePending ? "disabled" : ""}>+ ASSIGN TICKET</button></div></div>
+        <div class="panel-header"><div><span>${sectionTitle("TICKETS", slice.tickets ?? 0)}</span><button class="btn" data-slice-action="assign" data-slice-kind="ticket" ${state.writePending ? "disabled" : ""}>+ ASSIGN TICKET</button></div></div>
         ${renderTickets(state.tickets)}
       </section>
       <section class="slice-section">
-        <div class="panel-header"><div><span>REVIEWS / ${slice.reviews ?? 0}</span><button class="btn" data-slice-action="assign" data-slice-kind="review" ${state.writePending ? "disabled" : ""}>+ ASSIGN REVIEW</button></div></div>
+        <div class="panel-header"><div><span>${sectionTitle("REVIEWS", slice.reviews ?? 0)}</span><button class="btn" data-slice-action="assign" data-slice-kind="review" ${state.writePending ? "disabled" : ""}>+ ASSIGN REVIEW</button></div></div>
         ${renderReviews(state.reviews)}
       </section>
       ${inspectorRecord ? `<div class="slice-identity-actions" aria-label="Slice lifecycle">
@@ -2129,6 +2243,11 @@
 
   function init() {
     window.NRCEdges?.addEdgeChangeListener?.(onEdgeChanged);
+    document.addEventListener("nrc:task-changed", ({ detail: { task, reason } }) => {
+      if (task.convId !== state.roomId || (reason !== "updated" && reason !== "deleted")) return;
+      const affected = invalidateMemberSummary(edgeTargets().Task, task.id, { deleted: reason === "deleted" });
+      if (affected) loadDetail();
+    });
     const view = document.getElementById("sliceView");
     if (!view) return;
 
@@ -2297,6 +2416,7 @@
   }
 
   function onRoomSwitch() {
+    summaryMembership = null;
     taskSort = "createdAt";
     ++selectionGeneration;
     ++detailGeneration;
@@ -2328,6 +2448,9 @@
   }
 
   function disconnect() {
+    summaryMembership = null;
+    const selected = selectedSlice();
+    if (selected) staleSummaries.add(selected);
     groupLoad = null;
     groupPending = false;
     ++ownerGeneration;
@@ -2373,6 +2496,7 @@
     selectGuarded,
     recordDirty,
     showInspector,
+    refreshInspector,
     clearInspector,
     confirmDiscardRecordEdits,
     isActive,
