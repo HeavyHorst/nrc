@@ -246,13 +246,20 @@ SQLITE_TICKET_TEMP_READ :: `max(coalesce(nullif(` + SQLITE_TICKET_MARKER + `,?2)
 // Seek the newest values; only unread customer replies need a range scan.
 SQLITE_TICKET_LATEST_TIME :: `(SELECT created_at FROM ticket_entry_metadata INDEXED BY ticket_entry_time
  WHERE workspace=?1 AND ticket_id=?2 ORDER BY created_at DESC LIMIT 1)`
-SQLITE_TICKET_REPLY_ACTIVITY :: `
+SQLITE_TICKET_REPLY_SEEKS :: `
  coalesce((SELECT asset_id FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
  WHERE workspace=?1 AND ticket_id=?2 AND kind=x'637573746f6d65725f7265706c79' ORDER BY asset_id DESC LIMIT 1),zeroblob(8)),
  coalesce((SELECT asset_id FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
  WHERE workspace=?1 AND ticket_id=?2 AND kind=x'7075626c69635f7265706c79' ORDER BY asset_id DESC LIMIT 1),zeroblob(8)),
  (SELECT count(*) FROM ticket_entry_metadata INDEXED BY ticket_entry_kind
- WHERE workspace=?1 AND ticket_id=?2 AND kind=x'637573746f6d65725f7265706c79' AND asset_id>` + SQLITE_TICKET_DIRECT_READ + `)`
+ WHERE workspace=?1 AND ticket_id=?2 AND kind=x'637573746f6d65725f7265706c79' AND asset_id>`
+SQLITE_TICKET_REPLY_ACTIVITY :: SQLITE_TICKET_REPLY_SEEKS + SQLITE_TICKET_DIRECT_READ + `)`
+
+// LIMIT prevents SQLite from flattening the one-row source and repeating its lookups.
+SQLITE_TICKET_INDEXED_ACTIVITY :: `SELECT marker IS NOT NULL OR floor IS NOT NULL,
+ coalesce((SELECT last_activity_at FROM ticket_activity WHERE workspace=?1 AND asset_id=?2),?3),` +
+ SQLITE_TICKET_REPLY_SEEKS + `max(coalesce(nullif(marker,?2),zeroblob(8)),coalesce(floor,zeroblob(8))))
+ FROM (SELECT ` + SQLITE_TICKET_DIRECT_MARKER + ` AS marker,` + SQLITE_TICKET_READ_FLOOR + ` AS floor LIMIT 1)`
 
 sqlite_ticket_candidate :: proc(
 	store: ^db.Store,
@@ -351,11 +358,7 @@ sqlite_ticket_candidate :: proc(
  coalesce(sum(kind=x'637573746f6d65725f7265706c79' AND asset_id>` + SQLITE_TICKET_TEMP_READ + `),0)
  FROM ticket_entry_metadata INDEXED BY ticket_entry_time WHERE workspace=?1 AND ticket_id=?2`
 			if q.mode == "attention" || indexed_title || projected != nil do query = "SELECT " + SQLITE_TICKET_ROOT_READ + ",coalesce(" + SQLITE_TICKET_LATEST_TIME + ",?3)," + SQLITE_TICKET_REPLY_ACTIVITY
-			if indexed_activity {
-				query = "SELECT " + SQLITE_TICKET_ROOT_READ +
-					",coalesce((SELECT last_activity_at FROM ticket_activity WHERE workspace=?1 AND asset_id=?2),?3)," +
-					SQLITE_TICKET_REPLY_ACTIVITY
-			}
+			if indexed_activity do query = SQLITE_TICKET_INDEXED_ACTIVITY
 			rc = sql.prepare_v2(store.db, query, -1, statement, nil)
 			if rc != sql.OK do return rc
 		}
@@ -629,6 +632,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				allocator = a,
 			)
 		}
+		metadata_filter := filter
 		if q.mode != "entries" && q.search != "" {
 			rc = sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_hits(id BLOB PRIMARY KEY) WITHOUT ROWID", nil, nil, nil)
 			if rc != sql.OK do return rc
@@ -648,7 +652,10 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		indexed_title := ranked_page && title_key && !q.descending && filter == "m.workspace=?1"
 		indexed_activity := ranked_page && (q.sort == "activity" || q.sort == "") && q.descending && filter == "m.workspace=?1"
 		indexed_priority := ranked_page && q.sort == "priority" && (filter == "m.workspace=?1" || filter == "m.workspace=?1 AND m.status=?5 AND m.assignee=?6")
-		if !indexed_activity && !indexed_title && !indexed_priority {
+		projected_text := ranked_page && q.search != "" && q.omit_total_count && q.sort == "activity" && q.descending
+		projected_hits := projected_text || (q.search_results && q.mode == "" && q.omit_total_count && q.sort == "activity" &&
+			q.descending && q.cursor.text == "" && filter == "m.workspace=?1")
+		if !indexed_activity && !indexed_title && !indexed_priority && !projected_hits {
 			rc = sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_reads(id BLOB PRIMARY KEY,through BLOB) WITHOUT ROWID", nil, nil, nil)
 			if rc != sql.OK do return rc
 		}
@@ -704,11 +711,13 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			}
 		}
 		attention := q.mode == "attention"
-		direct_reads := attention || indexed_activity || indexed_title || indexed_priority
+		direct_reads := attention || indexed_activity || indexed_title || indexed_priority || projected_hits
 		if !direct_reads {
 			if rc = sqlite_load_ticket_reads(store, request.ticket_reads, candidates); rc != sql.OK do return rc
 		}
-		// Reuse the asset statements between candidate evaluation and response assembly.
+		// Other search-result orders can still reuse statements across candidates
+		// and response assembly, even when they use temporary read markers.
+		reuse_statements := direct_reads || (q.search_results && q.mode != "entries")
 		prepared: SQLite_Asset_Read_Statements
 		activity_statement: ^sql.Statement
 		defer {
@@ -717,7 +726,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			sql.finalize(prepared.header)
 		}
 		fast := attention && q.sort == "id" && q.descending && (cursor == 0 || (number == i64(cursor) && q.cursor.text == ""))
-		ordered := fast || indexed_title || indexed_priority
+		ordered := fast || indexed_title || indexed_priority || projected_hits
 		direct_activity: []Ticket_Activity
 		title_keys: [250]string
 		priority_keys: [250]i64
@@ -778,7 +787,35 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					)
 					source = strings.clone_to_cstring(query, a)
 				}
-				if indexed_activity {
+				if projected_text {
+					// Try only a bounded cursor-local range. If it cannot fill the
+					// page and lookahead, sort the hits instead of scanning the shard.
+					seek := " AND (p.last_activity_at,p.asset_id)<(?3,?2)" if cursor != 0 else ""
+					source = fmt.caprintf(`WITH nearby AS MATERIALIZED (
+ SELECT p.asset_id,p.last_activity_at FROM (
+  SELECT p.asset_id,p.last_activity_at FROM ticket_activity p INDEXED BY ticket_activity_order
+  WHERE p.workspace=?1%s ORDER BY p.last_activity_at DESC,p.asset_id DESC LIMIT 4*?4
+ ) p CROSS JOIN temp.nrc_ticket_hits h ON h.id=p.asset_id
+ CROSS JOIN ticket_metadata m ON m.asset_id=p.asset_id
+ WHERE %s ORDER BY p.last_activity_at DESC,p.asset_id DESC LIMIT ?4
+ ), fallback AS (
+ SELECT p.asset_id,p.last_activity_at FROM temp.nrc_ticket_hits h
+ CROSS JOIN ticket_metadata m ON m.asset_id=h.id
+ CROSS JOIN ticket_activity p ON p.workspace=m.workspace AND p.asset_id=m.asset_id
+ WHERE %s%s ORDER BY p.last_activity_at DESC,p.asset_id DESC
+ LIMIT CASE WHEN (SELECT count(*) FROM nearby)<?4 THEN ?4 ELSE 0 END
+ ) SELECT asset_id FROM (
+ SELECT * FROM nearby WHERE (SELECT count(*) FROM nearby)=?4 UNION ALL SELECT * FROM fallback
+ ) ORDER BY last_activity_at DESC,asset_id DESC`, seek, metadata_filter, metadata_filter, seek, allocator = a)
+				} else if projected_hits {
+					// Sort only the supplied IDs. The projection supplies the same
+					// cursor key without reading the conversations of off-page hits.
+					source = `SELECT p.asset_id FROM temp.nrc_ticket_requested ids
+ CROSS JOIN ticket_metadata m ON m.workspace=?1 AND m.asset_id=ids.id
+ CROSS JOIN ticket_activity p ON p.workspace=m.workspace AND p.asset_id=m.asset_id
+ WHERE ?2=zeroblob(8) OR (p.last_activity_at,p.asset_id)<(?3,?2)
+ ORDER BY p.last_activity_at DESC,p.asset_id DESC LIMIT ?4`
+				} else if indexed_activity {
 					source = `SELECT p.asset_id FROM ticket_activity p INDEXED BY ticket_activity_order
  WHERE p.workspace=?1 AND EXISTS(SELECT 1 FROM ticket_metadata m WHERE m.workspace=p.workspace AND m.asset_id=p.asset_id)
  ORDER BY p.last_activity_at DESC,p.asset_id DESC LIMIT ?4`
@@ -876,7 +913,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				if !fast {
 					if rc = sqlite_bind_ticket_filters(s, q, request.timestamp); rc != sql.OK do return rc
 				}
-				if ranked_page {
+				if ranked_page || projected_hits {
 					if rc = sql.bind_id(s, 2, cursor); rc != sql.OK do return rc
 					if title_key {rc = sql.bind_bytes(s, 3, transmute([]byte)q.cursor.text)} else {rc = sql.bind_int64(s, 3, number)}
 					if rc != sql.OK do return rc
@@ -905,8 +942,8 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					for {
 						rc = sql.step(s); if rc == sql.DONE do break
 						if rc != sql.ROW do return rc
-						// The title index already selects only matching tickets.
-						if indexed_title && matched == limit {matched += 1; break}
+						// These queries already select only matching tickets.
+						if (indexed_title || projected_hits) && matched == limit {matched += 1; break}
 						id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
 						accepted := false
 						// The fast scan already visits IDs in response order. Keep only
@@ -922,13 +959,13 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 							insert,
 							&accepted,
 							read,
-							&prepared if direct_reads else nil,
-							&activity_statement if direct_reads else nil,
+							&prepared if reuse_statements else nil,
+							&activity_statement if reuse_statements else nil,
 							&arena,
 							page_asset,
 							page_activity,
 							s if fast || indexed_priority else nil,
-							indexed_activity,
+							indexed_activity || projected_hits,
 						)
 						if rc != sql.OK do return rc
 						if accepted {
@@ -1020,7 +1057,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					request.actor,
 					id,
 					q.mode == "entries",
-					prepared = &prepared if indexed_page || direct_reads else nil,
+					prepared = &prepared if indexed_page || reuse_statements else nil,
 				)
 				if read_rc != sql.OK do return read_rc
 				if !found do return sql.CORRUPT
@@ -1031,6 +1068,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			if ordered {
 				activity = direct_activity[count]
 				if indexed_title do candidate_cursor = {fmt.aprint(id, allocator = a), "0", title_keys[count]}
+				if projected_hits do candidate_cursor = {fmt.aprint(id, allocator = a), activity.timestamp, ""}
 			} else if indexed_page {
 				latest, latest_rc := sql.column_id(s, 4); if latest_rc != sql.OK do return latest_rc
 				reply, reply_rc := sql.column_id(s, 5); if reply_rc != sql.OK do return reply_rc
