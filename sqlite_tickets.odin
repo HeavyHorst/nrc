@@ -142,6 +142,45 @@ sqlite_bind_ticket_filters :: proc(s: ^sql.Statement, q: Ticket_Query, now: i64)
 
 TICKET_FTS_NUL :: "\uE000"
 
+// The legacy index remains authoritative when the ranked snapshot is dirty or
+// the exact overflow join would exceed its work budget.
+sqlite_ticket_rank_search_ready :: proc(store: ^db.Store, workspace: string) -> (bool, c.int) {
+	s: ^sql.Statement
+	rc := sql.prepare_v2(store.db, `SELECT CASE
+ WHEN EXISTS(SELECT 1 FROM ticket_search_backfill) OR EXISTS(SELECT 1 FROM ticket_rank_pending WHERE workspace=?1) THEN 0
+ WHEN (SELECT count(*) FROM (SELECT 1 FROM ticket_search_overflow WHERE workspace=?1 LIMIT 65))>64 THEN 0
+ ELSE (SELECT count(*)<=2048 AND coalesce(sum(index_bytes),0)<=2097152 FROM (
+  SELECT d.index_bytes
+  FROM ticket_search_overflow o CROSS JOIN ticket_search_docs d ON d.workspace=o.workspace AND d.ticket_id=o.asset_id
+  WHERE o.workspace=?1 LIMIT 2049)) END`, -1, &s, nil)
+	if rc != sql.OK do return false, rc
+	defer sql.finalize(s)
+	if rc = sql.bind_bytes(s, 1, transmute([]byte)workspace); rc != sql.OK do return false, rc
+	if rc = sql.step(s); rc != sql.ROW do return false, rc
+	return sql.column_int64(s, 0) != 0, sql.OK
+}
+
+sqlite_ticket_rank_search_source :: proc(filter: string, has_cursor: bool, a: mem.Allocator) -> cstring {
+	seek := " AND (activity,asset_id)<(?3,?2)" if has_cursor else ""
+	overflow_seek := " AND (p.last_activity_at,p.asset_id)<(?3,?2)" if has_cursor else ""
+	return fmt.caprintf(`WITH ranked AS MATERIALIZED (
+ SELECT r.asset_id,r.activity FROM ticket_rank_trigrams f
+ CROSS JOIN ticket_search_rank r ON r.rank=f.rowid
+ CROSS JOIN ticket_metadata m ON m.workspace=r.workspace AND m.asset_id=r.asset_id
+ WHERE ticket_rank_trigrams MATCH ('"'||replace(CAST(?10 AS TEXT),'"','""')||'"')
+  AND f.rowid BETWEEN (SELECT rank FROM ticket_search_rank WHERE workspace=?1 ORDER BY activity,asset_id LIMIT 1)
+   AND (SELECT rank FROM ticket_search_rank WHERE workspace=?1%s ORDER BY activity DESC,asset_id DESC LIMIT 1)
+  AND r.workspace=?1 AND %s ORDER BY f.rowid DESC LIMIT ?4
+ ) SELECT asset_id FROM (
+ SELECT * FROM ranked UNION ALL
+ SELECT o.asset_id,p.last_activity_at FROM ticket_search_overflow o
+ CROSS JOIN ticket_activity p ON p.workspace=o.workspace AND p.asset_id=o.asset_id
+ CROSS JOIN ticket_metadata m ON m.workspace=o.workspace AND m.asset_id=o.asset_id
+ WHERE o.workspace=?1 AND %s%s AND EXISTS(SELECT 1 FROM ticket_rank_documents d
+  WHERE d.workspace=o.workspace AND d.ticket_id=o.asset_id AND (instr(d.fields,?10)>0 OR instr(d.body,?10)>0))
+ ) ORDER BY activity DESC,asset_id DESC LIMIT ?4`, seek, filter, filter, overflow_seek, allocator = a)
+}
+
 // Search the projected fields and canonical bodies without hydrating every
 // ticket. Only matching IDs survive this pass, in request-local SQLite storage.
 sqlite_ticket_search_ids :: proc(store: ^db.Store, request: ^db.Request, source: cstring, q: Ticket_Query) -> c.int {
@@ -633,7 +672,17 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			)
 		}
 		metadata_filter := filter
-		if q.mode != "entries" && q.search != "" {
+		projected_text := ranked_page && q.search != "" && q.omit_total_count && q.sort == "activity" && q.descending
+		rank_term := ""
+		if projected_text {
+			term := strings.to_lower(strings.trim_space(q.search), allocator = a)
+			if strings.rune_count(term) >= 3 && !strings.contains(term, "\x00") && !strings.contains(term, TICKET_FTS_NUL) {
+				ready: bool
+				if ready, rc = sqlite_ticket_rank_search_ready(store, request.workspace); rc != sql.OK do return rc
+				if ready do rank_term = term
+			}
+		}
+		if q.mode != "entries" && q.search != "" && rank_term == "" {
 			rc = sql.exec(store.db, "CREATE TEMP TABLE nrc_ticket_hits(id BLOB PRIMARY KEY) WITHOUT ROWID", nil, nil, nil)
 			if rc != sql.OK do return rc
 			source := fmt.aprintf(
@@ -650,9 +699,8 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		cursor, _ := strconv.parse_u64(q.cursor.id); number, _ := strconv.parse_i64(q.cursor.number)
 		limit := q.limit == 0 ? 50 : q.limit
 		indexed_title := ranked_page && title_key && !q.descending && filter == "m.workspace=?1"
-		indexed_activity := ranked_page && (q.sort == "activity" || q.sort == "") && q.descending && filter == "m.workspace=?1"
+		indexed_activity := ranked_page && q.search == "" && (q.sort == "activity" || q.sort == "") && q.descending && filter == "m.workspace=?1"
 		indexed_priority := ranked_page && q.sort == "priority" && (filter == "m.workspace=?1" || filter == "m.workspace=?1 AND m.status=?5 AND m.assignee=?6")
-		projected_text := ranked_page && q.search != "" && q.omit_total_count && q.sort == "activity" && q.descending
 		projected_hits := projected_text || (q.search_results && q.mode == "" && q.omit_total_count && q.sort == "activity" &&
 			q.descending && q.cursor.text == "" && filter == "m.workspace=?1")
 		if !indexed_activity && !indexed_title && !indexed_priority && !projected_hits {
@@ -787,7 +835,9 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 					)
 					source = strings.clone_to_cstring(query, a)
 				}
-				if projected_text {
+				if rank_term != "" {
+					source = sqlite_ticket_rank_search_source(metadata_filter, cursor != 0, a)
+				} else if projected_text {
 					// Try only a bounded cursor-local range. If it cannot fill the
 					// page and lookahead, sort the hits instead of scanning the shard.
 					seek := " AND (p.last_activity_at,p.asset_id)<(?3,?2)" if cursor != 0 else ""
@@ -910,6 +960,7 @@ sqlite_query_tickets :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 				if rc != sql.OK do return rc
 				defer sql.finalize(s)
 				if rc = sql.bind_bytes(s, 1, transmute([]byte)request.workspace); rc != sql.OK do return rc
+				if rank_term != "" {if rc = sql.bind_bytes(s, 10, transmute([]byte)rank_term); rc != sql.OK do return rc}
 				if !fast {
 					if rc = sqlite_bind_ticket_filters(s, q, request.timestamp); rc != sql.OK do return rc
 				}

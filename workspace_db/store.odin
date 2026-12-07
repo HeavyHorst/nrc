@@ -19,7 +19,7 @@ Store :: struct {
 	slice_statement_count: int,
 }
 
-SCHEMA_VERSION :: 40
+SCHEMA_VERSION :: 41
 APPLICATION_ID :: 0x4e524351
 SCHEMA ::
 	#load("schema.sql", string) +
@@ -61,7 +61,8 @@ SCHEMA ::
 	#load("ticket_priority_page.sql", string) +
 	#load("ticket_read_floor.sql", string) +
 	#load("slice_ungrouped_counts.sql", string) +
-	#load("slice_name_search.sql", string)
+	#load("slice_name_search.sql", string) +
+	#load("ticket_search_rank.sql", string)
 
 // create permits initialization of an empty database only. Existing NRC files
 // must match the schema version; other databases are never adopted or migrated.
@@ -143,6 +144,7 @@ commit :: proc(store: ^Store, shard := -1, jobs := 0) -> c.int {
 	rc := finalize_slices(store)
 	metrics_observe(store.metrics, 6, started)
 	if rc != sql.OK do return rc
+	if rc = execute(store, "DELETE FROM ticket_rank_pending"); rc != sql.OK do return rc
 	started = metrics_now()
 	rc = execute(store, "COMMIT")
 	ns := u64(max(0, metrics_now() - started))

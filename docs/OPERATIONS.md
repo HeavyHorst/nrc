@@ -279,9 +279,9 @@ status and segment counts before and after. On failure, keep NRC stopped while
 you investigate. On success, resume service, check ticket search and compare
 slow-commit counts at similar write volumes.
 
-If the experimental rank-64 index is adopted, optimize that index after its
-backfill and before enabling live writes. This script targets only the currently
-shipped `ticket_trigrams` table. One compaction does not prevent later merges.
+The schema-41 migration optimizes `ticket_rank_trigrams` after backfill. To
+compact it later, pass `ticket_rank_trigrams` as the second argument to the
+helper. One compaction does not prevent later merges.
 
 ## Troubleshooting
 

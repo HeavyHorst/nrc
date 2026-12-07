@@ -121,7 +121,32 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 40
+## SQLite schema 41
+
+Activity-ordered ticket searches without totals can use the ranked trigram
+index. The 40 → 41 migration backfills it and runs FTS5 `optimize` before
+committing each shard. Keep the per-document index for exact fallback and
+other ticket sorts. Allow disk space for both indexes and the migration WAL.
+Each workspace has its own range of document IDs, initially spaced 64 apart
+in activity order. Appends have room at the end of each range; tickets that
+do not fit between existing neighbors use the exact overflow path. FTS5
+`optimize` compacts segments, not document IDs.
+
+Use the same stop, backup and rollback procedure as for schema 40 below. Bring
+all active shards to 40 first, then run the prepared schema-41 image with the
+verified data volume and no other writers:
+
+```sh
+docker compose run --rm --no-deps websocket-server \
+  server migrate-ticket-search-rank /app/data
+```
+
+The command locks the layout, validates all shards before migrating any, and
+commits each shard separately. Rerun it after an interruption to finish the
+remaining shards. Do not start NRC until it reports schema 41 on every shard.
+Smoke-test broad ticket search and its continuation before reopening traffic.
+
+## Historical SQLite schema 40
 
 Slice name searches use a Unicode-lowercased trigram index with stable document
 IDs. The offline 39 → 40 migration backfills the documents and postings.

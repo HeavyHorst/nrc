@@ -3,8 +3,10 @@
 set -euo pipefail
 
 db=${1:-}
-if [[ $# != 1 || ${db##*/} != workspace.sqlite3 || ! -f $db || -L $db ]]; then
-    echo "Usage: bash $0 /path/to/shard_NNN/workspace.sqlite3" >&2
+index=${2:-ticket_trigrams}
+if [[ $# -lt 1 || $# -gt 2 || ${db##*/} != workspace.sqlite3 || ! -f $db || -L $db ||
+      ( $index != ticket_trigrams && $index != ticket_rank_trigrams ) ]]; then
+    echo "Usage: bash $0 /path/to/shard_NNN/workspace.sqlite3 [ticket_trigrams|ticket_rank_trigrams]" >&2
     exit 2
 fi
 db=$(realpath -- "$db")
@@ -19,12 +21,12 @@ generation=$(dirname -- "$parent")
 lock=$(dirname -- "$generation")/storage-layout.lock
 sqlite=("${SQLITE3:-sqlite3}" -batch -bail -init /dev/null -ifexists -noheader -list)
 segments() {
-    "${sqlite[@]}" -readonly "$db" 'SELECT count(DISTINCT segid) FROM ticket_trigrams_idx;'
+    "${sqlite[@]}" -readonly "$db" "SELECT count(DISTINCT segid) FROM ${index}_idx;"
 }
 
 started=$(date +%s%3N)
 before=unknown after=unknown result=error
-trap 'rc=$?; printf "sqlite_ticket_fts_optimize shard=%s duration_ms=%s result=%s exit_status=%s segments_before=%s segments_after=%s\n" "$shard" "$(( $(date +%s%3N) - started ))" "$result" "$rc" "$before" "$after"' EXIT
+trap 'rc=$?; printf "sqlite_ticket_fts_optimize shard=%s duration_ms=%s result=%s exit_status=%s segments_before=%s segments_after=%s index=%s\n" "$shard" "$(( $(date +%s%3N) - started ))" "$result" "$rc" "$before" "$after" "$index"' EXIT
 if [[ ! ${generation##*/} =~ ^sharded-[0-9]{20}$ || ! -f $lock || -L $lock ]]; then
     echo "Expected an NRC storage generation with an existing storage-layout.lock" >&2
     exit 2
@@ -40,7 +42,7 @@ if [[ $("${sqlite[@]}" -readonly "$db" 'SELECT application_id, journal_mode FROM
 fi
 before=$(segments) || { before=unknown; exit 1; }
 rc=0
-"${sqlite[@]}" "$db" "PRAGMA synchronous=FULL; INSERT INTO ticket_trigrams(ticket_trigrams) VALUES('optimize');" || rc=$?
+"${sqlite[@]}" "$db" "PRAGMA synchronous=FULL; INSERT INTO $index($index) VALUES('optimize');" || rc=$?
 after=$(segments) || after=unknown
 if (( rc != 0 )); then exit "$rc"; fi
 if [[ $after == unknown ]]; then exit 1; fi
