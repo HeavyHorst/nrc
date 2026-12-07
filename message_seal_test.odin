@@ -101,10 +101,10 @@ test_message_seal_channel_lifecycle :: proc(t: ^testing.T) {
 		message_generation = 3,
 		message_record     = 1,
 	}
-	testing.expect(t, outbox_item_message_is_durable(&ack_a))
-	testing.expect(t, !outbox_item_message_is_durable(&ack_b))
+	testing.expect(t, outbox_item_is_durable(&ack_a))
+	testing.expect(t, !outbox_item_is_durable(&ack_b))
 	persistence.force_fsync(&store.wal)
-	testing.expect(t, outbox_item_message_is_durable(&ack_b))
+	testing.expect(t, outbox_item_is_durable(&ack_b))
 	_, maintained := maintain_message_store_registry(&td.message_stores)
 	testing.expect(t, maintained)
 	_, flushed := flush_pending_retained_message_writes(&td.message_stores)
