@@ -121,7 +121,78 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 39
+## SQLite schema 40
+
+Slice name searches use a Unicode-lowercased trigram index with stable document
+IDs. The offline 39 → 40 migration backfills the documents and postings.
+
+1. Use the running deployment's Compose project name, env files and ordered
+   `-f` files for every Compose command below. Save copies of the old files and
+   env settings for rollback; restrict access to the copies because they may
+   contain secrets. Check the running server's mount at `/app/data` against the
+   resolved `task-data` volume. Before building, tag the **running containers'**
+   image IDs, not the images currently named by the deployment's mutable tags.
+   Use an unused tag for this cutover and save the generated override beside the
+   deployment backup. Keep both tagged images until the rollback window closes.
+
+   ```sh
+   set -eu
+   tag=schema39-$(date -u +%Y%m%dT%H%M%SZ)
+   for service in websocket-server nginx; do
+     container=$(docker compose ps -q "$service")
+     test -n "$container"
+     image=$(docker inspect --type container --format '{{.Image}}' "$container")
+     docker image tag "$image" "nrc-rollback-$service:$tag"
+   done
+   cat > "rollback-$tag.yml" <<EOF
+   services:
+     websocket-server:
+       image: nrc-rollback-websocket-server:$tag
+     nginx:
+       image: nrc-rollback-nginx:$tag
+     attachment-gc:
+       image: nrc-rollback-websocket-server:$tag
+   EOF
+   ```
+
+2. Build without starting the new images (`docker compose build websocket-server
+   nginx`). Keep user traffic out during cutover. Stop the server and all other
+   writers, including any attachment GC job, then back up the verified volume.
+   Bring older shards through schema 39 before continuing. Do not use
+   `docker/deploy.sh` for this cutover.
+
+3. Run the offline command in a one-off server container with the same mount.
+   If your deployment overrides `pull_policy`, set it to `never` for this run
+   so Compose uses the image just built locally.
+   It takes the server's storage lock and uses the server's manifest and layout
+   validation, including the checksum and exact regular shard files `000`–`255`.
+   It checks all shards' application ID, WAL mode and schema version before any
+   schema change. Version-40 shards must also have the Slice search tables,
+   indexes and triggers. Each version-39 shard is upgraded and checked in its
+   own transaction. To resume after interruption, rerun the command: version-40
+   shards are verified without being migrated again.
+
+   ```sh
+   docker compose run --rm --no-deps websocket-server \
+     server migrate-slice-name-search /app/data
+   ```
+
+4. Start the prepared images with `docker compose up -d --no-build --pull never
+   websocket-server nginx`. Through Nginx, reload the client and search for a
+   known existing Slice before reopening traffic. Reload other open browser tabs
+   so they start fresh searches with the new client.
+
+To roll back, stop all writers and restore the saved volume. Restoring it loses
+writes made after the backup. Restore the saved Compose files and env files to
+their original deployment paths. Do not point the first `-f` at a copy in the
+backup directory: paths such as `env_file: ../.env` would resolve there instead.
+Reuse the original project directory and ordered `-f` flags, then append
+`-f /path/to/rollback-<tag>.yml`. Run `config --quiet` with those same flags
+before `up -d --no-build --pull never websocket-server nginx`. Do not run
+maintenance jobs until the reverted server and client pass a smoke check and
+any jobs that share the server image use the rollback image.
+
+## Historical SQLite schema 39
 
 The Slice register maintains exact open and closed totals for the “No group”
 filter. The offline 38 → 39 migration backfills these totals from slice metadata.

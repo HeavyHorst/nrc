@@ -283,6 +283,14 @@ main :: proc() {
 		sqlite_projection_builder_main()
 		return
 	}
+	if len(os.args) > 1 && os.args[1] == "migrate-slice-name-search" {
+		if len(os.args) != 3 {
+			fmt.eprintln("Usage: server migrate-slice-name-search <data-directory>")
+			os.exit(2)
+		}
+		if !sqlite_migrate_slice_name_search(os.args[2]) do os.exit(1)
+		return
+	}
 	defer jwt_validation_scratch_destroy()
 	if !chronicle_auth_init() {
 		log.error("Invalid Chronicle subject authorization configuration")

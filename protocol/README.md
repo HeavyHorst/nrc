@@ -760,14 +760,14 @@ an additive protocol-v8 opcode; the Overview client requires a server supporting
 
 Requests may append `[ProjectLength: 2 bytes] [Project: variable]` after the correlation ID. The optional project is valid UTF-8, at most `MAX_PROJECT_LENGTH` bytes; absent or empty means no project filter. A nonempty project matches exactly, case-sensitively, when at least one direct `MemberOf` task or note member has that structured project. Retired tasks, files, tickets and indirect links do not supply projects. Cross-project slices match each member project. Filtering happens before pagination and total counts; counters, movement, ordering and member contents still describe the full slice. Project-filtered requests return zero workspace work counters. Older requests without the extension remain valid; project-filtered requests require an updated server.
 
-The register is paged. `Owner` is matched exactly and an empty owner with `HasOwner` is the slices nobody owns; `Name` is matched as a case-insensitive substring of the slice name. `Limit` is the page bound (`MAX_TASK_SLICE_COUNT` at most). The cursor is the last slice of the previous page, carried in the register's own order — closure, then movement, then ID — and is only sent when `HasCursor` is set. `MY SLICES` is resolved by the client into its own nickname, exactly as the task query resolves `MY TASKS` into the assignee.
+The register is paged. `Owner` is matched exactly; an empty owner with `HasOwner` selects unowned slices. A request with `HasName` matches a case-insensitive substring and requires at least three Unicode code points and no NUL bytes. `Limit` is the page bound (`MAX_TASK_SLICE_COUNT` at most). Ordinary pages are ordered by closure, then movement, then ID. Name searches instead use descending search document ID; their `CursorSortAt` carries the negated document ID, not a timestamp. Copy all three cursor fields from the previous response and send them only with the same filters. `MY SLICES` is resolved by the client into its own nickname, exactly as the task query resolves `MY TASKS` into the assignee.
 
 #### S_TaskSliceList (Server → Client)
 ```
 [ConversationID: 8 bytes] [Success: 1 byte] [SliceCount: 2 bytes] [Slices: variable] [HasMore: 1 byte] [NextCursorClosed: 1 byte] [NextCursorSortAt: 8 bytes] [NextCursorSliceID: 8 bytes] [TotalCount: 4 bytes] [AssignedTasks: 4 bytes] [UnassignedTasks: 4 bytes] [ErrorLength: 2 bytes] [Error: variable] [CorrelationID: 4 bytes]
 ```
 
-One page is one frame. `HasMore` says whether another page follows, and the next cursor names the last slice of this page. `TotalCount` is every slice the filters match, not only this page's rows. The workspace counters (`AssignedTasks`, `UnassignedTasks`) are folded on the first page of an unfiltered listing and are zero for a filtered listing and for a page that continues one.
+One page is one frame. `HasMore` says whether another page follows, and the next cursor names the last slice of this page. For a name search, `TotalCount` is zero (not computed); use `HasMore` to continue. Otherwise `TotalCount` is every slice the filters match, not only this page's rows. The workspace counters (`AssignedTasks`, `UnassignedTasks`) are folded on the first page of an unfiltered listing and are zero for a filtered listing and for a page that continues one.
 
 Each slice is:
 

@@ -989,6 +989,20 @@ PRAGMA foreign_keys=ON;`,
 		testing.expect(t, status == sql.OK && mismatches == 0)
 	}
 	testing.expect_value(t, rollback(&store), sql.OK)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, "UPDATE slice_metadata SET name=CAST('Äpfel' AS BLOB) WHERE workspace=x'77' AND closed=0"), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, #load("slice_name_search.sql", string)), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	search_matches, search_rc := scalar(&store, `SELECT count(*) FROM slice_name_trigrams
+ JOIN slice_name_docs d ON d.docid=slice_name_trigrams.rowid
+ WHERE slice_name_trigrams MATCH 'äpf' AND d.workspace=x'77' AND d.group_id=x'0000000000000053'`)
+	testing.expect(t, search_rc == sql.OK && search_matches == 1)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, "UPDATE slice_metadata SET name=CAST('Birne' AS BLOB) WHERE workspace=x'77' AND closed=0"), sql.OK) do return
+	search_matches, search_rc = scalar(&store, `SELECT (SELECT count(*) FROM slice_name_trigrams WHERE slice_name_trigrams MATCH 'äpf')=0
+ AND (SELECT count(*) FROM slice_name_trigrams WHERE slice_name_trigrams MATCH 'bir')=1`)
+	testing.expect(t, search_rc == sql.OK && search_matches == 1)
+	if !testing.expect_value(t, rollback(&store), sql.OK) do return
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order

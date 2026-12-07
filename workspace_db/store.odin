@@ -19,7 +19,7 @@ Store :: struct {
 	slice_statement_count: int,
 }
 
-SCHEMA_VERSION :: 39
+SCHEMA_VERSION :: 40
 APPLICATION_ID :: 0x4e524351
 SCHEMA ::
 	#load("schema.sql", string) +
@@ -60,7 +60,8 @@ SCHEMA ::
 	#load("task_title_page.sql", string) +
 	#load("ticket_priority_page.sql", string) +
 	#load("ticket_read_floor.sql", string) +
-	#load("slice_ungrouped_counts.sql", string)
+	#load("slice_ungrouped_counts.sql", string) +
+	#load("slice_name_search.sql", string)
 
 // create permits initialization of an empty database only. Existing NRC files
 // must match the schema version; other databases are never adopted or migrated.
@@ -216,7 +217,20 @@ rebuild_slices :: proc(store: ^Store) -> c.int {
  DELETE FROM workspace_task_counts;
  INSERT INTO workspace_task_counts(workspace,status,total) SELECT workspace,status,count(*) FROM tasks GROUP BY workspace,status;
  INSERT INTO slice_pending SELECT workspace,3,id FROM edges WHERE relation=7;
- INSERT INTO slice_pending SELECT workspace,4,asset_id FROM slice_metadata;`,
+ INSERT INTO slice_pending SELECT workspace,4,asset_id FROM slice_metadata;
+
+ -- Repair both derived layers without changing document IDs of surviving slices.
+ DELETE FROM slice_name_docs AS d WHERE NOT EXISTS (
+  SELECT 1 FROM slice_metadata m WHERE m.workspace=d.workspace AND m.asset_id=d.asset_id);
+ UPDATE slice_name_docs AS d SET (owner,group_id,closed,name_lower)=(
+  SELECT m.owner,m.group_id,m.closed,nrc_lower(m.name) FROM slice_metadata m
+  WHERE m.workspace=d.workspace AND m.asset_id=d.asset_id);
+ INSERT INTO slice_name_docs(workspace,asset_id,owner,group_id,closed,name_lower)
+  SELECT m.workspace,m.asset_id,m.owner,m.group_id,m.closed,nrc_lower(m.name) FROM slice_metadata m
+  WHERE NOT EXISTS (SELECT 1 FROM slice_name_docs d WHERE d.workspace=m.workspace AND d.asset_id=m.asset_id)
+  ORDER BY m.workspace,m.asset_id;
+ INSERT INTO slice_name_trigrams(slice_name_trigrams) VALUES('delete-all');
+ INSERT INTO slice_name_trigrams(rowid,name) SELECT docid,CAST(name_lower AS TEXT) FROM slice_name_docs;`,
 	)
 	if rc != sql.OK do return rc
 	return finalize_slices(store)
