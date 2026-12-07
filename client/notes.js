@@ -44,6 +44,7 @@ document.addEventListener("nrc:attachments-changed", () => {
 let sharedNoteRoute = null;
 let sharedNoteAsset = null;
 let sharedNoteEdges = [];
+let sharedNoteLinksFailed = false;
 let sharedNoteLoading = false;
 let sharedNoteLoadSeq = 0;
 let sharedNoteExportFormat = "";
@@ -988,103 +989,95 @@ function initNoteCommentEventHandlers(note) {
 // =============================================================================
 
 function showSharedNoteView(route) {
+  sharedNoteLoadSeq += 1;
   sharedNoteRoute = route;
   sharedNoteAsset = null;
   sharedNoteEdges = [];
-  sharedNoteLoading = false;
+  sharedNoteLoading = true;
 
   if (window.NRCViewManager) {
     window.NRCViewManager.setActiveView("noteShare");
   }
 
-  renderSharedNoteView("LOADING NOTE…");
+  renderSharedNoteView();
 }
 
-function loadSharedNoteView(route = sharedNoteRoute) {
+function readSharedNoteData(send) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(reject, 15000);
+    const finish = (callback) => (result) => { clearTimeout(timer); callback(result); };
+    try {
+      if (!send({ onSuccess: finish(resolve), onError: finish(reject) })) finish(reject)();
+    } catch (error) {
+      finish(reject)(error);
+    }
+  });
+}
+
+async function loadSharedNoteView(route = sharedNoteRoute) {
   if (!route || !window.NRCAssets?.sendGetAsset) return;
   sharedNoteRoute = route;
   sharedNoteAsset = null;
   sharedNoteEdges = [];
   sharedNoteLoading = true;
-  sharedNoteLoadSeq += 1;
-  const loadSeq = sharedNoteLoadSeq;
-  renderSharedNoteView("LOADING NOTE…");
+  const loadSeq = ++sharedNoteLoadSeq;
+  renderSharedNoteView();
 
-  window.NRCAssets.sendGetAsset(route.convId, route.assetId, {
-    context: `SHARE NOTE #${route.assetId}`,
-    onSuccess: (detail) => {
+  let status = "";
+  try {
+    const { asset } = await readSharedNoteData(options => window.NRCAssets.sendGetAsset(route.convId, route.assetId, options));
+    if (loadSeq !== sharedNoteLoadSeq) return;
+    if (asset?.assetType !== window.NRCAssets.AssetType.Note) {
+      status = "NOTE NOT FOUND";
+    } else {
+      const links = await loadSharedNoteEdges(asset, loadSeq);
       if (loadSeq !== sharedNoteLoadSeq) return;
-      const asset = detail?.asset;
-      if (!asset || asset.assetType !== window.NRCAssets.AssetType.Note) {
-        sharedNoteLoading = false;
-        renderSharedNoteView("NOTE NOT FOUND");
-        return;
-      }
-
+      sharedNoteEdges = links.edges;
+      sharedNoteLinksFailed = links.failed;
       sharedNoteAsset = asset;
-      sharedNoteLoading = false;
-      renderSharedNoteView();
-      loadSharedNoteEdges(asset);
-    },
-    onError: () => {
-      if (loadSeq !== sharedNoteLoadSeq) return;
-      sharedNoteLoading = false;
-      renderSharedNoteView("NOTE NOT FOUND");
-    },
-  });
+    }
+  } catch (error) {
+    status = error?.message === "Asset not found" ? "NOTE NOT FOUND" : "NOTE LOAD FAILED";
+  }
+  if (loadSeq !== sharedNoteLoadSeq) return;
+  sharedNoteLoading = false;
+  renderSharedNoteView(status);
 }
 
-function loadSharedNoteEdges(note) {
-  if (!note || !window.NRCEdges?.sendListEdges) return;
-
-  window.NRCEdges.sendListEdges(note.convId, window.NRCEdges.TargetType.Asset, note.assetId, {
-    context: `SHARE NOTE LINKS #${note.assetId}`,
-    onSuccess: (detail) => {
-      if (!sharedNoteAsset || sharedNoteAsset.assetId !== note.assetId) return;
-      sharedNoteEdges = detail?.edges || [];
-      renderSharedNoteView();
-      fetchSharedLinkedTargets(note.convId, sharedNoteEdges, note.assetId);
-    },
-    onError: () => {
-      sharedNoteEdges = [];
-      renderSharedNoteView();
-    },
-  });
-}
-
-function fetchSharedLinkedTargets(convId, edges, sourceNoteId) {
-  if (!window.NRCEdges?.TargetType) return;
-
+async function loadSharedNoteEdges(note, loadSeq) {
   const { TargetType } = window.NRCEdges;
-  const roomAssets = window.NRCAssets?.roomAssets?.get(convId);
-  const noteIds = new Set();
+  const { convId, assetId } = note;
+  await readSharedNoteData(options => window.NRCEdges.sendListEdges(convId, TargetType.Asset, assetId, options));
+  if (loadSeq !== sharedNoteLoadSeq) return;
+  const edges = window.NRCEdges.getEdgesForEntity(convId, TargetType.Asset, assetId);
   const taskIds = new Set();
   const roomTasks = window.NRCTasks?.roomTasks?.get(convId);
-
-  for (const edge of edges || []) {
-    const other = getSharedEdgeOtherEndpoint(edge, TargetType.Asset, sourceNoteId);
-    if (!other) continue;
-    if (other.targetType === TargetType.Task) {
-      if (!roomTasks?.has(other.targetId)) taskIds.add(other.targetId);
-      continue;
+  for (const edge of edges) {
+    const other = getSharedEdgeOtherEndpoint(edge, TargetType.Asset, assetId);
+    if (other?.targetType === TargetType.Task && !roomTasks?.has(other.targetId)) {
+      taskIds.add(other.targetId);
     }
-    // FILES owns bounded asset hydration and retry, including non-file assets.
-    if (other.targetType !== TargetType.Asset || window.NRCFiles) continue;
-    if (roomAssets && roomAssets.has(other.targetId)) continue;
-    noteIds.add(other.targetId.toString());
   }
+  const [, tasks] = await Promise.all([
+    window.NRCFiles.prepareLinkedAssets(note, TargetType.Asset, edges),
+    // A retry must issue a fresh read even if an earlier correlation timed out.
+    Promise.allSettled(Array.from(taskIds, id => readSharedNoteData(options => window.NRCTasks.sendGetTask(convId, id, options)))),
+  ]);
+  return { edges, failed: tasks.some(task => task.status === "rejected" && task.reason?.message !== "Task not found") };
+}
 
-  for (const id of noteIds) {
-    window.NRCAssets?.requestAsset?.(convId, BigInt(id), {
-      context: `SHARE LINKED NOTE #${id}`,
-      onSuccess: () => queueMicrotask(renderSharedNoteView),
-    });
+async function refreshSharedNoteEdges() {
+  const loadSeq = ++sharedNoteLoadSeq;
+  try {
+    const links = await loadSharedNoteEdges(sharedNoteAsset, loadSeq);
+    if (loadSeq !== sharedNoteLoadSeq) return;
+    sharedNoteEdges = links.edges;
+    sharedNoteLinksFailed = links.failed;
+  } catch {
+    if (loadSeq !== sharedNoteLoadSeq) return;
+    sharedNoteLinksFailed = true;
   }
-  for (const id of taskIds) {
-    window.NRCTasks?.requestTask?.(convId, id, {
-      onSuccess: () => queueMicrotask(renderSharedNoteView),
-    });
-  }
+  renderSharedNoteView();
 }
 
 function getSharedEdgeOtherEndpoint(edge, sourceType, sourceId) {
@@ -1116,8 +1109,8 @@ function renderSharedNoteView(statusText = "") {
   const docxBtn = document.getElementById("noteShareDownloadDocx");
   const content = document.getElementById("noteShareContent");
   if (!panel || !content) return;
-  sharedNoteLoadingIndicator ||= window.createLoadingIndicator(() => renderSharedNoteView("LOADING NOTE…"));
-  const loading = sharedNoteLoading || statusText === "LOADING NOTE…";
+  sharedNoteLoadingIndicator ||= window.createLoadingIndicator(() => renderSharedNoteView());
+  const loading = sharedNoteLoading;
   const showLoading = sharedNoteLoadingIndicator.update(loading);
   content.setAttribute("aria-busy", String(loading));
 
@@ -1125,6 +1118,7 @@ function renderSharedNoteView(statusText = "") {
     openBtn.dataset.bound = "1";
     openBtn.addEventListener("click", openSharedNoteInNrc);
   }
+  if (openBtn) openBtn.disabled = !sharedNoteAsset;
   if (pdfBtn && !pdfBtn.dataset.bound) {
     pdfBtn.dataset.bound = "1";
     pdfBtn.addEventListener("click", () => exportSharedNote("pdf"));
@@ -1146,7 +1140,9 @@ function renderSharedNoteView(statusText = "") {
   }
 
   if (!sharedNoteAsset) {
-    content.innerHTML = loading && !showLoading ? "" : `<div class="note-share-status">${escapeHtml(statusText || (sharedNoteLoading ? "LOADING NOTE…" : "NOTE NOT LOADED"))}</div>`;
+    const retry = statusText === "NOTE LOAD FAILED" ? ' <button type="button" class="btn">RETRY</button>' : "";
+    content.innerHTML = loading && !showLoading ? "" : `<div class="note-share-status" role="status">${escapeHtml(statusText || (loading ? "LOADING NOTE…" : "NOTE NOT LOADED"))}${retry}</div>`;
+    if (retry) content.querySelector("button").addEventListener("click", () => loadSharedNoteView());
     return;
   }
 
@@ -1184,11 +1180,17 @@ function renderSharedNoteView(statusText = "") {
         <section class="note-share-files"></section>
         <section class="note-share-links">
           <div class="note-share-section-title">LINKED NODES</div>
+          ${sharedNoteLinksFailed ? '<div class="note-share-links-empty" role="status">SOME LINKS COULD NOT BE LOADED <button type="button" class="btn" data-share-links-retry>RETRY</button></div>' : ''}
           ${renderSharedLinkedNodes(sharedNoteAsset, sharedNoteEdges)}
         </section>
       </aside>
     </article>
   `;
+
+  content.querySelector("[data-share-links-retry]")?.addEventListener("click", event => {
+    event.currentTarget.disabled = true;
+    refreshSharedNoteEdges();
+  });
 
   const filesSection = content.querySelector(".note-share-files");
   if (filesSection && window.NRCFiles) {
@@ -1669,6 +1671,7 @@ function clearSharedNoteView() {
   sharedNoteLoading = false;
   sharedNoteExportFormat = "";
   sharedNoteLoadSeq += 1;
+  sharedNoteLoadingIndicator?.update(false);
 }
 
 function refreshSharedNoteView() {
@@ -2698,22 +2701,11 @@ function renderNoteLinks(note) {
 function handleNoteEdgeChanged(edge, action) {
   console.log("[NRCNotes] handleEdgeChanged:", action, edge);
 
-  if (sharedNoteAsset) {
+  if (sharedNoteRoute && edge.convId === sharedNoteRoute.convId && (action === "created" || action === "deleted")) {
     const { TargetType } = window.NRCEdges;
-    const noteAssetId = sharedNoteAsset.assetId;
-    if (action === "list") {
-      if (edge.targetType === TargetType.Asset && edge.targetId === noteAssetId) {
-        sharedNoteEdges = edge.edges || [];
-        renderSharedNoteView();
-        fetchSharedLinkedTargets(sharedNoteAsset.convId, sharedNoteEdges, noteAssetId);
-      }
-    } else if (action === "created" || action === "deleted") {
-      const involves =
-        (edge.sourceType === TargetType.Asset && edge.sourceId === noteAssetId) ||
-        (edge.targetType === TargetType.Asset && edge.targetId === noteAssetId);
-      if (involves) {
-        loadSharedNoteEdges(sharedNoteAsset);
-      }
+    if (getSharedEdgeOtherEndpoint(edge, TargetType.Asset, sharedNoteRoute.assetId)) {
+      if (sharedNoteLoading) loadSharedNoteView();
+      else if (sharedNoteAsset) refreshSharedNoteEdges();
     }
   }
   
@@ -2833,17 +2825,20 @@ function handleNoteChanged(asset, eventType, previousAsset = null) {
   }
 
   if (
-    sharedNoteAsset &&
+    sharedNoteRoute &&
     asset &&
-    asset.convId === sharedNoteAsset.convId &&
-    asset.assetId === sharedNoteAsset.assetId
+    asset.convId === sharedNoteRoute.convId &&
+    asset.assetId === sharedNoteRoute.assetId
   ) {
     if (eventType === "deleted") {
+      sharedNoteLoadSeq += 1;
       sharedNoteAsset = null;
       sharedNoteEdges = [];
       sharedNoteLoading = false;
       renderSharedNoteView("NOTE NOT FOUND");
-    } else if (eventType === "updated" || eventType === "fetched") {
+    } else if (eventType === "updated" && sharedNoteLoading) {
+      loadSharedNoteView();
+    } else if (sharedNoteAsset && (eventType === "updated" || eventType === "fetched")) {
       sharedNoteAsset = asset;
       renderSharedNoteView();
     }

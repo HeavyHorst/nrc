@@ -26,13 +26,9 @@ function loadEdgeHandlers() {
   };
   const context = vm.createContext({ window, console: { log() {} } });
   vm.runInContext(`
-    let sharedNoteAsset = null;
-    let sharedNoteEdges = [];
+    let sharedNoteRoute = null;
     let currentDetailNote = null;
     let currentDetailTask = null;
-    function renderSharedNoteView() {}
-    function fetchSharedLinkedNotePreviews() {}
-    function loadSharedNoteEdges() {}
     ${extractFunction(notesSource, "renderNoteLinks")}
     ${extractFunction(notesSource, "handleNoteEdgeChanged")}
     ${extractFunction(tasksSource, "handleTaskEdgeChanged")}
