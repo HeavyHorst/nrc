@@ -240,6 +240,7 @@ sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, outpu
 		correlation_id = req.correlation_id,
 	}
 	unfiltered := !req.has_owner && !req.has_group && len(req.project) == 0
+	ungrouped := req.has_group && req.group_id == 0 && !req.has_owner && len(req.project) == 0
 	with_counts := unfiltered && !req.has_cursor
 	owner := req.has_owner ? " AND m.owner=?2" : ""
 	group := req.has_group ? " AND m.group_id=?10" : ""
@@ -257,18 +258,26 @@ sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, outpu
  coalesce((SELECT sum(total) FROM slice_register_totals WHERE workspace=?1 AND closed IN (0,?4)),0),
  EXISTS(SELECT 1 FROM slice_register_issues WHERE workspace=?1 AND issue=2 AND closed IN (0,?5)),
  EXISTS(SELECT 1 FROM slice_register_issues WHERE workspace=?1 AND issue=1 AND closed IN (0,?5))`
+	} else if ungrouped {
+		count_query = `SELECT
+ coalesce((SELECT sum(ungrouped) FROM slice_register_totals WHERE workspace=?1 AND closed IN (0,?4)),0),
+ EXISTS(SELECT 1 FROM slice_register_issues i CROSS JOIN slice_metadata m ON m.workspace=i.workspace AND m.asset_id=i.slice_id
+ WHERE i.workspace=?1 AND i.issue=2 AND i.closed IN (0,?5) AND m.group_id=?10),
+ EXISTS(SELECT 1 FROM slice_register_issues i CROSS JOIN slice_metadata m ON m.workspace=i.workspace AND m.asset_id=i.slice_id
+ WHERE i.workspace=?1 AND i.issue=1 AND i.closed IN (0,?5) AND m.group_id=?10)`
 	} else if len(req.project) > 0 && !req.has_group {
 		// Missing summaries remain an error even outside the selected project.
 		// Count and overflow checks, however, only need that project's records.
+		issue_owner :=
+			req.has_owner ? " AND EXISTS(SELECT 1 FROM slice_metadata m WHERE m.workspace=i.workspace AND m.asset_id=i.slice_id AND m.owner=?2)" : ""
 		count_query = fmt.aprintf(
 			`SELECT
  coalesce(sum(?4 OR m.closed=0),0),
  coalesce(max(max(s.backlog,s.todo,s.in_progress,s.done,s.blocked,s.notes,s.files,s.tickets)>65535),0),
- EXISTS(SELECT 1 FROM slice_metadata m WHERE m.workspace=?1%s AND (?5 OR m.closed=0)
- AND NOT EXISTS(SELECT 1 FROM slice_summaries s WHERE s.workspace=m.workspace AND s.slice_id=m.asset_id))
+ EXISTS(SELECT 1 FROM slice_register_issues i WHERE i.workspace=?1 AND i.issue=1 AND i.closed IN (0,?5)%s)
  %s LEFT JOIN slice_summaries s ON s.workspace=m.workspace AND s.slice_id=m.asset_id
  WHERE p.workspace=?1 AND p.project=?3%s AND (?5 OR m.closed=0)`,
-			owner,
+			issue_owner,
 			project_from,
 			owner,
 		)
@@ -288,7 +297,7 @@ sqlite_list_slices_indexed :: proc(store: ^db.Store, request: ^db.Request, outpu
 			count_scope,
 		)
 	}
-	defer if !unfiltered do delete(count_query)
+	defer if !unfiltered && !ungrouped do delete(count_query)
 	c_count := strings.clone_to_cstring(count_query); defer delete(c_count)
 	count: ^sql.Statement
 	rc := sql.prepare_v2(store.db, c_count, -1, &count, nil); if rc != sql.OK do return rc
