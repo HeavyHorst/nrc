@@ -205,6 +205,84 @@ Detailed procedures: [sharded persistence](SHARDED_PERSISTENCE.md),
 [pinned legacy migration runbook](SHARDED_PERSISTENCE_MIGRATION.md).
 Current binaries do not contain the historical worker-WAL migration commands.
 
+## Ticket full-text index maintenance
+
+Use the existing Prometheus histogram to estimate how many SQLite commits took
+over 100 ms per instance. This can reveal spikes even when there are too few
+writes for a useful p99. `increase()` extrapolates from scraped samples, so the
+result is not an exact count and can be fractional. Check
+`nrc_db_metrics_available{thread_id}` for gaps; missing worker samples are not
+zeros. Investigate recurring spikes rather than scheduling maintenance based on
+one slow commit.
+
+```promql
+sum by (job, instance) (increase(nrc_db_commit_seconds_count[15m]))
+- sum by (job, instance) (increase(nrc_db_commit_seconds_bucket{le="0.1"}[15m]))
+```
+
+Find `sqlite_slow_commit` warnings at the same time. Keep `NRC_LOG_LEVEL` at
+`warn`, `info`, or `debug` to see them; `error` and `fatal` suppress the warnings
+but not the histogram. Each warning identifies the
+logical `shard`, number of `jobs` in the transaction, `duration_ns` of SQL
+`COMMIT`, and SQLite `status` (`0` on success). The warning and histogram cover
+executor job commits, not scheduled Chronicle cleanup. Compare the writer queue,
+execution and projection-finalization histograms separately. A slow commit does
+not by itself distinguish an FTS merge from a checkpoint or slow storage.
+
+Only compact an existing index when repeated spikes point to FTS segment merges.
+Do it offline. Stop NRC and any other processes using the database, take a
+backup as above, and leave enough free disk space for temporary WAL growth.
+If the backup procedure restarted the server, stop it again before proceeding.
+
+For Compose, use the same project, `.env`, and overlays as the deployment; confirm
+they mount the live `task-data` volume at `/app/data`. Run from the repository
+root and replace `NNN` with the three-digit shard from the warning (for example,
+`017` for shard 17). The one-off container uses the server image's SQLite CLI
+and the service's normal user. It mounts the helper read-only and does not
+start dependency services. The command reads the active generation from the
+version-1 SQLite manifest, not from the directory listing. It checks the
+manifest header, size and mode, but does not verify the checksum; use it only
+on a layout that passed NRC startup validation.
+
+```sh
+docker compose --env-file .env -f docker/docker-compose.yml run --rm --no-deps -T \
+  --entrypoint /bin/bash \
+  -v "$PWD/docker/ticket-fts-optimize.sh:/tmp/ticket-fts-optimize.sh:ro" \
+  websocket-server -se -- NNN <<'BASH'
+shard=$1
+manifest=/app/data/storage-layout.manifest
+if [[ ! $shard =~ ^[0-9]{3}$ ]] || (( 10#$shard > 255 )); then
+    echo 'Set NNN to the affected shard (000 through 255).' >&2
+    exit 2
+fi
+if [[ $(stat -c %s "$manifest") != 40 ||
+      $(od -An -tx1 -N6 "$manifest" | tr -d '[:space:]') != 4e52434c0001 ||
+      $(od -An -tx1 -j16 -N1 "$manifest" | tr -d '[:space:]') != 03 ]]; then
+    echo 'Expected a version-1 NRC SQLite storage manifest.' >&2
+    exit 1
+fi
+# The manifest stores the generation as an unsigned big-endian u64 at byte 8.
+read -r generation < <(od -An -tu8 --endian=big -j8 -N8 "$manifest")
+[[ $generation =~ ^[1-9][0-9]*$ ]] || exit 1
+printf -v db '/app/data/sharded-%020u/shard_%s/workspace.sqlite3' "$generation" "$shard"
+echo "Optimizing $db"
+SQLITE3=/opt/sqlite/bin/sqlite3 exec bash /tmp/ticket-fts-optimize.sh "$db"
+BASH
+```
+
+The script holds NRC's existing `storage-layout.lock` and refuses to run if
+another process holds it. It runs FTS5 `optimize` on `ticket_trigrams` with
+`synchronous=FULL`.
+This is not `PRAGMA optimize`. Save the `sqlite_ticket_fts_optimize` summary in
+the maintenance log: it includes shard, elapsed milliseconds, result, exit
+status and segment counts before and after. On failure, keep NRC stopped while
+you investigate. On success, resume service, check ticket search and compare
+slow-commit counts at similar write volumes.
+
+If the experimental rank-64 index is adopted, optimize that index after its
+backfill and before enabling live writes. This script targets only the currently
+shipped `ticket_trigrams` table. One compaction does not prevent later merges.
+
 ## Troubleshooting
 
 Run `docker compose --env-file .env -f docker/docker-compose.yml ps` and check service logs.
