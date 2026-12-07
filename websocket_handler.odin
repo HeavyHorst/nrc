@@ -941,10 +941,6 @@ outbox_enqueue :: proc(c: ^NRC_Connection, item: Send_Item, priority: bool = fal
 // SQLite completions are already committed; retained responses still wait for
 // their message WAL's existing durability boundary.
 outbox_item_is_durable :: proc(item: ^Send_Item) -> bool {
-	return outbox_item_message_is_durable(item)
-}
-
-outbox_item_message_is_durable :: proc(item: ^Send_Item) -> bool {
 	if item == nil || item.message_store == nil do return true
 	store := item.message_store
 	return !store.poisoned && store.wal.enabled && (item.message_generation < store.active_generation || item.message_record <= store.wal.durable_record_count)
