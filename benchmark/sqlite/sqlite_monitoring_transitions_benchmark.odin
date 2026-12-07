@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
@@ -10,9 +12,9 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 MONITOR_TRANSITION_SAMPLE_NS :: 500_000_000
 
@@ -136,8 +138,8 @@ sqlite_monitor_transition_incident :: proc(
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return false
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
-	asset, found, rc := sqlite_read_asset(reader, MONITOR_BENCH_WORKSPACE, "checker", id, true)
-	record: Incident_Record
+	asset, found, rc := nrc.sqlite_read_asset(reader, MONITOR_BENCH_WORKSPACE, "checker", id, true)
+	record: nrc.Incident_Record
 	return testing.expect(
 		t,
 		rc == sql.OK &&

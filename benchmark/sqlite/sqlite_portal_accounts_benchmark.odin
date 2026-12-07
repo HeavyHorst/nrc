@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
@@ -9,18 +11,18 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 @(test)
 benchmark_sqlite_portal_accounts :: proc(t: ^testing.T) {
 	enabled := os.get_env("BENCH_SQLITE_PORTAL_ACCOUNTS", context.allocator); defer delete(enabled)
 	if enabled != "1" do return
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
-	previous_key := portal_account_service_key
-	portal_account_service_key = PORTAL_TEST_KEY
-	defer portal_account_service_key = previous_key
+	previous_key := nrc.portal_account_service_key
+	nrc.portal_account_service_key = nrc.PORTAL_TEST_KEY
+	defer nrc.portal_account_service_key = previous_key
 	for n in ([3]int{1000, 10000, 100000}) {
 		dir, err := os.make_directory_temp(base, "nrc-portal-benchmark-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
@@ -33,9 +35,9 @@ benchmark_sqlite_portal_accounts :: proc(t: ^testing.T) {
 		assert(db.begin(&store) == sql.OK)
 		for i in 1 ..= n {
 			a := sqlite_portal_bench_account(i); defer {delete(a.login); delete(a.requester)}
-			assert(sqlite_chronicle_execute(&store, `INSERT INTO portal_accounts
+			assert(nrc.sqlite_chronicle_execute(&store, `INSERT INTO portal_accounts
  (workspace,id,revision,login,requester,name,company_id,contact_id,password_hash,disabled)
- VALUES(?1,?2,1,?3,?4,?5,?6,?6,?7,0)`, "bench", {u64(i), a.login, a.requester, a.name, u64(0), PORTAL_TEST_HASH}) == sql.OK)
+ VALUES(?1,?2,1,?3,?4,?5,?6,?6,?7,0)`, "bench", {u64(i), a.login, a.requester, a.name, u64(0), nrc.PORTAL_TEST_HASH}) == sql.OK)
 		}
 		assert(db.commit(&store) == sql.OK)
 		if !sqlite_portal_bench_cases(t, &store, n) do return
@@ -43,7 +45,7 @@ benchmark_sqlite_portal_accounts :: proc(t: ^testing.T) {
 }
 
 sqlite_portal_bench_account :: proc(i: int) -> pr.Portal_Account {
-	return {login = fmt.aprintf("account%06d", i), requester = fmt.aprintf("person%06d@example.test", i), name = "Example", password_hash = PORTAL_TEST_HASH}
+	return {login = fmt.aprintf("account%06d", i), requester = fmt.aprintf("person%06d@example.test", i), name = "Example", password_hash = nrc.PORTAL_TEST_HASH}
 }
 
 sqlite_portal_bench_cases :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bool {
@@ -70,7 +72,7 @@ sqlite_portal_bench_cases :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 			case "reset_password", "change_password", "disable", "enable":
 				q.id = id
 				q.if_revision = fmt.aprintf("%d", revision)
-				if label == "reset_password" || label == "change_password" do q.password_hash = revision % 2 == 0 ? PORTAL_TEST_NEW_HASH : PORTAL_TEST_SELF_HASH
+				if label == "reset_password" || label == "change_password" do q.password_hash = revision % 2 == 0 ? nrc.PORTAL_TEST_NEW_HASH : nrc.PORTAL_TEST_SELF_HASH
 				if label == "change_password" do q.requester = account.requester
 			case "create", "import_dry_run", "import_replay", "import_commit":
 				first, count := last + 1, len(batch)
@@ -81,7 +83,7 @@ sqlite_portal_bench_cases :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 				q.accounts = batch[:count]
 			}
 			if label == "login" || label == "mapping" || label == "change_password" {
-				request.portal_account_admin = false; request.portal_account_bot = true; q.service_key = PORTAL_TEST_KEY
+				request.portal_account_admin = false; request.portal_account_bot = true; q.service_key = nrc.PORTAL_TEST_KEY
 			}
 			if label == "enable" && rounds == 0 {
 				// The preceding disable samples leave this record disabled.
@@ -89,7 +91,7 @@ sqlite_portal_bench_cases :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 			}
 			// Reset the disabled bit before repeated toggles, outside the timer.
 			if (label == "disable" || label == "enable") && rounds > 0 {
-				assert(sqlite_chronicle_execute(store, "UPDATE portal_accounts SET disabled=?3 WHERE workspace=?1 AND id=?2", "bench", {u64(row_id), i64(label == "enable" ? 1 : 0)}) == sql.OK)
+				assert(nrc.sqlite_chronicle_execute(store, "UPDATE portal_accounts SET disabled=?3 WHERE workspace=?1 AND id=?2", "bench", {u64(row_id), i64(label == "enable" ? 1 : 0)}) == sql.OK)
 			}
 			payload, err := json.marshal(q); assert(err == nil)
 			wire := make([]byte, len(payload) + 4)
@@ -98,7 +100,7 @@ sqlite_portal_bench_cases :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 			defer db.destroy_command_output(&output)
 			start := clock.now_monotonic()
 			assert(db.begin(store) == sql.OK)
-			assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			elapsed += i64(time.diff(start, clock.now_monotonic()))
 			if !testing.expect(t, output.count == 1 && pr.get_opcode(output.frames[0].payload) == .S_PortalAccount) do return false
@@ -109,17 +111,17 @@ sqlite_portal_bench_cases :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 				offset := label == "list_first" ? 0 : row_id
 				if !testing.expect(t, len(r.accounts) == pr.PORTAL_ACCOUNT_PAGE_SIZE && r.accounts[0].id == fmt.aprintf("%d", offset + 1) && r.cursor == fmt.aprintf("%d", offset + pr.PORTAL_ACCOUNT_PAGE_SIZE)) do return false
 			case "get", "login", "mapping":
-				if !testing.expect(t, r.account.id == id && r.account.requester == account.requester && r.account.password_hash == (label == "login" ? PORTAL_TEST_HASH : "")) do return false
+				if !testing.expect(t, r.account.id == id && r.account.requester == account.requester && r.account.password_hash == (label == "login" ? nrc.PORTAL_TEST_HASH : "")) do return false
 			case "reset_password", "change_password", "disable", "enable":
 				revision += 1
-				s, rc := sqlite_chronicle_statement(store, "SELECT revision,disabled,password_hash FROM portal_accounts WHERE workspace=?1 AND id=?2", "bench", {u64(row_id)})
+				s, rc := nrc.sqlite_chronicle_statement(store, "SELECT revision,disabled,password_hash FROM portal_accounts WHERE workspace=?1 AND id=?2", "bench", {u64(row_id)})
 				assert(rc == sql.OK); defer sql.finalize(s)
 				if !testing.expect(t, sql.step(s) == sql.ROW && sql.column_int64(s, 0) == i64(revision) && (sql.column_int64(s, 1) != 0) == (label == "disable")) do return false
 				if q.password_hash != "" && !testing.expect(t, string(sql.column_bytes_view(s, 2)) == q.password_hash) do return false
 			case "create", "import_commit", "import_replay", "import_dry_run":
 				if label == "create" || label == "import_commit" do last += len(q.accounts)
 				if label == "create" && !testing.expect(t, r.account.id == fmt.aprintf("%d", last) && r.account.revision == "1") do return false
-				s, rc := sqlite_chronicle_statement(store, "SELECT id FROM portal_accounts WHERE workspace=?1 ORDER BY id DESC LIMIT 1", "bench", nil)
+				s, rc := nrc.sqlite_chronicle_statement(store, "SELECT id FROM portal_accounts WHERE workspace=?1 ORDER BY id DESC LIMIT 1", "bench", nil)
 				assert(rc == sql.OK); defer sql.finalize(s)
 				assert(sql.step(s) == sql.ROW)
 				persisted, read_rc := sql.column_id(s, 0)

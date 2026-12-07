@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:c"
 import "core:encoding/json"
 import "core:fmt"
@@ -10,9 +12,9 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 Chronicle_Processing_Case :: enum {
 	list_first,
@@ -132,7 +134,7 @@ sqlite_chronicle_processing_reset :: proc(store: ^db.Store, kind: Chronicle_Proc
 	} else {
 		note := kind == .delete_fixed ? u64(2) : u64(1)
 		assert(
-			sqlite_chronicle_execute(
+			nrc.sqlite_chronicle_execute(
 				store,
 				`INSERT INTO chronicle_inputs
  (workspace,source_id,note_id,epoch,captured_at,expires_at,actor_id,actor_name,operation,
@@ -165,13 +167,13 @@ sqlite_chronicle_processing_reset :: proc(store: ^db.Store, kind: Chronicle_Proc
 sqlite_chronicle_processing_dispatch :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	rc := db.begin(store)
 	if rc != sql.OK do return rc
-	rc = sqlite_execute_task_command(store, request, output)
+	rc = nrc.sqlite_execute_task_command(store, request, output)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK do db.rollback(store)
 	return rc
 }
 
-sqlite_chronicle_processing_result :: proc(t: ^testing.T, output: ^db.Command_Output, status: string) -> (r: SQLite_Chronicle_Response, ok: bool) {
+sqlite_chronicle_processing_result :: proc(t: ^testing.T, output: ^db.Command_Output, status: string) -> (r: nrc.SQLite_Chronicle_Response, ok: bool) {
 	if !testing.expect_value(t, output.count, 1) do return
 	frame := output.frames[0].payload
 	if !testing.expect(t, len(frame) > 6 && pr.get_opcode(frame) == .S_Chronicle) do return
@@ -217,7 +219,7 @@ sqlite_chronicle_processing_prepare :: proc(t: ^testing.T, store: ^db.Store, kin
 		return {op = "delete", note_id = kind == .delete_fixed ? "2" : "1"}, true
 	case:
 	}
-	claim, rc := sqlite_chronicle_service_call(t, store, base)
+	claim, rc := nrc.sqlite_chronicle_service_call(t, store, base)
 	if !testing.expect(t, rc == sql.OK && claim.status == "claimed" && sqlite_chronicle_processing_sources(claim.sources, 0)) do return
 	q = {
 		op         = "chunk",
@@ -249,14 +251,14 @@ sqlite_chronicle_processing_prepare :: proc(t: ^testing.T, store: ^db.Store, kin
 	case .cleanup_ttl_publish:
 		// Complete the second job while the head is unresolved, then let TTL
 		// cleanup compact the first four sources and publish the staged result.
-		later, later_rc := sqlite_chronicle_service_call(t, store, base)
+		later, later_rc := nrc.sqlite_chronicle_service_call(t, store, base)
 		if !testing.expect(t, later_rc == sql.OK && later.status == "claimed" && sqlite_chronicle_processing_sources(later.sources, CHRONICLE_PROCESSING_PAGE)) do return
 		q.epoch = later.epoch; q.generation = later.generation; q.sources = later.sources
 	case:
 	}
 	q.op = "reserve"; q.input_tokens = 128; q.output_tokens = 1000
 	if kind == .reserve do return q, true
-	reserved, reserve_rc := sqlite_chronicle_service_call(t, store, q)
+	reserved, reserve_rc := nrc.sqlite_chronicle_service_call(t, store, q)
 	if !testing.expect(t, reserve_rc == sql.OK && reserved.status == "reserved") do return
 	#partial switch kind {
 	case .retry_reserved:
@@ -266,7 +268,7 @@ sqlite_chronicle_processing_prepare :: proc(t: ^testing.T, store: ^db.Store, kin
 	case .commit_publish:
 		return sqlite_chronicle_processing_commit_request(q), true
 	case .cleanup_ttl_publish:
-		staged, stage_rc := sqlite_chronicle_service_call(t, store, sqlite_chronicle_processing_commit_request(q))
+		staged, stage_rc := nrc.sqlite_chronicle_service_call(t, store, sqlite_chronicle_processing_commit_request(q))
 		if !testing.expect(t, stage_rc == sql.OK && staged.status == "staged") do return
 		sqlite_chronicle_processing_expire_head(store)
 		return q, true
@@ -289,8 +291,8 @@ sqlite_chronicle_processing_expire_head :: proc(store: ^db.Store) {
 	)
 }
 
-sqlite_chronicle_processing_check :: proc(t: ^testing.T, store: ^db.Store, query: cstring, values: []SQLite_Projection_Value = nil) -> bool {
-	s, rc := sqlite_chronicle_statement(store, query, CHRONICLE_PROCESSING_WORKSPACE, values)
+sqlite_chronicle_processing_check :: proc(t: ^testing.T, store: ^db.Store, query: cstring, values: []nrc.SQLite_Projection_Value = nil) -> bool {
+	s, rc := nrc.sqlite_chronicle_statement(store, query, CHRONICLE_PROCESSING_WORKSPACE, values)
 	if !testing.expect_value(t, rc, sql.OK) do return false
 	defer sql.finalize(s)
 	return testing.expect_value(t, sql.step(s), sql.ROW) && testing.expect(t, sql.column_int64(s, 0) == 1, string(query))
@@ -348,7 +350,7 @@ sqlite_chronicle_processing_once :: proc(
 	ok: bool,
 ) {
 	if kind == .cleanup_ttl_publish {
-		now := nrc_time_unix_nanos()
+		now := nrc.nrc_time_unix_nanos()
 		start := clock.now_monotonic()
 		rc := db.cleanup_chronicle(store, now)
 		elapsed = i64(time.diff(start, clock.now_monotonic()))
@@ -374,7 +376,7 @@ sqlite_chronicle_processing_once :: proc(
 	}
 	if kind == .capture_note_create {
 		request.opcode = .C_CreateAsset
-		request.timestamp = nrc_time_unix_nanos()
+		request.timestamp = nrc.nrc_time_unix_nanos()
 		length = pr.serializeCreateAssetRequest(
 			{asset_type = .Note, preview = transmute([]byte)string(`{"title":"Bench"}`), payload = transmute([]byte)string("Text"), payload_raw_len = 4},
 			wire[:],
@@ -512,7 +514,7 @@ sqlite_chronicle_processing_validate :: proc(
 		// work in the sample or accidentally benchmark an already-deleted note.
 		return testing.expect_value(
 			t,
-			sqlite_chronicle_execute(
+			nrc.sqlite_chronicle_execute(
 				store,
 				`UPDATE chronicle_jobs SET state=1,summary=x'726573756c74'
  WHERE workspace=?1 AND note_id=?2 AND state=3`,

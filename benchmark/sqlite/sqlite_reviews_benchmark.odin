@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
@@ -9,9 +11,9 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 SQLITE_REVIEW_BENCH_WORKSPACE :: "review-bench"
 SQLITE_REVIEW_BENCH_PORTAL :: "reviewer@example.test"
@@ -61,7 +63,7 @@ sqlite_review_bench_seed :: proc(store: ^db.Store, n: int) {
 	released.released_at = "1"
 	payload, err := json.marshal(released)
 	assert(err == nil)
-	preview, pe := json.marshal(Review_Form_Preview{title = released.title, build = released.build, released_at = "1"})
+	preview, pe := json.marshal(nrc.Review_Form_Preview{title = released.title, build = released.build, released_at = "1"})
 	assert(pe == nil)
 	assert(db.begin(store) == sql.OK)
 	assert(
@@ -155,7 +157,7 @@ sqlite_review_bench_call :: proc(store: ^db.Store, q: pr.Review_Request, timing:
 	start: time.Time
 	if measure do start = clock.now_monotonic()
 	begin_rc := db.begin(store)
-	command_rc := sqlite_execute_task_command(store, &request, &output) if begin_rc == sql.OK else begin_rc
+	command_rc := nrc.sqlite_execute_task_command(store, &request, &output) if begin_rc == sql.OK else begin_rc
 	commit_rc := db.commit(store) if command_rc == sql.OK else command_rc
 	if measure {
 		timing.elapsed += i64(time.diff(start, clock.now_monotonic()))
@@ -471,10 +473,10 @@ sqlite_review_bench_write_cycle :: proc(store: ^db.Store, timings: ^[SQLite_Revi
 	run_key, _ := pr.chronicle_decimal(run_id)
 	assert(db.begin(store) == sql.OK)
 	for query in ([?]cstring{"DELETE FROM review_answers WHERE workspace=?1 AND run_id=?2", "DELETE FROM review_participants WHERE workspace=?1 AND run_id=?2", "DELETE FROM review_invites WHERE workspace=?1 AND run_id=?2", "DELETE FROM review_runs WHERE workspace=?1 AND id=?2"}) {
-		assert(sqlite_chronicle_execute(store, query, SQLITE_REVIEW_BENCH_WORKSPACE, {run_key}) == sql.OK)
+		assert(nrc.sqlite_chronicle_execute(store, query, SQLITE_REVIEW_BENCH_WORKSPACE, {run_key}) == sql.OK)
 	}
 	// Cycle allocations are the only asset IDs at or above its form ID.
-	assert(sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id>=?2", SQLITE_REVIEW_BENCH_WORKSPACE, {form_key}) == sql.OK)
-	assert(sqlite_chronicle_execute(store, "DELETE FROM history WHERE workspace=?1", SQLITE_REVIEW_BENCH_WORKSPACE, {}) == sql.OK)
+	assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id>=?2", SQLITE_REVIEW_BENCH_WORKSPACE, {form_key}) == sql.OK)
+	assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM history WHERE workspace=?1", SQLITE_REVIEW_BENCH_WORKSPACE, {}) == sql.OK)
 	assert(db.commit(store) == sql.OK)
 }

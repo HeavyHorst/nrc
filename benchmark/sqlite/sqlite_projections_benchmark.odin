@@ -1,14 +1,16 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 @(test)
 benchmark_sqlite_projections :: proc(t: ^testing.T) {
@@ -29,7 +31,7 @@ benchmark_sqlite_projections :: proc(t: ^testing.T) {
 					asset_id = u64(i),
 				}
 				assert(
-					sqlite_projection_write(
+					nrc.sqlite_projection_write(
 						&store,
 						"INSERT INTO assets VALUES(?1,?2,?3,0,zeroblob(8),x'616c696365',13,29,0,0,?4,x'')",
 						"bench",
@@ -53,7 +55,7 @@ benchmark_sqlite_projections :: proc(t: ^testing.T) {
 					// Every sample rebuilds missing indexes from the same canonical rows.
 					assert(sql.exec(store.db, "DELETE FROM note_metadata; DELETE FROM note_tags", nil, nil, nil) == sql.OK)
 					start = clock.now_monotonic()
-					assert(sqlite_rebuild_projections(&store) == sql.OK)
+					assert(nrc.sqlite_rebuild_projections(&store) == sql.OK)
 				}
 				duration := i64(time.diff(start, clock.now_monotonic()))
 				assert(db.close(&store) == sql.OK)
@@ -117,7 +119,7 @@ INSERT INTO ticket_search_backfill VALUES(1); COMMIT;`,
 				sql.OK,
 			)
 			start := clock.now_monotonic()
-			rebuild_rc := sqlite_rebuild_projections(&store)
+			rebuild_rc := nrc.sqlite_rebuild_projections(&store)
 			duration := i64(time.diff(start, clock.now_monotonic()))
 			assert(rebuild_rc == sql.OK)
 			assert(db.close(&store) == sql.OK)
@@ -161,7 +163,7 @@ sqlite_mixed_projection_seed :: proc(path: cstring, groups: int) {
 			parent_type := f.kind == .TicketEntry ? pr.ParentType.Asset : pr.ParentType.None
 			parent := f.kind == .TicketEntry ? first + 5 : 0
 			assert(
-				sqlite_projection_write(
+				nrc.sqlite_projection_write(
 					&store,
 					"INSERT INTO assets VALUES(?1,?2,?3,?4,?5,x'616c696365',13,29,0,?6,?7,?8)",
 					"bench",
@@ -182,7 +184,7 @@ sqlite_mixed_projection_seed :: proc(path: cstring, groups: int) {
 				asset_id = first + u64(source),
 			}
 			assert(
-				sqlite_projection_write(
+				nrc.sqlite_projection_write(
 					&store,
 					"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 					"bench",

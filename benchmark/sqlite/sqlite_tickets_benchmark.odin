@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
@@ -11,9 +13,9 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 SQLITE_TICKET_BENCH_WORKSPACE :: "ticket-bench"
 SQLITE_TICKET_BENCH_CORRELATION :: 73
@@ -143,7 +145,7 @@ sqlite_ticket_bench_seed :: proc(store: ^db.Store, n: int) {
 			asset_type = .CustomerCompany if i < 2 else .CustomerContact,
 			preview    = transmute([]byte)preview,
 		}
-		assert(sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
 	}
 	for i in 1 ..= n {
 		sqlite_ticket_bench_seed_thread(store, &arena, n, i)
@@ -192,7 +194,7 @@ sqlite_ticket_bench_seed_thread :: proc(store: ^db.Store, arena: ^virtual.Arena,
 		payload         = transmute([]byte)body,
 		payload_raw_len = u32(len(body)),
 	}
-	assert(sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
+	assert(nrc.sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
 	for j in 1 ..= sqlite_ticket_bench_fanout(i, n) {
 		kind := "internal_note"
 		if j == 1 {kind = "customer_reply"}
@@ -211,7 +213,7 @@ sqlite_ticket_bench_seed_thread :: proc(store: ^db.Store, arena: ^virtual.Arena,
 			payload         = transmute([]byte)text,
 			payload_raw_len = u32(len(text)),
 		}
-		assert(sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
 	}
 }
 
@@ -234,7 +236,7 @@ sqlite_ticket_bench_call :: proc(store: ^db.Store, req: ^db.Request, sample: ^SQ
 	}
 	start := clock.now_monotonic()
 	begin_rc := db.begin(store)
-	command_rc := sqlite_execute_task_command(store, req, &output) if begin_rc == sql.OK else begin_rc
+	command_rc := nrc.sqlite_execute_task_command(store, req, &output) if begin_rc == sql.OK else begin_rc
 	commit_rc := db.commit(store) if command_rc == sql.OK else command_rc
 	elapsed := time.diff(start, clock.now_monotonic())
 	if commit_rc != sql.OK {
@@ -250,7 +252,7 @@ sqlite_ticket_bench_print :: proc(label: string, n: int, mode: string, sample: S
 	fmt.printf("SQLITE_TICKETS,%s,%d,%d,%s,%d,%d\n", label, n, sqlite_ticket_bench_fanout(n, n), mode, sample.rounds, sample.elapsed)
 }
 
-sqlite_ticket_bench_query :: proc(q: Ticket_Query, buffer: []byte) -> db.Request {
+sqlite_ticket_bench_query :: proc(q: nrc.Ticket_Query, buffer: []byte) -> db.Request {
 	data, err := json.marshal(q); defer delete(data)
 	assert(err == nil)
 	l := pr.serializeTicketQueryRequest(SQLITE_TICKET_BENCH_CORRELATION, data, buffer)
@@ -262,7 +264,7 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 	// Continuations use the actual first-page cursor, then check each returned
 	// row against the fixture formula rather than trusting that cursor blindly.
 	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "follow_up_due_next", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "trigram_broad", "trigram_broad_next", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
-		q := Ticket_Query {
+		q := nrc.Ticket_Query {
 			sort       = "activity",
 			descending = true,
 			limit      = 25,
@@ -371,11 +373,11 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 
 sqlite_ticket_bench_validate_page :: proc(
 	output: ^db.Command_Output,
-	q: Ticket_Query,
+	q: nrc.Ticket_Query,
 	n, parent, first, stride, total, remaining: int,
 	label: string,
 	markers := 0,
-) -> Ticket_Cursor {
+) -> nrc.Ticket_Cursor {
 	assert(output.count == 1, label)
 	frame := output.frames[0].payload
 	assert(len(frame) >= 13 && pr.get_opcode(frame) == .S_TicketPage, label)
@@ -383,7 +385,7 @@ sqlite_ticket_bench_validate_page :: proc(
 	meta_len, _ := endian.get_u32(frame[6:], .Big)
 	pos := 10 + int(meta_len)
 	assert(correlation == SQLITE_TICKET_BENCH_CORRELATION && pos + 3 <= len(frame), label)
-	page: Ticket_Page_Metadata
+	page: nrc.Ticket_Page_Metadata
 	assert(json.unmarshal(frame[10:pos], &page) == nil, label)
 	count, _ := endian.get_u16(frame[pos:], .Big)
 	if int(count) != min(q.limit, remaining) ||
@@ -395,7 +397,7 @@ sqlite_ticket_bench_validate_page :: proc(
 	}
 	assert(frame[pos + 2] == (1 if parent != 0 else 0), label)
 	pos += 3
-	last: Ticket_Cursor
+	last: nrc.Ticket_Cursor
 	for idx in 0 ..< int(count) {
 		i := first + stride * idx
 		number: i64
@@ -432,7 +434,7 @@ sqlite_ticket_bench_validate_page :: proc(
 			asset, pos, err = pr.parseAssetFullFromPayload(frame, pos)
 			assert(err == nil && asset.asset_type == .TicketEntry && asset.parent_type == .Asset && asset.parent_id == u64(parent), label)
 			assert(asset.created_at == number && string(asset.payload) == sqlite_ticket_bench_entry_body(parent, i), label)
-			assert(page.activity[idx] == (Ticket_Activity{}), label)
+			assert(page.activity[idx] == (nrc.Ticket_Activity{}), label)
 		} else {
 			asset, pos, err = pr.parseAssetFromPayload(frame, pos)
 			assert(err == nil && asset.asset_type == .Ticket, label)
@@ -533,7 +535,7 @@ sqlite_ticket_bench_read_upload :: proc(store: ^db.Store, n: int) {
 	req: db.Request
 	{
 		context.allocator = virtual.arena_allocator(&arena)
-		q := Ticket_Query {
+		q := nrc.Ticket_Query {
 			mode          = "read",
 			read_snapshot = 1,
 			read_start    = true,
@@ -569,7 +571,7 @@ sqlite_ticket_bench_read_upload :: proc(store: ^db.Store, n: int) {
 		assert(len(frame) == int(meta_len) + 13)
 		count, _ := endian.get_u16(frame[10 + int(meta_len):], .Big)
 		assert(count == 0)
-		page: Ticket_Page_Metadata
+		page: nrc.Ticket_Page_Metadata
 		assert(json.unmarshal(frame[10:][:meta_len], &page) == nil)
 		defer {
 			for id in page.discarded_reads do delete(id)
@@ -712,7 +714,7 @@ sqlite_ticket_bench_large_cascade :: proc(store: ^db.Store, n: int) {
 	workspace :: SQLITE_TICKET_BENCH_WORKSPACE
 	correlation :: SQLITE_TICKET_BENCH_CORRELATION
 	children := sqlite_ticket_bench_fanout(n, n)
-	assert(children + 1 <= MAX_DELETE_RECORDS)
+	assert(children + 1 <= nrc.MAX_DELETE_RECORDS)
 	ticket := u64(n)
 	first, last := sqlite_ticket_bench_entry_id(n, n, 1), sqlite_ticket_bench_entry_id(n, n, children)
 	wire: [64]byte
@@ -736,19 +738,19 @@ sqlite_ticket_bench_large_cascade :: proc(store: ^db.Store, n: int) {
 		}
 		sqlite_ticket_bench_check_asset(store, ticket, 0, .Ticket, "", "")
 		for query in ([3]cstring{"SELECT count(*) FROM assets WHERE workspace=?1 AND id BETWEEN ?2 AND ?3", "SELECT count(*) FROM ticket_entry_metadata WHERE workspace=?1 AND asset_id BETWEEN ?2 AND ?3", "SELECT count(*) FROM ticket_search_docs WHERE workspace=?1 AND asset_id BETWEEN ?2 AND ?3"}) {
-			s, rc := sqlite_chronicle_statement(store, query, workspace, {first, last})
+			s, rc := nrc.sqlite_chronicle_statement(store, query, workspace, {first, last})
 			assert(rc == sql.OK); defer sql.finalize(s)
 			assert(sql.step(s) == sql.ROW && sql.column_int64(s, 0) == 0)
 		}
 		{
-			s, rc := sqlite_chronicle_statement(store, "SELECT count(*) FROM history WHERE workspace=?1", workspace, {})
+			s, rc := nrc.sqlite_chronicle_statement(store, "SELECT count(*) FROM history WHERE workspace=?1", workspace, {})
 			assert(rc == sql.OK); defer sql.finalize(s)
 			assert(sql.step(s) == sql.ROW && sql.column_int64(s, 0) == i64(children + 1))
 		}
 		// Refill the same thread and discard accumulated history outside timing.
 		assert(db.begin(store) == sql.OK)
 		sqlite_ticket_bench_seed_thread(store, &arena, n, n)
-		assert(sqlite_chronicle_execute(store, "DELETE FROM history WHERE workspace=?1", workspace, {}) == sql.OK)
+		assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM history WHERE workspace=?1", workspace, {}) == sql.OK)
 		assert(db.commit(store) == sql.OK)
 	}
 	sqlite_ticket_bench_print("ticket_cascade_delete_growing", n, "WAL_FULL", sample)
@@ -761,18 +763,18 @@ sqlite_ticket_bench_portal_writes :: proc(store: ^db.Store, n: int) {
 	account_id :: SQLITE_TICKET_BENCH_PORTAL_ID
 	revision :: SQLITE_TICKET_BENCH_PORTAL_REVISION
 	actor :: "nrc-tickets"
-	previous_key := portal_account_service_key
-	portal_account_service_key = PORTAL_TEST_KEY
-	defer portal_account_service_key = previous_key
+	previous_key := nrc.portal_account_service_key
+	nrc.portal_account_service_key = nrc.PORTAL_TEST_KEY
+	defer nrc.portal_account_service_key = previous_key
 	assert(db.begin(store) == sql.OK)
 	assert(
-		sqlite_chronicle_execute(
+		nrc.sqlite_chronicle_execute(
 			store,
 			`INSERT INTO portal_accounts
  (workspace,id,revision,login,requester,name,company_id,contact_id,password_hash,disabled)
  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0)`,
 			workspace,
-			{u64(account_id), i64(revision), "bench-customer", requester, "Bench Customer", u64(n + 2), u64(n + 3), PORTAL_TEST_HASH},
+			{u64(account_id), i64(revision), "bench-customer", requester, "Bench Customer", u64(n + 2), u64(n + 3), nrc.PORTAL_TEST_HASH},
 		) ==
 		sql.OK,
 	)
@@ -809,7 +811,7 @@ sqlite_ticket_bench_portal_writes :: proc(store: ^db.Store, n: int) {
 			assert(l > 2 && l + pr.PORTAL_WRITE_PROOF_SIZE + len(requester) <= len(wire))
 			// Match protocol-go EncodePortalTicketCreate's request-only trailer.
 			endian.put_u64(wire[l:], .Big, account_id)
-			copy(wire[l + 16:l + pr.PORTAL_WRITE_PROOF_SIZE], PORTAL_TEST_KEY)
+			copy(wire[l + 16:l + pr.PORTAL_WRITE_PROOF_SIZE], nrc.PORTAL_TEST_KEY)
 			copy(wire[l + pr.PORTAL_WRITE_PROOF_SIZE:], requester)
 			req := sqlite_ticket_bench_request(wire[:l + pr.PORTAL_WRITE_PROOF_SIZE + len(requester)])
 			req.actor, req.subject, req.portal_account_bot = actor, "service:nrc-tickets", true
@@ -859,7 +861,7 @@ sqlite_ticket_bench_portal_writes :: proc(store: ^db.Store, n: int) {
 
 sqlite_ticket_bench_clear_history :: proc(store: ^db.Store) {
 	assert(db.begin(store) == sql.OK)
-	assert(sqlite_chronicle_execute(store, "DELETE FROM history WHERE workspace=?1", SQLITE_TICKET_BENCH_WORKSPACE, {}) == sql.OK)
+	assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM history WHERE workspace=?1", SQLITE_TICKET_BENCH_WORKSPACE, {}) == sql.OK)
 	assert(db.commit(store) == sql.OK)
 }
 
@@ -869,7 +871,7 @@ sqlite_ticket_bench_check_asset :: proc(store: ^db.Store, id, parent: u64, kind:
 	assert(virtual.arena_init_growing(&arena) == nil)
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
-	asset, found, rc := sqlite_read_asset(store, workspace, "alice", id, true)
+	asset, found, rc := nrc.sqlite_read_asset(store, workspace, "alice", id, true)
 	assert(rc == sql.OK && found == (preview != ""))
 	if found {
 		assert(
@@ -884,7 +886,7 @@ sqlite_ticket_bench_check_asset :: proc(store: ^db.Store, id, parent: u64, kind:
 	if kind == .TicketEntry do query = "SELECT count(*) FROM ticket_entry_metadata WHERE workspace=?1 AND asset_id=?2"
 	for statement in ([2]cstring{query, `SELECT count(*) FROM ticket_search_docs d JOIN ticket_trigrams f ON f.rowid=d.docid
  WHERE d.workspace=?1 AND d.asset_id=?2`}) {
-		s, prepare_rc := sqlite_chronicle_statement(store, statement, workspace, {id})
+		s, prepare_rc := nrc.sqlite_chronicle_statement(store, statement, workspace, {id})
 		assert(prepare_rc == sql.OK); defer sql.finalize(s)
 		assert(sql.step(s) == sql.ROW && sql.column_int64(s, 0) == (1 if found else 0))
 	}

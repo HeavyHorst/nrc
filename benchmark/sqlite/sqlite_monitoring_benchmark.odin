@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:c"
 import "core:encoding/endian"
 import "core:encoding/json"
@@ -11,9 +13,9 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 MONITOR_BENCH_WORKSPACE :: "monitor-bench"
 MONITOR_BENCH_REVISION :: 100
@@ -66,7 +68,7 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 		defer db.close(&writer)
 		// Fixed as-of times on either side of the stale boundary, independent
 		// of how long it takes to seed the fixture or time other cases.
-		run_epoch := nrc_time_unix_nanos() - 1_000_000_000
+		run_epoch := nrc.nrc_time_unix_nanos() - 1_000_000_000
 		if !sqlite_monitor_bench_seed(t, &writer, n, run_epoch) do return
 		reader, read_rc := db.open(path, read_only = true)
 		if !testing.expect_value(t, read_rc, sql.OK) do return
@@ -81,7 +83,7 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 					identity: [4096]byte
 					for &b in identity do b = '"'
 					_ = fmt.bprintf(identity[:2], "%02d", id)
-					assert(sqlite_chronicle_execute(&writer, "UPDATE monitor_instances SET identity=?3 WHERE workspace=?1 AND id=?2", MONITOR_BENCH_WORKSPACE, {u64(id), string(identity[:])}) == sql.OK)
+					assert(nrc.sqlite_chronicle_execute(&writer, "UPDATE monitor_instances SET identity=?3 WHERE workspace=?1 AND id=?2", MONITOR_BENCH_WORKSPACE, {u64(id), string(identity[:])}) == sql.OK)
 				}
 				assert(db.commit(&writer) == sql.OK)
 			}
@@ -172,7 +174,7 @@ sqlite_monitor_bench_apply :: proc(t: ^testing.T, writer, reader: ^db.Store, n: 
 
 sqlite_monitor_bench_commit :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if rc := db.begin(store); rc != sql.OK do return rc
-	rc := sqlite_execute_task_command(store, request, output)
+	rc := nrc.sqlite_execute_task_command(store, request, output)
 	if rc == sql.OK do rc = db.commit(store)
 	if rc != sql.OK do db.rollback(store)
 	return rc
@@ -241,7 +243,7 @@ sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int, run_e
 				limit = MONITOR_BENCH_OUTPUT_LIMIT,
 			}
 			defer db.destroy_command_output(&output)
-			if !testing.expect_value(t, sqlite_execute_task_command(store, &request, &output), sql.OK) do return false
+			if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, &request, &output), sql.OK) do return false
 			if output.count > 0 && pr.get_opcode(output.frames[0].payload) == .S_ErrorResponse {
 				rejected, parse_err := pr.parseErrorResponseMessage(output.frames[0].payload)
 				return testing.expectf(
@@ -291,7 +293,7 @@ sqlite_monitor_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int, run_e
 					limit = MONITOR_BENCH_OUTPUT_LIMIT,
 				}
 				defer db.destroy_command_output(&output)
-				if !testing.expect_value(t, sqlite_execute_task_command(store, &request, &output), sql.OK) do return false
+				if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, &request, &output), sql.OK) do return false
 				if !testing.expect_value(t, output.count, MONITOR_BENCH_INSTANCES + 1) do return false
 				ack := output.frames[output.count - 1].payload
 				seq, _ := endian.get_u64(ack[14:], .Big)
@@ -317,7 +319,7 @@ sqlite_monitor_bench_read_request :: proc(kind: Monitor_Bench_Read, body: []byte
 			endian.put_u64(body[12:], .Big, kind == .state_next ? MONITOR_BENCH_PAGE : 0)
 			endian.put_i64(body[20:], .Big, MONITOR_BENCH_REVISION)
 			endian.put_u64(body[28:], .Big, 1)
-			endian.put_i64(body[36:], .Big, nrc_time_unix_nanos())
+			endian.put_i64(body[36:], .Big, nrc.nrc_time_unix_nanos())
 			length = 44
 		}
 		request = sqlite_monitor_bench_request(.C_GetMonitorState, body[:length])
@@ -404,7 +406,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 			}
 		}
 	case .status_instance_byte_limit:
-		page: Monitor_Status_Page
+		page: nrc.Monitor_Status_Page
 		if opcode != .S_MonitorStatusPage || json.unmarshal(frame[6:], &page) != nil || page.version != 1 || page.monitor_id != "1" ||
 		   len(frame) < 110_000 || len(frame) > 120_000 || len(page.rows) == 0 || len(page.rows) >= MONITOR_BENCH_PAGE || !page.has_more || page.cursor_rank != 0 ||
 		   page.cursor_id != page.rows[len(page.rows) - 1].id {
@@ -418,7 +420,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 		}
 		fmt.printf("SQLITE_MONITORING_PAGE,status_instance_byte_limit,%d,%d,%d\n", n, len(page.rows), len(frame))
 	case .status_workspace, .status_workspace_fresh, .status_filtered, .status_instance_first, .status_instance_next:
-		page: Monitor_Status_Page
+		page: nrc.Monitor_Status_Page
 		if opcode != .S_MonitorStatusPage ||
 		   json.unmarshal(frame[6:], &page) != nil ||
 		   page.version != 1 ||
@@ -462,7 +464,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 			}
 		}
 	case .incidents_first, .incidents_cross_priority:
-		page: Incident_Page
+		page: nrc.Incident_Page
 		firing := kind == .incidents_first
 		if opcode != .S_IncidentPage ||
 		   json.unmarshal(frame[6:], &page) != nil ||
@@ -476,7 +478,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 		last_group := n / MONITOR_BENCH_INSTANCES - 1
 		first_id := firing ? MONITOR_BENCH_INSTANCES + 1 : n + n / MONITOR_BENCH_INSTANCES
 		for row, i in page.rows {
-			record: Incident_Record
+			record: nrc.Incident_Record
 			if row.id != fmt.aprintf("%d", first_id - i) ||
 			   row.payload != fmt.aprintf("host-%02d", MONITOR_BENCH_INSTANCES - i) ||
 			   json.unmarshal(transmute([]byte)row.preview, &record) != nil ||
@@ -486,7 +488,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 			}
 		}
 	case .open_first, .open_next:
-		page: Open_Incident_Page
+		page: nrc.Open_Incident_Page
 		cursor := kind == .open_next ? MONITOR_BENCH_PAGE : 0
 		if opcode != .S_OpenIncidentPage ||
 		   json.unmarshal(frame[6:], &page) != nil ||
@@ -497,7 +499,7 @@ sqlite_monitor_bench_validate :: proc(kind: Monitor_Bench_Read, request: db.Requ
 			return false
 		}
 		for row, i in page.rows {
-			record: Incident_Record
+			record: nrc.Incident_Record
 			if row.id != fmt.aprintf("%d", cursor + i + 2) ||
 			   json.unmarshal(transmute([]byte)row.preview, &record) != nil ||
 			   record.status != "firing" ||
@@ -553,8 +555,8 @@ sqlite_monitor_bench_assign :: proc(t: ^testing.T, writer, reader: ^db.Store, n:
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return false
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
-	asset, found, rc := sqlite_read_asset(reader, MONITOR_BENCH_WORKSPACE, "checker", 2, true)
-	record: Incident_Record
+	asset, found, rc := nrc.sqlite_read_asset(reader, MONITOR_BENCH_WORKSPACE, "checker", 2, true)
+	record: nrc.Incident_Record
 	if !testing.expect(
 		t,
 		rc == sql.OK &&

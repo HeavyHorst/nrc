@@ -1,14 +1,16 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 @(test)
 benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
@@ -33,8 +35,8 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 			// Exactly 100 scattered name hits, below the probe's 25% hit rate.
 			suffix := " scattered" if i % (n / 100) == 0 else ""
 			preview := fmt.bprintf(buf[:], `%s"version":1,"name":"%s slice%s","owner":"%s"}`, "{", owner, suffix, owner)
-			asset := slice_test_slice_asset(u64(i), preview, i64(i))
-			assert(sqlite_put_asset(&store, "bench", &asset, insert_only = true) == sql.OK)
+			asset := nrc.slice_test_slice_asset(u64(i), preview, i64(i))
+			assert(nrc.sqlite_put_asset(&store, "bench", &asset, insert_only = true) == sql.OK)
 			task := pr.Task {
 				id      = u64(i),
 				status  = .Todo,
@@ -45,7 +47,7 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 				asset_id = u64(i),
 			}
 			assert(
-				sqlite_projection_write(
+				nrc.sqlite_projection_write(
 					&store,
 					"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 					"bench",
@@ -70,12 +72,12 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 			asset_type = .SliceGroup,
 			preview    = transmute([]byte)string(`{"version":1,"name":"Group"}`),
 		}
-		assert(sqlite_put_asset(&store, "bench", &group, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(&store, "bench", &group, insert_only = true) == sql.OK)
 		for i in n - 63 ..= n {
 			preview := fmt.aprintf(`%s"version":2,"name":"needle slice","owner":"needle","closed":%v,"group_id":"%d"}`, "{", i > n - 32, n + 1)
 			defer delete(preview)
-			asset := slice_test_slice_asset(u64(i), preview, i64(i))
-			assert(sqlite_put_asset(&store, "bench", &asset) == sql.OK)
+			asset := nrc.slice_test_slice_asset(u64(i), preview, i64(i))
+			assert(nrc.sqlite_put_asset(&store, "bench", &asset) == sql.OK)
 		}
 		// Increase the membership of one closed slice without changing page size.
 		for i in 1 ..= n / 10 {
@@ -83,7 +85,7 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 				asset_id = u64(n + i + 1),
 			}
 			assert(
-				sqlite_projection_write(
+				nrc.sqlite_projection_write(
 					&store,
 					"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 					"bench",
@@ -164,7 +166,7 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 			}
 			defer db.destroy_command_output(&output)
 			assert(db.begin(store) == sql.OK)
-			assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			if !testing.expect_value(t, output.count, 1) do return false
 			page, err := pr.parseTaskSliceList(output.frames[0].payload); defer delete(page.slices)
@@ -189,7 +191,7 @@ sqlite_slice_register_bench_case :: proc(t: ^testing.T, store: ^db.Store, n: int
 		}
 		defer db.destroy_command_output(&output)
 		assert(db.begin(store) == sql.OK)
-		assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+		assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 		assert(db.commit(store) == sql.OK)
 		if !testing.expect_value(t, output.count, 1) do return false
 		p := output.frames[0].payload

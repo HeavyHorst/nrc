@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:c"
 import "core:encoding/endian"
 import "core:fmt"
@@ -8,9 +10,9 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 @(test)
 benchmark_sqlite_edges_transactions :: proc(t: ^testing.T) {
@@ -41,7 +43,7 @@ benchmark_sqlite_edges_transactions :: proc(t: ^testing.T) {
 				asset_id = u64(i),
 			}
 			assert(
-				sqlite_projection_write(
+				nrc.sqlite_projection_write(
 					&store,
 					"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')",
 					"bench",
@@ -53,8 +55,8 @@ benchmark_sqlite_edges_transactions :: proc(t: ^testing.T) {
 		}
 		assert(db.advance_floor(&store, u64(n), .Edge) == sql.OK)
 		assert(db.advance_floor(&store, u64(n)) == sql.OK)
-		slice := slice_test_slice_asset(1, `{"version":1,"name":"Benchmark slice"}`)
-		assert(sqlite_put_asset(&store, "bench", &slice) == sql.OK)
+		slice := nrc.slice_test_slice_asset(1, `{"version":1,"name":"Benchmark slice"}`)
+		assert(nrc.sqlite_put_asset(&store, "bench", &slice) == sql.OK)
 		assert(db.advance_floor(&store, 1, .Asset) == sql.OK)
 		assert(db.commit(&store) == sql.OK)
 		reader, reader_rc := db.open(path, read_only = true)
@@ -102,7 +104,7 @@ sqlite_edge_bench_reads :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bool
 			}
 			defer db.destroy_command_output(&output)
 			assert(db.begin(store) == sql.OK)
-			assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			if !testing.expect_value(t, output.count, 1) do return false
 			p := output.frames[0].payload
@@ -180,7 +182,7 @@ sqlite_edge_bench_writes :: proc(t: ^testing.T, store, reader: ^db.Store, n: int
 				defer db.destroy_command_output(&output)
 				start := clock.now_monotonic()
 				assert(db.begin(store) == sql.OK)
-				assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+				assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 				assert(db.commit(store) == sql.OK)
 				elapsed[i] += i64(time.diff(start, clock.now_monotonic()))
 				if !testing.expect_value(t, output.count, 2) do return false
@@ -194,7 +196,7 @@ sqlite_edge_bench_writes :: proc(t: ^testing.T, store, reader: ^db.Store, n: int
 				if !sqlite_write_bench_count(t, reader, "SELECT count(*) FROM edges WHERE workspace=?1 AND id=?2 AND source_id=?3 AND target_id=?3 AND relation=?4", "bench", {next, u64(1), i64(relation)}, i64(1 - i)) do return false
 				if !sqlite_write_bench_history(t, reader, "bench", 3, next, next, i == 0 ? "created" : "deleted", 1) do return false
 				if membership {
-					s, rc := sqlite_chronicle_statement(reader, "SELECT backlog FROM slice_summaries WHERE workspace=?1 AND slice_id=?2", "bench", {u64(1)})
+					s, rc := nrc.sqlite_chronicle_statement(reader, "SELECT backlog FROM slice_summaries WHERE workspace=?1 AND slice_id=?2", "bench", {u64(1)})
 					assert(rc == sql.OK); defer sql.finalize(s)
 					if !testing.expect(t, sql.step(s) == sql.ROW && sql.column_int64(s, 0) == i64(1 - i)) do return false
 				}
@@ -248,7 +250,7 @@ sqlite_transaction_bench :: proc(t: ^testing.T, store, reader: ^db.Store, n: int
 			defer db.destroy_command_output(&output)
 			start := clock.now_monotonic()
 			assert(db.begin(store) == sql.OK)
-			assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+			assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 			elapsed += i64(time.diff(start, clock.now_monotonic()))
 			results := [3]pr.TransactionOperationResult {

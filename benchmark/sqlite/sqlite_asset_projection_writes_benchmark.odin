@@ -1,15 +1,17 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
-sqlite_write_bench_count :: proc(t: ^testing.T, reader: ^db.Store, query: cstring, workspace: string, args: []SQLite_Projection_Value, want: i64) -> bool {
-	s, rc := sqlite_chronicle_statement(reader, query, workspace, args)
+sqlite_write_bench_count :: proc(t: ^testing.T, reader: ^db.Store, query: cstring, workspace: string, args: []nrc.SQLite_Projection_Value, want: i64) -> bool {
+	s, rc := nrc.sqlite_chronicle_statement(reader, query, workspace, args)
 	if !testing.expect_value(t, rc, sql.OK) do return false
 	defer sql.finalize(s)
 	if !testing.expect_value(t, sql.step(s), sql.ROW) do return false
@@ -115,7 +117,7 @@ sqlite_assets_bench_projections :: proc(t: ^testing.T, store, reader: ^db.Store,
 		id := u64(n - i)
 		f := fixtures[i % len(fixtures)]
 		payload := f.kind == .Monitor ? `{"kind":"http"}` : ""
-		assert(sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, {id}) == sql.OK)
+		assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, {id}) == sql.OK)
 		a := pr.Asset {
 			asset_id        = id,
 			asset_type      = f.kind,
@@ -125,7 +127,7 @@ sqlite_assets_bench_projections :: proc(t: ^testing.T, store, reader: ^db.Store,
 			payload_raw_len = u32(len(payload)),
 			attachments     = f.kind == .File ? files[0][:1] : nil,
 		}
-		assert(sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(store, workspace, &a, insert_only = true) == sql.OK)
 	}
 	assert(db.commit(store) == sql.OK)
 	next := sqlite_write_bench_floor(reader, "asset") + 1
@@ -183,7 +185,7 @@ sqlite_assets_bench_projections :: proc(t: ^testing.T, store, reader: ^db.Store,
 				defer db.destroy_command_output(&output)
 				start := clock.now_monotonic()
 				assert(db.begin(store) == sql.OK)
-				assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+				assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 				assert(db.commit(store) == sql.OK)
 				if rounds > 0 do elapsed[phase] += i64(time.diff(start, clock.now_monotonic()))
 				live := phase < 2 || f.kind == .Monitor
@@ -221,8 +223,8 @@ sqlite_assets_bench_projections :: proc(t: ^testing.T, store, reader: ^db.Store,
 				// Monitor deletion is forbidden. Reclaim the disposable benchmark
 				// row outside timing so each round has the same live cardinality.
 				assert(db.begin(store) == sql.OK)
-				assert(sqlite_chronicle_execute(store, "DELETE FROM monitor_delivery_lanes WHERE workspace=?1 AND monitor_id=?2", workspace, {next}) == sql.OK)
-				assert(sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, {next}) == sql.OK)
+				assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM monitor_delivery_lanes WHERE workspace=?1 AND monitor_id=?2", workspace, {next}) == sql.OK)
+				assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, {next}) == sql.OK)
 				assert(db.commit(store) == sql.OK)
 			}
 			rounds += 1
@@ -250,7 +252,7 @@ sqlite_assets_bench_special_creates :: proc(t: ^testing.T, store, reader: ^db.St
 			asset_type = .RoomMapping,
 			preview    = transmute([]byte)name,
 		}
-		assert(sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
 	}
 	assert(db.commit(store) == sql.OK)
 	if !sqlite_write_bench_count(t, reader, "SELECT count(*) FROM room_mappings WHERE workspace=?1", workspace, nil, i64(n)) do return false
@@ -284,7 +286,7 @@ sqlite_assets_bench_special_creates :: proc(t: ^testing.T, store, reader: ^db.St
 					defer db.destroy_command_output(&output)
 					start := clock.now_monotonic()
 					assert(db.begin(store) == sql.OK)
-					assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+					assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 					assert(db.commit(store) == sql.OK)
 					if iteration != 0 && elapsed[phase] < 600_000_000 {
 						elapsed[phase] += i64(time.diff(start, clock.now_monotonic()))
@@ -304,7 +306,7 @@ sqlite_assets_bench_special_creates :: proc(t: ^testing.T, store, reader: ^db.St
 					if phase == 0 do asset_id = asset.asset_id
 					if !testing.expect(t, asset_id > base + u64(n) && asset.asset_id == asset_id && asset.asset_type == kind) do return false
 					if room {
-						if !sqlite_write_bench_count(t, reader, "SELECT count(*) FROM room_mappings WHERE workspace=?1 AND asset_id=?2 AND name=?3 AND conversation_id=?4", workspace, {asset_id, previews[1], u64(make_room_mapping_conv_id(workspace, previews[1]))}, 1) do return false
+						if !sqlite_write_bench_count(t, reader, "SELECT count(*) FROM room_mappings WHERE workspace=?1 AND asset_id=?2 AND name=?3 AND conversation_id=?4", workspace, {asset_id, previews[1], u64(nrc.make_room_mapping_conv_id(workspace, previews[1]))}, 1) do return false
 					} else if !sqlite_write_bench_count(t, reader, "SELECT count(*) FROM assets WHERE workspace=?1 AND id=?2 AND preview=?3 AND updated_at=?4", workspace, {asset_id, preview, at}, 1) do return false
 					if !reuse || iteration == 0 || elapsed[phase] >= 600_000_000 do break
 				}
@@ -313,7 +315,7 @@ sqlite_assets_bench_special_creates :: proc(t: ^testing.T, store, reader: ^db.St
 			   !sqlite_write_bench_history(t, reader, workspace, 2, asset_id, asset_id, "updated", room ? 0 : 1) {
 				return false
 			}
-			assert(sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, {asset_id}) == sql.OK)
+			assert(nrc.sqlite_chronicle_execute(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", workspace, {asset_id}) == sql.OK)
 		}
 		for label, i in labels do fmt.printf("SQLITE_ASSETS_WRITE,%s,%d,0,%d,%d\n", label, n, rounds[i], elapsed[i])
 	}

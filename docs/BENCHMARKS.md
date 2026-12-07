@@ -91,12 +91,12 @@ separate SQL workload.
 #### Running the expanded command benchmarks
 
 The additional opt-in cases use disposable SQLite shards and exercise the
-production command handlers. Run `./test/run_sqlite_benchmarks.sh` for one
+production command handlers from `benchmark/sqlite`. Run `./test/run_sqlite_benchmarks.sh` for one
 optimized pass over the SQLite matrix. It builds once, uses one test thread,
 and leaves the ordinary test run unchanged. Use the exact test and environment
 flag below to measure one domain.
 
-| Odin test (`main.` prefix) | Enable with | Fixture focus |
+| Odin test (`sqlite_bench.` prefix) | Enable with | Fixture focus |
 |---|---|---|
 | `benchmark_sqlite_tasks` | `BENCH_SQLITE_TASKS=1` | Task reads, sort and cursor cases |
 | `benchmark_sqlite_task_writes` | `BENCH_SQLITE_TASK_WRITES=1` | Task mutations with commit |
@@ -124,9 +124,9 @@ flag below to measure one domain.
 For example, run a smoke measurement for calendar, customers and overview:
 
 ```sh
-BENCH_SQLITE_WORKSPACE=1 ./test/run_odin_tests.sh . -o:speed \
+BENCH_SQLITE_WORKSPACE=1 ./test/run_odin_tests.sh benchmark/sqlite -o:speed \
   -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false \
-  -define:ODIN_TEST_NAMES=main.benchmark_sqlite_workspace
+  -define:ODIN_TEST_NAMES=sqlite_bench.benchmark_sqlite_workspace
 ```
 
 The final two fields of each timing CSV sample are operation count and elapsed
@@ -234,7 +234,7 @@ handler means in ms:
 | 100,000 | 9,363.179 | 7.473 | 9,411.520 | 6.869 |
 
 To measure only this comparison, set `BENCH_SQLITE_TICKETS=1` and
-`BENCH_TICKET_COMPANY_50=1` and select `main.benchmark_sqlite_tickets`.
+`BENCH_TICKET_COMPANY_50=1` and select `sqlite_bench.benchmark_sqlite_tickets`.
 This run uses the final write triggers and checks the returned IDs, activity,
 cursor and total outside the timed interval. It does not simulate a populated
 read-marker snapshot.
@@ -445,9 +445,9 @@ command, median (min–max) of ten independent process averages.
 ```sh
 bench_dir=$(mktemp -d)
 trap 'rm -rf "$bench_dir"' EXIT
-HEGEL_LIBHEGEL_PATH=$(./test/fetch_libhegel.sh) odin build . -build-mode:test \
+HEGEL_LIBHEGEL_PATH=$(./test/fetch_libhegel.sh) odin build benchmark/sqlite -build-mode:test \
   -o:speed -out:"$bench_dir/chronicle" -define:ODIN_TEST_THREADS=1 \
-  -define:ODIN_TEST_TRACK_MEMORY=false -define:ODIN_TEST_NAMES=main.benchmark_sqlite_chronicle
+  -define:ODIN_TEST_TRACK_MEMORY=false -define:ODIN_TEST_NAMES=sqlite_bench.benchmark_sqlite_chronicle
 for sample in $(seq 1 10); do
   BENCH_SQLITE_CHRONICLE=1 BENCH_SQLITE_DIR="$bench_dir" SQLITE_TMPDIR="$bench_dir" \
     "$bench_dir/chronicle" || exit
@@ -500,10 +500,10 @@ An initial ten-process tmpfs run gave similar warm-cache results; the table abov
 uses only the Btrfs run. Raw logs are local under `.amp/in/sqlite-cutover/graph-bench-btrfs-*.log`.
 
 ```sh
-HEGEL_LIBHEGEL_PATH=$(./test/fetch_libhegel.sh) odin build . -build-mode:test \
+HEGEL_LIBHEGEL_PATH=$(./test/fetch_libhegel.sh) odin build benchmark/sqlite -build-mode:test \
   -o:speed -out:/tmp/nrc-sqlite-graph-bench \
   -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_TRACK_MEMORY=false \
-  -define:ODIN_TEST_NAMES=benchmark_sqlite_graph_queries
+  -define:ODIN_TEST_NAMES=sqlite_bench.benchmark_sqlite_graph_queries
 # Set this to an existing disposable directory on the filesystem to measure.
 export BENCH_SQLITE_DIR=/path/to/disposable-directory
 export SQLITE_TMPDIR="$BENCH_SQLITE_DIR"
@@ -559,7 +559,7 @@ These measurements include but do not isolate temporary-table costs; they do
 not measure concurrent executor latency. No schema or index changes were needed.
 
 Reproduce with the command above, substituting
-`-define:ODIN_TEST_NAMES=benchmark_sqlite_slice_workorder` and
+`-define:ODIN_TEST_NAMES=sqlite_bench.benchmark_sqlite_slice_workorder` and
 `BENCH_SQLITE_SLICE=1`. Raw logs are local at
 `.amp/in/sqlite-cutover/slice-bench-{1..10}.log` (before) and
 `.amp/in/sqlite-cutover/slice-opt-bench-{1..10}.log` (after); the pilot is excluded.

@@ -1,15 +1,17 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 @(test)
 benchmark_sqlite_workspace :: proc(t: ^testing.T) {
@@ -41,7 +43,7 @@ benchmark_sqlite_workspace :: proc(t: ^testing.T) {
 				asset_type = .CustomerCompany,
 				preview    = transmute([]byte)preview,
 			}
-			assert(sqlite_put_asset(&store, "bench", &company, true) == sql.OK)
+			assert(nrc.sqlite_put_asset(&store, "bench", &company, true) == sql.OK)
 			contact := pr.Asset {
 				asset_id   = u64(n + i),
 				asset_type = .CustomerContact,
@@ -49,11 +51,11 @@ benchmark_sqlite_workspace :: proc(t: ^testing.T) {
 			}
 			if i % 20 == 2 do contact.preview = transmute([]byte)string(`{"version":1,"title":"Quartz Contact"}`)
 			if i == n / 2 + 3 do contact.preview = transmute([]byte)string(`{"version":1,"title":"Sapphire Contact"}`)
-			assert(sqlite_put_asset(&store, "bench", &contact, true) == sql.OK)
+			assert(nrc.sqlite_put_asset(&store, "bench", &contact, true) == sql.OK)
 			source, target := contact.asset_id, company.asset_id
 			if i % 40 == 2 {source, target = target, source}
 			assert(
-				sqlite_projection_write(
+				nrc.sqlite_projection_write(
 					&store,
 					"INSERT INTO edges VALUES(?1,?2,?3,?4,?3,?5,?6,0,x'')",
 					"bench",
@@ -140,9 +142,9 @@ sqlite_workspace_bench_seed_slices :: proc(store: ^db.Store, workspace: string, 
 	for id in 1 ..= n + 1 {
 		preview := open_preview if id <= n else closed_preview
 		asset := pr.Asset{asset_id = u64(id), asset_type = .Slice, preview = transmute([]byte)preview}
-		assert(sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
+		assert(nrc.sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
 		if id > n / 2 && id <= n do continue
-		assert(sqlite_projection_write(store, "INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')", workspace, &asset,
+		assert(nrc.sqlite_projection_write(store, "INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,0,x'')", workspace, &asset,
 			{i64(pr.TargetType.Task), u64(1 if id <= n else 2), i64(pr.TargetType.Asset), u64(id), i64(pr.RelationType.MemberOf)}) == sql.OK)
 	}
 	assert(db.commit(store) == sql.OK)
@@ -154,7 +156,7 @@ sqlite_workspace_bench_validate :: proc(t: ^testing.T, store: ^db.Store, request
 	}
 	defer db.destroy_command_output(&output)
 	assert(db.begin(store) == sql.OK)
-	if !testing.expect_value(t, sqlite_execute_task_command(store, request, &output), sql.OK) {db.rollback(store); return false}
+	if !testing.expect_value(t, nrc.sqlite_execute_task_command(store, request, &output), sql.OK) {db.rollback(store); return false}
 	assert(db.commit(store) == sql.OK)
 	if !testing.expect_value(t, output.count, 1) do return false
 	p := output.frames[0].payload

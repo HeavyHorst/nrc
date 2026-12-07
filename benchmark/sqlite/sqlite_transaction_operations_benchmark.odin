@@ -1,12 +1,14 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 sqlite_transaction_bench_operations :: proc(t: ^testing.T, store, reader: ^db.Store, n: int) -> bool {
 	for op in pr.TransactionOperationType {
@@ -81,13 +83,13 @@ sqlite_transaction_bench_case :: proc(
 					preview    = transmute([]byte)string(old_preview),
 					updated_at = 1,
 				}
-				assert(sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
+				assert(nrc.sqlite_put_asset(store, workspace, &asset, insert_only = true) == sql.OK)
 			case .Edge:
 				key := pr.Asset {
 					asset_id = first,
 				}
 				assert(
-					sqlite_projection_write(
+					nrc.sqlite_projection_write(
 						store,
 						"INSERT INTO edges VALUES(?1,?2,?3,?4,?3,?5,?6,1,x'')",
 						workspace,
@@ -109,12 +111,12 @@ sqlite_transaction_bench_case :: proc(
 						parent_type = .Task,
 						parent_id   = first,
 					}
-					assert(sqlite_put_asset(store, workspace, &child, insert_only = true) == sql.OK)
+					assert(nrc.sqlite_put_asset(store, workspace, &child, insert_only = true) == sql.OK)
 					key := pr.Asset {
 						asset_id = edge_first + u64(j),
 					}
 					assert(
-						sqlite_projection_write(
+						nrc.sqlite_projection_write(
 							store,
 							"INSERT INTO edges VALUES(?1,?2,?3,?4,?5,?6,?7,1,x'')",
 							workspace,
@@ -176,7 +178,7 @@ sqlite_transaction_bench_case :: proc(
 		defer db.destroy_command_output(&output)
 		start := clock.now_monotonic()
 		assert(db.begin(store) == sql.OK)
-		assert(sqlite_execute_task_command(store, &request, &output) == sql.OK)
+		assert(nrc.sqlite_execute_task_command(store, &request, &output) == sql.OK)
 		assert(db.commit(store) == sql.OK)
 		if rounds > 0 do elapsed += i64(time.diff(start, clock.now_monotonic()))
 		want: [4096]byte
@@ -193,7 +195,7 @@ sqlite_transaction_bench_case :: proc(
 				if !sqlite_write_bench_count(t, reader, matching, workspace, {first, last, i64(pr.TargetType.Task), u64(1), u64(2), i64(pr.RelationType.RelatedTo)}, i64(width)) do return false
 			}
 			assert(db.begin(store) == sql.OK)
-			assert(sqlite_chronicle_execute(store, clear, workspace, {first, last}) == sql.OK)
+			assert(nrc.sqlite_chronicle_execute(store, clear, workspace, {first, last}) == sql.OK)
 			assert(db.commit(store) == sql.OK)
 		}
 		if op == .AssetDelete && !sqlite_write_bench_count(t, reader, "SELECT count(*) FROM note_metadata WHERE workspace=?1 AND asset_id=?2", workspace, {first}, 0) do return false

@@ -1,22 +1,24 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 MAINTENANCE_BENCH_WORKSPACE :: "monitor-maintenance-bench"
 MAINTENANCE_BENCH_SEEN :: 101
 MAINTENANCE_BENCH_STALE_AFTER :: 3 * 10 + 2
 MAINTENANCE_BENCH_DUE :: MAINTENANCE_BENCH_SEEN + MAINTENANCE_BENCH_STALE_AFTER
 MAINTENANCE_BENCH_TAIL :: 16
-MAINTENANCE_BENCH_RELEVANT :: MONITOR_MAINTENANCE_BATCH + MAINTENANCE_BENCH_TAIL
+MAINTENANCE_BENCH_RELEVANT :: nrc.MONITOR_MAINTENANCE_BATCH + MAINTENANCE_BENCH_TAIL
 MAINTENANCE_BENCH_TARGET_NS :: 600_000_000
 
 // Warm, file-backed WAL/FULL, with the normal store cache and checkpoints.
@@ -118,7 +120,7 @@ benchmark_sqlite_monitoring_maintenance :: proc(t: ^testing.T) {
 			if sweep > 0 && !sqlite_maintenance_bench_rearm(t, &writer, rearm) do return
 			elapsed, cursor, through, ok := sqlite_maintenance_bench_batch(t, &writer, due, split, u64(n))
 			if !ok ||
-			   !sqlite_maintenance_bench_read_state(t, state, floor, split, MONITOR_MAINTENANCE_BATCH) ||
+			   !sqlite_maintenance_bench_read_state(t, state, floor, split, nrc.MONITOR_MAINTENANCE_BATCH) ||
 			   !sqlite_maintenance_bench_read_state(t, state, split, u64(n), 0) {
 				return
 			}
@@ -154,7 +156,7 @@ sqlite_maintenance_bench_seed :: proc(t: ^testing.T, store: ^db.Store, n: int) -
 	}
 	if !testing.expect_value(t, db.begin(store), sql.OK) do return false
 	defer if sql.get_autocommit(store.db) == 0 do db.rollback(store)
-	if !testing.expect_value(t, sqlite_put_asset(store, MAINTENANCE_BENCH_WORKSPACE, &asset, true), sql.OK) do return false
+	if !testing.expect_value(t, nrc.sqlite_put_asset(store, MAINTENANCE_BENCH_WORKSPACE, &asset, true), sql.OK) do return false
 	for base := 0; base < n; base += 512 {
 		inputs: [512]db.Monitor_Evaluation
 		outputs: [512]db.Monitor_Application
@@ -207,7 +209,7 @@ sqlite_maintenance_bench_rearm :: proc(t: ^testing.T, writer: ^db.Store, s: ^sql
 
 sqlite_maintenance_bench_execute :: proc(writer: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if rc := db.begin(writer); rc != sql.OK do return rc
-	rc := sqlite_execute_task_command(writer, request, output)
+	rc := nrc.sqlite_execute_task_command(writer, request, output)
 	if rc == sql.OK do rc = db.commit(writer)
 	if rc != sql.OK && sql.get_autocommit(writer.db) == 0 do db.rollback(writer)
 	return rc

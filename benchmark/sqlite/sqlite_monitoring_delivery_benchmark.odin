@@ -1,4 +1,6 @@
-package main
+package sqlite_bench
+
+import nrc "../.."
 
 import "core:encoding/endian"
 import "core:encoding/json"
@@ -8,9 +10,9 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 MONITOR_DELIVERY_BENCH_OPS :: "ops-v1"
 MONITOR_DELIVERY_BENCH_LEASE_NS :: 60_000_000_000
@@ -320,7 +322,7 @@ sqlite_monitor_delivery_bench_cycle :: proc(t: ^testing.T, writer, reader: ^db.S
 		defer virtual.arena_destroy(&arena)
 		context.allocator = virtual.arena_allocator(&arena)
 		// Set up the expired tenth lease without timing nine unrelated claims.
-		rc := sqlite_chronicle_execute(
+		rc := nrc.sqlite_chronicle_execute(
 			writer,
 			"UPDATE monitor_deliveries SET attempts=10,generation=10,lease_until=?4,dead=0 WHERE workspace=?1 AND monitor_id=?2 AND stream=1 AND route=?3",
 			workspace,
@@ -372,8 +374,8 @@ sqlite_monitor_delivery_bench_incident_cases :: proc(t: ^testing.T, writer, read
 			   !testing.expect(t, sqlite_monitor_transition_ack(output.frames[1].payload, .S_IncidentActionApplied, incident, u64(revision))) {
 				return false
 			}
-			asset, found, rc := sqlite_read_asset(reader, MONITOR_BENCH_WORKSPACE, actor, incident, true)
-			record: Incident_Record
+			asset, found, rc := nrc.sqlite_read_asset(reader, MONITOR_BENCH_WORKSPACE, actor, incident, true)
+			record: nrc.Incident_Record
 			if !testing.expect(
 				t,
 				rc == sql.OK &&

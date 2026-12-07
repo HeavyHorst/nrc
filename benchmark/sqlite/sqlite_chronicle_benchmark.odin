@@ -1,6 +1,8 @@
-package main
+package sqlite_bench
 
-import "clock"
+import nrc "../.."
+
+import "../../clock"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
@@ -8,9 +10,9 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "protocol"
-import sql "sqlite"
-import db "workspace_db"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 
 @(test)
 benchmark_sqlite_chronicle :: proc(t: ^testing.T) {
@@ -113,9 +115,9 @@ sqlite_chronicle_bench_seed :: proc(store: ^db.Store, n, gaps, pending: int) {
 		asset_type = .Note,
 		preview    = transmute([]byte)string(`{"title":"Benchmark note"}`),
 	}
-	assert(sqlite_put_asset(store, "service", &note, true) == sql.OK)
+	assert(nrc.sqlite_put_asset(store, "service", &note, true) == sql.OK)
 	note.asset_id = 2
-	assert(sqlite_put_asset(store, "service", &note, true) == sql.OK)
+	assert(nrc.sqlite_put_asset(store, "service", &note, true) == sql.OK)
 	assert(sql.exec(store.db, "CREATE TEMP TABLE bench_chronicle_ids(id BLOB PRIMARY KEY, kind INTEGER) WITHOUT ROWID", nil, nil, nil) == sql.OK)
 	s: ^sql.Statement
 	assert(sql.prepare_v2(store.db, "INSERT INTO bench_chronicle_ids VALUES(?1,?2)", -1, &s, nil) == sql.OK)
@@ -155,7 +157,7 @@ sqlite_chronicle_bench_validate :: proc(t: ^testing.T, store: ^db.Store, q: pr.C
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return false
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
-	r, rc := sqlite_chronicle_service_call(t, store, q, access = pr.CHRONICLE_ACCESS_READ)
+	r, rc := nrc.sqlite_chronicle_service_call(t, store, q, access = pr.CHRONICLE_ACCESS_READ)
 	if !testing.expect_value(t, rc, sql.OK) || !testing.expect_value(t, r.status, "ok") do return false
 	cursor, _ := strconv.parse_int(q.cursor)
 	step := -1 if q.newest_first else 1
