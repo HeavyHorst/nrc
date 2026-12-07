@@ -5,7 +5,7 @@ import "core:c"
 import "core:strings"
 import sql "sqlite"
 
-sqlite_migrate_slice_name_search :: proc(dir: string) -> bool {
+sqlite_migrate_slice_name_search :: proc(dir: string, target: i64 = 40) -> bool {
 	if !storage_layout_is_real_directory(dir) do return false
 	lock, locked := acquire_data_directory_lock(dir)
 	if !locked {
@@ -21,19 +21,19 @@ sqlite_migrate_slice_name_search :: proc(dir: string) -> bool {
 	versions: [LOGICAL_SHARD_COUNT]i64
 	for &version, shard in versions {
 		path := sqlite_shard_path(dir, m.generation, shard); defer delete(path)
-		version = sqlite_slice_name_migration_shard(path, preflight = true)
+		version = sqlite_slice_name_migration_shard(path, preflight = true, target = target)
 		if version == 0 do return false
 	}
 	for version, shard in versions {
 		path := sqlite_shard_path(dir, m.generation, shard); defer delete(path)
-		if sqlite_slice_name_migration_shard(path, upgrade = version == 39) == 0 do return false
+		if sqlite_slice_name_migration_shard(path, upgrade = version < target, target = target) == 0 do return false
 	}
-	fmt.println("Verified schema 40 on all NRC shards")
+	fmt.printf("Verified schema %d on all NRC shards\n", target)
 	return true
 }
 
 // Returns the schema version on success, or zero on error.
-sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgrade := false) -> i64 {
+sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgrade := false, target: i64 = 40) -> i64 {
 	name := strings.clone_to_cstring(path); defer delete(name)
 	database: ^sql.Database
 	defer if database != nil do sql.close(database)
@@ -41,18 +41,24 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
 	if rc == sql.OK {
 		if preflight {
 			version, status := sqlite_slice_name_migration_scalar(database, `SELECT user_version FROM pragma_user_version, pragma_application_id, pragma_journal_mode
- WHERE application_id=0x4e524351 AND journal_mode='wal' AND user_version IN (39,40)`)
-			if status != sql.OK || version == 0 {
-				fmt.eprintln("Expected an NRC WAL shard at schema 39 or 40:", path)
+ WHERE application_id=0x4e524351 AND journal_mode='wal'`)
+			if status != sql.OK || (version != target - 1 && version != target) {
+				fmt.eprintf("Expected an NRC WAL shard at schema %d or %d: %s\n", target - 1, target, path)
 				return 0
 			}
-			if version == 40 {
-				complete, schema_status := sqlite_slice_name_migration_scalar(database, `SELECT count(*)=9 FROM sqlite_schema
+			if version == target {
+				check: cstring = `SELECT count(*)=9 FROM sqlite_schema
  WHERE (type='table' AND name IN ('slice_name_docs','slice_name_trigrams'))
  OR (type='index' AND tbl_name='slice_name_docs' AND name IN ('slice_docs_workspace','slice_docs_owner','slice_docs_group'))
- OR (type='trigger' AND tbl_name='slice_metadata' AND name IN ('slice_name_insert','slice_name_delete','slice_name_rename','slice_name_scope'))`)
+ OR (type='trigger' AND tbl_name='slice_metadata' AND name IN ('slice_name_insert','slice_name_delete','slice_name_rename','slice_name_scope'))`
+				if target == 41 do check = `SELECT count(*)=13 FROM sqlite_schema
+ WHERE (type='table' AND name IN ('ticket_search_rank','ticket_rank_trigrams','ticket_search_overflow','ticket_rank_pending','ticket_rank_workspaces'))
+ OR (type='index' AND name IN ('ticket_search_docs_family','ticket_search_rank_order'))
+ OR (type='view' AND name='ticket_rank_documents')
+ OR (type='trigger' AND name IN ('ticket_rank_doc_insert','ticket_rank_doc_delete','ticket_rank_activity_delete','ticket_rank_activity_update','ticket_rank_refresh'))`
+				complete, schema_status := sqlite_slice_name_migration_scalar(database, check)
 				if schema_status != sql.OK || complete != 1 {
-					fmt.eprintln("Schema-40 shard is missing Slice search objects:", path)
+					fmt.eprintf("Schema-%d shard is missing search objects: %s\n", target, path)
 					return 0
 				}
 			}
@@ -62,14 +68,15 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
 		if rc == sql.OK do rc = sql.register_ticket_link_title(database)
 		if rc == sql.OK && upgrade {
 			rc = sql.exec(database, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE", nil, nil, nil)
-			if rc == sql.OK do rc = sql.exec(database, #load("workspace_db/slice_name_search.sql", cstring), nil, nil, nil)
+			migration := #load("workspace_db/ticket_search_rank.sql", cstring) if target == 41 else #load("workspace_db/slice_name_search.sql", cstring)
+			if rc == sql.OK do rc = sql.exec(database, migration, nil, nil, nil)
 		}
 		if rc == sql.OK {
-			verified, status := sqlite_slice_name_migration_scalar(database, `SELECT user_version=40
- AND (SELECT integrity_check FROM pragma_integrity_check)='ok'
- AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check) FROM pragma_user_version`)
+			verified, status := sqlite_slice_name_migration_scalar(database, `SELECT user_version FROM pragma_user_version
+ WHERE (SELECT integrity_check FROM pragma_integrity_check)='ok'
+ AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)`)
 			rc = status
-			if rc == sql.OK && verified != 1 {
+			if rc == sql.OK && verified != target {
 				fmt.eprintln("Schema or integrity verification failed:", path)
 				return 0
 			}
@@ -80,8 +87,8 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
 		fmt.eprintf("%s: migration failed (SQLite %d: %s)\n", path, rc, sql.errmsg(database))
 		return 0 // Closing rolls back any unfinished shard migration.
 	}
-	if upgrade do fmt.println(path, "upgraded to schema 40")
-	return 40
+	if upgrade do fmt.printf("%s upgraded to schema %d\n", path, target)
+	return target
 }
 
 sqlite_slice_name_migration_scalar :: proc(database: ^sql.Database, query: cstring) -> (i64, c.int) {

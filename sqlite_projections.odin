@@ -216,12 +216,12 @@ sqlite_project_asset :: proc(store: ^db.Store, workspace: string, asset: ^pr.Ass
 }
 
 sqlite_project_ticket_document :: proc(store: ^db.Store, workspace: string, asset: ^pr.Asset, ticket: u64, fields: string) -> c.int {
-	rc := sqlite_projection_write(store, "INSERT INTO ticket_search_docs(workspace,asset_id,ticket_id) VALUES(?1,?2,?3)", workspace, asset, {ticket})
-	if rc != sql.OK do return rc
 	// FTS5 may skip or stop at NUL. Keep a searchable boundary instead;
 	// queries containing this private-use character take the literal scan.
 	index_fields, _ := strings.replace_all(fields, "\x00", TICKET_FTS_NUL)
 	index_body, _ := strings.replace_all(ticket_search_body(asset), "\x00", TICKET_FTS_NUL)
+	rc := sqlite_projection_write(store, "INSERT INTO ticket_search_docs(workspace,asset_id,ticket_id,index_bytes) VALUES(?1,?2,?3,?4)", workspace, asset, {ticket, i64(len(index_fields) + len(index_body))})
+	if rc != sql.OK do return rc
 	return sqlite_projection_write(
 		store,
 		`INSERT INTO ticket_trigrams(rowid,fields,body)

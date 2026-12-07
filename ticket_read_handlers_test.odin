@@ -13,6 +13,68 @@ import ws "websocket"
 import db "workspace_db"
 
 @(test)
+test_sqlite_ticket_rank_search_cursor_after_delete :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "nrc-ticket-rank-*", context.allocator)
+	if !testing.expect(t, err == nil) do return
+	defer {os.remove_all(dir); delete(dir)}
+	name := fmt.aprintf("%s/shard.sqlite3", dir); defer delete(name)
+	path := strings.clone_to_cstring(name); defer delete(path)
+	store, rc := db.open(path, create = true)
+	if !testing.expect_value(t, rc, sql.OK) do return
+	defer db.close(&store)
+	check :: proc(t: ^testing.T, store: ^db.Store, cursor: Ticket_Cursor, want: string, more: bool) {
+		wire: [1024]byte
+		q := Ticket_Query{search="needle", sort="activity", descending=true, omit_total_count=true, limit=1, cursor=cursor}
+		req := sqlite_ticket_bench_query(q, wire[:]); req.workspace = "a"
+		out := sqlite_ticket_bench_call(store, &req); defer db.destroy_command_output(&out)
+		assert(out.count == 1)
+		p := out.frames[0].payload
+		n, _ := endian.get_u32(p[6:], .Big)
+		arena: virtual.Arena
+		assert(virtual.arena_init_growing(&arena) == nil)
+		defer virtual.arena_destroy(&arena)
+		page: Ticket_Page_Metadata
+		assert(json.unmarshal(p[10:10+n], &page, allocator=virtual.arena_allocator(&arena)) == nil)
+		testing.expect_value(t, page.cursor.id, want)
+		testing.expect_value(t, page.has_more, more)
+	}
+	assert(db.begin(&store) == sql.OK)
+	for workspace in ([2]string{"a", "b"}) {
+		for id in 1 ..= 3 {
+			title := `{"version":1,"title":"Ordinary","status":"open"}` if id == 2 else `{"version":1,"title":"Needle","status":"open"}`
+			ticket := pr.Asset{asset_id=u64(id), asset_type=.Ticket, created_at=10,
+				preview=task_query_test_bytes(title)}
+			assert(sqlite_put_asset(&store, workspace, &ticket, insert_only=true) == sql.OK)
+		}
+	}
+	// This ticket must match through overflow, not through ranked FTS.
+	body := strings.repeat("needle ", 3000); defer delete(body)
+	for id in 10 ..= 11 {
+		entry := pr.Asset{asset_id=u64(id), asset_type=.TicketEntry, parent_type=.Asset, parent_id=2, created_at=10,
+			preview=task_query_test_bytes(`{"version":1,"kind":"internal_note"}`),
+			payload=task_query_test_bytes(body), payload_raw_len=u32(len(body))}
+		assert(sqlite_put_asset(&store, "a", &entry, insert_only=true) == sql.OK)
+	}
+	assert(db.commit(&store) == sql.OK)
+	// Appends to the earlier workspace must not squeeze into a gap before b.
+	for id in 100 ..< 180 {
+		assert(db.begin(&store) == sql.OK)
+		ticket := pr.Asset{asset_id=u64(id), asset_type=.Ticket, created_at=i64(id),
+			preview=task_query_test_bytes(`{"version":1,"title":"Ordinary","status":"open"}`)}
+		assert(sqlite_put_asset(&store, "a", &ticket, insert_only=true) == sql.OK)
+		assert(db.commit(&store) == sql.OK)
+	}
+	ready, status := sqlite_ticket_rank_search_ready(&store, "a")
+	testing.expect(t, ready && status == sql.OK)
+	check(t, &store, {}, "3", true)
+	assert(db.begin(&store) == sql.OK)
+	assert(sql.exec(store.db, "DELETE FROM assets WHERE workspace=x'61' AND id=x'0000000000000003'", nil, nil, nil) == sql.OK)
+	assert(db.commit(&store) == sql.OK)
+	check(t, &store, {"3", "10", ""}, "2", true)
+	check(t, &store, {"2", "10", ""}, "1", false)
+}
+
+@(test)
 test_sqlite_ticket_reply_reopens :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-ticket-reopen-*", context.allocator)
 	if !testing.expect(t, err == nil) do return

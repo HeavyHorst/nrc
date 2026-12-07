@@ -2,6 +2,7 @@ package workspace_db
 
 import pr "../protocol"
 import sql "../sqlite"
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -319,6 +320,11 @@ test_transaction_visibility_rollback_and_id_floors :: proc(t: ^testing.T) {
 
 @(test)
 test_slice_schema_upgrade_is_explicit_and_atomic :: proc(t: ^testing.T) {
+	// Historical schemas predate the ticket-rank finalizer.
+	commit :: proc(store: ^Store) -> c.int {
+		rc := finalize_slices(store)
+		return execute(store, "COMMIT") if rc == sql.OK else rc
+	}
 	dir, path := test_database_path(t)
 	if path == nil do return
 	defer test_remove_database(dir, path)
@@ -1003,6 +1009,11 @@ PRAGMA foreign_keys=ON;`,
  AND (SELECT count(*) FROM slice_name_trigrams WHERE slice_name_trigrams MATCH 'bir')=1`)
 	testing.expect(t, search_rc == sql.OK && search_matches == 1)
 	if !testing.expect_value(t, rollback(&store), sql.OK) do return
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 40)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, #load("ticket_search_rank.sql", string)), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
