@@ -38,10 +38,11 @@ benchmark_sqlite_tickets :: proc(t: ^testing.T) {
 	sorts := os.get_env("BENCH_TICKET_REGISTER_SORTS", context.allocator); defer delete(sorts)
 	attention := os.get_env("BENCH_TICKET_ATTENTION", context.allocator); defer delete(attention)
 	activity := os.get_env("BENCH_TICKET_ACTIVITY_100K", context.allocator); defer delete(activity)
+	broad := os.get_env("BENCH_TICKET_BROAD_100K", context.allocator); defer delete(broad)
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
 	fmt.println("suite,case,tickets,hot_ticket_entries,mode,rounds,elapsed_ns")
 	for n in ([3]int{1000, 10000, 100000}) {
-		if activity == "1" && n != 100000 do continue
+		if (activity == "1" || broad == "1") && n != 100000 do continue
 		dir, err := os.make_directory_temp(base, "nrc-sqlite-tickets-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -51,14 +52,16 @@ benchmark_sqlite_tickets :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, rc, sql.OK) do return
 		defer db.close(&store)
 		sqlite_ticket_bench_seed(&store, n)
-		if activity == "1" {
+		if activity == "1" || broad == "1" {
 			reader, read_rc := db.open(path, read_only = true)
 			if !testing.expect_value(t, read_rc, sql.OK) do return
 			defer db.close(&reader)
 			for block in 0 ..< 10 {
 				for variant in 0 ..< 2 {
 					markers := 25000 if (block + variant) % 2 != 0 else 0
-					sqlite_ticket_bench_reads(&reader, n, "activity_snapshot" if markers > 0 else "activity", markers)
+					mode := "activity_snapshot" if markers > 0 else "activity"
+					if broad == "1" do mode = "trigram_broad_snapshot" if markers > 0 else "trigram_broad"
+					sqlite_ticket_bench_reads(&reader, n, mode, markers)
 				}
 			}
 			return
@@ -97,6 +100,7 @@ benchmark_sqlite_tickets :: proc(t: ^testing.T) {
 			if !testing.expect_value(t, read_rc, sql.OK) do return
 			defer db.close(&reader)
 			sqlite_ticket_bench_reads(&reader, n)
+			sqlite_ticket_bench_reads(&reader, n, "trigram_broad_snapshot", n / 4)
 			sqlite_ticket_bench_facet(&reader, n)
 			sqlite_ticket_bench_read_upload(&reader, n)
 		}
@@ -257,7 +261,7 @@ sqlite_ticket_bench_query :: proc(q: Ticket_Query, buffer: []byte) -> db.Request
 sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read", markers := 0) {
 	// Continuations use the actual first-page cursor, then check each returned
 	// row against the fixture formula rather than trusting that cursor blindly.
-	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "follow_up_due_next", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
+	for label in ([?]string{"activity", "activity_next", "title", "title_next", "priority", "priority_next", "status", "status_next", "assignee", "assignee_next", "company_sort", "company_sort_next", "contact_sort", "contact_sort_next", "follow_up_due", "follow_up_due_next", "attention_fast", "attention_next", "entries_fixed", "entries_growing", "entries_next", "short_hit", "trigram_entry_hit", "trigram_entry_next", "trigram_miss", "trigram_broad", "trigram_broad_next", "search_results", "search_results_next", "attention_search_fast", "attention_search_next"}) {
 		q := Ticket_Query {
 			sort       = "activity",
 			descending = true,
@@ -295,6 +299,8 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 			q.search = "qxy" if label == "short_hit" else "no-such-term" if label == "trigram_miss" else "late needle"
 			q.limit = 4
 			stride, total = -100, 0 if label == "trigram_miss" else n / 100
+		case "trigram_broad", "trigram_broad_next":
+			q.search, q.limit, q.omit_total_count = "request", 50, true
 		case "search_results", "search_results_next":
 			// Client-supplied results are filtered and re-sorted, not returned in
 			// the incoming ID order. This takes a different path from text MATCH.
@@ -309,6 +315,8 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 		}
 		if mode == "activity" || mode == "activity_snapshot" {
 			if label != "activity" && label != "activity_next" do continue
+		} else if mode == "trigram_broad" || mode == "trigram_broad_snapshot" {
+			if label != "trigram_broad" && label != "trigram_broad_next" do continue
 		} else if mode == "attention" {
 			if q.mode != "attention" || q.search != "" do continue
 		} else if mode == "register_sorts" {
@@ -326,7 +334,9 @@ sqlite_ticket_bench_reads :: proc(store: ^db.Store, n: int, mode := "warm_read",
 				read = {u64(i), sqlite_ticket_bench_entry_id(n, i, 1)}
 			}
 		}
-		if q.mode == "attention" || mode == "activity_snapshot" do slice.sort_by(snapshot, proc(a, b: db.Ticket_Read_Cursor) -> bool {return a.id < b.id})
+		if q.mode == "attention" || mode == "activity_snapshot" || mode == "trigram_broad_snapshot" {
+			slice.sort_by(snapshot, proc(a, b: db.Ticket_Read_Cursor) -> bool {return a.id < b.id})
+		}
 		wire: [2048]byte
 		req := sqlite_ticket_bench_query(q, wire[:])
 		req.ticket_reads = snapshot

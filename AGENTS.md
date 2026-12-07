@@ -169,6 +169,8 @@ intentionally exercise expected-error logging and need local suppression.
 - Allocation measurement is a separate run with an explicit tracking/counting allocator. Do not
   compare allocation-instrumented timings with normal throughput timings.
 - See `docs/BENCHMARKS.md` for benchmark-specific commands and workload semantics.
+- Add new SQL access paths to the [SQLite benchmark matrix](docs/BENCHMARKS.md) in the same change. Cover representative query shapes and the 1k, 10k, and 100k fixture sizes where applicable.
+- Aim for roughly 1 ms per typical browser or CLI read in the warm SQLite handler, excluding queues and network. This is a target, not a CI cutoff. If it is unrealistic for a path, report the measured latency, workload, and limiting work. If you cannot measure it, say so.
 
 ## Performance Considerations
 
