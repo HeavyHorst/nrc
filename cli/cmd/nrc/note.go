@@ -1380,15 +1380,20 @@ var noteCreateCmd = &cobra.Command{
 	},
 }
 
+func mustParseNoteID(value string) uint64 {
+	id, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		conn.Fatal("Invalid note ID: %v", err)
+	}
+	return id
+}
+
 var noteGetCmd = &cobra.Command{
 	Use:   "get <id>",
 	Short: "Get note content",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		jsonOutput := useJSONOutput(cmd)
@@ -1523,10 +1528,7 @@ var noteUpdateCmd = &cobra.Command{
 	Short: "Update note",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		titleFlag, _ := cmd.Flags().GetString("title")
@@ -1634,10 +1636,7 @@ var noteAttachCmd = &cobra.Command{
 	Short: "Attach file(s) to note",
 	Args:  cobra.MinimumNArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		s, err := conn.Dial(roomFlag)
@@ -1682,10 +1681,7 @@ var noteReplaceAttachmentCmd = &cobra.Command{
 	Long:  "Replace one note attachment in place. Select it by the zero-based index or exact file ID shown by 'nrc note get'.",
 	Args:  cobra.ExactArgs(3),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		s, err := conn.Dial(roomFlag)
@@ -1724,10 +1720,7 @@ var noteDownloadAttachmentCmd = &cobra.Command{
 	Long:  "Download one note attachment. Select it by the zero-based index or exact file ID shown by 'nrc note get'. The attachment filename is used when output-path is omitted.",
 	Args:  cobra.RangeArgs(2, 3),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		s, err := conn.Dial(roomFlag)
@@ -1770,10 +1763,7 @@ var noteRemoveAttachmentCmd = &cobra.Command{
 	Long:  "Remove one or more attachment references from a note. Select each by the zero-based index or exact file ID shown by 'nrc note get'.",
 	Args:  cobra.MinimumNArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		s, err := conn.Dial(roomFlag)
@@ -1900,10 +1890,7 @@ var notePatchCmd = &cobra.Command{
 	Long:  "Patch note content with a unified diff read from stdin or --patch-file. The CLI applies the patch locally, then sends the complete updated note through the existing asset update protocol.",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		dryRun, _ := cmd.Flags().GetBool("dry-run")
@@ -2012,10 +1999,7 @@ var noteBackupsCmd = &cobra.Command{
 	Short: "List local note backups",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		jsonOutput := useJSONOutput(cmd)
 
@@ -2059,10 +2043,7 @@ var noteRevertCmd = &cobra.Command{
 	Long:  "Restore a note from a local backup created before note update or note patch. Revert writes a backup of the current note before restoring, so the revert can be undone.",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 		backupID, _ := cmd.Flags().GetString("backup-id")
@@ -2140,10 +2121,7 @@ var noteDeleteCmd = &cobra.Command{
 	Short: "Delete note",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		noteID, err := strconv.ParseUint(args[0], 10, 64)
-		if err != nil {
-			conn.Fatal("Invalid note ID: %v", err)
-		}
+		noteID := mustParseNoteID(args[0])
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 
