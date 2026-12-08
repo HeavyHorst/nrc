@@ -275,6 +275,16 @@ async function main() {
       throw new Error(`Timed out waiting for browser log after ${startIndex}: ${match}`);
     }
 
+    const paletteRows = page.locator("#paletteResults .palette-option");
+    for (const key of ["ArrowUp", "ArrowDown"]) {
+      await page.keyboard.press("Control+P");
+      await page.locator("#paletteInput").waitFor({ state: "visible" });
+      assert.equal(await page.locator("#paletteResults .highlighted").count(), 0);
+      await page.keyboard.press(key);
+      assert.match(await (key === "ArrowUp" ? paletteRows.last() : paletteRows.first()).getAttribute("class"), /\bhighlighted\b/);
+      await closePalette();
+    }
+
     // An unlisted group appears after known groups even if registered first.
     await page.evaluate(() => COMMANDS.unshift({ id: "test.help", title: "Extra help", desc: "", group: "Extensions", execute: () => { window.extraHelpOpened = true; } }));
     await openPaletteForCommand("help");
