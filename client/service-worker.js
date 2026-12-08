@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261207palette1";
+const CACHE_NAME = "nrc-terminal-20261208palette2";
 
 const APP_SHELL = [
   "./",
@@ -66,7 +66,7 @@ const APP_SHELL = [
   "./voice.js?v=20261130approval1",
   "./retained-messages.js?v=20261023protocol2",
   "./chat.js?v=20261020composer1",
-  "./app.js?v=20261207palette1",
+  "./app.js?v=20261208palette2",
   "./monitoring.js?v=20261202historyaxis2",
   "./calls.js?v=20261124personlabels1",
   "./newsletter.js?v=20261022cancel1",
