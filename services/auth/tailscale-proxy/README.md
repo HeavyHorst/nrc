@@ -12,6 +12,47 @@ persists node state in `/var/lib/tailscale`; enable tailnet MagicDNS and HTTPS.
 Incoming identity/service headers are removed before verified identity is injected.
 Browser requests must be same-origin; native clients without Origin are supported.
 
+## Optional maintenance gate
+
+Set `NRC_MAINTENANCE_FILE` to enable a gate outside all public HTTP handlers
+and the private bot file listener. Without it, behavior is unchanged. The file
+contains exactly one of these modes (surrounding whitespace is ignored):
+
+| Mode | Access |
+|---|---|
+| `closed` | All new requests receive 503 |
+| `operator` | Public requests from exact full logins in comma-separated `NRC_MAINTENANCE_OPERATORS`, verified by Tailscale WhoIs on an untagged node; private bot listener remains closed |
+| `open` | Normal authentication and workspace authorization apply |
+
+A missing, unreadable or invalid file returns 503 with `Cache-Control: no-store`
+and `Retry-After: 60`. The gate never grants workspace access or trusts forwarded
+identity headers. Mount the containing directory read-only, and replace the
+state file atomically from the host. Do not bind-mount only the state file: an
+atomic rename would leave that mount pointing at its old inode. Restrict writes
+to the directory and ensure the proxy's runtime UID can read the state.
+
+Changing the file blocks **new requests only**. It does not terminate upgraded
+WebSockets or an upload already in progress. Stop the proxy and all other ingress
+and writers before taking a consistent snapshot; restarting/recreating the proxy
+also ends its existing upgraded connections. Independent ticket/Chronicle ingress
+and internal sidecars do not pass this public gate and must remain stopped during
+the protected cutover. Nginx restarts do not remove the gate.
+
+`docker/docker-compose.cutover.yml` is an optional final overlay. It requires
+explicit server, client and maintenance-capable proxy images, existing data and
+attachment volumes, and a pre-existing absolute maintenance directory. Use
+immutable image references. It applies the paired volumes to every normal
+consumer, including attachment GC, and refuses missing volumes rather than
+creating an empty replacement. Resolve Compose configuration before starting
+anything; retain the original project, working directory, env files and ordered
+overlays. The overlay does not stop services, acquire locks, take snapshots or
+decide whether migration or rollback is safe.
+
+For rollback select the old server/client images and fresh paired schema-15
+restore volumes. Keep the maintenance-capable proxy while validating the old
+stack. Do not remove the gate overlay or open access as a failure trap. Opening
+access and restoring automation require a separate acceptance decision.
+
 ## Files and directory API
 
 - `POST /upload?workspace=NAME`: multipart `file`, maximum 100 MiB. Returns file

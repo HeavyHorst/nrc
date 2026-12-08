@@ -1,0 +1,29 @@
+# Opt-in only. Append after all normal overlays, with the original project/env
+# paths. Referenced volumes, images and maintenance directory must exist first.
+services:
+  tailscale-proxy:
+    image: ${NRC_CUTOVER_PROXY_IMAGE:?Pin the maintenance-capable proxy image}
+    environment:
+      NRC_MAINTENANCE_FILE: /run/nrc-maintenance/state
+      NRC_MAINTENANCE_OPERATORS: ${NRC_MAINTENANCE_OPERATORS:?Set full operator Tailscale logins}
+    volumes:
+      - type: bind
+        source: ${NRC_MAINTENANCE_DIR:?Set an existing absolute maintenance directory}
+        target: /run/nrc-maintenance
+        read_only: true
+        bind:
+          create_host_path: false
+  websocket-server:
+    image: ${NRC_CUTOVER_SERVER_IMAGE:?Pin the server image matching the selected schema}
+  attachment-gc:
+    image: ${NRC_CUTOVER_SERVER_IMAGE:?Pin the server image matching the selected schema}
+  nginx:
+    image: ${NRC_CUTOVER_NGINX_IMAGE:?Pin the matching client image}
+
+volumes:
+  task-data:
+    name: ${NRC_CUTOVER_DATA_VOLUME:?Select a new verified data volume}
+    external: true
+  attachments:
+    name: ${NRC_CUTOVER_ATTACHMENTS_VOLUME:?Select the paired attachment volume}
+    external: true

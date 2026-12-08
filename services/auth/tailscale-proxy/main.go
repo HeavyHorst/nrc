@@ -293,7 +293,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("private search file listener: %v", err)
 		}
-		server := &http.Server{Handler: searchFilesHandler(secret), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 60 * time.Second}
+		server := &http.Server{Handler: maintenanceBoundary(searchFilesHandler(secret), nil), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 60 * time.Second}
 		defer server.Close()
 		go func() {
 			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -1267,7 +1267,7 @@ func proxyHandler(proxy http.Handler, localClient tailscaleClient, policy worksp
 	mux.Handle("/monitoring/history/", monitorHistoryGateway(os.Getenv("NRC_MONITOR_HISTORY_BACKEND"), os.Getenv("NRC_MONITOR_HISTORY_WORKSPACE"), os.Getenv("NRC_HISTORY_SECRET")))
 	mux.Handle("/ai/", aiBoundary(proxy))
 	mux.Handle("/", proxy)
-	return workspaceBoundary(mux, localClient, policy)
+	return maintenanceBoundary(workspaceBoundary(mux, localClient, policy), localClient)
 }
 
 func handleHTTPS(ts *tsnet.Server, proxy http.Handler, localClient *tsclient.LocalClient, policy workspacePolicy) {
