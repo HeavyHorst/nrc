@@ -562,21 +562,7 @@ func searchCustomerCompanies(s *conn.Session, query string, limit int, archived 
 }
 
 func customerEdgePage(s *conn.Session, company uint64, size int, after uint64) (*protocol.EdgeListPageResponse, error) {
-	resp, err := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_ListEdgesPaged, Data: protocol.EncodeListEdgesPaged(s.RoomID, protocol.TargetTypeAsset, company, uint16(size), after, 1)})
-	if err != nil {
-		return nil, err
-	}
-	if resp.Opcode != protocol.S_EdgeListPage {
-		return nil, fmt.Errorf("unexpected incident edge response: %d", resp.Opcode)
-	}
-	page, err := protocol.DecodeEdgeListPage(resp.Data)
-	if err != nil {
-		return nil, err
-	}
-	if page.HasMore && (len(page.Edges) == 0 || page.NextEdgeID <= after) {
-		return nil, fmt.Errorf("edge cursor did not advance")
-	}
-	return page, nil
+	return fetchIncidentEdgePage(s, protocol.TargetTypeAsset, company, uint16(size), after, 1)
 }
 
 func customerLinks() *cobra.Command {

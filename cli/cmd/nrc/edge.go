@@ -176,30 +176,38 @@ func fetchAllEdgesPaged(s *conn.Session, pageSize uint16) ([]protocol.Edge, erro
 	}
 }
 
+func fetchIncidentEdgePage(s *conn.Session, targetType uint16, targetID uint64, pageSize uint16, after uint64, correlationID uint32) (*protocol.EdgeListPageResponse, error) {
+	resp, err := s.SendAndRecv(&protocol.Message{
+		Opcode: protocol.C_ListEdgesPaged,
+		Data:   protocol.EncodeListEdgesPaged(s.RoomID, targetType, targetID, pageSize, after, correlationID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Opcode != protocol.S_EdgeListPage {
+		return nil, fmt.Errorf("unexpected incident edge page response: %d", resp.Opcode)
+	}
+	page, err := protocol.DecodeEdgeListPage(resp.Data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing incident edge page: %w", err)
+	}
+	if page.HasMore && (len(page.Edges) == 0 || page.NextEdgeID <= after) {
+		return nil, fmt.Errorf("edge pagination cursor did not advance")
+	}
+	return page, nil
+}
+
 func fetchIncidentEdges(s *conn.Session, targetType uint16, targetID uint64, pageSize uint16) ([]protocol.Edge, error) {
 	edges := make([]protocol.Edge, 0)
 	var after uint64
 	for {
-		resp, err := s.SendAndRecv(&protocol.Message{
-			Opcode: protocol.C_ListEdgesPaged,
-			Data:   protocol.EncodeListEdgesPaged(s.RoomID, targetType, targetID, pageSize, after, 0),
-		})
+		page, err := fetchIncidentEdgePage(s, targetType, targetID, pageSize, after, 0)
 		if err != nil {
 			return nil, err
-		}
-		if resp.Opcode != protocol.S_EdgeListPage {
-			return nil, fmt.Errorf("unexpected incident edge page response: %d", resp.Opcode)
-		}
-		page, err := protocol.DecodeEdgeListPage(resp.Data)
-		if err != nil {
-			return nil, fmt.Errorf("parsing incident edge page: %w", err)
 		}
 		edges = append(edges, page.Edges...)
 		if !page.HasMore {
 			return edges, nil
-		}
-		if len(page.Edges) == 0 || page.NextEdgeID <= after {
-			return nil, fmt.Errorf("edge pagination cursor did not advance")
 		}
 		after = page.NextEdgeID
 	}
