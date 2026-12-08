@@ -230,6 +230,14 @@ append_fragment_accumulator :: proc(c: ^NRC_Connection, payload: []byte) -> bool
 	return true
 }
 
+submit_monitor_request :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: []byte, correlation: u32, parse_err: pr.ProtocolParseError, error_msg: string) {
+	if parse_err != nil {
+		send_error_response(c, opcode, error_msg, correlation)
+		return
+	}
+	worker_db_submit_command(c, opcode, body, correlation)
+}
+
 process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_authorized := false) {
 	if len(frame_data) < 2 {
 		log.errorf("[T%d] Protocol payload too short (%d bytes) from %v", td.thread_index, len(frame_data), c.sock)
@@ -481,68 +489,32 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 		}
 	case .C_ListIncidents:
 		req, parse_err := pr.parseListIncidentsRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid incident page request", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid incident page request")
 	case .C_ListOpenIncidents:
 		req, parse_err := pr.parseListOpenIncidentsRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid open incident request", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid open incident request")
 	case .C_QueryMonitorStatus:
 		req, parse_err := pr.parseQueryMonitorStatusRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid monitor status request", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid monitor status request")
 	case .C_MonitorHistory:
 		req, parse_err := pr.parseMonitorHistoryRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid monitor history request", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid monitor history request")
 	case .C_GetMonitorState:
 		req, parse_err := pr.parseGetMonitorStateRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid monitor state request", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid monitor state request")
 	case .C_ApplyMonitorRun:
 		rows: [pr.MAX_MONITOR_INSTANCES]pr.Monitor_Observation
 		req, parse_err := pr.parseApplyMonitorRunRequest(frame_data[2:], rows[:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid monitor run", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid monitor run")
 	case .C_ControlMonitorInstance:
 		req, parse_err := pr.parseControlMonitorInstanceRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid monitor instance action", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid monitor instance action")
 	case .C_ActOnIncident:
 		req, parse_err := pr.parseActOnIncidentRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid incident action", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid incident action")
 	case .C_MonitorDelivery:
 		req, parse_err := pr.parseMonitorDeliveryRequest(frame_data[2:])
-		if parse_err != nil {
-			send_error_response(c, opcode, "Invalid monitor delivery action", req.correlation_id)
-		} else {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
-		}
+		submit_monitor_request(c, opcode, frame_data[2:], req.correlation_id, parse_err, "Invalid monitor delivery action")
 	case .C_CreateAsset:
 		attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 		req, parse_err := pr.parseCreateAssetRequestWithAttachments(frame_data[2:], attachments[:])
