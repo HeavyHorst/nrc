@@ -78,6 +78,15 @@ for command in git rsync ssh python3 docker; do
     fi
 done
 
+# The schema-41 cutover installed host-only Compose changes for paired storage,
+# pinned images and the maintenance gate. Source sync must not erase them.
+cutover_proxy=$(ssh "$DEPLOY_HOST" "docker ps -q --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=tailscale-proxy | xargs -r docker inspect --format '{{range .Mounts}}{{if eq .Destination \"/run/nrc-maintenance\"}}{{.Source}}{{end}}{{end}}'")
+if [[ -n $cutover_proxy ]]; then
+    echo "Refusing to deploy: production uses the schema-41 cutover maintenance mount." >&2
+    echo "Reconcile host Compose storage, image pins and maintenance configuration before source sync; do not remove the gate to bypass this check." >&2
+    exit 1
+fi
+
 publish_enabled=$(ssh "$DEPLOY_HOST" "if test -f '$REMOTE_DIR/publish.env'; then echo true; else echo false; fi")
 if $publish_enabled; then
     COMPOSE_ARGS="--env-file .env --env-file publish.env -f $COMPOSE_FILE -f docker/compose.publish.yml"
