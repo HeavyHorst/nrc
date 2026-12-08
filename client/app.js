@@ -7678,7 +7678,9 @@ const CommandPalette = (() => {
     const prev = results.querySelector(".palette-option.highlighted");
     if (prev) prev.classList.remove("highlighted");
 
-    highlightedIndex = (highlightedIndex + dir + filteredCommands.length) % filteredCommands.length;
+    const count = filteredCommands.length;
+    if (highlightedIndex === -1) highlightedIndex = dir < 0 ? count - 1 : 0;
+    else highlightedIndex = (highlightedIndex + dir + count) % count;
     const next = results.querySelector(`.palette-option[data-index="${highlightedIndex}"]`);
     if (next) {
       next.classList.add("highlighted");
