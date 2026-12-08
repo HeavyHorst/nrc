@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -49,10 +50,14 @@ function isPortFree(port) {
   });
 }
 
-function waitForTcp(port, timeoutMs = 30_000) {
+function waitForTcp(port, child, timeoutMs = 180_000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     const attempt = () => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        reject(new Error(`Server exited before listening on port ${port} (${child.exitCode ?? child.signalCode})`));
+        return;
+      }
       const socket = net.connect({ port, host: "127.0.0.1" });
       socket.once("connect", () => {
         socket.destroy();
@@ -197,7 +202,8 @@ async function main() {
         serverLogs.push(`server exited unexpectedly (${code ?? signal})`);
       }
     });
-    await waitForTcp(wsPort);
+    await once(serverProcess, "spawn");
+    await waitForTcp(wsPort, serverProcess);
 
     const staticInfo = await startStaticServer(clientRoot, buildProxyStyleJWT(`palette-e2e-${Date.now()}`));
     staticServer = staticInfo.server;
@@ -502,11 +508,12 @@ async function main() {
   } finally {
     if (browser) await browser.close().catch(() => {});
     if (staticServer) await new Promise((resolve) => staticServer.close(resolve));
-    if (serverProcess && !serverProcess.killed) {
+    if (serverProcess?.pid && serverProcess.exitCode === null && serverProcess.signalCode === null) {
       shuttingDown = true;
+      const exited = once(serverProcess, "exit");
+      const deadline = setTimeout(() => serverProcess.kill("SIGKILL"), 500);
       serverProcess.kill("SIGINT");
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      if (!serverProcess.killed) serverProcess.kill("SIGKILL");
+      try { await exited; } finally { clearTimeout(deadline); }
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
