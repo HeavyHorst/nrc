@@ -7507,17 +7507,6 @@ const CommandPalette = (() => {
     return [];
   }
 
-  function filterArgSuggestions(query) {
-    const q = query.toLowerCase().trim();
-    if (!q) {
-      selectedArgIndex = argSuggestions.length > 0 ? 0 : -1;
-      return;
-    }
-    const filtered = argSuggestions.filter((s) => s.label.toLowerCase().includes(q));
-    selectedArgIndex = filtered.length > 0 ? 0 : -1;
-    return filtered;
-  }
-
   function showArgInput(cmd) {
     selectedCommand = cmd;
     argSuggestions = buildArgSuggestions(cmd);
@@ -7634,9 +7623,7 @@ const CommandPalette = (() => {
     header.textContent = "SUGGESTIONS";
     results.appendChild(header);
 
-    const visible = argField.value.trim()
-      ? argSuggestions.filter((s) => s.label.toLowerCase().includes(argField.value.toLowerCase().trim()))
-      : argSuggestions;
+    const visible = getVisibleArgSuggestions();
 
     if (visible.length === 0) {
       const empty = document.createElement("div");
