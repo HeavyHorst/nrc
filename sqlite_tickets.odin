@@ -319,13 +319,14 @@ sqlite_ticket_candidate :: proc(
 	indexed_title := insert == nil && q.sort == "title"
 	arena: virtual.Arena
 	scratch: virtual.Arena_Temp
+	candidate_arena := page_arena
 	if page_asset != nil {
 		scratch = virtual.arena_temp_begin(page_arena)
-		context.allocator = virtual.arena_allocator(page_arena)
 	} else {
 		if virtual.arena_init_growing(&arena) != nil do return sql.NOMEM
-		context.allocator = virtual.arena_allocator(&arena)
+		candidate_arena = &arena
 	}
+	context.allocator = virtual.arena_allocator(candidate_arena)
 	defer {
 		if page_asset == nil {
 			virtual.arena_destroy(&arena)

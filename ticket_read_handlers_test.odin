@@ -3,6 +3,7 @@ package main
 import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:strings"
@@ -31,6 +32,11 @@ test_sqlite_ticket_rank_search_cursor_after_delete :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, rc, sql.OK) do return
 	defer db.close(&store)
 	check :: proc(t: ^testing.T, store: ^db.Store, cursor: Ticket_Cursor, want: string, more: bool) {
+		tracker: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracker, context.allocator)
+		defer mem.tracking_allocator_destroy(&tracker)
+		defer testing.expect_value(t, len(tracker.allocation_map), 0)
+		context.allocator = mem.tracking_allocator(&tracker)
 		wire: [1024]byte
 		q := Ticket_Query{search="needle", sort="activity", descending=true, omit_total_count=true, limit=1, cursor=cursor}
 		data, err := json.marshal(q); defer delete(data)
