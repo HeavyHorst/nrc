@@ -121,7 +121,14 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
-## SQLite schema 42: customer projects
+## SQLite schema 43: project inspector
+
+Stop all writers and back up the installation. With every shard on 42, run
+`server migrate-project-inspector /app/data`. The migration backfills per-project
+task counts and references from existing task links. It does not grant access
+or create direct links. Existing tasks start ungrouped. Restart only after all shards reach 43.
+
+## Historical SQLite schema 42: customer projects
 
 Stop all writers and back up the installation as for schema 41. With every shard on 41, run `server migrate-customer-projects /app/data` from the schema-42 build against the stopped installation. Restart only after all shards reach 42. This creates empty project tables; it does not publish existing tasks or slices. The customer-facing project page requires database-backed portal accounts and explicit per-project membership.
 
