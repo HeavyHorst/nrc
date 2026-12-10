@@ -116,6 +116,8 @@ const Opcode = {
   S_OpenIncidentPage: 181,
   C_ListIncidents: 79,
   S_IncidentPage: 184,
+  C_CustomerProject: 80,
+  S_CustomerProject: 185,
   C_Review: 77,
   S_Review: 182,
   C_ActOnIncident: 70,
@@ -1972,6 +1974,9 @@ function handleBinaryMessage(arrayBuffer) {
       case Opcode.S_Review:
         window.NRCReviews?.handlePage(dataView);
         break;
+      case Opcode.S_CustomerProject:
+        window.NRCCustomerProjects?.handlePage(dataView);
+        break;
       // Asset messages
       case Opcode.S_AssetCreated:
         window.NRCAssets.handleAssetCreated(dataView);
@@ -2315,6 +2320,7 @@ function parseErrorResponse(dataView) {
   const correlationId = error.correlationId;
 
   if (window.NRCMonitoring?.handleError(error)) return;
+  if (originOpcode === Opcode.C_CustomerProject && window.NRCCustomerProjects?.handleError(correlationId, errorMsg)) return;
   if (originOpcode === Opcode.C_Review && window.NRCReviews?.handleError(correlationId, errorMsg)) return;
   if (originOpcode === Opcode.C_Chronicle && window.NRCChronicle?.handleError(correlationId)) return;
 

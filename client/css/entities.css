@@ -1819,7 +1819,7 @@ body.sullivan-share-focused .chat-header {
 
 /* Status badges in table. The token is drawn by the flat register and by a
    slice's member table, so one task reads its status the same in both. */
-:is(.task-table, .slice-members) .status-badge {
+:is(.task-table, .slice-members, .project-task-list) .status-badge {
     display: inline-block;
     padding: 0;
     font-size: var(--font-xs);
@@ -1827,21 +1827,21 @@ body.sullivan-share-focused .chat-header {
     border: none;
 }
 
-:is(.task-table, .slice-members) .status-badge.status-backlog {
+:is(.task-table, .slice-members, .project-task-list) .status-badge.status-backlog {
     color: var(--status-backlog);
 }
 
-:is(.task-table, .slice-members) .status-badge.status-todo {
+:is(.task-table, .slice-members, .project-task-list) .status-badge.status-todo {
     color: var(--status-todo);
     border-color: var(--status-todo);
 }
 
-:is(.task-table, .slice-members) .status-badge.status-inprogress {
+:is(.task-table, .slice-members, .project-task-list) .status-badge.status-inprogress {
     color: var(--status-inprogress);
     border-color: var(--status-inprogress);
 }
 
-:is(.task-table, .slice-members) .status-badge.status-done {
+:is(.task-table, .slice-members, .project-task-list) .status-badge.status-done {
     color: var(--status-done);
     border-color: var(--status-done);
 }

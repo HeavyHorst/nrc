@@ -14,7 +14,7 @@
     <link rel="apple-touch-icon" href="icons/apple-touch-icon.png?v=20261013fold1">
     <link rel="icon" type="image/png" href="favicon.png?v=20261013fold1">
     <link rel="shortcut icon" type="image/x-icon" href="favicon.ico?v=20261013fold1">
-    <link rel="stylesheet" href="css/main.css?v=20261202historyaxis2">
+    <link rel="stylesheet" href="css/main.css?v=20261209projecticon1">
     <link rel="stylesheet" href="css/custom-select.css?v=20261019compact1">
     <link rel="stylesheet" href="css/voice.css?v=20261105voice12">
     <link rel="stylesheet" href="css/reviews.css?v=20261126guestlinks2">
@@ -69,6 +69,7 @@
                             <button id="tasksBtn" class="btn nav-tab sidebar-nav-item" title="Toggle Tasks (Ctrl+K)">TASKS<span id="tasksUnreadCount" class="sidebar-unread-count" hidden></span></button>
                             <button id="ticketsBtn" class="btn nav-tab sidebar-nav-item" type="button">TICKETS<span id="ticketsUnreadCount" class="sidebar-unread-count" hidden></span></button>
                             <button id="reviewsBtn" class="btn nav-tab sidebar-nav-item" type="button">REVIEWS</button>
+                            <button id="projectsBtn" class="btn nav-tab sidebar-nav-item" type="button">PROJECTS</button>
                             <button id="remindersBtn" class="btn nav-tab sidebar-nav-item" title="Toggle Reminders">REMINDERS</button>
                         </div>
                         <div class="sidebar-nav" role="group" aria-labelledby="knowledgeViewsLabel">
@@ -142,6 +143,16 @@
                                     <details class="monitor-history-help"><summary>DETAILS</summary><p>Colors show time shares, not event order. Red ticks mark failures even when brief; ▲ marks gaps. Select a bar for durations. A failed condition does not necessarily mean the service was unreachable.<br>Conditions met is weighted by observed instance time. Coverage includes missing hours; paused time is excluded. Unobserved identities are not counted.</p></details>
                                 </div>
                                 <div id="monitorList" class="task-list-view"></div>
+                            </div>
+                        </section>
+                        <section id="projectsPanel" class="customers-panel" style="display:none" aria-label="Customer projects">
+                            <header class="panel-header header-register filter-register">
+                                <div class="header-register-identity-row"><span class="header-register-title">CUSTOMER PROJECTS</span><span id="projectsStatus" class="header-register-state" role="status"></span></div>
+                                <div class="header-register-control-row"><div id="projectControls" class="header-control-scroll"></div></div>
+                            </header>
+                            <div id="projectRegister">
+                                <div id="projectRows" aria-label="Project register"></div>
+                                <article id="projectInspector" aria-label="Project inspector" hidden></article>
                             </div>
                         </section>
                         <section id="reviewsPanel" class="customers-panel" style="display:none" aria-label="Review and acceptance forms">
@@ -742,9 +753,9 @@
     <script src="transactions.js?v=20261114overload1"></script>
     <script src="edges.js?v=20261114overload1"></script>
     <script src="files.js?v=20261207noteshare1"></script>
-    <script src="links-ui.js?v=20261125pickerhover1"></script>
-    <script src="inspector.js?v=20261207slicereopen1"></script>
-    <script src="view-manager.js?v=20261121reviews1"></script>
+    <script src="links-ui.js?v=20261209projectrows1"></script>
+    <script src="inspector.js?v=20261208projects5"></script>
+    <script src="view-manager.js?v=20261208projects1"></script>
     <script src="list-navigation.js?v=20260805b"></script>
     <script src="virtual-list.js?v=20260908a"></script>
     <script src="loading-indicator.js?v=20261013loading1"></script>
@@ -776,7 +787,7 @@
     <script src="retained-messages.js?v=20261023protocol2"></script>
     <script src="chat.js?v=20261020composer1"></script>
     <script src="monitoring.js?v=20261202historyaxis2"></script>
-    <script src="app.js?v=20261208palette3"></script>
+    <script src="app.js?v=20261208projects1"></script>
     <section id="callPanel" class="call-panel" aria-label="Video call" hidden>
         <header class="panel-header"><div><span id="callPeer">VIDEO INVITATION</span><button id="callDismiss" class="btn btn--danger task-detail-close" type="button" aria-label="Hide panel" title="Hide · reopen from Conferences">×</button></div></header>
         <p id="callInvitationPeer" class="call-invitation-peer"></p>
@@ -794,8 +805,9 @@
     <script src="calls.js?v=20261124personlabels1"></script>
     <script src="newsletter.js?v=20261022cancel1"></script>
     <script src="customers.js?v=20261124personlabels1"></script>
-    <script src="tickets.js?v=20261206ticketread4"></script>
+    <script src="tickets.js?v=20261209projectinline1"></script>
     <script src="reviews.js?v=20261126guestlinks2"></script>
+    <script src="customer-projects.js?v=20261209projectreview1"></script>
     <script src="mobile-shell.js?v=20261019registers1"></script>
     <script>
         if ("serviceWorker" in navigator) {
