@@ -275,6 +275,15 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 		return
 	}
 	#partial switch opcode {
+	case .C_CustomerProject:
+		_, correlation, err := pr.parseChronicleEnvelope(frame_data[2:])
+		if err != nil {
+			send_error_response(c, opcode, "Invalid customer project envelope", correlation)
+		} else if c.user_type != .User && c.user_type != .Admin && !c.portal_account_bot {
+			send_error_response(c, opcode, "Customer project access denied", correlation)
+		} else {
+			worker_db_submit_command(c, opcode, frame_data[2:], correlation)
+		}
 	case .C_PortalAccount:
 		_, correlation, err := pr.parseChronicleEnvelope(frame_data[2:])
 		if err != nil {

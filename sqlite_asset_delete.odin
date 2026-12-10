@@ -28,7 +28,13 @@ SQLITE_DELETE_COUNTS :: `SELECT
  (SELECT count(*) FROM temp.nrc_asset_delete d CROSS JOIN assets a ON a.workspace=?1 AND a.id=d.id WHERE a.asset_type=?2),
  (SELECT count(*) FROM temp.nrc_edge_delete)`
 
-sqlite_delete_record :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output, transaction_batch := false, review_draft_id: u64 = 0) -> c.int {
+sqlite_delete_record :: proc(
+	store: ^db.Store,
+	request: ^db.Request,
+	output: ^db.Command_Output,
+	transaction_batch := false,
+	review_draft_id: u64 = 0,
+) -> c.int {
 	task_root := request.opcode == .C_DeleteTask
 	root_id: u64
 	correlation: u32
@@ -124,6 +130,23 @@ sqlite_delete_record :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 			a, exists, read_rc := sqlite_read_asset(store, request.workspace, request.actor, id, false, check_visibility = false)
 			if read_rc != sql.OK do return read_rc
 			if !exists do return sql.CORRUPT
+			if a.asset_type == .CustomerCompany {
+				projects, lookup_rc := sqlite_chronicle_statement(
+					store,
+					`SELECT 1 FROM customer_projects WHERE workspace=?1 AND company_id=?2 LIMIT 1`,
+					request.workspace,
+					{id},
+				)
+				if lookup_rc != sql.OK do return lookup_rc
+				defer sql.finalize(projects)
+				lookup_rc = sql.step(projects)
+				if lookup_rc == sql.ROW {
+					if transaction_batch do return sql.CONSTRAINT
+					context.allocator = backing
+					return sqlite_command_error(output, request.opcode, correlation, "Company has customer projects and cannot be deleted")
+				}
+				if lookup_rc != sql.DONE do return lookup_rc
+			}
 			if review_draft_id != 0 {
 				if id != review_draft_id || a.asset_type != .ReviewForm do return sql.CONSTRAINT
 				continue
@@ -298,6 +321,9 @@ sqlite_delete_record :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		if read_rc != sql.OK do return read_rc
 		if !exists do return sql.CORRUPT
 		if rc = sqlite_asset_history(store, request, nil, &a, false, deleted = true); rc != sql.OK do return rc
+		if a.asset_type == .Ticket {
+			if rc = sqlite_projection_write(store, `DELETE FROM customer_project_links WHERE workspace=?1 AND target_id=?2 AND kind='ticket'`, request.workspace, &a, nil); rc != sql.OK do return rc
+		}
 		if rc = sqlite_projection_write(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", request.workspace, &a, nil); rc != sql.OK do return rc
 		if rc = sqlite_projection_write(store, "DELETE FROM temp.nrc_asset_delete WHERE id=?2", request.workspace, &a, nil); rc != sql.OK do return rc
 		if a.parent_type == .Asset {

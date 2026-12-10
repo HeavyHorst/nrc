@@ -574,6 +574,8 @@ attachment_gc_sweep :: proc(
 	return stats, true
 }
 
+ATTACHMENT_GC_REFERENCE_QUERY :: "SELECT file_id FROM task_attachments UNION ALL SELECT file_id FROM asset_attachments UNION ALL SELECT file_id FROM customer_project_files"
+
 attachment_gc_sqlite_live_references :: proc(data_dir: string, generation: u64, live: ^map[string]struct{}) -> bool {
 	if !sqlite_generation_valid(data_dir, generation) do return false
 	root := sharded_generation_path(data_dir, generation); defer delete(root)
@@ -601,7 +603,7 @@ attachment_gc_sqlite_live_references :: proc(data_dir: string, generation: u64, 
 			if sql.step(s) != sql.ROW || sql.column_int64(s, 0) != check.expected || sql.step(s) != sql.DONE do return false
 		}
 		s: ^sql.Statement
-		if sql.prepare_v2(database, "SELECT file_id FROM task_attachments UNION ALL SELECT file_id FROM asset_attachments", -1, &s, nil) != sql.OK do return false
+		if sql.prepare_v2(database, ATTACHMENT_GC_REFERENCE_QUERY, -1, &s, nil) != sql.OK do return false
 		defer sql.finalize(s)
 		for {
 			rc = sql.step(s)
