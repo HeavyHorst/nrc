@@ -49,6 +49,7 @@ An existing benchmark marks partial coverage only, not every variant in a row.
 | Transactions | `ApplyTransaction`, including mixed writes, rollback and projection fan-out | `benchmark_sqlite_edges_transactions`: each operation kind, mixed commit and rollback, fixed/growing batches and fixed/growing cascades |
 | Monitoring | Apply runs, read state/status/history, list incidents/open incidents, instance control, incident actions, delivery, maintenance | `benchmark_sqlite_monitoring` for reads (including byte-limited status pages) and steady runs; `benchmark_sqlite_monitoring_transitions` for state changes and delivery; `benchmark_sqlite_monitoring_delivery` for retry, replay and resync; `benchmark_sqlite_monitoring_maintenance` for idle and due overflow |
 | Reviews and portal accounts | `Review` and `PortalAccount` operation variants, including review runs and portal-originated writes | `benchmark_sqlite_reviews` covers form and run lifecycles; `benchmark_sqlite_portal_accounts` covers account commands without bcrypt; `benchmark_sqlite_tickets` covers portal-originated ticket creation and replies |
+| Shared customer projects | Staff and portal project access, staff directory and nominations, eligible assignees, assigned task writes, task and comment pages, attachments and linked targets | `benchmark_sqlite_customer_projects` includes sparse portal membership and the offline attachment reference query |
 | DMs and chat authorization | Start/list/leave DMs, send, subscribe and history/replay authorization | `benchmark_sqlite_dm`: start/leave, fixed and growing viewer lists, V1/V2 subscription and send, history/replay authorization; unsubscribe and retained-message storage do not execute SQL |
 | Shard lifecycle | Open, startup configuration, lazy handle reuse, projection rebuild | `benchmark_sqlite_projections`, `benchmark_sqlite_mixed_projection_rebuild`, `benchmark_sqlite_chronicle_startup`, `benchmark_sqlite_shard_access` |
 
@@ -84,6 +85,7 @@ separate SQL workload.
 | `C_Chronicle` | `status`, `history`, `gaps` with workspace/note scope, page direction and cursor; `list`, `claim`, `chunk`, `reserve`, `commit`, `retry`, `delete` with nonempty input/job sets; active claims vs expired claims |
 | `C_Review` | Forms: `create`, `get`, `update`, `copy`, `release`, `unrelease`, `archive`, `restore`, `delete_draft`; runs: `run_create`, `run_get`, `run_list`, `participant_accounts`, `participant_add`, `answer`, `close`, `invite`, `invite_list`, `revoke`, `invitation_info`, `guest_join` |
 | `C_PortalAccount` | `list`, `get`, `create`, `disable`, `enable`, `reset_password`, `import`, `login`, `mapping`, `change_password`; distinguish SQL from password hashing |
+| `C_CustomerProject` | Staff vs sparse-member `list`; `create`, `grant`, `revoke`; `directory`, `assignees`, staff nomination and removal; `attention` and `calendar` with empty, sparse and paged results; `tasks` with and without urgency, `task_get`, `task_create`, revision-checked `task_update`; `comments` with cursor, `comment_add`; `files`, `attach`; staff vs portal `links`, `link`, `unlink`. Measure the GC reference scan separately from interactive reads. |
 | `C_StartDM`, `C_ListDMs`, `C_LeaveDM` | New vs existing conversation, viewer membership list, leave, live visibility and user-scoped growth |
 | `C_SendMessage`, `C_SendMessageV2`, `C_SubscribeConvs`, `C_SubscribeConvsV2`, `C_ListMessagesBefore`, `C_ReplayMessagesAfter` | Persisted DM authorization with allowed/denied membership; conversation batch size; exclude `C_UnsubscribeConvs` and retained-message reads, which do not execute SQL |
 | Internal store work | `cleanup_chronicle`, expiry batches, publication backlog, shard open and lazy handle reuse, projection rebuild and startup configuration; report separately from request latency |
@@ -108,6 +110,7 @@ flag below to measure one domain.
 | `benchmark_sqlite_edges_transactions` | `BENCH_SQLITE_EDGES_TRANSACTIONS=1` | Edge lists with fixed/growing degree; generic and membership create/delete; durable mixed transaction and rollback |
 | `benchmark_sqlite_dm` | `BENCH_SQLITE_DM=1` | Viewer lists of 64 or 5/50/500 DMs, V2 authorization for 1/64 DMs and denial, V1 mixed subscription, both send versions, history/replay, start new/existing, leave |
 | `benchmark_sqlite_portal_accounts` | `BENCH_SQLITE_PORTAL_ACCOUNTS=1` | First/cursor page, get/login/mapping, password and enable/disable writes, create and 16-row import (dry run, replay, commit) |
+| `benchmark_sqlite_customer_projects` | `BENCH_SQLITE_CUSTOMER_PROJECTS=1` | 1k/10k/100k projects, tasks, comments and file references. Membership and urgency cover empty and single late matches; the populated urgent page matches one task in 31. The portal member can see the linked review through its assignment and the ticket through its sharing group. Writes include commit; GC measures the per-shard SQL scan only (no integrity checks or file sweep). |
 | `benchmark_sqlite_chronicle_processing` | `BENCH_SQLITE_CHRONICLE_PROCESSING=1` | Queue and lease handling, chunk/reserve/commit/retry, fixed/growing delete, TTL cleanup and capture |
 | `benchmark_sqlite_reviews` | `BENCH_SQLITE_REVIEWS=1` | Form lifecycle, staff and portal run reads, accounts and invite pages, run/participant/answer/guest writes |
 | `benchmark_sqlite_asset_writes` | `BENCH_SQLITE_ASSET_WRITES=1` | Notes, attachments, recurring appointments, slices, contacts and monitor configuration; fixed and growing note cascades; room-name insert/reuse and agenda insert/replace |
@@ -120,6 +123,36 @@ flag below to measure one domain.
 | `benchmark_sqlite_projections` | `BENCH_SQLITE_PROJECTIONS=1` | Existing shard opens (fresh SQLite handle, warm OS cache), rebuild of missing note project and tag projections |
 | `benchmark_sqlite_mixed_projection_rebuild` | `BENCH_SQLITE_PROJECTIONS=1` | Rebuild projections from mixed canonical asset rows |
 | `benchmark_sqlite_chronicle_startup`, `benchmark_sqlite_shard_access` | `BENCH_SQLITE_LIFECYCLE=1` | Chronicle configuration across 256 shards; hot, reused and first-touch reader handles |
+
+### Customer project inspector
+
+The full customer-project matrix also exercises the portal’s “Meine Aufgaben” filter at all three fixture sizes. `portal_assigned_last` matches only the last task, beyond the unfiltered first page.
+The `tasks` case reads 20 tasks and their group and assignee labels. The same project has 1k, 10k or 100k groups and that many members of **each** kind (portal accounts and NRC staff). The page includes both assignee kinds and unassigned tasks. `choices_first`, `choices_staff_deep` and `choices_portal_deep` read 50 assignees from the start or near the end of each membership index. All four cases time the backend command, excluding HTTP and rendering.
+
+`BENCH_SQLITE_PROJECT_INSPECTOR_ONLY=1` with `BENCH_SQLITE_CUSTOMER_PROJECTS=1`
+runs the inspector cases at 1k, 10k and 100k. Group workloads cover first and
+deep pages, counts for a group containing all tasks, regular and urgent task
+pages, create, rename and deleting a group with one member. The project register returns
+counts for one project containing all tasks and 49 empty projects. Link reads
+cover a task-derived ticket and the first and deep pages of a project's review
+runs. Direct link/unlink measurements include commit and check that the task
+reference remains intact.
+
+### Customer project Attention and Calendar pages
+
+Set `BENCH_SQLITE_PROJECT_FEEDS_ONLY=1` alongside `BENCH_SQLITE_CUSTOMER_PROJECTS=1` to isolate these seven cases. Each fixture has as many unrelated staff nominations in a neighboring workspace on the same shard as there are project tasks. The sparse cases return just the last task. The deep pages start 22 tasks from the end and return 20 rows. The first populated Attention page also resolves the latest comment on a task whose thread grows with the fixture.
+
+Warm handler milliseconds per page: median of ten independent processes; parent revision `81b7eb5` with this change, AMD EPYC Linux orb, Odin `dev-2026-12-nightly:709b1cf`, `-o:speed`, one test thread, no memory tracking, SQLite WAL/FULL, no forced eviction or CPU power-policy changes. The timed interval includes transaction, query and response encoding. It excludes queueing, network, browser rendering and walking the rest of the pages.
+
+| Query | 1k | 10k | 100k | 100k min–max |
+|---|---:|---:|---:|---:|
+| Attention, empty | 0.446 | 0.458 | 0.464 | 0.437–0.495 |
+| Attention, one match | 0.442 | 0.450 | 0.457 | 0.446–0.478 |
+| Attention, first full page | 0.580 | 0.592 | 0.625 | 0.606–0.724 |
+| Attention, deep page | 0.575 | 0.586 | 0.605 | 0.591–0.683 |
+| Calendar, empty month | 0.434 | 0.443 | 0.447 | 0.438–0.526 |
+| Calendar, one deadline | 0.450 | 0.458 | 0.461 | 0.454–0.493 |
+| Calendar, deep page | 0.572 | 0.583 | 0.600 | 0.590–0.628 |
 
 For example, run a smoke measurement for calendar, customers and overview:
 
