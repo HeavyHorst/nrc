@@ -303,6 +303,77 @@ try {
     assert.equal(await dialog.count(), 0);
   }
   console.log("PASS: optional task slice, active-view default, clear/search/change, acknowledged membership, partial failure prevents duplicate creation");
+  await page.evaluate(() => {
+    serverReady = true;
+    window.projectWrites = [];
+    NRCAssets.requestAllAssets = async (room,type) => {
+      if (room !== 0n || type !== NRCAssets.AssetType.CustomerCompany) throw Error('Expected company lookup');
+      return {assets:[
+        {assetId:19n,preview:JSON.stringify({version:1,title:'Nordwerk Berlin'})},
+        {assetId:2305843009213693953n,preview:JSON.stringify({version:1,title:'Nordwerk Süd'})},
+        {assetId:42n,preview:JSON.stringify({version:1,title:'Nordwerk Alt',archived:true})},
+      ]};
+    };
+    window.replyProject = (id, fields) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(fields));
+      const view = new DataView(new ArrayBuffer(6 + bytes.length));
+      view.setUint32(2,id); new Uint8Array(view.buffer,6).set(bytes);
+      NRCCustomerProjects.handlePage(view);
+    };
+    sendPacket = buffer => {
+      const view = new DataView(buffer);
+      if (view.getUint16(0) !== Opcode.C_CustomerProject) return;
+      const fields = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,2,buffer.byteLength-6)));
+      const id = view.getUint32(buffer.byteLength-4);
+      if (fields.op === 'create') projectWrites.push({id,fields});
+      else queueMicrotask(() => replyProject(id,{status:'ok',projects:[]}));
+    };
+    document.getElementById('projectsBtn').click();
+  });
+  const createProject = page.getByRole('button',{name:'+ PROJECT',exact:true});
+  const chooseCompany = async () => {
+    await dialog.locator('.custom-select__trigger').click();
+    const search = dialog.getByRole('textbox',{name:'SEARCH COMPANIES…',exact:true});
+    await search.fill('Nordwerk');
+    assert.equal(await dialog.locator('.custom-select__dropdown').getByRole('option',{name:/Nordwerk/}).count(),2,'archived companies are not offered');
+    await search.fill('Süd');
+    assert.equal(await dialog.locator('.custom-select__dropdown').getByRole('option').count(),1,'search filters by company name');
+    await page.keyboard.press('ArrowDown'); await page.keyboard.press('Enter');
+  };
+  await createProject.click();
+  assert.equal(await page.locator('#projectRows form').count(),0);
+  assert.equal(await dialog.getByRole('button',{name:'SAVE',exact:true}).isDisabled(),true,'a company selection is required');
+  await page.keyboard.press('Escape');
+  assert.equal(await dialog.count(),0);
+  assert.equal(await createProject.evaluate(el => el === document.activeElement),true);
+  await createProject.click();
+  await chooseCompany();
+  await dialog.getByRole('button',{name:'SAVE',exact:true}).click();
+  assert.equal(await page.evaluate(() => projectWrites.length),0,'title is required');
+  await dialog.getByLabel('TITLE',{exact:true}).fill('Pilot Süd');
+  await dialog.getByRole('button',{name:'SAVE',exact:true}).click();
+  assert.deepEqual(await page.evaluate(() => projectWrites[0].fields),{company_id:'2305843009213693953',title:'Pilot Süd',op:'create'});
+  await page.keyboard.press('Escape');
+  assert.equal(await dialog.count(),1,'pending writes cannot be dismissed');
+  await page.evaluate(() => replyProject(projectWrites[0].id,{status:'refused'}));
+  assert.match(await dialog.getByRole('status').textContent(),/REQUEST REFUSED/);
+  assert.equal(await dialog.getByLabel('TITLE',{exact:true}).inputValue(),'Pilot Süd');
+  await dialog.getByRole('button',{name:'SAVE',exact:true}).click();
+  await page.evaluate(() => replyProject(projectWrites[1].id,{status:'ok'}));
+  assert.equal(await dialog.count(),0,'acknowledged creation closes the dialog');
+  await createProject.click();
+  await dialog.getByRole('button',{name:'CANCEL',exact:true}).click();
+  assert.equal(await page.evaluate(() => projectWrites.length),2,'cancel never writes');
+  await createProject.click();
+  await chooseCompany();
+  await dialog.getByLabel('TITLE',{exact:true}).fill('Unconfirmed project');
+  await dialog.getByRole('button',{name:'SAVE',exact:true}).click();
+  await page.clock.fastForward(15001);
+  assert.match(await dialog.getByRole('status').textContent(),/UNCONFIRMED/);
+  assert.equal(await dialog.getByRole('button',{name:'SAVE',exact:true}).isDisabled(),true);
+  await page.keyboard.press('Escape');
+  assert.equal(await dialog.count(),0);
+  console.log('PASS: project creation uses the shared modal, validates fields, preserves rejected drafts and guards pending/unknown writes');
   assert.deepEqual(errors, []);
   console.log("PASS: native modal isolation, focus/Tab/restore, confirm/prompt results, replacement, nested file dialog, busy write guard; both themes and widths");
 } finally { await browser.close(); }
