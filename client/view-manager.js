@@ -32,6 +32,7 @@ const viewPageTitles = {
   newsletter: "NEWSLETTER",
   tickets: "TICKETS",
   reviews: "REVIEWS",
+  projects: "CUSTOMER PROJECTS",
   monitoring: "MONITORING",
 };
 
@@ -105,6 +106,9 @@ function setActiveView(view) {
   const reviewsPanel = document.getElementById("reviewsPanel");
   if (reviewsPanel) reviewsPanel.style.display = view === "reviews" ? "flex" : "none";
   document.getElementById("reviewsBtn")?.classList?.toggle("active", view === "reviews");
+  const projectsPanel = document.getElementById("projectsPanel");
+  if (projectsPanel) projectsPanel.style.display = view === "projects" ? "flex" : "none";
+  document.getElementById("projectsBtn")?.classList?.toggle("active", view === "projects");
   const monitoringPanel = document.getElementById("monitoringPanel");
   if (monitoringPanel) monitoringPanel.style.display = view === "monitoring" ? "flex" : "none";
   document.getElementById("monitoringBtn")?.classList?.toggle("active", view === "monitoring");

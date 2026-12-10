@@ -158,6 +158,22 @@ class NRCLinkPicker extends HTMLElement {
       linkPickerState.targetKind === kind;
     const cursorPrimary = linkPickerState.cursorPrimary;
     const cursorId = linkPickerState.cursorId;
+    if (kind === "review-run") {
+      if (reset) this.runItems = [];
+      linkPickerState.loading = true;
+      linkPickerState.loadError = "";
+      this.updateLinkPickerList();
+      window.NRCReviews.request("run_list", { cursor: cursorId || "" }).then(page => {
+        if (!current()) return;
+        if (page.has_more && (!page.cursor || page.cursor === cursorId)) throw Error("INVALID PAGE CURSOR");
+        for (const run of page.runs || []) this.runItems.push({id:run.id, label:`#${run.id}`, title:run.label, type:kind});
+        linkPickerState.cursorId = page.cursor;
+        linkPickerState.hasMore = page.has_more;
+        linkPickerState.loading = false;
+        this.updateLinkPickerList({ preserveScroll: !reset });
+      }).catch(error => { if (current()) this.pickerLoadFailed(error.message); });
+      return;
+    }
     if (kind === "review") {
       // Review search includes archived forms and must reach beyond the first page.
       linkPickerState.loading = true;
@@ -303,6 +319,8 @@ class NRCLinkPicker extends HTMLElement {
           });
         }
       }
+    } else if (linkPickerState.targetKind === "review-run") {
+      items = this.runItems.filter(item => `${item.label} ${item.title}`.toLowerCase().includes(searchTerm));
     } else if (linkPickerState.targetKind === "review") {
       for (const asset of window.NRCAssets.roomAssets.get(sourceEntity.convId)?.values() ?? []) {
         if (asset.assetType !== window.NRCAssets.AssetType.ReviewForm || asset.assetId === sourceEntity.assetId) continue;
@@ -326,7 +344,7 @@ class NRCLinkPicker extends HTMLElement {
           const title =
             (slice || ticket ? sliceTitle : window.NRCFiles?.parseMetadata?.(asset)?.title) ||
             `${LINK_PICKER_KINDS[linkPickerState.targetKind].label} #${asset.assetId}`;
-          if (searchTerm && !title.toLowerCase().includes(searchTerm)) continue;
+          if (searchTerm && !(ticket ? `#${asset.assetId} ${title}` : title).toLowerCase().includes(searchTerm)) continue;
           items.push({
             id: asset.assetId,
             label: `#${asset.assetId}`,
@@ -526,6 +544,7 @@ const LINK_PICKER_KINDS = {
   file: { label: "FILE", targetType: 1 },
   slice: { label: "SLICE", targetType: 1 },
   ticket: { label: "TICKET", targetType: 1 },
+  "review-run": { label: "REVIEW RUN" },
   review: { label: "REVIEW", targetType: 1 },
 };
 

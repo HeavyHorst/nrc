@@ -537,6 +537,14 @@
       throw new Error(state.error);
     } finally { state.pending = false; renderStatus(); }
   }
+  const assigneeField = {maxBytes:64, person:true, suggestions:() => [...new Set([...(typeof userDirectory === 'function' ? userDirectory() : []), ...state.tickets.map(a => metadata(a).assignee)].filter(Boolean))]};
+  async function assign(id, previous, assignee) {
+    const token = generation;
+    const {asset} = await write(options => window.NRCAssets.sendGetAsset(0n, BigInt(id), options));
+    if (token !== generation || asset?.assetType !== 13 || (metadata(asset).assignee || '') !== previous) throw new Error('Ticket changed. Refresh before assigning.');
+    const preview = JSON.stringify({...metadata(asset),assignee});
+    await write(options => window.NRCTransactions.sendAssetMetadataPatch(asset,preview,null,options));
+  }
   function renderMetadata() {
     const root = document.getElementById('ticketMetadata'); if (!root) return;
     const asset = state.tickets.find(a => String(a.assetId) === state.selected); if (!asset) return;
@@ -554,7 +562,7 @@
     };
     root.innerHTML = `<div class="task-detail-doc-title">${esc(m.title)} ${control('title', 'TITLE', { label: '', display: 'RENAME', required: true, maxBytes: 256 })}</div>
       <div class="detail-read-register task-detail-read-register">${control('status', 'STATUS', { display: statusLabels[m.status], options: statuses.map(value => ({ value, label: statusLabels[value] })) })}
-      ${control('assignee', 'ASSIGNEE', { maxBytes: 64, person: true, suggestions: () => [...new Set([...(typeof userDirectory === 'function' ? userDirectory() : []), ...state.tickets.map(a => metadata(a).assignee)].filter(Boolean))] })}
+      ${control('assignee', 'ASSIGNEE', assigneeField)}
       ${control('priority', 'PRIORITY', { display: m.priority.toUpperCase(), options: priorities.map(value => ({ value, label: value.toUpperCase() })) })}
       ${control('category', 'CATEGORY', { display: categories[m.category || ''] || m.category, options: Object.entries(categories).map(([value, label]) => ({ value, label })) })}
       ${control('follow_up_at', 'FOLLOW-UP · LOCAL TIME', { type: 'datetime-local', clearable: !!m.follow_up_at, pick: pickFollowUp, value: followUpInput(m.follow_up_at), display: followUpLabel(m.follow_up_at), save: value => saveMetadata(asset, { follow_up_at: followUpValue(value) }, identity) })}</div>
@@ -1000,6 +1008,6 @@
     }
     session = identity; reload();
   }
-  window.NRCTickets = { open, reload, metadata, matches, conversation, mountCustomer, state, activity, snapshot, disconnect, sessionStarted, showInspector, clearSelection, confirmDiscardEdits };
+  window.NRCTickets = { open, reload, assign, assigneeField, statusLabels, metadata, matches, conversation, mountCustomer, state, activity, snapshot, disconnect, sessionStarted, showInspector, clearSelection, confirmDiscardEdits };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();

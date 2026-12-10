@@ -68,6 +68,28 @@ window.NRCAttention = (() => {
   };
 
   let incidentGeneration = 0;
+  let projectGeneration = 0, projectWork = [], projectError = '';
+  async function refreshProjects() {
+    if (!ready() || !window.NRCCustomerProjects?.work) return;
+    const token = ++projectGeneration, cancelled = () => token !== projectGeneration;
+    try {
+      const rows = await window.NRCCustomerProjects.work({op:'attention'},cancelled);
+      if (!cancelled()) {projectWork=rows; projectError='';}
+    } catch {if (!cancelled()) projectError='PROJECT TASK READ FAILED · COUNT MAY BE STALE';}
+    if (!cancelled()) refreshDerived();
+  }
+  function projectRows() {
+    const today=new Date(), day=[today.getFullYear(),String(today.getMonth()+1).padStart(2,'0'),String(today.getDate()).padStart(2,'0')].join('-');
+    return projectWork.flatMap(t=>{
+      const unread=BigInt(t.last_comment || 0)>BigInt(window.NRCCustomerProjects.seen(t.project_id,t.id) || 0);
+      if(t.done && !unread) return [];
+      const overdue=!t.done && t.due_date && t.due_date<day;
+      return [{kind:'PROJECT TASK',group:'task',id:`${t.project_id}/${t.id}`,title:t.title,
+        detail:[t.project_title,t.due_date && `DUE ${t.due_date}`,t.urgent && 'URGENT',unread && 'NEW COMMENT'].filter(Boolean).join(' · '),
+        reason:overdue?'overdue':unread?'comment':'assigned',chip:overdue?{label:'OVERDUE',tone:'danger'}:unread?{label:'NEW COMMENT',tone:'new'}:t.urgent?{label:'URGENT',tone:'priority'}:{label:'MINE',tone:'mine'},
+        age:'',sortKey:0,open:()=>window.NRCCustomerProjects.openTask(t,unread)}];
+    });
+  }
   let incidentLoading = false;
   let incidentTimer = null;
   const incidentMutations = new Map();
@@ -379,6 +401,7 @@ window.NRCAttention = (() => {
     }
     const rows = [
       ...incidentRows(),
+      ...projectRows(),
       ...state.tasks.map(task => taskRow(task, dependents.get(task.id) || [], tasksById.get(task.blockedBy))),
       ...reminderRows(),
       ...messageRows(),
@@ -421,19 +444,19 @@ window.NRCAttention = (() => {
     }
 
     const mine = el("attentionMineCount");
-    if (mine) mine.textContent = state.counts.mine;
+    if (mine) mine.textContent = state.counts.mine + projectWork.filter(t=>!t.done).length;
     const blocked = el("attentionBlockedCount");
     if (blocked) blocked.textContent = `${state.counts.blocked}${state.dependenciesIncomplete ? "+" : ""}`;
     const overdue = el("attentionOverdueCount");
-    if (overdue) overdue.textContent = state.counts.overdue;
+    if (overdue) overdue.textContent = state.counts.overdue + state.rows.filter(r=>r.kind==='PROJECT TASK' && r.reason==='overdue').length;
     const messages = el("attentionMessageCount");
     if (messages) messages.textContent = state.rows.filter((row) => row.group === "message").length;
     const incidents = el("attentionIncidentCount");
     if (incidents) incidents.textContent = state.rows.filter((row) => row.group === "incident").length;
     const incidentStatus = el("attentionIncidentStatus");
     if (incidentStatus) {
-      incidentStatus.hidden = !state.incidentError;
-      incidentStatus.textContent = state.incidentError;
+      incidentStatus.hidden = !state.incidentError && !projectError;
+      incidentStatus.textContent = [state.incidentError,projectError].filter(Boolean).join(' · ');
     }
 
     document.querySelectorAll("[data-attention-filter]").forEach((button) => {
@@ -563,6 +586,7 @@ window.NRCAttention = (() => {
   }
 
   function refresh() {
+    void refreshProjects();
     state.mode = "loading";
     state.dependenciesIncomplete = true;
     runCountQuery("mine");
@@ -625,6 +649,7 @@ window.NRCAttention = (() => {
   // A dropped connection abandons the count walk; the next view entry starts a
   // fresh one instead of answering a request that no longer exists.
   function disconnect() {
+    projectGeneration++; projectWork=[]; projectError='';
     incidentGeneration++;
     incidentLoading = false;
     incidentMutations.clear();
@@ -655,7 +680,9 @@ window.NRCAttention = (() => {
 
   function init() {
     clearInterval(incidentTimer);
-    incidentTimer = setInterval(() => void refreshIncidents(), 30000);
+    incidentTimer = setInterval(() => {void refreshIncidents();void refreshProjects();}, 30000);
+    document.addEventListener('nrc:project-changed',refreshProjects);
+    document.addEventListener('nrc:project-read',refreshDerived);
     document.querySelectorAll("[data-attention-filter]").forEach((button) => {
       button.addEventListener("click", () => setFilter(button.dataset.attentionFilter));
     });

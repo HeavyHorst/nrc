@@ -1,9 +1,54 @@
 @import url("foundation.css?v=20261124ticketstatus2");
-@import url("workspace.css?v=20261116monitor5");
-@import url("entities.css?v=20261127sliceactions1");
+@import url("workspace.css?v=20261209projecticon1");
+@import url("entities.css?v=20261209projectstatus1");
 @import url("ledger.css?v=20261118reminderactions1");
 @import url("mobile-tasks.css?v=20261126slicegroups1");
 @import url("mobile.css?v=20261102gap1");
+
+#projectsPanel > .header-register, #projectsPanel .header-register-control-row { height: auto; max-height: none; }
+#projectControls { height: auto; flex-wrap: wrap; grid-column: 1 / -1; }
+#projectRegister { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
+#projectRegister[data-selected=true] { grid-template-columns: minmax(13rem, 32%) minmax(0, 1fr); }
+#projectRows, #projectInspector { min-width: 0; overflow: auto; }
+#projectInspector { border-inline-start: var(--frame-border); }
+#projectInspector > .panel-header { height: auto; display: block; }
+#projectInspector .project-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#projectInspector .inspector-mode-row { display: flex; justify-content: space-between; }
+#projectInspector > .customer-section { padding-inline: .625rem; }
+#projectInspector .slice-group [hidden] { display: none; }
+#projectInspector .slice-group + .slice-group { margin-block-start: 6px; }
+#projectInspector .slice-group-head > :first-child { flex: 1; }
+#projectInspector tbody tr { cursor: pointer; }
+#projectInspector .project-links .task-row-open { white-space: normal; overflow-wrap: anywhere; }
+#projectInspector .project-links th { cursor: default; }
+@media (max-width: 768px) {
+    #projectRegister[data-selected=true] { grid-template-columns: minmax(0, 1fr); }
+    #projectRegister[data-selected=true] #projectRows { display: none; }
+    #projectInspector { border-inline-start: 0; }
+    #projectRegister :is(input, textarea, select) { font-size: 16px; }
+}
+#projectRegister form { margin: .75rem; padding: .75rem; border: var(--panel-border); font: var(--font-sm)/1.4 var(--font-sans); }
+#projectRegister h3 { margin: .625rem 0; font: 600 var(--font-xs)/1.4 var(--font-mono); }
+#projectRegister .detail-edit-field { display: grid; grid-template-columns: minmax(6rem, 25%) minmax(0,1fr); align-items: center; gap: .625rem; margin: .375rem 0; }
+#projectRegister :is(input, textarea, select) { min-width: 0; max-width: 100%; }
+#projectRegister input[type=checkbox] { justify-self: start; }
+#projectRegister form section { border-top: var(--content-border); margin-top: .75rem; padding-top: .375rem; }
+#projectRegister section :is(button, select, input, textarea) { margin: .125rem .25rem .125rem 0; vertical-align: middle; }
+#projectRegister table { width: 100%; border-collapse: collapse; font: var(--font-sm)/1.4 var(--font-sans); }
+#projectRegister :is(td,th) { text-align: left; border-bottom: var(--content-border); padding: .375rem; overflow-wrap: anywhere; }
+#projectRegister th, #projectRegister td:nth-child(2), #projectRegister td:nth-child(3) { overflow-wrap: normal; }
+#projectRegister th { font: 600 var(--font-xs)/1.4 var(--font-mono); }
+@media (max-width: 768px) {
+    #projectRegister .project-task-list thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    #projectRegister .project-task-list tbody tr { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: baseline; border-bottom: 1px solid var(--border-list); padding-block: .375rem; }
+    #projectRegister .project-task-list td { border: 0; padding: .125rem .375rem; overflow-wrap: anywhere; }
+    #projectRegister .project-task-list td:first-child, #projectRegister .project-task-list td:last-child { grid-column: 1 / -1; }
+    #projectRegister .project-task-list .task-row-open { white-space: normal; overflow-wrap: anywhere; }
+    #projectRegister .project-links thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    #projectRegister .project-links tbody tr { display: grid; grid-template-columns: auto minmax(0,1fr); gap: .25rem .5rem; padding: .375rem; border-bottom: 1px solid var(--border-list); }
+    #projectRegister .project-links td { padding: 0; border: 0; white-space: normal; }
+    #projectRegister .project-links .project-link-action { grid-column: 1 / -1; }
+}
 
 .app-sidebar .sidebar-unread-count[data-incidents="true"] {
     color: var(--accent-danger);

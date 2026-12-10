@@ -113,6 +113,15 @@ window.NRCCalendar = (() => {
     render();
     controller().requestMetadata();
     const scope = ++peopleGeneration;
+    if(window.NRCCustomerProjects?.work) {
+      waitingFor.add('projectWork');
+      const range=visibleRange(), localDay=ns=>dayKey(new Date(Number(ns/1000000n)));
+      window.NRCCustomerProjects.work({op:'calendar',start_day:localDay(range.start),end_day:localDay(range.end)},()=>scope!==peopleGeneration).then(items=>{
+        if(scope!==peopleGeneration) return;
+        for(const item of items) loaded.push({...item,kind:'project task',key:`project:${item.project_id}:${item.id}`,day:item.due_date,assignee:item.person,project:item.project_title,time:'ALL DAY'});
+        complete('projectWork');
+      }).catch(()=>{if(scope===peopleGeneration){state.status='error';render();}});
+    }
     window.NRCAssets.requestPersonList(67, { isCancelled: () => scope !== peopleGeneration }).then(values => {
       if (scope !== peopleGeneration) return;
       people = values; complete("assignees");
@@ -139,10 +148,10 @@ window.NRCCalendar = (() => {
     return rows.length ? rows.map(row => `<div class="calendar-row" data-calendar-row="${row.key}">
       <span class="note-link-kind">${row.kind.toUpperCase()}</span>
       <button type="button" class="task-row-open" data-calendar-record="${row.key}" title="${escape(row.title)}">${escape(row.title)}</button>
-      <time datetime="${new Date(Number(row.actualStartAt / 1000000n)).toISOString()}">${escape(timeLabel(row))}</time>
+      <time datetime="${row.kind==='project task'?escape(row.day):new Date(Number(row.actualStartAt / 1000000n)).toISOString()}">${escape(timeLabel(row))}</time>
       <span class="calendar-owner" title="${escape(row.assignee)}">${escape(row.assignee || "—")}</span>
       <span class="calendar-project" title="${escape(row.project)}">${escape(row.project || "—")}</span>
-      <span class="calendar-state">${row.blocked ? "BLOCKED" : ""}</span>
+      <span class="calendar-state">${row.blocked ? "BLOCKED" : row.urgent ? "URGENT" : ""}</span>
     </div>`).join("") : '<div class="reminder-empty">NO DATED WORK</div>';
   }
   function group(day, rows) {
@@ -202,7 +211,7 @@ window.NRCCalendar = (() => {
     const focusDay = focus?.dataset?.calendarDay;
     const focusRecord = focus?.dataset?.calendarRecord;
     const person = state.person === "me" ? myNickname : state.person;
-    const filtered = state.rows.filter(row => (!state.person || row.kind === "appointment" && row.serverFiltered || (row.kind !== "reminder" && person && row.assignee === person)) &&
+    const filtered = state.rows.filter(row => (!state.person || (row.kind==='project task' && state.person==='me' ? row.mine : row.kind === "appointment" && row.serverFiltered || (row.kind !== "reminder" && person && row.assignee === person))) &&
       (!state.project || row.project === state.project));
     const monthRange = visibleRange(state.month, "agenda");
     const monthRows = filtered.filter(row => row.kind === "appointment"
@@ -211,14 +220,14 @@ window.NRCCalendar = (() => {
     el("calendarRange").textContent = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(dayDate(`${state.month}-01`)).toUpperCase();
     el("calendarCount").textContent = `${monthRows.length} ITEMS`;
     el("calendarContext").textContent = `WHEN · OPEN TASKS, APPOINTMENTS & REMINDER DEADLINES · ${Intl.DateTimeFormat().resolvedOptions().timeZone}${state.person || state.project ? " · FILTERS EXCLUDE REMINDERS" : ""}`;
-    options("calendarPerson", people, state.person);
-    options("calendarProject", [...(query?.getProjects(0n) || []), ...state.rows.filter(row => row.kind === "appointment").map(row => row.project)], state.project);
+    options("calendarPerson", [...people,...state.rows.filter(row=>row.kind==='project task').map(row=>row.assignee)], state.person);
+    options("calendarProject", [...(query?.getProjects(0n) || []), ...state.rows.filter(row => row.kind === "appointment" || row.kind==='project task').map(row => row.project)], state.project);
     document.querySelectorAll("[data-calendar-mode]").forEach(button => {
       button.classList.toggle("active", button.dataset.calendarMode === state.mode);
       button.setAttribute("aria-pressed", String(button.dataset.calendarMode === state.mode));
     });
     if (state.mode === "agenda") {
-      const days = [...new Set(monthRows.map(row => row.day))];
+      const days = [...new Set(monthRows.map(row => row.day))].sort();
       body.innerHTML = days.length ? columnHeader + days.map(day => group(day, monthRows.filter(row => row.day === day))).join("") :
         `<div class="reminder-empty">${state.status === "ready" ? "NO DATED WORK IN THIS MONTH FOR THESE FILTERS" : "WAITING FOR WORKSPACE DEADLINES"}</div>`;
     } else {
@@ -236,6 +245,7 @@ window.NRCCalendar = (() => {
       const record = event.target.closest("[data-calendar-row]");
       if (record) {
         const row = state.rows.find(row => row.key === record.dataset.calendarRow);
+        if(row?.kind==='project task'){window.NRCCustomerProjects.openTask(row);return;}
         if (row) window.NRCInspector?.openEntity({ roomId: 0n, type: row.kind, id: row.id, occurrenceAt: row.occurrenceAt, actualStartAt: row.actualStartAt, endAt: row.endAt });
         return;
       }
@@ -258,6 +268,7 @@ window.NRCCalendar = (() => {
       el(id).addEventListener("change", event => { state[field] = event.target.value; refresh(); });
     }
     document.addEventListener("nrc:task-changed", refreshSoon);
+    document.addEventListener('nrc:project-changed',refreshSoon);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshSoon(); });
   }
   return { init, refresh, refreshSoon, disconnect, render, onViewChanged: view => { if (view === "calendar") refresh(); },
