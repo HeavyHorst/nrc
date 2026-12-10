@@ -5,15 +5,10 @@
 @import url("mobile-tasks.css?v=20261126slicegroups1");
 @import url("mobile.css?v=20261102gap1");
 
-#projectsPanel > .header-register, #projectsPanel .header-register-control-row { height: auto; max-height: none; }
-#projectControls { height: auto; flex-wrap: wrap; grid-column: 1 / -1; }
 #projectRegister { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
 #projectRegister[data-selected=true] { grid-template-columns: minmax(13rem, 32%) minmax(0, 1fr); }
 #projectRows, #projectInspector { min-width: 0; overflow: auto; }
 #projectInspector { border-inline-start: var(--frame-border); }
-#projectInspector > .panel-header { height: auto; display: block; }
-#projectInspector .project-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#projectInspector .inspector-mode-row { display: flex; justify-content: space-between; }
 #projectInspector > .customer-section { padding-inline: .625rem; }
 #projectInspector .slice-group [hidden] { display: none; }
 #projectInspector .slice-group + .slice-group { margin-block-start: 6px; }
@@ -33,7 +28,7 @@
 #projectRegister :is(input, textarea, select) { min-width: 0; max-width: 100%; }
 #projectRegister input[type=checkbox] { justify-self: start; }
 #projectRegister form section { border-top: var(--content-border); margin-top: .75rem; padding-top: .375rem; }
-#projectRegister section :is(button, select, input, textarea) { margin: .125rem .25rem .125rem 0; vertical-align: middle; }
+#projectRegister section :is(button, select, input, textarea):not(.header-operation) { margin: .125rem .25rem .125rem 0; vertical-align: middle; }
 #projectRegister table { width: 100%; border-collapse: collapse; font: var(--font-sm)/1.4 var(--font-sans); }
 #projectRegister :is(td,th) { text-align: left; border-bottom: var(--content-border); padding: .375rem; overflow-wrap: anywhere; }
 #projectRegister th, #projectRegister td:nth-child(2), #projectRegister td:nth-child(3) { overflow-wrap: normal; }
@@ -704,6 +699,7 @@ body.sullivan-workbench #chatAttach {
     min-height: 2rem;
     margin-bottom: 0.375rem;
 }
+.customer-section > .panel-header.header-register { padding: 0; }
 .customer-record .file-assets-section .file-assets-title {
     font: inherit;
     color: inherit;
@@ -824,7 +820,7 @@ body.sullivan-workbench #chatAttach {
        second. The header grows to hold both rows instead of clipping them
        behind the register. */
     .customers-panel > .panel-header.header-register { height: auto; min-height: 0; }
-    .customers-panel > .header-register > .header-register-control-row {
+    .customers-panel > .header-register > .header-register-control-row:has(.header-filter-cell) {
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
         grid-auto-rows: auto;
