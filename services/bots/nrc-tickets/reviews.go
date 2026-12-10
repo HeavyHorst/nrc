@@ -109,7 +109,11 @@ func (s *portal) readGuestCookie(r *http.Request, name string) (g guestSession, 
 }
 
 func reviewFields(w http.ResponseWriter, r *http.Request, allowListQuery bool, allowed ...string) (url.Values, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+	return boundedFormFields(w, r, 32<<10, allowListQuery, allowed...)
+}
+
+func boundedFormFields(w http.ResponseWriter, r *http.Request, maxBytes int64, allowListQuery bool, allowed ...string) (url.Values, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	if err := r.ParseForm(); err != nil || !allowListQuery && r.URL.RawQuery != "" {
 		http.Error(w, "Ungültiges Formular.", 400)
 		return nil, false
@@ -386,6 +390,7 @@ type reviewSection struct {
 	Active          bool
 }
 type reviewView struct {
+	ProjectsEnabled                                                                                                                                 bool
 	Branding                                                                                                                                        branding
 	Guest, Join, Preview, CanClose                                                                                                                  bool
 	Base, CSRF, Label, Title, Build, Environment, ReleasedAt, Revision, Decision, Comment, ClosedName, ClosedSource, ClosedAt, PreviousRun, Message string
@@ -751,6 +756,7 @@ var reviewPage = template.Must(template.New("reviews").Funcs(template.FuncMap{
 }).Parse(reviewHTML))
 
 func (s *portal) renderReview(w http.ResponseWriter, v reviewView) {
+	_, v.ProjectsEnabled = s.accounts.(dbAccounts)
 	v.Branding = s.brand
 	if v.Branding.Brand == "" {
 		v.Branding.Brand = "Ihr Kundenportal"

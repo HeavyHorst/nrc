@@ -2,7 +2,7 @@
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Abnahmen · {{.Branding.Brand}}</title><link rel="stylesheet" href="{{.Branding.StyleURL}}">{{if .WorkingReview}}<script src="{{reviewNavigationURL}}" defer></script>{{else if not .Title}}<script src="{{listFiltersURL}}" defer></script>{{end}}</head><body class="review-page{{if not .Guest}} account-page{{end}}">
 <header><a class="brand" href="{{if .Guest}}/abnahmen/gast{{else}}/{{end}}">{{if .Branding.Logo}}<img src="{{.Branding.LogoURL}}" alt="">{{end}}<span>{{.Branding.Brand}}</span></a>
-{{if not .Guest}}<nav class="account-nav" aria-label="Hauptnavigation"><a href="/">Meine Anfragen</a><a href="/abnahmen" aria-current="{{if .Title}}location{{else}}page{{end}}">Meine Abnahmen</a><a href="/konto">Mein Konto</a><form method="post" action="/logout"><button>Abmelden</button></form></nav>{{end}}</header><main{{if .Title}} class="review"{{end}}{{if .WorkingReview}} data-review-base="{{.Base}}"{{end}}>
+{{if not .Guest}}<nav class="account-nav" aria-label="Hauptnavigation"><a href="/">Meine Anfragen</a>{{if .ProjectsEnabled}}<a href="/projekte">Meine Projekte</a>{{end}}<a href="/abnahmen" aria-current="{{if .Title}}location{{else}}page{{end}}">Meine Abnahmen</a><a href="/konto">Mein Konto</a><form method="post" action="/logout"><button>Abmelden</button></form></nav>{{end}}</header><main{{if .Title}} class="review"{{end}}{{if .WorkingReview}} data-review-base="{{.Base}}"{{end}}>
 {{if and .Guest (not .Join)}}<p class="muted">Gastzugang · Gastnamen sind Selbstangaben, keine verifizierten Konten.</p>{{end}}
 {{if .Message}}<p role="alert">{{.Message}}</p>{{end}}
 {{if .Join}}

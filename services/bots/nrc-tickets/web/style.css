@@ -97,6 +97,54 @@ th, td { text-align: left; padding: 18px; border-bottom: 1px solid var(--border)
 .ticket-filters label { margin: 0; font-size: .875rem; }
 .ticket-filters input, .ticket-filters select { min-height: 42px; padding: 8px; font-weight: 400; }
 .ticket-filters button { min-height: 42px; padding: 8px 14px; font-size: .875rem; }
+.project-board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.project-hero, .project-tools { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:18px 0; }
+.project-hero h1, .project-tools h2 { margin:0; }
+.project-hero details[open] { width:100%; }
+.project-tools h2 { font-size:1.25rem; }
+.project-tools nav { display:flex; flex-wrap:wrap; gap:3px; }
+.project-tools a { padding:8px 12px; border:1px solid transparent; border-radius:6px; color:var(--muted); text-decoration:none; font-size:.875rem; }
+.project-tools a[aria-current], .project-tools a:hover { color:var(--accent); border-color:var(--input-border); background:var(--surface); }
+.project-cols, .project-row { display:grid; grid-template-columns:minmax(0,1fr) 100px minmax(120px,18%) 100px; align-items:center; gap:14px; padding:10px 16px; }
+.project-cols { font-size:.75rem; text-transform:uppercase; letter-spacing:.07em; color:var(--muted); border-top:1px solid var(--border); }
+.project-list-group { margin-bottom:10px; background:var(--surface); border:1px solid var(--border); border-radius:8px; }
+.project-list-group summary { padding:9px 16px; border-radius:7px; background:color-mix(in srgb,var(--accent) 8%,var(--surface)); font-size:.9375rem; font-weight:650; cursor:pointer; overflow-wrap:anywhere; }
+.project-list-group summary small { float:right; color:var(--muted); font-weight:500; }
+.project-list-group progress { width:40px; height:5px; vertical-align:middle; accent-color:var(--accent); }
+.group-add { display:inline-block; padding:8px 16px; font-size:.8rem; }
+.project-row { border-top:1px solid var(--border); text-decoration:none; color:var(--text); min-height:58px; font-size:.9375rem; line-height:1.4; }
+.project-row:hover, .project-row:focus-visible { background:var(--background); }
+.project-row:hover strong { text-decoration:underline; }
+.project-tags { display:flex; flex-wrap:wrap; gap:3px 8px; color:var(--muted); font-size:.75rem; }
+.project-tags b, .project-due b { color:#94392b; }
+.project-state, .project-owner, .project-due { color:var(--muted); font-size:.8125rem; }
+.project-state::before { content:'○'; margin-right:5px; }
+.project-state.state-1 { color:var(--accent); }
+.project-state.state-1::before { content:'◐'; }
+.project-state.state-2 { color:#326746; }
+.project-state.state-2::before { content:'✓'; }
+.project-owner { display:flex; align-items:center; gap:7px; }
+.project-owner i { display:grid; place-items:center; flex:none; width:24px; height:24px; background:var(--background); border-radius:50%; font:700 .625rem var(--font-family); }
+.project-due { font-variant-numeric:tabular-nums; }
+.project-due b { display:block; font-size:.75rem; }
+@media (max-width:680px) {
+  .project-cols { display:none; }
+  .project-tools { align-items:flex-start; flex-direction:column; }
+  .project-tools a { display:inline-flex; align-items:center; min-height:44px; }
+  .project-row { grid-template-columns:minmax(0,1fr) auto; gap:7px 10px; padding:12px; }
+  .project-row .project-state, .project-due { text-align:right; }
+  .project-list-group summary { min-height:44px; padding-inline:12px; }
+}
+.project-board section, .project-task { padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
+.project-task { margin-top: 8px; }
+.project-task form { padding: 0; border: 0; }
+.project-task summary { cursor: pointer; }
+label:has(> input[name="urgent"]) { display: flex; align-items: center; gap: 8px; }
+input[type="checkbox"][name="urgent"] { width: 1em; height: 1em; margin: 0; padding: 0; }
+.project-group { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.project-group > summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+.project-group > a { display: inline-block; margin-top: 8px; }
+@media (max-width: 700px) { .project-board { grid-template-columns: 1fr; } }
 @media (min-width: 761px) {
   .review-filters { grid-template-columns: minmax(0, 1fr) minmax(160px, 21%) auto; }
 }

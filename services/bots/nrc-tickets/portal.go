@@ -110,6 +110,7 @@ type publicEntry struct {
 	FromSupport bool               `json:"-"`
 }
 type view struct {
+	ProjectsEnabled   bool           `json:"-"`
 	Branding          branding       `json:"-"`
 	New               bool           `json:"-"`
 	Ticket            *publicTicket  `json:"ticket,omitempty"`
@@ -366,6 +367,10 @@ func (s *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		servePortalAsset(w, r, "text/javascript; charset=utf-8", reviewNavigationJS)
 		return
 	}
+	if r.Method == "GET" && r.URL.Path == "/project-choices.js" {
+		servePortalAsset(w, r, "text/javascript; charset=utf-8", projectChoicesJS)
+		return
+	}
 	if r.URL.Path == "/abnahmen/einladung" || r.URL.Path == "/abnahmen/einladung.js" || r.URL.Path == "/abnahmen/gast" || strings.HasPrefix(r.URL.Path, "/abnahmen/gast/") {
 		s.guestReview(w, r)
 		return
@@ -468,6 +473,10 @@ func (s *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/abnahmen" || strings.HasPrefix(r.URL.Path, "/abnahmen/") {
 		s.accountReview(w, r, who)
+		return
+	}
+	if r.URL.Path == "/projekte" || strings.HasPrefix(r.URL.Path, "/projekte/") {
+		s.projects(w, r, who)
 		return
 	}
 	if r.URL.Path == "/konto" {
@@ -788,6 +797,7 @@ func (s *portal) render(w http.ResponseWriter, api bool, v view) {
 		v.Branding.Brand = "Ihr Kundenportal"
 	}
 	_, v.CanChangePassword = s.accounts.(passwordAccountStore)
+	_, v.ProjectsEnabled = s.accounts.(dbAccounts)
 	if v.ListPage() {
 		w.Header().Set("Content-Security-Policy", w.Header().Get("Content-Security-Policy")+"; connect-src 'self'")
 	}
@@ -819,7 +829,7 @@ var page = template.Must(template.Must(template.New("portal").Funcs(template.Fun
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{if .Profile}}Mein Konto · {{end}}{{.Branding.Brand}}</title><link rel="stylesheet" href="{{.Branding.StyleURL}}"><script src="{{attachmentsURL}}" defer></script>{{if .ListPage}}<script src="{{listFiltersURL}}" defer></script>{{end}}</head><body class="account-page">
 <header><a class="brand" href="/">{{if .Branding.Logo}}<img src="{{.Branding.LogoURL}}" alt="">{{end}}<span>{{.Branding.Brand}}</span></a>
-<nav class="account-nav" aria-label="Hauptnavigation"><a href="/"{{if not (or .Profile .Password)}} aria-current="{{if or .New .Ticket}}true{{else}}page{{end}}"{{end}}>Meine Anfragen</a><a href="/abnahmen">Meine Abnahmen</a><a href="/konto"{{if .Profile}} aria-current="page"{{else if .Password}} aria-current="true"{{end}}>Mein Konto</a><form method="post" action="/logout"><button>Abmelden</button></form></nav></header><main>
+<nav class="account-nav" aria-label="Hauptnavigation"><a href="/"{{if not (or .Profile .Password)}} aria-current="{{if or .New .Ticket}}true{{else}}page{{end}}"{{end}}>Meine Anfragen</a>{{if .ProjectsEnabled}}<a href="/projekte">Meine Projekte</a>{{end}}<a href="/abnahmen">Meine Abnahmen</a><a href="/konto"{{if .Profile}} aria-current="page"{{else if .Password}} aria-current="true"{{end}}>Mein Konto</a><form method="post" action="/logout"><button>Abmelden</button></form></nav></header><main>
 {{if .Profile}}
 {{template "profile" .}}
 {{else if .Password}}
