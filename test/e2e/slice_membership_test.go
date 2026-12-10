@@ -197,7 +197,8 @@ func TestSliceMembershipRealServerLifecycleAndPersistence(t *testing.T) {
 	if got := listSlices(t, conn, protocol.SliceQuery{HasOwner: true, Owner: "", Limit: 10}, 103); got.TotalCount != 1 || got.Slices[0].SliceID != beta.AssetID {
 		t.Fatalf("unowned filter: %+v", got)
 	}
-	if got := listSlices(t, conn, protocol.SliceQuery{HasName: true, Name: "lPh", Limit: 10}, 104); got.TotalCount != 1 || got.Slices[0].SliceID != beta.AssetID {
+	// Name searches return a page and continuation, without counting all matches.
+	if got := listSlices(t, conn, protocol.SliceQuery{HasName: true, Name: "lPh", Limit: 10}, 104); got.TotalCount != 0 || got.HasMore || len(got.Slices) != 1 || got.Slices[0].SliceID != beta.AssetID {
 		t.Fatalf("name filter: %+v", got)
 	}
 	page1 := listSlices(t, conn, protocol.SliceQuery{Limit: 1}, 105)
