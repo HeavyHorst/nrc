@@ -51,6 +51,13 @@ if [[ -n $(docker ps -aq --filter label=com.docker.compose.project=docker --filt
     COMPOSE_ARGS+=(-f docker/compose.ticket-bot-tls.yml)
   fi
 fi
+# Preserve the migrated host's image pins, paired volumes and maintenance gate
+# after its former host-only base changes move into the final opt-in overlay.
+maintenance_mount=$(docker ps -aq --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=tailscale-proxy |
+  xargs -r docker inspect --format '{{range .Mounts}}{{if eq .Destination "/run/nrc-maintenance"}}{{.Source}}{{end}}{{end}}')
+if [[ -n $maintenance_mount ]]; then
+  COMPOSE_ARGS+=(-f docker/docker-compose.cutover.yml)
+fi
 # Model every running profiled service, but restart only the captured set below.
 COMPOSE_ARGS+=(--profile '*')
 docker compose "${COMPOSE_ARGS[@]}" config -q
