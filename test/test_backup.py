@@ -50,6 +50,8 @@ def resumed():
     for payload in (root / "volumes").glob("*/payload"):
         payload.write_text("changed after restart")
 if args[0] == "compose":
+    if os.environ.get("BACKUP_TEST_MAINTENANCE"):
+        assert "docker/docker-compose.cutover.yml" in args, "maintenance overlay was lost"
     if "ps" in args:
         print("websocket-server" if "--services" in args else "fixture service")
     elif "config" in args and "json" in args:
@@ -80,7 +82,10 @@ if args[0] == "compose":
 elif args[:2] == ["image", "inspect"]:
     pass
 elif args[0] == "ps":
-    if not {"label=com.docker.compose.service=" + name for name in ("newsletter", "tickets", "ticket-bot-tls")}.intersection(args):
+    if "label=com.docker.compose.service=tailscale-proxy" in args:
+        if os.environ.get("BACKUP_TEST_MAINTENANCE"):
+            print("proxy-container")
+    elif not {"label=com.docker.compose.service=" + name for name in ("newsletter", "tickets", "ticket-bot-tls")}.intersection(args):
         print("running-container")
         if "--all" in args or any(a.startswith("-") and not a.startswith("--") and "a" in a for a in args):
             print("stopped-container")
@@ -100,6 +105,8 @@ elif args[0] == "inspect":
                 "com.docker.compose.project.config_files":
                 (root / "running-config").read_text() if (root / "running-config").exists() else ""}}}
             for name, image in images.items()]))
+    elif "proxy-container" in args:
+        print("/private/maintenance")
     elif "running-container" in args:
         print("active-sqlite\\nshared")
     if any(".Mounts" in arg for arg in args) and "stopped-container" in args:
@@ -163,6 +170,12 @@ exec /usr/bin/gzip "$@"
         self.assertEqual(json.loads((self.root / "images.json").read_text()),
                          {"websocket-server": "sha256:" + "2" * 64,
                           "new-sidecar": "sha256:" + "2" * 64})
+        self.assertFalse((self.root / "stopped").exists())
+        self.assertEqual(len(list(self.backups.glob("*/*.tar.gz"))), len(self.volumes))
+
+    def test_backup_preserves_migrated_host_overlay(self):
+        result = self.run_backup(BACKUP_TEST_MAINTENANCE="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.root / "stopped").exists())
         self.assertEqual(len(list(self.backups.glob("*/*.tar.gz"))), len(self.volumes))
 

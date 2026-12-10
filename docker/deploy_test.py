@@ -60,6 +60,10 @@ case "$1" in
   compose) exec "$REAL_DOCKER" "$@" ;;
   ps)
     [[ "$*" == *service=newsletter* ]] && exit 0
+    if [[ "$*" == *service=tailscale-proxy* ]]; then
+      [[ -z ${MAINTENANCE_MOUNT:-} ]] || echo proxy-id
+      exit 0
+    fi
     if [[ "$*" == *service=tickets* || "$*" == *service=ticket-bot-tls* ]]; then
       [[ ${TICKETS_RUNNING:-false} == true ]] && echo ticket-service-id
       exit 0
@@ -76,6 +80,7 @@ case "$1" in
     ;;
   inspect)
     case "$*" in
+      *proxy-id*) printf '%s\n' "$MAINTENANCE_MOUNT" ;;
       *Mounts*) printf '%s\n' "$ACTIVE_VOLUME" ;;
       *Config.Labels*) echo websocket-server ;;
       *Config.Image*) echo "${RUNNING_IMAGE:-nrc-server:fixture}" ;;
@@ -191,6 +196,16 @@ fi
                 result = self.deploy("--skip-tests")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("differs from running 'docker_sqlite-migrated'", result.stderr)
+
+    def test_cutover_maintenance_mount_blocks_source_sync(self):
+        self.configure("docker_sqlite-migrated")
+        self.env["MAINTENANCE_MOUNT"] = "/private/maintenance"
+        for option in ("--dry-run", "--skip-tests"):
+            with self.subTest(option=option):
+                result = self.deploy(option)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("schema-41 cutover maintenance mount", result.stderr)
+                self.assertNotIn("Verified production data volume", result.stdout)
 
     def test_unverifiable_live_storage_blocks_deployment(self):
         self.configure("docker_sqlite-migrated")
@@ -337,6 +352,65 @@ exec "$REAL_RSYNC" "${args[@]}"
         self.assertNotIn("chronicle", model["services"])
         self.assertEqual(model["volumes"]["task-data"]["name"], "nrc-fixture_task-data")
         self.assertEqual(model["services"]["websocket-server"]["stop_signal"], "SIGINT")
+
+    def test_cutover_overlay_preserves_paired_storage_and_image_pins(self):
+        self.configure("accepted-data")
+        env = {**self.env, "NRC_WEBSOCKET_IMAGE": "accepted-server:41",
+               "NRC_TAILSCALE_PROXY_IMAGE": "accepted-proxy:gate",
+               "NRC_NGINX_IMAGE": "accepted-nginx:41",
+               "NRC_ATTACHMENTS_VOLUME": "accepted-attachments",
+               "NRC_MAINTENANCE_DIR": "/private/maintenance",
+               "NRC_MAINTENANCE_OPERATORS": "operator@example.test",
+               "NRC_PUBLISH_WORKSPACE": "docs", "PUBLISH_ADMIN_USER": "test",
+               "PUBLISH_ADMIN_PASSWORD": "fixture-password"}
+        command = [DOCKER, "compose", "--project-directory", str(self.remote / "docker"),
+                   "--env-file", str(self.remote / ".env"),
+                   "-f", str(self.repo / "docker/docker-compose.yml"),
+                   "-f", str(SOURCE / "compose.publish.yml"),
+                   "-f", str(SOURCE / "docker-compose.cutover.yml"),
+                   "--profile", "*", "config", "--format", "json"]
+        for candidate in (False, True):
+            with self.subTest(candidate=candidate):
+                if candidate:
+                    env.update(NRC_CUTOVER_SERVER_IMAGE="candidate-server:43",
+                               NRC_CUTOVER_PROXY_IMAGE="candidate-proxy:gate",
+                               NRC_CUTOVER_NGINX_IMAGE="candidate-nginx:43",
+                               NRC_CUTOVER_DATA_VOLUME="candidate-data",
+                               NRC_CUTOVER_ATTACHMENTS_VOLUME="candidate-attachments")
+                    # Candidate-only installations must not need accepted pins.
+                    for name in ("NRC_WEBSOCKET_IMAGE", "NRC_TAILSCALE_PROXY_IMAGE",
+                                 "NRC_NGINX_IMAGE", "NRC_ATTACHMENTS_VOLUME"):
+                        env.pop(name)
+                result = subprocess.run(command, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                model = json.loads(result.stdout)
+                prefix = "candidate" if candidate else "accepted"
+                schema = "43" if candidate else "41"
+                for service in ("websocket-server", "attachment-gc"):
+                    self.assertEqual(model["services"][service]["image"], f"{prefix}-server:{schema}")
+                self.assertEqual(model["services"]["nginx"]["image"], f"{prefix}-nginx:{schema}")
+                for volume, suffix in (("task-data", "data"), ("attachments", "attachments")):
+                    self.assertEqual(model["volumes"][volume]["name"], f"{prefix}-{suffix}")
+                    self.assertTrue(model["volumes"][volume]["external"])
+                proxy = model["services"]["tailscale-proxy"]
+                self.assertEqual(proxy["image"], f"{prefix}-proxy:gate")
+                self.assertEqual(proxy["environment"]["NRC_MAINTENANCE_FILE"], "/run/nrc-maintenance/state")
+                self.assertEqual(proxy["environment"]["NRC_PUBLISH_BACKEND"], "http://publish:8094")
+                gate, = [m for m in proxy["volumes"] if m["target"] == "/run/nrc-maintenance"]
+                self.assertEqual(gate["source"], "/private/maintenance")
+                self.assertTrue(gate["read_only"])
+                self.assertFalse(gate["bind"]["create_host_path"])
+                for service in ("tailscale-proxy", "publish", "attachment-gc"):
+                    self.assertTrue(any(m.get("source") == "attachments"
+                                        for m in model["services"][service]["volumes"]))
+        for name in ("NRC_CUTOVER_DATA_VOLUME", "NRC_TASK_DATA_VOLUME"):
+            env.pop(name, None)
+        # The explicit task-data selection in the fixture env file still works;
+        # removing it must fail rather than selecting the legacy default volume.
+        self.configure()
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Select a verified data volume", result.stderr)
 
     def test_monitoring_deploy_preserves_gateway_and_selects_changed_services(self):
         self.configure("docker_sqlite-migrated")

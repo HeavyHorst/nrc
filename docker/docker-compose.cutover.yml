@@ -1,8 +1,10 @@
 # Opt-in only. Append after all normal overlays, with the original project/env
 # paths. Referenced volumes, images and maintenance directory must exist first.
+# Existing migrated hosts can retain their NRC_* settings; NRC_CUTOVER_* selects
+# a separate candidate without replacing those accepted image/storage values.
 services:
   tailscale-proxy:
-    image: ${NRC_CUTOVER_PROXY_IMAGE:?Pin the maintenance-capable proxy image}
+    image: ${NRC_CUTOVER_PROXY_IMAGE:-${NRC_TAILSCALE_PROXY_IMAGE:?Pin the maintenance-capable proxy image}}
     environment:
       NRC_MAINTENANCE_FILE: /run/nrc-maintenance/state
       NRC_MAINTENANCE_OPERATORS: ${NRC_MAINTENANCE_OPERATORS:?Set full operator Tailscale logins}
@@ -14,16 +16,16 @@ services:
         bind:
           create_host_path: false
   websocket-server:
-    image: ${NRC_CUTOVER_SERVER_IMAGE:?Pin the server image matching the selected schema}
+    image: ${NRC_CUTOVER_SERVER_IMAGE:-${NRC_WEBSOCKET_IMAGE:?Pin the server image matching the selected schema}}
   attachment-gc:
-    image: ${NRC_CUTOVER_SERVER_IMAGE:?Pin the server image matching the selected schema}
+    image: ${NRC_CUTOVER_SERVER_IMAGE:-${NRC_WEBSOCKET_IMAGE:?Pin the server image matching the selected schema}}
   nginx:
-    image: ${NRC_CUTOVER_NGINX_IMAGE:?Pin the matching client image}
+    image: ${NRC_CUTOVER_NGINX_IMAGE:-${NRC_NGINX_IMAGE:?Pin the matching client image}}
 
 volumes:
   task-data:
-    name: ${NRC_CUTOVER_DATA_VOLUME:?Select a new verified data volume}
+    name: ${NRC_CUTOVER_DATA_VOLUME:-${NRC_TASK_DATA_VOLUME:?Select a verified data volume}}
     external: true
   attachments:
-    name: ${NRC_CUTOVER_ATTACHMENTS_VOLUME:?Select the paired attachment volume}
+    name: ${NRC_CUTOVER_ATTACHMENTS_VOLUME:-${NRC_ATTACHMENTS_VOLUME:?Select the paired attachment volume}}
     external: true

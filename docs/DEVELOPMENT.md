@@ -121,6 +121,40 @@ Use the [Compose deployment](../README.md#quickstart) for the complete web appli
 Production serves the complete generated `client/dist/`, not the source directory.
 After frontend changes, rebuild the Nginx image and reload open browser tabs.
 
+### Preserve a migrated host with the cutover overlay
+
+`docker/docker-compose.cutover.yml` replaces the schema-41 cutover's host-only
+base-file changes. Append it **last**, after Publish, Newsletter, Monitoring,
+Chronicle and Tickets overlays, using the original project directory and private
+env files. It preserves external paired data/attachment volumes, the read-only
+maintenance-directory mount, and explicit server, GC, proxy and Nginx images.
+The base stack remains suitable for fresh installations without a maintenance gate.
+
+Existing hosts can keep `NRC_WEBSOCKET_IMAGE`, `NRC_TAILSCALE_PROXY_IMAGE`,
+`NRC_NGINX_IMAGE`, `NRC_TASK_DATA_VOLUME` and `NRC_ATTACHMENTS_VOLUME`.
+The corresponding `NRC_CUTOVER_SERVER_IMAGE`, `NRC_CUTOVER_PROXY_IMAGE`,
+`NRC_CUTOVER_NGINX_IMAGE`, `NRC_CUTOVER_DATA_VOLUME` and
+`NRC_CUTOVER_ATTACHMENTS_VOLUME` override those accepted selections for a
+separate candidate. Both modes require `NRC_MAINTENANCE_DIR` and
+`NRC_MAINTENANCE_OPERATORS`. Missing selections fail rendering rather than
+falling back to legacy storage. Keep candidate overrides out of persistent host
+configuration until their image/schema and paired-volume checks have passed.
+
+Before replacing a customized base file, compare the complete rendered current
+and incoming models with every active overlay and profile. Do not print resolved
+secrets. Require matching accepted images, all data/attachment consumers, gate
+configuration and mount permissions. A passing fixture is not a live-host comparison.
+The backup helper detects an existing proxy maintenance mount and appends this
+overlay last, so a later backup retains these settings after source reconciliation.
+Install the matching overlay and helper together; an older overlay may require
+candidate variables instead of accepting the host's existing selections.
+
+The normal deployment helper still refuses a host with the maintenance mount.
+This preparation does not authorize source sync, migration or reopening traffic.
+Do not remove the mount to bypass the guard. A schema-changing cutover needs its
+own approved stopped-writer backup, migration and recovery procedure. Never
+build a candidate over an accepted immutable image ID or overwrite a rollback tag.
+
 ## SQLite schema 43: project inspector
 
 Stop all writers and back up the installation. With every shard on 42, run
@@ -130,7 +164,7 @@ or create direct links. Existing tasks start ungrouped. Restart only after all s
 
 ## Historical SQLite schema 42: customer projects
 
-Stop all writers and back up the installation as for schema 41. With every shard on 41, run `server migrate-customer-projects /app/data` from the schema-42 build against the stopped installation. Restart only after all shards reach 42. This creates empty project tables; it does not publish existing tasks or slices. The customer-facing project page requires database-backed portal accounts and explicit per-project membership.
+Stop all writers and back up the installation as for schema 41. With every shard on 41, run `server migrate-customer-projects /app/data` against the stopped installation. The current schema-43 build provides both project migration commands: run this step first, then `server migrate-project-inspector /app/data`, without starting the server between them. Restart the current build only after all shards reach 43. This creates empty project tables; it does not publish existing tasks or slices. The customer-facing project page requires database-backed portal accounts and explicit per-project membership.
 
 ## Historical SQLite schema 41
 
