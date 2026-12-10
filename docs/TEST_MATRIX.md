@@ -463,7 +463,7 @@ Two additional command properties enforce mandatory coverage in every history:
 | Property | Mandatory cases | Checks |
 | --- | --- | --- |
 | `test_hegel_sqlite_command_fields` (40 histories/seed) | All ten TaskPatch fields: set, change, clear, and invalid value or numeric endpoint; every valid status and color | Independent expected values for all ten patch fields, omitted-patch-field preservation, completion metadata, IDs, monotonic timestamps, rejection and periodic reopen |
-| `test_hegel_sqlite_command_assets` (20 histories/seed) | All 14 asset types: create, preview-only/payload-only/combined patch, clearing either field, stale guard, actor restriction, invalid encoding/Plain length, delete | Result status/IDs, canonical fields, omitted-field preservation, unchanged state on rejection, asset ID floor and reopen after every patch |
+| `test_sqlite_command_asset_rotations` (all 14 starting positions per root suite) | All 14 asset types: create, preview-only/payload-only/combined patch, clearing either field, stale guard, actor restriction, invalid encoding/Plain length, delete | Result status/IDs, canonical fields, omitted-field preservation, unchanged state on rejection, asset ID floor and reopen after every patch |
 
 The field property follows its mandatory cases with 24 generated field/value
 choices against the evolving model, including stale guards. Text fields exercise
