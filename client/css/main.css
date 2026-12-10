@@ -3,7 +3,7 @@
 @import url("entities.css?v=20261209projectstatus1");
 @import url("ledger.css?v=20261118reminderactions1");
 @import url("mobile-tasks.css?v=20261126slicegroups1");
-@import url("mobile.css?v=20261102gap1");
+@import url("mobile.css?v=20261210projectdialog1");
 
 #projectRegister { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
 #projectRegister[data-selected=true] { grid-template-columns: minmax(13rem, 32%) minmax(0, 1fr); }

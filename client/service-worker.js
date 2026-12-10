@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261210projectactions1";
+const CACHE_NAME = "nrc-terminal-20261210projectdialog1";
 
 const APP_SHELL = [
   "./",
@@ -11,13 +11,13 @@ const APP_SHELL = [
   "./icons/apple-touch-icon.png",
   "./icons/apple-touch-icon.png?v=20261013fold1",
   "./manifest.webmanifest",
-  "./css/main.css?v=20261210projectactions1",
+  "./css/main.css?v=20261210projectdialog1",
   "./css/foundation.css?v=20261124ticketstatus2",
   "./css/workspace.css?v=20261209projecticon1",
   "./css/entities.css?v=20261209projectstatus1",
   "./css/ledger.css?v=20261118reminderactions1",
   "./css/mobile-tasks.css?v=20261126slicegroups1",
-  "./css/mobile.css?v=20261102gap1",
+  "./css/mobile.css?v=20261210projectdialog1",
   "./css/custom-select.css?v=20261019compact1",
   "./css/voice.css?v=20261105voice12",
   "./css/reviews.css?v=20261126guestlinks2",
@@ -73,7 +73,7 @@ const APP_SHELL = [
   "./customers.js?v=20261124personlabels1",
   "./tickets.js?v=20261209projectinline1",
   "./reviews.js?v=20261126guestlinks2",
-  "./customer-projects.js?v=20261210projectactions1",
+  "./customer-projects.js?v=20261210projectdialog1",
   "./mobile-shell.js?v=20261019registers1",
   "./latency-worker.js",
 ];

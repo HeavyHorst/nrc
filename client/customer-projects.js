@@ -65,11 +65,11 @@
     } while(cursor);
     return rows;
   }
-  function request(fields, done) {
+  function request(fields, done, failed) {
     if (pending) return;
-    if (!serverReady || ws?.readyState !== WebSocket.OPEN) { notice.textContent = 'OFFLINE'; return; }
+    if (!serverReady || ws?.readyState !== WebSocket.OPEN) { notice.textContent = 'OFFLINE'; failed?.('OFFLINE'); return; }
     const id = getRpcCorrelationId();
-    pending = {id, done, timer: setTimeout(() => settle(id, null, 'UNCONFIRMED · REFRESH BEFORE RETRYING'), 15000)};
+    pending = {id, done, failed, timer: setTimeout(() => settle(id, null, 'UNCONFIRMED · REFRESH BEFORE RETRYING'), 15000)};
     notice.textContent = 'WAITING'; panel.inert = true;
     send(fields,id);
   }
@@ -77,9 +77,9 @@
   function settle(id, result, error) {
     if(readers.has(id)){readers.get(id)(result,error);readers.delete(id);return true;}
     if (!pending || pending.id !== id) return false;
-    const {done, timer} = pending;
+    const {done, failed, timer} = pending;
     clearTimeout(timer); pending = null; panel.inert = false;
-    if (error || result?.status !== 'ok') notice.textContent = error || `REQUEST REFUSED: ${result?.status}`;
+    if (error || result?.status !== 'ok') {notice.textContent = error || `REQUEST REFUSED: ${result?.status}`; failed?.(notice.textContent);}
     else done(result);
     return true;
   }
@@ -119,7 +119,63 @@
   function people(op,done) {readRows(op,project.id,'people',done);}
   function readGroups(id,done) {readRows('groups',id,'groups',rows => {groups=rows; done();});}
 
+  function createProject() {
+    const view = window.NRCModal.create({title:'NEW CUSTOMER PROJECT'});
+    const form = node('form','detail-edit-section');
+    const companyField = node('label','detail-edit-field');
+    const companyHost = node('nrc-select'), company = node('select','task-detail-select');
+    company.name = 'company_id'; company.disabled = true;
+    company.setAttribute('data-custom-select-portal','');
+    company.setAttribute('data-custom-select-wrap','');
+    company.setAttribute('data-custom-select-search-placeholder','SEARCH COMPANIES…');
+    company.add(new Option('Choose company…',''));
+    companyHost.append(company); companyField.append(node('span','detail-edit-label','COMPANY'),companyHost);
+    const titleField = node('label','detail-edit-field'), title = node('input','nrc-dialog-input');
+    title.name = 'title'; title.required = true; title.maxLength = 256;
+    titleField.append(node('span','detail-edit-label','TITLE'),title); form.append(companyField,titleField);
+    const status = node('div','nrc-dialog-message'); status.setAttribute('role','status');
+    const save = button('SAVE',null,true); save.type = 'submit'; save.disabled = true;
+    const cancel = button('CANCEL',() => view.cancel()); cancel.className = 'btn btn--ghost';
+    const retry = button('RETRY',() => loadCompanies()); retry.hidden = true;
+    view.panel.insertBefore(form,view.actions);
+    form.append(status,retry,view.actions); view.actions.append(cancel,save);
+    company.onchange = () => {save.disabled = !company.value;};
+    async function loadCompanies() {
+      retry.hidden = true; status.textContent = 'LOADING COMPANIES…';
+      try {
+        const result = await window.NRCAssets.requestAllAssets(0n,window.NRCAssets.AssetType.CustomerCompany,{isCancelled:() => !form.isConnected});
+        if (!form.isConnected) return;
+        const companies = result.assets.flatMap(asset => {
+          try {const data = JSON.parse(asset.preview); return data.version === 1 && typeof data.title === 'string' && !data.archived ? [{id:String(asset.assetId),title:data.title}] : [];}
+          catch {return [];}
+        }).sort((a,b) => a.title.localeCompare(b.title));
+        for (const item of companies) company.add(new Option(`${item.title} · #${item.id}`,item.id));
+        company.disabled = !companies.length;
+        status.textContent = companies.length ? '' : 'NO AVAILABLE COMPANIES';
+      } catch {
+        if (!form.isConnected) return;
+        status.textContent = 'COULD NOT LOAD COMPANIES'; retry.hidden = false;
+      }
+    }
+    let busy = false;
+    view.canClose = () => !busy;
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (busy || save.disabled) return;
+      busy = true; form.inert = true; status.textContent = 'WAITING';
+      request({...Object.fromEntries(new FormData(form)),op:'create'},() => {
+        view.close(); document.dispatchEvent(new Event('nrc:project-changed')); refresh();
+      },message => {
+        busy = false; form.inert = false; status.textContent = message;
+        if (message.startsWith('UNCONFIRMED')) company.disabled = true;
+        save.disabled = message.startsWith('UNCONFIRMED') || !company.value;
+      });
+    };
+    view.show(); loadCompanies();
+  }
+
   function editor(kind, task, choices, commentCursor='', groupId='0') {
+    if (kind === 'create') return createProject();
     const staff = kind === 'staff_add' || kind === 'staff_remove';
     if (!choices && (kind === 'task' || staff)) return people(kind === 'staff_add' ? 'directory' : 'assignees', rows => editor(kind, task, rows, commentCursor, groupId));
     register.querySelector('form')?.remove();
@@ -142,8 +198,7 @@
       if (type === 'checkbox') el.checked = !!value; else el.value = value;
       el.className = 'filter-input'; wrap.append(caption, el); form.append(wrap); return el;
     };
-    const heading = document.createElement('h3'); heading.textContent = ({create:'NEW CUSTOMER PROJECT',grant:'GRANT PROJECT ACCESS',revoke:'REVOKE PROJECT ACCESS',task:'SHARED TASK · CUSTOMER VISIBLE',staff_add:'ADD PROJECT STAFF',staff_remove:'REMOVE PROJECT STAFF'})[kind]; form.append(heading);
-    if (kind === 'create') field('CUSTOMER COMPANY ID','company_id','text').required = true;
+    const heading = document.createElement('h3'); heading.textContent = ({grant:'GRANT PROJECT ACCESS',revoke:'REVOKE PROJECT ACCESS',task:'SHARED TASK · CUSTOMER VISIBLE',staff_add:'ADD PROJECT STAFF',staff_remove:'REMOVE PROJECT STAFF'})[kind]; form.append(heading);
     if (kind === 'grant') field('PORTAL ACCOUNT ID','account_id','text').required = true;
     else if (staff) field('COLLEAGUE','assignee','select').required=true;
     else {const title = field('TITLE','title','text',task?.title); title.maxLength=256; title.required=true;}

@@ -6,6 +6,9 @@
 
 @media (max-width: 768px) {
     body { padding: 0; }
+    .nrc-dialog .nrc-dialog-input,
+    .nrc-dialog .custom-select__search,
+    .nrc-dialog .detail-edit-field .custom-select__trigger,
     .new-task-dialog .detail-edit-field > .task-detail-input,
     .new-task-dialog .detail-edit-field > .task-detail-textarea,
     dialog:has(.new-task-dialog) .note-link-picker-search { font-size: var(--mobile-font-lg); min-height: 44px; }
