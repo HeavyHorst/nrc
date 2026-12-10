@@ -119,6 +119,8 @@ func decodeServerFrame(data []byte) {
 		_, err = DecodeEdgeListPage(payload)
 	case S_CustomerSearchPage:
 		_, err = DecodeCustomerSearchPage(payload)
+	case S_CustomerProject:
+		_, err = DecodeCustomerProjectResponse(payload)
 	case S_TicketPage:
 		_, err = DecodeTicketPage(payload)
 
@@ -145,6 +147,9 @@ func decodeServerFrame(data []byte) {
 // bytes the Odin fuzzer's response corpus uses. go test runs the seeds as
 // ordinary cases; a campaign runs with -fuzz.
 func FuzzDecodeServerFrame(f *testing.F) {
+	project := binary.BigEndian.AppendUint16(nil, S_CustomerProject)
+	project = binary.BigEndian.AppendUint32(project, 0xf1234567)
+	f.Add(append(project, `{"status":"ok","tasks":[{"id":"9007199254740993","revision":"2","title":"Review \"α\"","tags":["A","B"],"status":2}]}`...))
 	seeds, _ := filepath.Glob(filepath.Join("..", "test", "protocol_fuzz", "corpus", "*.bin"))
 	for _, path := range seeds {
 		data, err := os.ReadFile(path)

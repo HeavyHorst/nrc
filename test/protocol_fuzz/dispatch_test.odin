@@ -5,6 +5,14 @@ import "core:reflect"
 import "core:strings"
 import "core:testing"
 
+@(test)
+test_customer_project_fuzz_entry_point :: proc(t: ^testing.T) {
+	seed := #load("corpus/customer_project_task_update.bin", []byte)
+	testing.expect_value(t, pr.get_opcode(seed), .C_CustomerProject)
+	LLVMFuzzerTestOneInput(raw_data(seed), uint(len(seed)))
+	testing.expect_value(t, last_error, .None)
+}
+
 // Every client-to-server opcode has to be dispatched. Adding one to Opcode
 // without extending the target fails here instead of silently shrinking what
 // the campaign can reach.
@@ -58,6 +66,7 @@ RESPONSE_OPCODES_WITHOUT_ODIN_PARSER := [?]pr.Opcode {
 	.S_Chronicle,
 	.S_Review,
 	.S_PortalAccount,
+	.S_CustomerProject,
 }
 
 @(test)

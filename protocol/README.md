@@ -124,8 +124,8 @@ its own cursor and the client asks for the next one when it needs it.
 invalid before any payload parsing happens, so a new opcode must be added to both
 the enum and the range check in `protocol/protocol.odin`.
 
-- Client to server: `1-3`, `8`, `16-79`
-- Server to client: `100`, `102-111`, `121-127`, `130-147`, `150-184`
+- Client to server: `1-3`, `8`, `16-80`
+- Server to client: `100`, `102-111`, `121-127`, `130-147`, `150-185`
 
 ### Client to Server
 
@@ -188,6 +188,9 @@ the enum and the range check in `protocol/protocol.odin`.
 | 77 | `C_Review` | Standalone review forms, team runs and scoped guest access; JSON with trailing correlation |
 | 78 | `C_PortalAccount` | Private portal account command; JSON with trailing correlation |
 | 79 | `C_ListIncidents` | Workspace incident history, with firing incidents first |
+| 80 | `C_CustomerProject` | Customer projects, membership and shared tasks; JSON followed by correlation u32 |
+
+The staff-only `attention` and `calendar` operations return pages in `work`. Each row includes both `project_id` and the project-local task `id`. Attention resolves the authenticated subject to a current project nomination. `last_comment` is the latest comment by someone else; consumers compare it with their own read cursor, including for completed tasks. Calendar takes ISO dates `start_day` (inclusive) and `end_day` (exclusive) and returns open deadlines as civil dates. Pass an opaque nonempty `cursor` back with the same operation and range.
 
 #### Assets
 
@@ -298,6 +301,7 @@ them.
 | 182 | `S_Review` | Review command result; correlation u32 followed by JSON ([contract](../docs/REVIEWS.md)) |
 | 183 | `S_PortalAccount` | Private portal account result; correlation u32 followed by JSON ([operations](../docs/TICKETS.md#portal-account-administration)) |
 | 184 | `S_IncidentPage` | Correlation u32 followed by bounded version-1 incident-history JSON |
+| 185 | `S_CustomerProject` | Correlation u32 followed by customer project result JSON |
 
 #### Assets
 

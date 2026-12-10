@@ -2,6 +2,7 @@ package protocol_fuzz
 
 import pr "../../protocol"
 import "base:runtime"
+import "core:encoding/endian"
 import "core:fmt"
 import "core:log"
 import "core:mem"
@@ -316,6 +317,17 @@ exercise :: proc(input: []byte) -> pr.ProtocolParseError {
 	case .C_ListHistory:
 		_, err := pr.parseListHistoryRequest(data)
 		return err
+	case .C_CustomerProject:
+		arena: virtual.Arena
+		if virtual.arena_init_growing(&arena) != nil do return .InvalidValue
+		defer virtual.arena_destroy(&arena)
+		q, correlation, err := pr.parseCustomerProjectRequest(data, virtual.arena_allocator(&arena))
+		if err != nil do return err
+		payload_len := len(data) - 4
+		assert(payload_len <= pr.MAX_CUSTOMER_PROJECT_REQUEST_BYTES)
+		expected, _ := endian.get_u32(data[payload_len:], .Big)
+		assert(correlation == expected)
+		assert(len(q.project_id) + len(q.task_id) + len(q.title) + len(q.tags) <= payload_len)
 	case .C_Review:
 		arena: virtual.Arena
 		if virtual.arena_init_growing(&arena) != nil do return .InvalidValue
