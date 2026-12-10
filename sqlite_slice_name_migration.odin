@@ -1,7 +1,7 @@
 package main
 
-import "core:fmt"
 import "core:c"
+import "core:fmt"
 import "core:strings"
 import sql "sqlite"
 
@@ -40,8 +40,11 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
 	rc := sql.open_v2(name, &database, upgrade ? sql.OPEN_READWRITE : sql.OPEN_READONLY, nil)
 	if rc == sql.OK {
 		if preflight {
-			version, status := sqlite_slice_name_migration_scalar(database, `SELECT user_version FROM pragma_user_version, pragma_application_id, pragma_journal_mode
- WHERE application_id=0x4e524351 AND journal_mode='wal'`)
+			version, status := sqlite_slice_name_migration_scalar(
+				database,
+				`SELECT user_version FROM pragma_user_version, pragma_application_id, pragma_journal_mode
+ WHERE application_id=0x4e524351 AND journal_mode='wal'`,
+			)
 			if status != sql.OK || (version != target - 1 && version != target) {
 				fmt.eprintf("Expected an NRC WAL shard at schema %d or %d: %s\n", target - 1, target, path)
 				return 0
@@ -56,9 +59,13 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
  OR (type='index' AND name IN ('ticket_search_docs_family','ticket_search_rank_order'))
  OR (type='view' AND name='ticket_rank_documents')
  OR (type='trigger' AND name IN ('ticket_rank_doc_insert','ticket_rank_doc_delete','ticket_rank_activity_delete','ticket_rank_activity_update','ticket_rank_refresh'))`
+				if target == 42 do check = `SELECT count(*)=19 AND (SELECT count(*) FROM pragma_table_info('customer_project_comments') WHERE name IN ('staff_subject','previous_other'))=2 FROM sqlite_schema
+ WHERE (type='table' AND name IN ('customer_projects','customer_project_members','customer_project_tasks','customer_project_comments','customer_project_files','customer_project_links','customer_project_people','customer_project_staff'))
+ OR (type='index' AND name IN ('customer_project_members_account','customer_project_member_key','customer_projects_company','customer_project_urgent','customer_project_ticket_target','customer_project_assigned','customer_project_deadlines'))
+ OR (type='view' AND name='customer_project_choices') OR (type='trigger' AND name IN ('customer_project_staff_removed','customer_project_member_removed','customer_project_account_changed'))`
 				complete, schema_status := sqlite_slice_name_migration_scalar(database, check)
 				if schema_status != sql.OK || complete != 1 {
-					fmt.eprintf("Schema-%d shard is missing search objects: %s\n", target, path)
+					fmt.eprintf("Schema-%d shard is missing required objects: %s\n", target, path)
 					return 0
 				}
 			}
@@ -69,12 +76,16 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
 		if rc == sql.OK && upgrade {
 			rc = sql.exec(database, "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE", nil, nil, nil)
 			migration := #load("workspace_db/ticket_search_rank.sql", cstring) if target == 41 else #load("workspace_db/slice_name_search.sql", cstring)
+			if target == 42 do migration = #load("workspace_db/customer_projects.sql", cstring)
 			if rc == sql.OK do rc = sql.exec(database, migration, nil, nil, nil)
 		}
 		if rc == sql.OK {
-			verified, status := sqlite_slice_name_migration_scalar(database, `SELECT user_version FROM pragma_user_version
+			verified, status := sqlite_slice_name_migration_scalar(
+				database,
+				`SELECT user_version FROM pragma_user_version
  WHERE (SELECT integrity_check FROM pragma_integrity_check)='ok'
- AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)`)
+ AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)`,
+			)
 			rc = status
 			if rc == sql.OK && verified != target {
 				fmt.eprintln("Schema or integrity verification failed:", path)

@@ -185,9 +185,18 @@ test_slice_name_migration_preflights_entire_generation_and_resumes :: proc(t: ^t
 	assert(os.make_directory(first_leaf) == nil)
 	database: ^sql.Database
 	assert(sql.open_v2(seed, &database, sql.OPEN_CREATE | sql.OPEN_READWRITE, nil) == sql.OK)
-	assert(sql.exec(database, `PRAGMA journal_mode=WAL; PRAGMA application_id=0x4e524351; PRAGMA user_version=39;
+	assert(
+		sql.exec(
+			database,
+			`PRAGMA journal_mode=WAL; PRAGMA application_id=0x4e524351; PRAGMA user_version=39;
  CREATE TABLE slice_metadata(workspace BLOB,asset_id BLOB,owner BLOB,group_id BLOB,closed INTEGER,name BLOB);
- INSERT INTO slice_metadata VALUES(x'77',x'0000000000000001',x'',zeroblob(8),0,CAST('Äpfel' AS BLOB));`, nil, nil, nil) == sql.OK)
+ INSERT INTO slice_metadata VALUES(x'77',x'0000000000000001',x'',zeroblob(8),0,CAST('Äpfel' AS BLOB));`,
+			nil,
+			nil,
+			nil,
+		) ==
+		sql.OK,
+	)
 	assert(sql.close(database) == sql.OK)
 	data, err := os.read_entire_file(first, context.allocator); defer delete(data)
 	assert(err == nil)
@@ -243,6 +252,50 @@ test_slice_name_migration_preflights_entire_generation_and_resumes :: proc(t: ^t
 	defer sql.close(database)
 	result, rc := sqlite_slice_name_migration_scalar(database, "SELECT count(*) FROM slice_name_trigrams WHERE slice_name_trigrams MATCH 'äpf'")
 	testing.expect(t, rc == sql.OK && result == 1)
+}
+
+@(test)
+test_customer_project_migration_resumes_without_replacing_records :: proc(t: ^testing.T) {
+	dir := storage_layout_test_setup("project-migration")
+	defer os.remove_all(dir)
+	lock, ok := sqlite_storage_layout_gate(dir, 1)
+	if !testing.expect(t, ok) do return
+	release_data_directory_lock(&lock)
+	// Leave the first shard on 41, as in an interrupted upgrade with a mix of versions.
+	for shard in ([2]int{0, 1}) {
+		path := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, shard); defer delete(path)
+		name := strings.clone_to_cstring(path); defer delete(name)
+		store, rc := db.open(name); assert(rc == sql.OK); defer db.close(&store)
+		assert(sql.exec(store.db, `INSERT INTO assets VALUES(x'77',x'0000000000000001',0,0,zeroblob(8),x'',1,1,0,0,x'',x'')`, nil, nil, nil) == sql.OK)
+		if shard == 0 {
+			assert(
+				sql.exec(
+					store.db,
+					`DROP VIEW customer_project_choices; DROP TRIGGER customer_project_account_changed; DROP TABLE customer_project_files; DROP TABLE customer_project_links; DROP TABLE customer_project_comments; DROP TABLE customer_project_staff; DROP TABLE customer_project_people; DROP TABLE customer_project_members; DROP TABLE customer_project_tasks; DROP TABLE customer_projects; PRAGMA user_version=41`,
+					nil,
+					nil,
+					nil,
+				) ==
+				sql.OK,
+			)
+		} else {
+			assert(
+				sql.exec(store.db, `INSERT INTO customer_projects VALUES(x'77',x'0000000000000002',x'0000000000000001','Retained project')`, nil, nil, nil) ==
+				sql.OK,
+			)
+		}
+	}
+	if !testing.expect(t, sqlite_migrate_slice_name_search(dir, target = 42)) do return
+	for shard in ([2]int{0, 1}) {
+		path := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, shard); defer delete(path)
+		name := strings.clone_to_cstring(path); defer delete(name)
+		store, rc := db.open(name); assert(rc == sql.OK); defer db.close(&store)
+		assets, arc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM assets WHERE workspace=x'77'")
+		projects, prc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM customer_projects WHERE title='Retained project'")
+		testing.expect(t, arc == sql.OK && assets == 1 && prc == sql.OK && projects == i64(shard))
+		if shard ==
+		   1 {assert(sql.exec(store.db, "DROP VIEW customer_project_choices", nil, nil, nil) == sql.OK); testing.expect_value(t, sqlite_slice_name_migration_shard(path, preflight = true, target = 42), i64(0))}
+	}
 }
 
 @(test)

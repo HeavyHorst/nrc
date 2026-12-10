@@ -18,6 +18,7 @@ ATTACHMENT_GC_TEST_ASSET_ID :: "att_00000000000000000000000000000002"
 ATTACHMENT_GC_TEST_ORPHAN_ID :: "att_00000000000000000000000000000003"
 ATTACHMENT_GC_TEST_OTHER_ID :: "att_00000000000000000000000000000004"
 ATTACHMENT_GC_TEST_MESSAGE_ID :: "att_00000000000000000000000000000005"
+ATTACHMENT_GC_TEST_PROJECT_ID :: "att_00000000000000000000000000000006"
 
 @(test)
 test_attachment_gc_sqlite_references_and_fail_closed :: proc(t: ^testing.T) {
@@ -49,6 +50,23 @@ test_attachment_gc_sqlite_references_and_fail_closed :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, db.put_task(&store, "gc", &task), sql.OK)
 	testing.expect_value(t, sqlite_put_asset(&store, "gc", &asset), sql.OK)
+	company := pr.Asset {
+		asset_id   = 2,
+		asset_type = .CustomerCompany,
+		preview    = transmute([]byte)string(`{"version":1,"name":"Pilot"}`),
+	}
+	assert(sqlite_put_asset(&store, "gc", &company) == sql.OK)
+	assert(sqlite_chronicle_execute(&store, `INSERT INTO customer_projects VALUES(?1,?2,?3,'Pilot')`, "gc", {u64(1), u64(2)}) == sql.OK)
+	assert(sqlite_chronicle_execute(&store, `INSERT INTO customer_project_tasks VALUES(?1,?2,?2,1,'Task','',0,0,'[]','','')`, "gc", {u64(1)}) == sql.OK)
+	assert(
+		sqlite_chronicle_execute(
+			&store,
+			`INSERT INTO customer_project_files VALUES(?1,?2,?2,?3,?4,1)`,
+			"gc",
+			{u64(1), ATTACHMENT_GC_TEST_PROJECT_ID, "brief.txt"},
+		) ==
+		sql.OK,
+	)
 	testing.expect_value(t, db.commit(&store), sql.OK)
 	// Keep the writer open so the reader must see committed WAL records too.
 	root := sharded_generation_path(dir, 1); defer delete(root)
@@ -63,8 +81,8 @@ test_attachment_gc_sqlite_references_and_fail_closed :: proc(t: ^testing.T) {
 	testing.expect(t, shutdown_message_store(&messages))
 	live := make(map[string]struct{}); defer attachment_gc_destroy_live_references(&live)
 	testing.expect(t, attachment_gc_sqlite_live_references(dir, 1, &live))
-	testing.expect_value(t, len(live), 3)
-	for id in ([3]string{ATTACHMENT_GC_TEST_TASK_ID, ATTACHMENT_GC_TEST_ASSET_ID, ATTACHMENT_GC_TEST_MESSAGE_ID}) do testing.expect(t, id in live)
+	testing.expect_value(t, len(live), 4)
+	for id in ([4]string{ATTACHMENT_GC_TEST_TASK_ID, ATTACHMENT_GC_TEST_ASSET_ID, ATTACHMENT_GC_TEST_MESSAGE_ID, ATTACHMENT_GC_TEST_PROJECT_ID}) do testing.expect(t, id in live)
 	testing.expect_value(t, sql.exec(store.db, "PRAGMA user_version=11", nil, nil, nil), sql.OK)
 	testing.expect(t, !attachment_gc_sqlite_live_references(dir, 1, &live), "unmigrated shards must abort the mark phase")
 	testing.expect_value(t, sql.exec(store.db, "PRAGMA user_version=13", nil, nil, nil), sql.OK)
