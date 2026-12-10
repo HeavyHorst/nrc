@@ -10,6 +10,8 @@ for durable activities. These read and maintain the same assets and edges as the
 NRC customer workspace. Do not invent a separate CRM database or metadata field
 for membership. Commands are flat; there are no nested compatibility aliases.
 
+For work the customer should see in **Meine Projekte**, use `managing-nrc-projects` and `nrc project`. A CRM company or contact link is not a project access grant.
+
 ## Establish scope and available commands
 
 1. Use the installed `nrc` executable. Run `nrc customer --help`,

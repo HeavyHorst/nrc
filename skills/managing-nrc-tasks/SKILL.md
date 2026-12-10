@@ -9,6 +9,8 @@ Manages NRC tasks, reminders and appointments with the `nrc` CLI, including both
 
 Use this skill when asked to create, update, list, filter, summarize, or explain NRC tasks or reminders.
 
+For a task shared in the customer portal, use `nrc project task` instead. Internal task project labels and slice membership do not publish tasks. The repository skill `managing-nrc-projects` covers shared task commands and access grants.
+
 When exact flags, unsupported options, or JSON field names matter, read `reference/cli-contract.md` before running commands.
 
 If an `nrc` command returns usage text, `unknown flag`, or `unknown command`, stop and read the relevant `--help` or `reference/cli-contract.md`, then retry with the supported command shape. Do not guess at alternate flags or subcommands.
