@@ -1,6 +1,7 @@
 package protocol_fuzz
 
 import pr "../../protocol"
+import "core:encoding/endian"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -8,8 +9,8 @@ import "core:strings"
 // The corpus is generated from the protocol package's own serializers and
 // write_* helpers and re-parsed before it is written. A serializer/parser drift
 // therefore fails the generator loudly instead of silently producing seeds that
-// never reach a handler. Every request, transaction body and response below goes
-// through a serializer; this file carries no wire layout of its own.
+// never reach a handler. Where only other clients encode a request, the seed
+// supplies a representative wire frame for the same production decoder.
 
 SEED_DIR_FLAG :: "-nrc-write-seeds="
 MAX_SEED_BYTES :: 64 * 1024
@@ -572,6 +573,13 @@ build_request_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	n = pr.serializeReviewRequest({op = "get", form_id = "9007199254740993"}, 0x01020304, buf)
 	assert(n > 0)
 	add_seed(seeds, "review_get", buf[:n])
+
+	// Customer project requests are produced by Go and JS, not an Odin serializer.
+	project := bstr(`{"op":"task_update","project_id":"9007199254740993","task_id":"42","if_revision":"2","title":"Review \"α\"","tags":["A","B"]}`)
+	endian.put_u16(buf, .Big, u16(pr.Opcode.C_CustomerProject))
+	copy(buf[2:], project)
+	endian.put_u32(buf[2 + len(project):], .Big, 0x01020304)
+	add_seed(seeds, "customer_project_task_update", buf[:6 + len(project)])
 
 	n = pr.serializeListIncidentsRequest({correlation_id = 0x01020304, limit = 16}, buf)
 	assert(n > 0)

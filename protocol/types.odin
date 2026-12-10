@@ -114,6 +114,8 @@ Opcode :: enum u16 {
 	S_PortalAccount = 183,
 	C_ListIncidents = 79,
 	S_IncidentPage = 184,
+	C_CustomerProject = 80,
+	S_CustomerProject = 185,
 
 	// Tasks/Kanban (Server -> Client)
 	S_TaskCreated = 130,
