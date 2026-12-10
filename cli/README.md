@@ -35,6 +35,32 @@ Rooms and DMs are chat-only. All stored work belongs to the configured workspace
 Changing chat rooms does not change the tasks, notes or other records you see.
 Use `--room` only for chat commands, not for data or graph commands.
 
+## Shared customer projects
+
+`nrc project` operates on the same records as **Meine Projekte** in the customer portal. Projects are separate from internal slices, tasks and tickets. A staff user creates a project for a company, then grants access to individual portal accounts from that company. `project directory` lists colleagues who have opened the project's workspace project register. `staff-add` names a colleague for a project; `staff-remove` withdraws that nomination. Use a key from `project assignees` to assign a task to a named colleague or an active portal member. Assignment grants no access.
+
+A company with projects cannot be deleted. Revoking an account removes its project access without deleting shared work. A link to a ticket or review does not grant access to that record; the portal lists only links the member can follow, including tickets shared through a current ticket group.
+
+```sh
+nrc project create 42 'Website launch'
+nrc project grant 1 17
+nrc project task create 1 'Review homepage' --tags web,review --urgent
+nrc project directory 1
+nrc project staff-add 1 nrc:3
+nrc project assignees 1
+nrc project attention
+nrc project calendar 2026-12-01 2027-01-01
+nrc project task update 1 1 --status in-progress --assignee nrc:3 --due-date 2026-12-18
+nrc project task comment 1 1 'The new draft is ready.'
+nrc project task attach 1 1 ./draft.pdf
+nrc project task link 1 1 review 28
+nrc project task list 1 --urgent-only
+```
+
+Replace example IDs with the IDs returned by your workspace. `project task update` reads the task, changes only the fields you supply, and submits the result against the revision it read. For automation, pass the revision from `task get` as `--if-revision` to reject changes since your own read. `comments`, `files` and `links` read the task's related records.
+
+In the Go wire API, `CustomerProjectRequest{Op: "task_update"}` sends a replacement, not a patch. Copy the title, description, status, urgency, tags, assignee and due date from `task_get`, set `IfRevision` to that task's revision, then apply your edits. Use `EncodeCustomerProjectRequest` and `DecodeCustomerProjectResponse` in `protocol-go`; check the response correlation and status. If a write loses its reply, inspect the current state before submitting it again.
+
 ## Review forms and runs
 
 `nrc review` manages [standalone reviews](../docs/REVIEWS.md) as authenticated

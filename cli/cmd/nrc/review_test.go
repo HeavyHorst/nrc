@@ -22,7 +22,7 @@ import (
 
 const reviewFixtureDraft = `{"version":1,"title":"Review","build":"v1","points":[{"id":"9007199254740993","section":"Login","question":"Works?"},{"id":"2","question":"Still open?"}]}`
 
-func reviewCLI(t *testing.T, url string) (string, func(string, string, ...string) []byte) {
+func commandCLI(t *testing.T, command, url string) (string, func(string, string, ...string) []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	binaryPath := filepath.Join(dir, "nrc")
@@ -30,13 +30,13 @@ func reviewCLI(t *testing.T, url string) (string, func(string, string, ...string
 		t.Fatalf("build: %v\n%s", err, b)
 	}
 	t.Setenv("HOME", dir)
-	cfg := config.Config{Server: strings.TrimRight(url, "/") + "/", WorkspaceID: fmt.Sprintf("cli-review-%d", time.Now().UnixNano())}
+	cfg := config.Config{Server: strings.TrimRight(url, "/") + "/", WorkspaceID: fmt.Sprintf("cli-%s-%d", command, time.Now().UnixNano())}
 	if err := cfg.Save(); err != nil {
 		t.Fatal(err)
 	}
 	return dir, func(stdin, wantCode string, args ...string) []byte {
 		t.Helper()
-		cmd := exec.Command(binaryPath, append([]string{"review"}, args...)...)
+		cmd := exec.Command(binaryPath, append([]string{command}, args...)...)
 		cmd.Stdin = strings.NewReader(stdin)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
@@ -90,7 +90,7 @@ func TestReviewCLIRejectsUnsafeInputAndDoesNotReplay(t *testing.T) {
 		// A disconnect after consuming the write could hide a committed result.
 	}))
 	defer server.Close()
-	_, run := reviewCLI(t, "ws"+strings.TrimPrefix(server.URL, "http"))
+	_, run := commandCLI(t, "review", "ws"+strings.TrimPrefix(server.URL, "http"))
 	run("", "invalid_argument", "release", "1")
 	run("", "invalid_argument", "delete-draft", "1", "--if-revision", "2", "--yes=false")
 	run("", "invalid_argument", "run", "create", "1", "--if-released-at", "", "--kind", "qa", "--label", "QA")
@@ -113,7 +113,7 @@ func TestReviewCLIRealServer(t *testing.T) {
 	if url == "" {
 		t.Skip("requires disposable fixture")
 	}
-	dir, run := reviewCLI(t, url)
+	dir, run := commandCLI(t, "review", url)
 	path := filepath.Join(dir, "draft.json")
 	if err := os.WriteFile(path, []byte(reviewFixtureDraft), 0600); err != nil {
 		t.Fatal(err)

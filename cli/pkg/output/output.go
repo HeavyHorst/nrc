@@ -78,7 +78,7 @@ func HasFieldProjection() bool { return len(fields) != 0 }
 // Envelope keys whose arrays take item projection for --fields. A list command
 // that invents a new envelope key must be added here, or --fields falls through
 // to projecting the envelope itself and rejects every item field.
-var collectionKeys = []string{"tasks", "notes", "rooms", "users", "results", "edges", "reminders", "appointments", "entries", "projects", "tags", "slices", "members", "events", "gaps", "accounts"}
+var collectionKeys = []string{"tasks", "notes", "rooms", "users", "results", "edges", "reminders", "appointments", "entries", "projects", "tags", "slices", "members", "events", "gaps", "accounts", "comments", "links", "files", "groups"}
 
 func fieldSet(names ...string) map[string]bool {
 	s := make(map[string]bool, len(names))
@@ -146,6 +146,9 @@ func envelopeValueType(v any, key string) reflect.Type {
 	}
 	if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
 		value := rv.MapIndex(reflect.ValueOf(key).Convert(rv.Type().Key()))
+		if value.IsValid() && value.Kind() == reflect.Interface {
+			value = value.Elem()
+		}
 		if value.IsValid() {
 			return value.Type()
 		}
