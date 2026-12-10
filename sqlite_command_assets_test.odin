@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
-import hgl "hegel"
 import pr "protocol"
 import sql "sqlite"
 import db "workspace_db"
@@ -98,24 +97,23 @@ sqlite_command_asset_check :: proc(store: ^db.Store, a: pr.Asset, exists: bool, 
 	return ""
 }
 
-prop_sqlite_command_assets :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Result {
+sqlite_command_asset_rotation :: proc(rotation: int) -> string {
 	dir, err := os.make_directory_temp("", "nrc-command-assets-*", context.allocator)
-	if err != nil do return hgl.interesting("temporary directory")
+	if err != nil do return "temporary directory"
 	defer {os.remove_all(dir); delete(dir)}
 	name := fmt.aprintf("%s/model.db", dir); defer delete(name)
 	path := strings.clone_to_cstring(name); defer delete(path)
 	store, rc := db.open(path, true)
-	if rc != sql.OK do return hgl.interesting("open assets database")
+	if rc != sql.OK do return "open assets database"
 	defer db.close(&store)
-	rotation, e := hgl.draw_i64(tc, 0, 13); if e == .Stop_Test do return hgl.abort(); if e != nil do return hgl.interesting("draw asset order")
 	buffer: [8192]byte
 	// Stable Ticket parent makes TicketEntry valid regardless of type order.
 	n := pr.serializeTransactionAssetCreate({asset_type = .Ticket, preview = transmute([]byte)sqlite_command_asset_preview(.Ticket)}, buffer[:])
-	if why := sqlite_command_model_apply(&store, "assets", 100, {{.AssetCreate, buffer[:n]}}, {1}); why != "" do return hgl.interesting(why)
+	if why := sqlite_command_model_apply(&store, "assets", 100, {{.AssetCreate, buffer[:n]}}, {1}); why != "" do return why
 	floor: u64 = 1
 	coverage: [14]u16
 	for offset in 0 ..< 14 {
-		index := (offset + int(rotation)) % 14
+		index := (offset + rotation) % 14
 		kind := pr.AssetType(index + 1)
 		preview := sqlite_command_asset_preview(kind)
 		changed, allocated := strings.replace_all(preview, "First", "Second"); defer {if allocated do delete(changed)}
@@ -139,27 +137,27 @@ prop_sqlite_command_assets :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 			payload         = m.payload,
 			payload_raw_len = m.payload_raw_len,
 		}
-		n = pr.serializeTransactionAssetCreate(create, buffer[:]); if n <= 0 do return hgl.interesting("serialize asset type")
+		n = pr.serializeTransactionAssetCreate(create, buffer[:]); if n <= 0 do return "serialize asset type"
 		forbidden := kind == .Agenda || kind == .RoomMapping
 		ids := [1]u64{m.asset_id}
-		if why := sqlite_command_model_apply(&store, "assets", 100, {{.AssetCreate, buffer[:n]}}, ids[:forbidden ? 0 : 1], forbidden ? 0 : max(u16)); why != "" do return hgl.interesting(why)
+		if why := sqlite_command_model_apply(&store, "assets", 100, {{.AssetCreate, buffer[:n]}}, ids[:forbidden ? 0 : 1], forbidden ? 0 : max(u16)); why != "" do return why
 		if forbidden {
-			if why := sqlite_command_asset_check(&store, m, false, floor); why != "" do return hgl.interesting(why)
-			if why := sqlite_command_special_asset_create(&store, kind, m.asset_id); why != "" do return hgl.interesting(why)
+			if why := sqlite_command_asset_check(&store, m, false, floor); why != "" do return why
+			if why := sqlite_command_special_asset_create(&store, kind, m.asset_id); why != "" do return why
 		}
 		floor += 1
-		if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return hgl.interesting(why)
+		if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return why
 		coverage[index] |= 1
 		if forbidden {
-			if why := sqlite_command_special_asset_create(&store, kind, m.asset_id); why != "" do return hgl.interesting(why)
+			if why := sqlite_command_special_asset_create(&store, kind, m.asset_id); why != "" do return why
 			if kind == .Agenda do m.updated_at += 1
-			if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return hgl.interesting(why)
+			if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return why
 			if kind == .RoomMapping {
 				s: ^sql.Statement
-				if sql.prepare_v2(store.db, "SELECT count(*) FROM room_mappings WHERE workspace=x'617373657473' AND name=x'4d4f44454c2d524f4f4d'", -1, &s, nil) != sql.OK do return hgl.interesting("prepare room mapping")
+				if sql.prepare_v2(store.db, "SELECT count(*) FROM room_mappings WHERE workspace=x'617373657473' AND name=x'4d4f44454c2d524f4f4d'", -1, &s, nil) != sql.OK do return "prepare room mapping"
 				unique := sql.step(s) == sql.ROW && sql.column_int64(s, 0) == 1
 				sql.finalize(s)
-				if !unique do return hgl.interesting("room mapping not unique")
+				if !unique do return "room mapping not unique"
 			}
 		}
 		for step in 0 ..< 9 {
@@ -198,44 +196,45 @@ prop_sqlite_command_assets :: proc(tc: ^hgl.Test_Case, _: rawptr) -> hgl.Body_Re
 				p.preview = transmute([]byte)preview; p.payload = transmute([]byte)payload; p.payload_raw_len = u32(len(payload))
 				next.preview = p.preview; next.payload = p.payload; next.payload_raw_len = p.payload_raw_len
 			}
-			n = pr.serializeTransactionAssetPatch(p, buffer[:]); if n <= 0 do return hgl.interesting("serialize asset patch")
+			n = pr.serializeTransactionAssetPatch(p, buffer[:]); if n <= 0 do return "serialize asset patch"
 			// Bypass serializer checks to send malformed encoding / Plain length
 			// through the same command boundary used by actual clients.
 			if step == 6 do buffer[29] = 255
 			if step == 7 do endian.put_u32(buffer[30:], .Big, 1)
-			if why := sqlite_command_model_apply(&store, "assets", m.updated_at - 2, {{.AssetPatch, buffer[:n]}}, ids[:accepted ? 1 : 0], accepted ? max(u16) : 0, actor); why != "" do return hgl.interesting(why)
+			if why := sqlite_command_model_apply(&store, "assets", m.updated_at - 2, {{.AssetPatch, buffer[:n]}}, ids[:accepted ? 1 : 0], accepted ? max(u16) : 0, actor); why != "" do return why
 			if accepted {next.updated_at = m.updated_at + 1; m = next}
-			if db.close(&store) != sql.OK do return hgl.interesting("close assets")
-			store, rc = db.open(path); if rc != sql.OK do return hgl.interesting("reopen assets")
-			if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return hgl.interesting(why)
+			if db.close(&store) != sql.OK do return "close assets"
+			store, rc = db.open(path); if rc != sql.OK do return "reopen assets"
+			if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return why
 			coverage[index] |= u16(1 << uint(step + 1))
 		}
 		n = pr.serializeTransactionDelete({entity = {.Existing, .Asset, m.asset_id}}, buffer[:], .Asset)
 		immutable := kind == .RoomMapping
 		if kind == .Reminder || kind == .Appointment {
-			if why := sqlite_command_model_apply(&store, "assets", m.updated_at + 1, {{.AssetDelete, buffer[:n]}}, nil, 0, "bob"); why != "" do return hgl.interesting(why)
-			if db.close(&store) != sql.OK do return hgl.interesting("close rejected delete")
-			store, rc = db.open(path); if rc != sql.OK do return hgl.interesting("reopen rejected delete")
-			if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return hgl.interesting(why)
+			if why := sqlite_command_model_apply(&store, "assets", m.updated_at + 1, {{.AssetDelete, buffer[:n]}}, nil, 0, "bob"); why != "" do return why
+			if db.close(&store) != sql.OK do return "close rejected delete"
+			store, rc = db.open(path); if rc != sql.OK do return "reopen rejected delete"
+			if why := sqlite_command_asset_check(&store, m, true, floor); why != "" do return why
 			coverage[index] |= 2048
 		}
-		if why := sqlite_command_model_apply(&store, "assets", m.updated_at + 1, {{.AssetDelete, buffer[:n]}}, ids[:immutable ? 0 : 1], immutable ? 0 : max(u16)); why != "" do return hgl.interesting(why)
-		if why := sqlite_command_asset_check(&store, m, immutable, floor); why != "" do return hgl.interesting(why)
+		if why := sqlite_command_model_apply(&store, "assets", m.updated_at + 1, {{.AssetDelete, buffer[:n]}}, ids[:immutable ? 0 : 1], immutable ? 0 : max(u16)); why != "" do return why
+		if why := sqlite_command_asset_check(&store, m, immutable, floor); why != "" do return why
 		coverage[index] |= 1024
 	}
 	for covered, index in coverage {
 		kind := pr.AssetType(index + 1)
 		expected: u16 = kind == .Reminder || kind == .Appointment ? 4095 : 2047
-		if covered != expected do return hgl.interesting("missing mandatory AssetType case")
+		if covered != expected do return "missing mandatory AssetType case"
 	}
-	return hgl.valid()
+	return ""
 }
 
 @(test)
-test_hegel_sqlite_command_assets :: proc(t: ^testing.T) {
-	if !hgl.can_run() do return
-	result, err := hgl.run(prop_sqlite_command_assets, nil, {test_cases = 20})
-	testing.expectf(t, err == nil && result.passed, "Asset command type coverage: %v", err)
+test_sqlite_command_asset_rotations :: proc(t: ^testing.T) {
+	for rotation in 0 ..< 14 {
+		why := sqlite_command_asset_rotation(rotation)
+		if !testing.expectf(t, why == "", "Asset command rotation %d: %s", rotation, why) do return
+	}
 }
 
 @(test)
