@@ -216,6 +216,9 @@ func formReturnPath(path string) string {
 		return path
 	}
 	parts := strings.Split(path, "/")
+	if len(parts) == 3 && parts[1] == "projekte" && parts[2] != "" && decimal(parts[2]) {
+		return path
+	}
 	if len(parts) == 4 && parts[2] != "" && decimal(parts[2]) {
 		if (parts[1] == "tickets" && parts[3] == "reply") ||
 			(parts[1] == "abnahmen" && (parts[3] == "answer" || parts[3] == "preview" || parts[3] == "close")) {

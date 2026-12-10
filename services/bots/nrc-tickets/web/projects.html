@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meine Projekte · {{.Branding.Brand}}</title><link rel="stylesheet" href="{{.Branding.StyleURL}}">{{if .ProjectID}}<script src="{{choicesURL}}" defer></script>{{end}}</head><body class="account-page">
+<header><a class="brand" href="/">{{if .Branding.Logo}}<img src="{{.Branding.LogoURL}}" alt="">{{end}}<span>{{.Branding.Brand}}</span></a>
+<nav class="account-nav" aria-label="Hauptnavigation"><a href="/">Meine Anfragen</a><a href="/projekte" aria-current="page">Meine Projekte</a><a href="/abnahmen">Meine Abnahmen</a><a href="/konto">Mein Konto</a><form method="post" action="/logout"><button>Abmelden</button></form></nav></header>
+<main>{{if .ProjectID}}
+<a href="/projekte">← Meine Projekte</a>
+{{if .Draft}}<p><a href="{{.ListURL}}">← {{.Title}}</a></p><h1>{{if .Draft.ID}}Aufgabe bearbeiten{{else}}Aufgabe anlegen{{end}}</h1>{{template "editor" .Draft}}
+{{else if .TaskID}}<p><a href="{{.ListURL}}">← Projektaufgaben</a></p>{{range .Tasks}}<h1>{{.Title}}</h1><p class="body">{{.Description}}</p>{{template "task" (form . $)}}{{end}}
+<h2 id="kommentare">Kommentare</h2>{{if .After}}<a href="?aufgabe={{.TaskID}}{{if .Origin}}&amp;liste={{.Origin}}{{end}}#kommentare">Zur ersten Kommentarseite</a>{{end}}{{range .Comments}}<article id="kommentar-{{.ID}}"><strong>{{.Author}}</strong><p class="body">{{.Body}}</p></article>{{else}}<p>Noch keine Kommentare.</p>{{end}}
+<form method="post" action="/projekte/{{.ProjectID}}">{{template "origin" .}}<input type="hidden" name="task_id" value="{{.TaskID}}"><input type="hidden" name="comment_after" value="{{.After}}"><label>Kommentar für alle Projektmitglieder <textarea name="comment" required maxlength="4096" {{if .CommentError}}aria-invalid="true" aria-describedby="comment-error" autofocus{{end}}>
+{{.CommentDraft}}</textarea></label>{{with .CommentError}}<p id="comment-error" class="login-error" role="alert">{{.}}</p>{{end}}<button>Kommentar senden</button></form>
+<h2>Verknüpfungen</h2><ul>{{range .Links}}<li>{{if eq .Kind "ticket"}}<a href="/tickets/{{.ID}}">Ticket #{{.ID}}</a>{{else}}<a href="/abnahmen/{{.ID}}">Abnahme #{{.ID}}</a>{{end}}</li>{{else}}<li>Keine sichtbaren Verknüpfungen.</li>{{end}}</ul>
+<h2>Anhänge</h2><ul>{{range .Files}}<li><a href="?aufgabe={{$.TaskID}}&amp;datei={{.FileID}}" download>{{.Filename}}</a> ({{.Size}} Byte)</li>{{else}}<li>Keine Anhänge.</li>{{end}}</ul>
+<form method="post" enctype="multipart/form-data" action="?aufgabe={{.TaskID}}&amp;datei=neu{{if .Origin}}&amp;liste={{.Origin}}{{end}}"><label>Datei <input type="file" name="file" required></label><button>Datei anhängen</button></form>
+{{else}}<div class="project-hero"><div><span class="requests-kicker">Gemeinsames Projekt</span><h1>{{.Title}}</h1></div>
+<details id="neue-aufgabe" {{if .NewTaskGroup}}open{{end}}><summary class="button">Aufgabe anlegen</summary><form method="post" action="/projekte/{{.ProjectID}}">
+{{template "origin" .}}
+<label>Titel <input name="title" required maxlength="256"></label>
+<label>Gruppe <select name="group_id" data-choices="groups"><option value="0">Ohne Gruppe</option>{{range .Groups}}{{if eq .ID $.NewTaskGroup}}<option value="{{.ID}}" selected>{{.Title}}</option>{{end}}{{end}}</select></label>
+<label>Beschreibung <textarea name="description" maxlength="4096"></textarea></label>
+<label>Tags (durch Komma getrennt) <input name="tags"></label>
+<label>Verantwortlich <select name="assignee" data-choices="assignees"><option value="">Nicht zugewiesen</option></select></label><label>Fällig am <input name="due_date" type="date"></label>
+<label><input type="checkbox" name="urgent" value="1"> Dringend</label><button>Aufgabe anlegen</button> {{template "picker"}}
+</form></details></div>
+{{if .Manage}}<a href="?">← Projektaufgaben</a><h2>Gruppen verwalten</h2>{{if .After}}<a href="?verwaltung=1">Zur ersten Gruppenseite</a>{{end}}
+{{if .GroupUnavailable}}<p class="login-error" role="alert">Die Gruppe ist hier nicht mehr verfügbar. Der neue Name wurde nicht gespeichert.</p>{{end}}
+<form method="post" action="/projekte/{{.ProjectID}}"><input type="hidden" name="manage_after" value="{{.After}}"><label>Neue Gruppe <input name="title" required maxlength="256" {{if and .GroupError (not .GroupField)}}value="{{.GroupDraft}}" aria-invalid="true" aria-describedby="group-error" autofocus{{end}}></label>{{if not .GroupField}}{{template "group-error" .}}{{end}}<button name="group_action" value="create">Gruppe anlegen</button></form>
+{{range .Groups}}<form method="post" action="/projekte/{{$.ProjectID}}"><input type="hidden" name="manage_after" value="{{$.After}}"><input type="hidden" name="group_id" value="{{.ID}}"><label>Gruppenname <input name="title" required maxlength="256" {{if eq $.GroupField .ID}}value="{{$.GroupDraft}}" aria-invalid="true" aria-describedby="group-error" autofocus{{else}}value="{{.Title}}"{{end}}></label>{{if eq $.GroupField .ID}}{{template "group-error" $}}{{end}}<button name="group_action" value="rename">Umbenennen</button><button name="group_action" value="delete" formnovalidate>Gruppe auflösen</button> <a href="?verwaltung=1&amp;nach={{$.After}}&amp;neue_aufgabe={{.ID}}#neue-aufgabe">Aufgabe in dieser Gruppe anlegen</a></form>{{end}}
+{{if .Groups}}<p>Beim Auflösen einer Gruppe bleiben ihre Aufgaben im Projekt.</p>{{end}}{{else}}<a href="?verwaltung=1">Gruppen verwalten</a>
+<nav class="ticket-tabs" aria-label="Aufgabenansicht"><a href="?ansicht=liste&amp;filter={{.Filter}}"{{if ne .View "board"}} aria-current="page"{{end}}>Liste</a><a href="?ansicht=board&amp;filter={{.Filter}}"{{if eq .View "board"}} aria-current="page"{{end}}>Board</a></nav>
+<div class="project-tools"><h2>{{if .View}}Aufgabenboard{{else}}Aufgabenliste{{end}}</h2><nav aria-label="Aufgaben filtern"><a href="?ansicht={{.View}}" {{if not .Filter}}aria-current="true"{{end}}>Alle</a><a href="?ansicht={{.View}}&amp;filter=meine" {{if eq .Filter "meine"}}aria-current="true"{{end}}>Meine Aufgaben</a><a href="?ansicht={{.View}}&amp;filter=dringend" {{if eq .Filter "dringend"}}aria-current="true"{{end}}>Dringend</a></nav></div>
+{{if eq .View "board"}}<div class="project-board">{{range $i, $column := .Columns}}<section><h2>{{index $.Labels $i}}</h2>{{range $column}}{{template "task" (form . $)}}{{else}}<p>Keine Aufgaben{{if or $.After $.Cursor}} auf dieser Seite{{end}}</p>{{end}}</section>{{end}}</div>
+{{else}}<div class="project-cols" aria-hidden="true"><span>Aufgabe</span><span>Status</span><span>Zuständig</span><span>Frist</span></div>
+{{range .Groups}}{{$rows := index $.GroupTasks .ID}}{{if $rows}}<details class="project-list-group" open><summary>{{.Title}} <small>{{.DoneCount}}/{{total .}} erledigt {{if total .}}<progress aria-label="Erledigte Aufgaben" value="{{.DoneCount}}" max="{{total .}}"></progress>{{end}}</small></summary>{{range $rows}}{{template "row" (form . $)}}{{end}}<a class="group-add" href="?filter={{$.Filter}}&amp;nach={{$.After}}&amp;neue_aufgabe={{.ID}}#neue-aufgabe">Aufgabe in dieser Gruppe anlegen</a></details>{{end}}{{end}}
+{{with index .GroupTasks ""}}<details class="project-list-group" open><summary>Ohne Gruppe</summary>{{range .}}{{template "row" (form . $)}}{{end}}</details>{{end}}
+{{if not .Tasks}}<p>Keine passenden Aufgaben.{{if .Filter}} <a href="?ansicht=liste">Alle Aufgaben anzeigen</a>{{end}}</p>{{end}}{{end}}{{end}}
+{{end}}{{else}}<h1>Meine Projekte</h1><ul>{{range .Projects}}<li><a href="/projekte/{{.ID}}">{{.Title}}</a></li>{{else}}<li>Keine Projekte auf dieser Seite.</li>{{end}}</ul>{{end}}
+{{if .Cursor}}<p><a href="?nach={{.Cursor}}{{if .Manage}}&amp;verwaltung=1{{end}}{{if .TaskID}}&amp;aufgabe={{.TaskID}}{{if .Origin}}&amp;liste={{.Origin}}{{end}}{{end}}{{if .View}}&amp;ansicht=board{{end}}{{if .Filter}}&amp;filter={{.Filter}}{{end}}">Nächste Seite →</a></p>{{end}}
+</main></body></html>
+
+{{define "origin"}}{{if .Origin}}<input type="hidden" name="liste" value="{{.Origin}}">{{end}}{{end}}
+{{define "group-error"}}{{with .GroupError}}<p id="group-error" class="login-error" role="alert">{{.}}</p>{{end}}{{end}}
+{{define "row"}}<a class="project-row" href="?aufgabe={{.ID}}{{if .Origin}}&amp;liste={{.Origin}}{{end}}"><span><strong>{{.Title}}</strong><span class="project-tags">{{if .Urgent}}<b>! Dringend</b>{{end}}{{range .Tags}}<span>{{.}}</span>{{end}}</span></span>
+<span class="project-state state-{{.Status}}">{{if eq .Status 0}}Offen{{else if eq .Status 1}}In Arbeit{{else}}Erledigt{{end}}</span>
+<span class="project-owner">{{if .Name}}<i aria-hidden="true">{{initials .Name}}</i>{{.Name}}{{else}}Nicht zugewiesen{{end}}</span>
+<span class="project-due">{{if .DueDate}}<time datetime="{{.DueDate}}">{{date .DueDate}}</time>{{if ne .Status 2}}{{if lt .DueDate .Today}}<b>Überfällig</b>{{else if eq .DueDate .Today}}<b>Heute</b>{{end}}{{end}}{{else}}Ohne Frist{{end}}</span></a>{{end}}
+
+{{define "task"}}<details class="project-task"><summary>{{.Title}} · {{if eq .Status 0}}Offen{{else if eq .Status 1}}In Arbeit{{else}}Erledigt{{end}}{{if .Urgent}} · <strong>Dringend</strong>{{end}}{{range .Tags}} · {{.}}{{end}}</summary>
+{{template "editor" .}}</details>{{end}}
+{{define "picker"}}<button name="picker" value="open" formnovalidate>Gruppe und Person auswählen</button>{{end}}
+{{define "editor"}}
+<form method="post" action="?">
+{{template "origin" .}}{{if and .ID (not .Picker)}}<a href="?aufgabe={{.ID}}{{if .Origin}}&amp;liste={{.Origin}}{{end}}">Aufgabe und Kommentare öffnen</a>{{end}}
+<input type="hidden" name="task_id" value="{{.ID}}"><input type="hidden" name="if_revision" value="{{.Revision}}">
+<label>Titel <input name="title" required maxlength="256" value="{{.Title}}" {{if .Errors.title}}aria-invalid="true" aria-describedby="title-error"{{end}}></label>{{with .Errors.title}}<p id="title-error" class="login-error" role="alert">{{.}}</p>{{end}}
+<label>Gruppe <select name="group_id" {{if not .Picker}}data-choices="groups"{{end}}><option value="0">Ohne Gruppe</option>{{range .Groups}}{{if or $.Picker (eq .ID $.GroupID)}}<option value="{{.ID}}" {{if eq .ID $.GroupID}}selected{{end}}>{{.Title}}</option>{{end}}{{end}}</select></label>
+{{if .Picker}}<input type="hidden" name="groups_after" value="{{.GroupsAfter}}">{{if .NextGroups}}<button name="picker" value="groups/{{.NextGroups}}" formnovalidate>Weitere Gruppen laden</button>{{end}}{{if .GroupsAfter}}<button name="picker" value="groups/" formnovalidate>Erste Gruppenseite</button>{{end}}{{end}}
+<label>Beschreibung <textarea name="description" maxlength="4096" {{if .Errors.description}}aria-invalid="true" aria-describedby="description-error"{{end}}>
+{{.Description}}</textarea></label>{{with .Errors.description}}<p id="description-error" class="login-error" role="alert">{{.}}</p>{{end}}
+<label>Tags (durch Komma getrennt) <input name="tags" value="{{join .Tags ", "}}" {{if .Errors.tags}}aria-invalid="true" aria-describedby="tags-error"{{end}}></label>{{with .Errors.tags}}<p id="tags-error" class="login-error" role="alert">{{.}}</p>{{end}}
+<label>Verantwortlich <select name="assignee" {{if not .Picker}}data-choices="assignees"{{end}}><option value="">Nicht zugewiesen</option>{{if .Picker}}{{range .People}}<option value="{{.Key}}" {{if eq .Key $.Assignee}}selected{{end}}>{{.Name}}</option>{{end}}{{else if .Assignee}}<option value="{{.Assignee}}" selected>{{.Name}}</option>{{end}}</select></label>
+{{if .Picker}}<input type="hidden" name="people_after" value="{{.PeopleAfter}}">{{if .NextPeople}}<button name="picker" value="assignees/{{.NextPeople}}" formnovalidate>Weitere Personen laden</button>{{end}}{{if .PeopleAfter}}<button name="picker" value="assignees/" formnovalidate>Erste Personenseite</button>{{end}}{{end}}
+<label>Fällig am <input name="due_date" type="date" value="{{.DueDate}}"></label>
+{{if .ID}}<label>Status <select name="status"><option value="0" {{if eq .Status 0}}selected{{end}}>Offen</option><option value="1" {{if eq .Status 1}}selected{{end}}>In Arbeit</option><option value="2" {{if eq .Status 2}}selected{{end}}>Erledigt</option></select></label>{{end}}
+<label><input type="checkbox" name="urgent" value="1" {{if .Urgent}}checked{{end}}> Dringend</label><button>{{if .ID}}Speichern{{else}}Aufgabe anlegen{{end}}</button> {{if not .Picker}}{{template "picker"}}{{end}}
+</form>{{end}}

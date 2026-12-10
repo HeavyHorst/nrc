@@ -219,6 +219,7 @@ func TestLostSessionReturnsToUnsubmittedForm(t *testing.T) {
 	s = &portal{source: s.source, accounts: s.accounts, origin: s.origin}
 	const warning = "Ihre Eingaben wurden nicht gespeichert."
 	for path, destination := range map[string]string{
+		"/projekte/7": "/projekte/7", "/projekte/7?aufgabe=21&datei=neu": "/projekte/7",
 		"/tickets": "/new", "/tickets/1/reply": "/tickets/1",
 		"/tickets/1/reply?status=waiting&q=%232&scope=team&sort=oldest&ignored=discard": "/tickets/1?q=%232&scope=team&sort=oldest&status=waiting",
 		"/tickets/1/reply?q=" + strings.Repeat("x", 2048):                               "/tickets/1",
