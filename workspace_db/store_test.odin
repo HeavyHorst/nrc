@@ -1014,6 +1014,7 @@ PRAGMA foreign_keys=ON;`,
 	if !testing.expect_value(t, begin(&store), sql.OK) do return
 	if !testing.expect_value(t, execute(&store, #load("ticket_search_rank.sql", string)), sql.OK) do return
 	if !testing.expect_value(t, execute(&store, #load("customer_projects.sql", string)), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, #load("project_inspector.sql", string)), sql.OK) do return
 	if !testing.expect_value(t, commit(&store), sql.OK) do return
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)

@@ -267,6 +267,17 @@ test_customer_project_migration_resumes_without_replacing_records :: proc(t: ^te
 		name := strings.clone_to_cstring(path); defer delete(name)
 		store, rc := db.open(name); assert(rc == sql.OK); defer db.close(&store)
 		assert(sql.exec(store.db, `INSERT INTO assets VALUES(x'77',x'0000000000000001',0,0,zeroblob(8),x'',1,1,0,0,x'',x'')`, nil, nil, nil) == sql.OK)
+		assert(
+			sql.exec(
+				store.db,
+				`DROP TRIGGER project_count_add; DROP TRIGGER project_count_remove; DROP TRIGGER project_count_change; DROP TRIGGER project_target_add; DROP TRIGGER project_target_remove; DROP TABLE customer_project_counts; DROP TABLE customer_project_targets;
+ DROP TRIGGER project_group_count_add; DROP TRIGGER project_group_count_remove; DROP TRIGGER project_group_count_change; DROP INDEX project_group_tasks; DROP INDEX project_group_urgent; DROP TABLE customer_project_groups; ALTER TABLE customer_project_tasks DROP COLUMN group_id; PRAGMA user_version=42`,
+				nil,
+				nil,
+				nil,
+			) ==
+			sql.OK,
+		)
 		if shard == 0 {
 			assert(
 				sql.exec(
@@ -283,9 +294,23 @@ test_customer_project_migration_resumes_without_replacing_records :: proc(t: ^te
 				sql.exec(store.db, `INSERT INTO customer_projects VALUES(x'77',x'0000000000000002',x'0000000000000001','Retained project')`, nil, nil, nil) ==
 				sql.OK,
 			)
+			assert(
+				sql.exec(
+					store.db,
+					`INSERT INTO customer_project_tasks SELECT workspace,id,id,1,'Upgrade','',2,0,'[]','','' FROM customer_projects;
+ INSERT INTO customer_project_links SELECT workspace,project_id,id,'ticket',id FROM customer_project_tasks`,
+					nil,
+					nil,
+					nil,
+				) ==
+				sql.OK,
+			)
 		}
 	}
-	if !testing.expect(t, sqlite_migrate_slice_name_search(dir, target = 42)) do return
+	first := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, 0); defer delete(first)
+	if !testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true, target = 42), i64(41)) do return
+	if !testing.expect_value(t, sqlite_slice_name_migration_shard(first, upgrade = true, target = 42), i64(42)) do return
+	if !testing.expect(t, sqlite_migrate_slice_name_search(dir, target = 43)) do return
 	for shard in ([2]int{0, 1}) {
 		path := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, shard); defer delete(path)
 		name := strings.clone_to_cstring(path); defer delete(name)
@@ -293,8 +318,14 @@ test_customer_project_migration_resumes_without_replacing_records :: proc(t: ^te
 		assets, arc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM assets WHERE workspace=x'77'")
 		projects, prc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM customer_projects WHERE title='Retained project'")
 		testing.expect(t, arc == sql.OK && assets == 1 && prc == sql.OK && projects == i64(shard))
+		counts, crc := sqlite_slice_name_migration_scalar(
+			store.db,
+			"SELECT count(*) FROM customer_project_counts WHERE open_count=0 AND active_count=0 AND done_count=1",
+		)
+		refs, rrc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM customer_project_targets WHERE direct=0 AND task_count=1")
+		testing.expect(t, crc == sql.OK && rrc == sql.OK && counts == i64(shard) && refs == i64(shard))
 		if shard ==
-		   1 {assert(sql.exec(store.db, "DROP VIEW customer_project_choices", nil, nil, nil) == sql.OK); testing.expect_value(t, sqlite_slice_name_migration_shard(path, preflight = true, target = 42), i64(0))}
+		   1 {assert(sql.exec(store.db, "DROP TRIGGER project_count_change", nil, nil, nil) == sql.OK); testing.expect_value(t, sqlite_slice_name_migration_shard(path, preflight = true, target = 43), i64(0))}
 	}
 }
 

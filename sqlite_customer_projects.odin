@@ -4,6 +4,7 @@ import "core:c"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem/virtual"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 import pr "protocol"
@@ -36,6 +37,15 @@ sqlite_execute_customer_project :: proc(store: ^db.Store, request: ^db.Request, 
 		} else if len(r.comments) > 1 {
 			r.comments = r.comments[:(len(r.comments) + 1) / 2]
 			r.cursor = r.comments[len(r.comments) - 1].id
+		} else if q.op == "project_links" && len(r.links) > 1 {
+			r.links = r.links[:(len(r.links) + 1) / 2]
+			r.cursor = r.links[len(r.links) - 1].id
+		} else if len(r.projects) > 1 {
+			r.projects = r.projects[:(len(r.projects) + 1) / 2]
+			r.cursor = r.projects[len(r.projects) - 1].id
+		} else if len(r.groups) > 1 {
+			r.groups = r.groups[:(len(r.groups) + 1) / 2]
+			r.cursor = r.groups[len(r.groups) - 1].id
 		} else {return sql.TOOBIG}
 		data, marshal_err = json.marshal(r)
 		if marshal_err != nil do return sql.ERROR
@@ -52,6 +62,7 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 	project, valid_project := pr.portal_account_id(q.project_id)
 	account: u64
 	if request.portal_account_bot {
+		if q.op == "project_links" || q.op == "project_link" || q.op == "project_unlink" {r.status = "forbidden"; return sql.OK}
 		revision: u64
 		account, _ = pr.portal_account_id(q.account_id)
 		revision, _ = pr.portal_account_id(q.account_revision)
@@ -78,14 +89,20 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 		if rc != sql.OK do return rc
 	}
 	if q.op == "list" {
-		query: cstring = `SELECT id,company_id,title FROM customer_projects WHERE workspace=?1 AND id>?2 ORDER BY id LIMIT 51`
+		COLUMNS :: `SELECT p.id,p.company_id,p.title,c.open_count,c.active_count,c.done_count `
+		COUNTS :: ` LEFT JOIN customer_project_counts c ON (c.workspace,c.project_id)=(p.workspace,p.id) `
+		query: cstring = COLUMNS + `FROM customer_projects p` + COUNTS + `WHERE p.workspace=?1 AND p.id>?2 ORDER BY p.id LIMIT 51`
 		values := [?]SQLite_Projection_Value{cursor, account}
 		count := 1
 		if account != 0 {
 			count = 2
-			query = `SELECT p.id,p.company_id,p.title FROM customer_project_members m
+			query =
+				COLUMNS +
+				`FROM customer_project_members m
  CROSS JOIN customer_projects p ON (p.workspace,p.id)=(m.workspace,m.project_id)
- JOIN portal_accounts a ON (a.workspace,a.id,a.company_id)=(m.workspace,m.account_id,p.company_id)
+ JOIN portal_accounts a ON (a.workspace,a.id,a.company_id)=(m.workspace,m.account_id,p.company_id)` +
+				COUNTS +
+				`
  WHERE m.workspace=?1 AND m.account_id=?3 AND m.project_id>?2 ORDER BY m.project_id LIMIT 51`
 		}
 		stmt, rc := sqlite_chronicle_statement(store, query, w, values[:count])
@@ -101,7 +118,14 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 			id, id_rc := sql.column_id(stmt, 0)
 			company, company_rc := sql.column_id(stmt, 1)
 			if id_rc != sql.OK || company_rc != sql.OK do return sql.CORRUPT
-			rows[n] = {fmt.aprintf("%d", id), fmt.aprintf("%d", company), strings.clone(string(sql.column_bytes_view(stmt, 2)))}
+			rows[n] = {
+				fmt.aprintf("%d", id),
+				fmt.aprintf("%d", company),
+				strings.clone(string(sql.column_bytes_view(stmt, 2))),
+				sql.column_int64(stmt, 3),
+				sql.column_int64(stmt, 4),
+				sql.column_int64(stmt, 5),
+			}
 			n += 1
 		}
 		r.projects = rows[:n]
@@ -138,13 +162,49 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 		if rc != sql.ROW do return rc
 		r.project_title = strings.clone(string(sql.column_bytes_view(stmt, 0)))
 	}
+	group: u64
+	if (q.op == "tasks" || q.op == "task_create" || q.op == "task_update") && q.group_id != "" && q.group_id != "0" {
+		ok: bool; group, ok = pr.portal_account_id(q.group_id); if !ok do return sql.OK
+		s, rc := sqlite_chronicle_statement(
+			store,
+			`SELECT 1 FROM customer_project_groups WHERE (workspace,project_id,id)=(?1,?2,?3) AND title IS NOT NULL`,
+			w,
+			{project, group},
+		); if rc != sql.OK do return rc
+		defer sql.finalize(s); rc = sql.step(s); if rc == sql.DONE {r.status = "not_found"; return sql.OK}; if rc != sql.ROW do return rc
+	}
 	switch q.op {
-	case "assignees", "directory":
-		query: cstring = `SELECT key,name FROM customer_project_choices WHERE workspace=?1 AND project_id=?2 AND key>CAST(?3 AS TEXT) ORDER BY key LIMIT 51`
-		if q.op == "directory" {
-			if account != 0 {r.status = "forbidden"; return sql.OK}
-			query = `SELECT 'nrc:'||id AS key,name FROM customer_project_people WHERE workspace=?1 AND ?2 IS NOT NULL AND ('nrc:'||id)>CAST(?3 AS TEXT) ORDER BY key LIMIT 51`
+	case "groups", "group_create", "group_rename", "group_delete":
+		return sqlite_customer_project_groups(store, w, project, cursor, q, r)
+	case "project_links", "project_link", "project_unlink":
+		return sqlite_customer_project_targets(store, w, project, cursor, q, r)
+	case "assignees":
+		staff_after: u64
+		portal_page := strings.has_prefix(q.cursor, "portal:")
+		if q.cursor != "" && !portal_page {
+			if !strings.has_prefix(q.cursor, "nrc:") do return sql.OK
+			ok: bool; staff_after, ok = pr.portal_account_id(q.cursor[4:]); if !ok || staff_after > u64(max(i64)) do return sql.OK
 		}
+		portal_after: u64
+		if portal_page {if len(q.cursor) != 23 do return sql.OK; ok: bool; portal_after, ok = strconv.parse_u64(q.cursor[7:], 16); if !ok do return sql.OK}
+		people := make(type_of(r.people), 50); n := 0
+		for is_portal in ([2]bool{false, true}) {
+			if portal_page && !is_portal do continue
+			query: cstring = `SELECT 'nrc:'||s.person,p.name FROM customer_project_staff s CROSS JOIN customer_project_people p ON (p.workspace,p.id)=(s.workspace,s.person) WHERE s.workspace=?1 AND s.project_id=?2 AND s.person>?3 ORDER BY s.person LIMIT 51`
+			after: SQLite_Projection_Value = i64(staff_after)
+			if is_portal {
+				query = `SELECT 'portal:'||lower(hex(m.account_id)),a.name FROM customer_project_members m CROSS JOIN portal_accounts a ON (a.workspace,a.id)=(m.workspace,m.account_id) WHERE m.workspace=?1 AND m.project_id=?2 AND m.account_id>?3 AND a.disabled=0 AND a.company_id=(SELECT company_id FROM customer_projects WHERE workspace=?1 AND id=?2) ORDER BY m.account_id LIMIT 51`
+				after = portal_after
+			}
+			s, rc := sqlite_chronicle_statement(store, query, w, {project, after}); if rc != sql.OK do return rc
+			defer sql.finalize(s)
+			for {rc = sql.step(s); if rc == sql.DONE do break; if rc != sql.ROW do return rc; if n == len(people) {r.cursor = people[n - 1].key; break}; people[n] = {strings.clone(string(sql.column_bytes_view(s, 0))), strings.clone(string(sql.column_bytes_view(s, 1)))}; n += 1}
+			if r.cursor != "" do break
+		}
+		r.people = people[:n]; r.status = "ok"; return sql.OK
+	case "directory":
+		if account != 0 {r.status = "forbidden"; return sql.OK}
+		query: cstring = `SELECT 'nrc:'||id AS key,name FROM customer_project_people WHERE workspace=?1 AND ?2 IS NOT NULL AND ('nrc:'||id)>CAST(?3 AS TEXT) ORDER BY key LIMIT 51`
 		stmt, rc := sqlite_chronicle_statement(store, query, w, {project, q.cursor}); if rc != sql.OK do return rc
 		defer sql.finalize(stmt)
 		people := make(type_of(r.people), 50); n := 0
@@ -345,7 +405,10 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 					}
 				}
 				id, irc := sql.column_id(s, 1); if irc != sql.OK do return irc
-				rows[n] = {strings.clone(string(sql.column_bytes_view(s, 0))), fmt.aprintf("%d", id)}; n += 1}
+				rows[n] = {
+					kind = strings.clone(string(sql.column_bytes_view(s, 0))),
+					id   = fmt.aprintf("%d", id),
+				}; n += 1}
 			r.links = rows[:n]
 		} else if q.op == "link" || q.op == "unlink" {
 			if account != 0 {r.status = "forbidden"; return sql.OK}
@@ -398,17 +461,36 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 		}
 		r.status = "ok"
 	case "tasks", "task_get":
-		TASK_COLUMNS :: `SELECT id,revision,title,description,status,urgent,tags,assignee,due_date FROM customer_project_tasks `
+		TASK_COLUMNS :: `SELECT id,revision,title,description,status,urgent,tags,assignee,due_date,group_id FROM customer_project_tasks `
 		SCOPE :: `WHERE (workspace,project_id)=(?1,?2)`
 		query: cstring = TASK_COLUMNS + SCOPE + ` AND id>?3 ORDER BY id LIMIT 21`
 		if q.urgent_only do query = TASK_COLUMNS + `INDEXED BY customer_project_urgent ` + SCOPE + ` AND urgent=1 AND id>?3 ORDER BY id LIMIT 21`
+		nargs := 2
+		if q.op == "tasks" && q.group_id != "" {
+			nargs = 3
+			query = TASK_COLUMNS + SCOPE + ` AND group_id=?4 AND id>?3 ORDER BY id LIMIT 21`
+			if q.urgent_only do query = TASK_COLUMNS + `INDEXED BY project_group_urgent ` + SCOPE + ` AND group_id=?4 AND urgent=1 AND id>?3 ORDER BY id LIMIT 21`
+		}
+		if q.op == "tasks" && q.assignee != "" {
+			ASSIGNED :: TASK_COLUMNS + `INDEXED BY customer_project_assigned ` + SCOPE
+			FILTER :: ` AND assignee=CAST(?5 AS TEXT) AND id>?3`
+			PAGE :: ` ORDER BY id LIMIT 21`
+			query = ASSIGNED + FILTER + PAGE
+			if q.urgent_only do query = ASSIGNED + FILTER + ` AND urgent=1` + PAGE
+			if q.group_id != "" {
+				query = ASSIGNED + FILTER + ` AND group_id=?4` + PAGE
+				if q.urgent_only do query = ASSIGNED + FILTER + ` AND group_id=?4 AND urgent=1` + PAGE
+			}
+			nargs = 4
+		}
 		if q.op == "task_get" {
 			ok: bool
 			cursor, ok = pr.portal_account_id(q.task_id)
 			if !ok do return sql.OK
 			query = TASK_COLUMNS + SCOPE + ` AND id=?3`
 		}
-		stmt, rc := sqlite_chronicle_statement(store, query, w, {project, cursor})
+		values := [?]SQLite_Projection_Value{project, cursor, group, q.assignee}
+		stmt, rc := sqlite_chronicle_statement(store, query, w, values[:nargs])
 		if rc != sql.OK do return rc
 		defer sql.finalize(stmt)
 		rows := make([]pr.Customer_Project_Task, 20)
@@ -420,6 +502,7 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 			if n == len(rows) {r.cursor = rows[n - 1].id; break}
 			id, id_rc := sql.column_id(stmt, 0)
 			if id_rc != sql.OK do return id_rc
+			group_id, grc := sql.column_id(stmt, 9); if grc != sql.OK do return grc
 			rows[n] = {
 				fmt.aprintf("%d", id),
 				fmt.aprintf("%d", sql.column_int64(stmt, 1)),
@@ -430,11 +513,50 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 				nil,
 				strings.clone(string(sql.column_bytes_view(stmt, 7))),
 				strings.clone(string(sql.column_bytes_view(stmt, 8))),
+				fmt.aprintf("%d", group_id),
 			}
 			if json.unmarshal(sql.column_bytes_view(stmt, 6), &rows[n].tags, spec = .JSON) != nil do return sql.CORRUPT
 			n += 1
 		}
 		r.tasks = rows[:n]
+		if account != 0 && n > 0 {
+			// Resolve labels for this portal page only. Each lookup uses the group's or member's key.
+			s, src := sqlite_chronicle_statement(
+				store,
+				`SELECT g.title,g.open_count,g.active_count,g.done_count,coalesce(u.name,a.name)
+ FROM customer_projects p
+ LEFT JOIN customer_project_groups g ON (g.workspace,g.project_id,g.id)=(p.workspace,p.id,?3)
+ LEFT JOIN customer_project_staff f ON (f.workspace,f.project_id,f.person)=(p.workspace,p.id,CAST(substr(?4,5) AS INTEGER)) AND CAST(?4 AS TEXT) LIKE 'nrc:%'
+ LEFT JOIN customer_project_people u ON (u.workspace,u.id)=(f.workspace,f.person)
+ LEFT JOIN customer_project_members m ON (m.workspace,m.project_id,m.account_id)=(p.workspace,p.id,?5)
+ LEFT JOIN portal_accounts a ON (a.workspace,a.id,a.company_id)=(m.workspace,m.account_id,p.company_id) AND a.disabled=0
+ WHERE (p.workspace,p.id)=(?1,?2)`,
+				w,
+				{project},
+			)
+			if src != sql.OK do return src
+			defer sql.finalize(s)
+			groups := make(type_of(r.groups), n); people := make(type_of(r.people), n)
+			ng, np := 0, 0
+			for row in r.tasks {
+				gid, _ := pr.portal_account_id(row.group_id)
+				sql.reset(s)
+				if rc = sql.bind_id(s, 3, gid); rc != sql.OK do return rc
+				if rc = sql.bind_bytes(s, 4, transmute([]byte)row.assignee); rc != sql.OK do return rc
+				member: u64; if strings.has_prefix(row.assignee, "portal:") {member, _ = strconv.parse_u64(row.assignee[7:], 16)}
+				if rc = sql.bind_id(s, 5, member); rc != sql.OK do return rc
+				rc = sql.step(s); if rc != sql.ROW do return rc
+				if title := string(sql.column_bytes_view(s, 0)); title != "" {
+					seen := false; for g in groups[:ng] {if g.id == row.group_id {seen = true; break}}
+					if !seen {groups[ng] = {row.group_id, strings.clone(title), sql.column_int64(s, 1), sql.column_int64(s, 2), sql.column_int64(s, 3)}; ng += 1}
+				}
+				if name := string(sql.column_bytes_view(s, 4)); name != "" {
+					seen := false; for person in people[:np] {if person.key == row.assignee {seen = true; break}}
+					if !seen {people[np] = {row.assignee, strings.clone(name)}; np += 1}
+				}
+			}
+			r.groups, r.people = groups[:ng], people[:np]
+		}
 		r.status = q.op == "task_get" && n == 0 ? "not_found" : "ok"
 	case "task_create", "task_update":
 		if !pr.review_text_valid(q.assignee, 128, false) do return sql.OK
@@ -473,9 +595,9 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 			if rc != sql.OK do return rc
 			rc = sqlite_chronicle_execute(
 				store,
-				`INSERT INTO customer_project_tasks VALUES(?1,?2,?3,1,CAST(?4 AS TEXT),CAST(?5 AS TEXT),0,?6,CAST(?7 AS TEXT),CAST(?8 AS TEXT),CAST(?9 AS TEXT))`,
+				`INSERT INTO customer_project_tasks VALUES(?1,?2,?3,1,CAST(?4 AS TEXT),CAST(?5 AS TEXT),0,?6,CAST(?7 AS TEXT),CAST(?8 AS TEXT),CAST(?9 AS TEXT),?10)`,
 				w,
-				{project, task, q.title, q.description, i64(q.urgent), tags, q.assignee, q.due_date},
+				{project, task, q.title, q.description, i64(q.urgent), tags, q.assignee, q.due_date, group},
 			)
 		} else {
 			valid: bool
@@ -484,10 +606,23 @@ sqlite_customer_project_dispatch :: proc(store: ^db.Store, request: ^db.Request,
 			if !valid || !ok || revision >= u64(max(i64)) do return sql.OK
 			rc = sqlite_chronicle_execute(
 				store,
-				`UPDATE customer_project_tasks SET revision=revision+1,title=CAST(?4 AS TEXT),description=CAST(?5 AS TEXT),status=?6,urgent=?7,tags=CAST(?9 AS TEXT),assignee=CAST(?10 AS TEXT),due_date=CAST(?11 AS TEXT)
+				`UPDATE customer_project_tasks SET revision=revision+1,title=CAST(?4 AS TEXT),description=CAST(?5 AS TEXT),status=?6,urgent=?7,tags=CAST(?9 AS TEXT),assignee=CAST(?10 AS TEXT),due_date=CAST(?11 AS TEXT),group_id=CASE WHEN ?12 THEN ?13 ELSE group_id END
  WHERE (workspace,project_id,id,revision)=(?1,?2,?3,?8)`,
 				w,
-				{project, task, q.title, q.description, i64(q.status), i64(q.urgent), i64(revision), tags, q.assignee, q.due_date},
+				{
+					project,
+					task,
+					q.title,
+					q.description,
+					i64(q.status),
+					i64(q.urgent),
+					i64(revision),
+					tags,
+					q.assignee,
+					q.due_date,
+					i64(q.group_id != ""),
+					group,
+				},
 			)
 			if rc == sql.OK {
 				changed, change_rc := sqlite_slice_name_migration_scalar(store.db, "SELECT changes()")

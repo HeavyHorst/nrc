@@ -57,7 +57,7 @@ test_attachment_gc_sqlite_references_and_fail_closed :: proc(t: ^testing.T) {
 	}
 	assert(sqlite_put_asset(&store, "gc", &company) == sql.OK)
 	assert(sqlite_chronicle_execute(&store, `INSERT INTO customer_projects VALUES(?1,?2,?3,'Pilot')`, "gc", {u64(1), u64(2)}) == sql.OK)
-	assert(sqlite_chronicle_execute(&store, `INSERT INTO customer_project_tasks VALUES(?1,?2,?2,1,'Task','',0,0,'[]','','')`, "gc", {u64(1)}) == sql.OK)
+	assert(sqlite_chronicle_execute(&store, `INSERT INTO customer_project_tasks VALUES(?1,?2,?2,1,'Task','',0,0,'[]','','',zeroblob(8))`, "gc", {u64(1)}) == sql.OK)
 	assert(
 		sqlite_chronicle_execute(
 			&store,

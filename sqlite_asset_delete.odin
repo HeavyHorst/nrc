@@ -323,6 +323,7 @@ sqlite_delete_record :: proc(
 		if rc = sqlite_asset_history(store, request, nil, &a, false, deleted = true); rc != sql.OK do return rc
 		if a.asset_type == .Ticket {
 			if rc = sqlite_projection_write(store, `DELETE FROM customer_project_links WHERE workspace=?1 AND target_id=?2 AND kind='ticket'`, request.workspace, &a, nil); rc != sql.OK do return rc
+			if rc = sqlite_projection_write(store, `DELETE FROM customer_project_targets WHERE workspace=?1 AND target_id=?2 AND kind='ticket'`, request.workspace, &a, nil); rc != sql.OK do return rc
 		}
 		if rc = sqlite_projection_write(store, "DELETE FROM assets WHERE workspace=?1 AND id=?2", request.workspace, &a, nil); rc != sql.OK do return rc
 		if rc = sqlite_projection_write(store, "DELETE FROM temp.nrc_asset_delete WHERE id=?2", request.workspace, &a, nil); rc != sql.OK do return rc
