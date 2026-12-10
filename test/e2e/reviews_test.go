@@ -81,6 +81,9 @@ func startReviewPortal(t *testing.T, workspace, accountServiceKey string, existi
 		"TICKETS_ADDR="+target.Host, "TICKETS_BRAND=NRC acceptance", "TICKETS_MAIL_CONFIG_FILE=",
 		"TICKETS_GUEST_SESSION_KEY="+strings.Repeat("34", 32), "NRC_SERVER="+strings.TrimSuffix(wsURLForWorkspace(workspace), "/"+workspace),
 		"NRC_WORKSPACE="+workspace, "NRC_BOT_SECRET="+metricsBotSecret, "FILES_URL=http://127.0.0.1:1")
+	if files := os.Getenv("NRC_E2E_PROJECT_FILES_URL"); files != "" {
+		cmd.Env = append(cmd.Env, "FILES_URL="+files)
+	}
 	if accountServiceKey != "" {
 		cmd.Env = append(cmd.Env, "TICKETS_ACCOUNTS_MODE=db", "TICKETS_ACCOUNTS_FILE=", "NRC_PORTAL_ACCOUNT_SERVICE_KEY="+accountServiceKey)
 	} else {
