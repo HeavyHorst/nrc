@@ -107,7 +107,7 @@ test('project selection, status totals, filtered task paging and direct versus i
   assert.ok(record.find('Ada · STAFF')); assert.ok(record.find('ADD STAFF')); assert.ok(record.find('GRANT ACCESS'));
   record.find('Ada · PORTAL #2305843009213693953').find('REVOKE ACCESS').click(); await new Promise(setImmediate);
   assert.deepEqual(request,{op:'revoke',project_id:'7',account_id:'2305843009213693953'}); reply({status:'refused'});
-  record.find('← PROJECTS').click(); reply({projects:[pilot]});
+  record.find('Return to project list').click(); reply({projects:[pilot]});
   assert.equal(master.find('Pilot').focused,true); assert.ok(record.hidden);
   elements.projectsBtn.click(); reply({projects:[{id:'7',title:'Legacy project'}]});
   assert.equal(elements.projectsStatus.textContent,'SERVER UPDATE REQUIRED FOR PROJECT DETAILS');

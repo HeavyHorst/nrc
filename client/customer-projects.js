@@ -228,20 +228,33 @@
     });
   }
 
-  function section(label) {
+  function section(label, ...actions) {
     const block = node('section','customer-section'); block.setAttribute('aria-label',label);
-    const header = node('header','panel-header'); header.append(node('div','',label));
+    const header = node('header','panel-header header-register filter-register');
+    const identity = node('div','header-register-identity-row'); identity.append(node('span','header-register-title',label));
+    const controls = node('div','header-register-control-row'); controls.append(node('div','header-control-scroll'));
+    for (const action of actions) {
+      if (action.className.includes('btn--primary')) action.className += ' header-create-action';
+      action.className += ' header-operation header-register-control'; controls.append(action);
+    }
+    header.append(identity,controls);
     block.append(header); inspector.append(block); return block;
   }
 
   function render() {
     controls.replaceChildren(); master.replaceChildren(); inspector.replaceChildren();
     register.dataset.selected = String(!!project); inspector.hidden = !project;
-    controls.append(button('REFRESH',refresh));
+    const refreshAction = button('REFRESH',refresh);
+    refreshAction.className = 'btn header-operation header-register-control';
+    controls.append(node('div','header-control-scroll'),refreshAction);
     if (listPage.projects?.some(item=>!Number.isInteger(item.open_count))) {
       notice.textContent='SERVER UPDATE REQUIRED FOR PROJECT DETAILS'; return;
     }
-    if (!project) controls.append(button('+ PROJECT',() => editor('create'),true));
+    if (!project) {
+      const createAction = button('+ PROJECT',() => editor('create'),true);
+      createAction.className = 'btn btn--primary header-operation header-register-control header-create-action';
+      controls.append(createAction);
+    }
     const projects = listPage.projects || [];
     notice.textContent = `${projects.length} PROJECT${projects.length === 1 ? '' : 'S'}${listPage.cursor ? ' · MORE AVAILABLE' : ''}`;
     for (const item of projects) {
@@ -259,20 +272,23 @@
     if (!projects.length) master.append(node('p','slice-register-footnote','NO PROJECTS'));
     if (listPage.cursor) master.append(button('NEXT PROJECTS', () => load(null,listPage.cursor)));
     if (!project) return;
-    const header = node('header','panel-header');
+    const header = node('header','panel-header inspector-matrix-header');
     const identity = node('div','inspector-identity-row');
-    identity.append(node('span','header-text identity-reference',`PROJECT #${project.id}`),node('strong','project-title',project.title));
+    const title = node('span','header-text',project.title); title.title = project.title;
+    identity.append(node('span','identity-reference',`PROJECT #${project.id}`),title);
     const modes = node('div','inspector-mode-row');
-    const tabs = node('nav','tab-group customer-tabs'); tabs.setAttribute('aria-label','Project sections');
+    const tabs = node('nav','tab-group inspector-view-cell'); tabs.setAttribute('aria-label','Project sections');
     for (const name of ['Tasks','People & Access']) {
       const control = button(name, () => { tab = name; render(); inspector.querySelector('.nav-tab.active').focus(); });
       control.className = `btn nav-tab${tab === name ? ' active' : ''}`;
       control.setAttribute('aria-label',name); control.setAttribute('aria-pressed', String(tab === name)); tabs.append(control);
     }
-    modes.append(tabs,button('← PROJECTS', () => load(null,listCursor))); header.append(identity,modes); inspector.append(header);
+    const back = button('BACK', () => load(null,listCursor));
+    back.className = 'btn header-operation inspector-back inspector-matrix-control';
+    back.title = 'Return to project list'; back.setAttribute('aria-label','Return to project list');
+    modes.append(back,tabs); header.append(identity,modes); inspector.append(header);
     if (tab !== 'Tasks') {
-      const group = section('PEOPLE & ACCESS');
-      group.append(button('GRANT ACCESS', () => editor('grant')),
+      const group = section('PEOPLE & ACCESS',button('GRANT ACCESS', () => editor('grant')),
         button('ADD STAFF', () => editor('staff_add')), button('REMOVE STAFF', () => editor('staff_remove')));
       people('assignees', rows => {
         group.append(node('p','customer-meta',`${rows.length} PEOPLE`));
@@ -280,10 +296,13 @@
           const portal = person.key.startsWith('portal:');
           const account = portal ? BigInt(`0x${person.key.slice(7)}`).toString() : '';
           const row = node('div','project-person',`${person.name} · ${portal ? `PORTAL #${account}` : 'STAFF'}`);
-          if (portal) row.append(button('REVOKE ACCESS',async()=>{
-            if (await window.NRCDialog.confirm(`Revoke access for ${person.name} (portal #${account})?`,{title:'REVOKE PROJECT ACCESS',confirmLabel:'Revoke'}) && row.isConnected)
-              request({op:'revoke',project_id:project.id,account_id:account},refresh);
-          }));
+          if (portal) {
+            const revoke = button('REVOKE ACCESS',async()=>{
+              if (await window.NRCDialog.confirm(`Revoke access for ${person.name} (portal #${account})?`,{title:'REVOKE PROJECT ACCESS',confirmLabel:'Revoke'}) && row.isConnected)
+                request({op:'revoke',project_id:project.id,account_id:account},refresh);
+            });
+            revoke.className = 'btn btn--row btn--danger'; row.append(revoke);
+          }
           group.append(row);
         }
         notice.textContent = project.title;
@@ -291,10 +310,11 @@
       });
       return;
     }
-    const group = section('TASKS');
+    const urgent = button('URGENT ONLY', () => load(project,'',!urgentOnly));
+    if (urgentOnly) urgent.className += ' active';
+    urgent.setAttribute('aria-pressed',String(urgentOnly));
+    const group = section('TASKS',urgent,button('+ GROUP',() => changeGroup('group_create')),button('+ TASK',() => editor('task'),true));
     group.append(progress(project),node('p','customer-meta',`OPEN ${project.open_count} · IN PROGRESS ${project.active_count} · DONE ${project.done_count}`));
-    const urgent = button('URGENT ONLY', () => load(project,'',!urgentOnly),urgentOnly);
-    urgent.setAttribute('aria-pressed',String(urgentOnly)); group.append(button('+ TASK',() => editor('task'),true),urgent,button('+ GROUP',() => changeGroup('group_create')));
     if (groups.length) renderGroups(group); else renderTasks(group,page.tasks || []);
     if (page.cursor) group.append(button('NEXT PAGE', () => load(project,page.cursor)));
     for (const kind of ['ticket','review']) renderLinks(kind);
@@ -332,14 +352,15 @@
       toggle.className='btn btn--ghost'; toggle.setAttribute('aria-controls',body.id);
       function sync() {body.hidden=collapsed.has(group.id); toggle.textContent=`${body.hidden?'▸':'▾'} ${group.title}`; toggle.setAttribute('aria-expanded',String(!body.hidden));}
       sync(); head.append(toggle,node('span','slice-row-count',`${group.done_count} / ${total} DONE`));
-      const add=button('+ TASK',()=>editor('task',undefined,undefined,'',group.id)); add.setAttribute('aria-label',`+ TASK IN ${group.title}`); head.append(add);
+      const add=button('+ TASK',()=>editor('task',undefined,undefined,'',group.id)); add.className += ' header-operation'; add.setAttribute('aria-label',`+ TASK IN ${group.title}`); head.append(add);
       block.append(head);
       if(group.id!=='0') {
         const actions=node('div','slice-group-actions'); actions.hidden=true;
         const menu=button('⋯',()=>{actions.hidden=!actions.hidden;menu.setAttribute('aria-expanded',String(!actions.hidden));});
         menu.className='btn btn--ghost'; menu.setAttribute('aria-label',`Actions for ${group.title}`); menu.setAttribute('aria-expanded','false');
-        const dissolve=button('DISSOLVE',()=>changeGroup('group_delete',group)); dissolve.className='btn btn--danger';
-        actions.append(button('RENAME',()=>changeGroup('group_rename',group)),dissolve); head.append(menu); block.append(actions);
+        const dissolve=button('DISSOLVE',()=>changeGroup('group_delete',group)); dissolve.className='btn btn--danger header-operation';
+        const rename=button('RENAME',()=>changeGroup('group_rename',group)); rename.className += ' header-operation';
+        actions.append(rename,dissolve); head.append(menu); block.append(actions);
       }
       block.append(body); body.append(progress(group));
       const tasks=byGroup.get(group.id) || [];
@@ -367,8 +388,8 @@
   }
 
   function renderLinks(kind) {
-    const label = kind.toUpperCase(), group = section(`${label}S`), rows = node('div');
-    const scope = {project_id:project.id,kind}; group.append(rows);
+    const label = kind.toUpperCase(), scope = {project_id:project.id,kind};
+    const group = section(`${label}S`,linkButton(kind,scope,()=>read())), rows = node('div'); group.append(rows);
     group.dataset.projectLinks = kind; group.addEventListener('refresh', () => read());
     let revision = 0;
     async function read(cursor = '') {
@@ -422,7 +443,6 @@
         if (result.cursor) rows.append(button(`NEXT ${label}S`, () => read(result.cursor)));
       } catch {if (current === revision) rows.replaceChildren(node('span','customer-meta',`COULD NOT LOAD ${label}S`),button('RETRY',() => read(cursor)));}
     }
-    group.append(linkButton(kind,scope,()=>read()));
     read();
   }
 
