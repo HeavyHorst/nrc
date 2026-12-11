@@ -18,10 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # Exact anchors intentionally fail closed when implementation or diagnostics drift.
 MUTATIONS = [
     dict(name="ack-before-fsync", file="websocket_handler.odin",
-         old="\treturn outbox_item_message_is_durable(item)",
-         new="\treturn true",
+         old="item.message_record <= store.wal.durable_record_count",
+         new="item.message_record <= store.wal.record_count",
          test="test_retained_group_commit_ack_history_duplicate_and_failure",
-         failure="expected conn.outbox_waiting_durability && peer.outbox_waiting_durability to be true"),
+         failure="expected nrc_sim_client_frame_count(&ctx.sim, conn.sock) to be 0, got 2"),
     dict(name="stale-socket", file="connection.odin",
          old="connection_from_io_context :: proc(ctx: Connection_IO_Context) -> ^NRC_Connection {\n\tconn := connection_get_by_handle(ctx.handle)",
          new="connection_from_io_context :: proc(ctx: Connection_IO_Context) -> ^NRC_Connection {\n\tconn := connection_get(ctx.sock)",
