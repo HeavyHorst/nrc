@@ -80,7 +80,95 @@ func gobEncode(v any) ([]byte, error) {
 }
 
 func gobDecode(data []byte, v any) error {
-	return gob.NewDecoder(bytes.NewReader(data)).Decode(v)
+	err := gob.NewDecoder(bytes.NewReader(data)).Decode(v)
+	if err == nil {
+		return nil
+	}
+	// Before protocol-go made Attachment.Size unsigned, both inventory records
+	// and queued jobs persisted a signed size. Gob cannot convert signedness,
+	// even for an empty attachment slice. Keep those records readable without
+	// discarding the index; new writes continue to use the current format.
+	switch dst := v.(type) {
+	case *QueueEntry:
+		var old legacyQueueEntry
+		if gob.NewDecoder(bytes.NewReader(data)).Decode(&old) != nil {
+			return err
+		}
+		attachments, convertErr := legacyAttachments(old.Attachments)
+		if convertErr != nil {
+			return convertErr
+		}
+		*dst = QueueEntry{ConvID: old.ConvID, AssetType: old.AssetType,
+			Content: old.Content, Preview: old.Preview, Metadata: old.Metadata,
+			Version: old.Version, Attachments: attachments}
+	case *protocol.Asset:
+		var old legacyInventoryAsset
+		if gob.NewDecoder(bytes.NewReader(data)).Decode(&old) != nil {
+			return err
+		}
+		attachments, convertErr := legacyAttachments(old.Attachments)
+		if convertErr != nil {
+			return convertErr
+		}
+		*dst = protocol.Asset{AssetType: old.AssetType, AssetID: old.AssetID,
+			ParentType: old.ParentType, ParentID: old.ParentID, Owner: old.Owner,
+			CreatedAt: old.CreatedAt, UpdatedAt: old.UpdatedAt, ConvID: old.ConvID,
+			PayloadEncoding: old.PayloadEncoding, PayloadRawLen: old.PayloadRawLen,
+			Preview: old.Preview, Payload: old.Payload, Attachments: attachments}
+	default:
+		return err
+	}
+	return nil
+}
+
+// Frozen pre-uint64 Gob layouts. Do not couple these to protocol-go types.
+type legacyAttachment struct {
+	FileId     string
+	Filename   string
+	Size       int64
+	MimeType   string
+	UploadedAt int64
+}
+
+type legacyQueueEntry struct {
+	ConvID      uint64
+	AssetType   uint16
+	Content     string
+	Preview     string
+	Metadata    SearchMetadata
+	Version     uint64
+	Attachments []legacyAttachment
+}
+
+type legacyInventoryAsset struct {
+	AssetType       uint16
+	AssetID         uint64
+	ParentType      uint16
+	ParentID        uint64
+	Owner           string
+	CreatedAt       int64
+	UpdatedAt       int64
+	ConvID          uint64
+	PayloadEncoding uint8
+	PayloadRawLen   uint32
+	Preview         string
+	Payload         string
+	Attachments     []legacyAttachment
+}
+
+func legacyAttachments(old []legacyAttachment) ([]protocol.Attachment, error) {
+	if old == nil {
+		return nil, nil
+	}
+	attachments := make([]protocol.Attachment, len(old))
+	for i, a := range old {
+		if a.Size < 0 {
+			return nil, fmt.Errorf("negative legacy attachment size for %q: %d", a.FileId, a.Size)
+		}
+		attachments[i] = protocol.Attachment{FileId: a.FileId, Filename: a.Filename,
+			Size: uint64(a.Size), MimeType: a.MimeType, UploadedAt: a.UploadedAt}
+	}
+	return attachments, nil
 }
 
 func NewStorage(dataDir string) (*Storage, error) {
