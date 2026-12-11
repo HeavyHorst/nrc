@@ -167,7 +167,7 @@ func runCustomerProject(c *cobra.Command, op string, args []string) error {
 		if err != nil {
 			return err
 		}
-		q.FileID, q.Filename, q.Size = f.FileId, f.Filename, f.Size
+		q.FileID, q.Filename, q.Size = f.FileId, f.Filename, int64(f.Size)
 	}
 	if op == "task_update" {
 		r, err := exchangeCustomerProject(s, p.CustomerProjectRequest{Op: "task_get", ProjectID: q.ProjectID, TaskID: q.TaskID}, 1, false)

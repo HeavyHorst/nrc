@@ -73,7 +73,7 @@ window.NRCAppointmentNotify = (() => {
     else attempt();
   }
   function handlePage(view) {
-    if (!pending || view.getUint32(view.byteLength - 4) !== pending.id) return;
+    if (!pending || window.NRCFrames.trailingCorrelation(view) !== pending.id) return;
     clearTimeout(pending.timeout);
     const previous = pending.cursor;
     pending = null;

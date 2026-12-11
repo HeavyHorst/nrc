@@ -26,21 +26,13 @@ const AssetType = {
 
 // Asset limits (must match server protocol/assets.odin)
 const MAX_PREVIEW_LENGTH = 4096;
-const MAX_PAYLOAD_LENGTH = 65535; // Payload length is encoded as uint16 on the wire.
+const { MAX_PAYLOAD_LENGTH, PayloadEncoding } = window.NRCAssetWire;
 
 const ParentType = {
   None: 0,
   Task: 1,
   Asset: 2,
 };
-
-const PayloadEncoding = {
-  Plain: 0,
-  Zstd: 1,
-};
-
-const assetTextEncoder = new TextEncoder();
-const assetTextDecoder = new TextDecoder();
 
 let zstdStreamCodec = null;
 let zstdInitPromise = null;
@@ -69,61 +61,6 @@ function ensureZstdCodec() {
   return zstdInitPromise;
 }
 
-function encodeAssetPayloadForWire(payload) {
-  const rawPayloadBytes = assetTextEncoder.encode(payload);
-  if (rawPayloadBytes.length > MAX_PAYLOAD_LENGTH) {
-    throw new Error(`Payload exceeds max length (${rawPayloadBytes.length} > ${MAX_PAYLOAD_LENGTH})`);
-  }
-
-  if (zstdStreamCodec && rawPayloadBytes.length > 0) {
-    try {
-      const compressed = zstdStreamCodec.compress(rawPayloadBytes, 3, false);
-      if (compressed.length <= MAX_PAYLOAD_LENGTH) {
-        return {
-          payloadBytes: compressed,
-          payloadEncoding: PayloadEncoding.Zstd,
-          payloadRawLen: rawPayloadBytes.length,
-        };
-      }
-
-      console.warn(
-        `[assets] Compressed payload too large (${compressed.length}); falling back to plain encoding`,
-      );
-    } catch (error) {
-      console.error("[assets] zstd compression failed; falling back to plain encoding", error);
-    }
-  }
-
-  return {
-    payloadBytes: rawPayloadBytes,
-    payloadEncoding: PayloadEncoding.Plain,
-    payloadRawLen: rawPayloadBytes.length,
-  };
-}
-
-function decodeAssetPayloadFromWire(payloadEncoding, payloadRawLen, payloadBytes) {
-  if (payloadEncoding === PayloadEncoding.Plain) {
-    if (payloadRawLen !== payloadBytes.length) {
-      throw new Error(`Plain payload length mismatch (raw=${payloadRawLen}, wire=${payloadBytes.length})`);
-    }
-    return assetTextDecoder.decode(payloadBytes);
-  }
-
-  if (payloadEncoding === PayloadEncoding.Zstd) {
-    if (!zstdStreamCodec) {
-      throw new Error("zstd payload received before codec initialization");
-    }
-
-    const rawBytes = zstdStreamCodec.decompress(payloadBytes);
-    if (rawBytes.length !== payloadRawLen) {
-      throw new Error(`Decoded payload length mismatch (raw=${payloadRawLen}, decoded=${rawBytes.length})`);
-    }
-    return assetTextDecoder.decode(rawBytes);
-  }
-
-  throw new Error(`Unsupported payload encoding: ${payloadEncoding}`);
-}
-
 // Per-room asset storage: roomId → Map(assetId → asset)
 const roomAssets = new Map();
 
@@ -135,13 +72,14 @@ const pendingExactAssetRequests = new Map();
 let nextCorrelationId = 1;
 let assetMutationSequence = 0;
 const assetMutationVersions = new Map();
+const latestNoteFacets = new Map();
 
 function assetMutationKey(convId, assetId) {
   return `${BigInt(convId)}:${BigInt(assetId)}`;
 }
 
-function markAssetMutation(convId, assetId) {
-  assetMutationVersions.set(assetMutationKey(convId, assetId), ++assetMutationSequence);
+function markAssetMutation(convId, assetId, deleted = false) {
+  assetMutationVersions.set(assetMutationKey(convId, assetId), { version: ++assetMutationSequence, deleted });
 }
 
 const AssetOriginOpcode = {
@@ -166,7 +104,17 @@ function normalizeAssetRequestOptions(options) {
 
 function registerPendingAssetRpc(correlationId, request) {
   if (!correlationId) return;
+  request.readVersion = request.snapshotStartVersion ?? assetMutationSequence;
+  if (request.kind === 'list_projects' || request.kind === 'list_tags') latestNoteFacets.set(request.kind, correlationId);
   pendingAssetRpcByCorrelation.set(correlationId, request);
+}
+
+function mergeAssetRead(asset, pending) {
+  const previous = roomAssets.get(asset.convId)?.get(asset.assetId);
+  const mutation = assetMutationVersions.get(assetMutationKey(asset.convId, asset.assetId))?.version ?? 0;
+  if (mutation > pending?.readVersion || previous?.updatedAt > asset.updatedAt) return previous;
+  storeAsset(asset);
+  return asset;
 }
 
 function settlePendingAssetRpc(correlationId, ok, detail) {
@@ -358,61 +306,19 @@ function logNotePayloadCompression(op, convId, payloadEncoding, payloadRawLen, p
   }
 }
 
-function normalizedAssetAttachments(attachments = []) {
-  return Array.isArray(attachments)
-    ? attachments.filter((att) => att && att.fileId).slice(0, 10)
-    : [];
-}
-
-function getAssetAttachmentsWireSize(attachments = []) {
-  let size = 2;
-  for (const att of normalizedAssetAttachments(attachments)) {
-    size +=
-      2 + assetTextEncoder.encode(att.fileId || "").length +
-      2 + assetTextEncoder.encode(att.filename || "").length +
-      8 +
-      2 + assetTextEncoder.encode(att.mimeType || "").length +
-      8;
-  }
-  return size;
-}
-
-function writeAssetAttachments(view, buffer, offset, attachments = []) {
-  const normalized = normalizedAssetAttachments(attachments);
-  view.setUint16(offset, normalized.length, false);
-  offset += 2;
-  for (const att of normalized) {
-    const fileIdBytes = assetTextEncoder.encode(att.fileId || "");
-    const filenameBytes = assetTextEncoder.encode(att.filename || "");
-    const mimeTypeBytes = assetTextEncoder.encode(att.mimeType || "");
-
-    view.setUint16(offset, fileIdBytes.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, fileIdBytes.length).set(fileIdBytes);
-    offset += fileIdBytes.length;
-
-    view.setUint16(offset, filenameBytes.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, filenameBytes.length).set(filenameBytes);
-    offset += filenameBytes.length;
-
-    view.setBigUint64(offset, BigInt(att.size || 0), false);
-    offset += 8;
-
-    view.setUint16(offset, mimeTypeBytes.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, mimeTypeBytes.length).set(mimeTypeBytes);
-    offset += mimeTypeBytes.length;
-
-    view.setBigInt64(offset, BigInt(att.uploadedAt || 0), false);
-    offset += 8;
-  }
-  return offset;
-}
-
 // =============================================================================
 // WIRE PROTOCOL - SEND
 // =============================================================================
+
+function prepareAssetPayload(payload) {
+  const result = window.NRCAssetWire.encodeAssetPayloadForWire(payload, zstdStreamCodec);
+  if (result.oversizedCompressedLength !== undefined) {
+    console.warn(`[assets] Compressed payload too large (${result.oversizedCompressedLength}); falling back to plain encoding`);
+  } else if ("compressionError" in result) {
+    console.error("[assets] zstd compression failed; falling back to plain encoding", result.compressionError);
+  }
+  return result;
+}
 
 function sendCreateAsset(
   convId,
@@ -437,12 +343,11 @@ function sendCreateAsset(
     correlationId = generateCorrelationId();
   }
 
-  const previewBytes = assetTextEncoder.encode(preview);
   let payloadBytes;
   let payloadEncoding;
   let payloadRawLen;
   try {
-    ({ payloadBytes, payloadEncoding, payloadRawLen } = encodeAssetPayloadForWire(payload));
+    ({ payloadBytes, payloadEncoding, payloadRawLen } = prepareAssetPayload(payload));
   } catch (error) {
     console.error("[assets] Failed to encode create payload", error);
     return;
@@ -452,52 +357,7 @@ function sendCreateAsset(
     logNotePayloadCompression("CREATE", convId, payloadEncoding, payloadRawLen, payloadBytes.length);
   }
 
-  // Buffer: Opcode(2) + conv_id(8) + asset_type(2) + parent_type(2) + parent_id(8)
-  //       + payload_encoding(1) + payload_raw_len(4)
-  //       + preview_len(2) + preview + payload_len(2) + payload + attachments + correlation_id(4)
-  const attachmentsSize = getAssetAttachmentsWireSize(attachments);
-  const bufferSize =
-    2 + 8 + 2 + 2 + 8 + 1 + 4 + 2 + previewBytes.length + 2 + payloadBytes.length + attachmentsSize + 4 + (parentVersion === null ? 0 : 8);
-
-  const buffer = new ArrayBuffer(bufferSize);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_CreateAsset, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, assetType, false);
-  offset += 2;
-
-  view.setUint16(offset, parentType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(parentId), false);
-  offset += 8;
-
-  view.setUint8(offset, payloadEncoding);
-  offset += 1;
-
-  view.setUint32(offset, payloadRawLen, false);
-  offset += 4;
-
-  view.setUint16(offset, previewBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, previewBytes.length).set(previewBytes);
-  offset += previewBytes.length;
-
-  view.setUint16(offset, payloadBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, payloadBytes.length).set(payloadBytes);
-  offset += payloadBytes.length;
-
-  offset = writeAssetAttachments(view, buffer, offset, attachments);
-
-  view.setUint32(offset, correlationId, false);
-  if (parentVersion !== null) view.setBigInt64(offset + 4, parentVersion, false);
+  const buffer = window.NRCAssetWire.encodeCreateAsset(convId, assetType, parentType, parentId, preview, payloadEncoding, payloadRawLen, payloadBytes, attachments, correlationId, parentVersion);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -533,12 +393,11 @@ function sendUpdateAsset(
     correlationId = generateCorrelationId();
   }
 
-  const previewBytes = assetTextEncoder.encode(preview);
   let payloadBytes;
   let payloadEncoding;
   let payloadRawLen;
   try {
-    ({ payloadBytes, payloadEncoding, payloadRawLen } = encodeAssetPayloadForWire(payload));
+    ({ payloadBytes, payloadEncoding, payloadRawLen } = prepareAssetPayload(payload));
   } catch (error) {
     console.error("[assets] Failed to encode update payload", error);
     return;
@@ -555,44 +414,7 @@ function sendUpdateAsset(
     );
   }
 
-  // Buffer: Opcode(2) + conv_id(8) + asset_id(8) + payload_encoding(1) + payload_raw_len(4)
-  //       + preview_len(2) + preview + payload_len(2) + payload + attachments + correlation_id(4)
-  const attachmentsSize = getAssetAttachmentsWireSize(attachments);
-  const bufferSize =
-    2 + 8 + 8 + 1 + 4 + 2 + previewBytes.length + 2 + payloadBytes.length + attachmentsSize + 4;
-
-  const buffer = new ArrayBuffer(bufferSize);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_UpdateAsset, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setBigUint64(offset, BigInt(assetId), false);
-  offset += 8;
-
-  view.setUint8(offset, payloadEncoding);
-  offset += 1;
-
-  view.setUint32(offset, payloadRawLen, false);
-  offset += 4;
-
-  view.setUint16(offset, previewBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, previewBytes.length).set(previewBytes);
-  offset += previewBytes.length;
-
-  view.setUint16(offset, payloadBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, payloadBytes.length).set(payloadBytes);
-  offset += payloadBytes.length;
-
-  offset = writeAssetAttachments(view, buffer, offset, attachments);
-
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeUpdateAsset(convId, assetId, preview, payloadEncoding, payloadRawLen, payloadBytes, attachments, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -617,14 +439,7 @@ function sendDeleteAsset(convId, assetId, requestOptions = null) {
 
   const correlationId = generateCorrelationId();
 
-  // Buffer: Opcode(2) + conv_id(8) + asset_id(8) + correlation_id(4)
-  const buffer = new ArrayBuffer(22);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_DeleteAsset, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setBigUint64(10, BigInt(assetId), false);
-  view.setUint32(18, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeDeleteAsset(convId, assetId, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -659,14 +474,7 @@ function sendGetAsset(convId, assetId, requestOptions = null) {
 
   const correlationId = generateCorrelationId();
 
-  // Buffer: Opcode(2) + conv_id(8) + asset_id(8) + correlation_id(4)
-  const buffer = new ArrayBuffer(22);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_GetAsset, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setBigUint64(10, BigInt(assetId), false);
-  view.setUint32(18, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeGetAsset(convId, assetId, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -735,14 +543,7 @@ async function requestAssetsByIds(convId, ids, { fullContent = false, force = fa
       continue;
     }
     const correlationId = generateCorrelationId();
-    const buffer = new ArrayBuffer(17 + batch.length * 8);
-    const view = new DataView(buffer);
-    view.setUint16(0, Opcode.C_GetAssetsByIDs, false);
-    view.setBigUint64(2, 0n, false);
-    view.setUint32(10, correlationId, false);
-    view.setUint8(14, fullContent ? 1 : 0);
-    view.setUint16(15, batch.length, false);
-    batch.forEach((entry, i) => view.setBigUint64(17 + 8 * i, entry.id, false));
+    const buffer = window.NRCAssetWire.encodeGetAssetsByIds(batch.map(entry => entry.id), fullContent, correlationId);
     registerPendingAssetRpc(correlationId, {
       kind: "ids", originOpcode: AssetOriginOpcode.GetByIDs, convId: 0n,
       records: [], snapshotStartVersion: assetMutationSequence,
@@ -752,7 +553,12 @@ async function requestAssetsByIds(convId, ids, { fullContent = false, force = fa
   }
   const results = await Promise.allSettled(unique.map(id => reads.get(id)));
   for (const result of results) if (result.status === "rejected") throw result.reason;
-  return results.map(result => result.value).filter(Boolean);
+  const found = results.flatMap(({ value }) => value && !assetMutationVersions.get(assetMutationKey(0n, value.assetId))?.deleted ? [value.assetId] : []);
+  const cache = roomAssets.get(0n);
+  if (found.some(id => !cache?.has(id))) return requestAssetsByIds(convId, found, { fullContent });
+  const assets = found.map(id => cache.get(id));
+  if (fullContent && assets.some(asset => asset.payload == null)) throw new Error("Asset changed during full read");
+  return assets;
 }
 
 // Exact reads require a full payload; list-cache previews are not sufficient.
@@ -780,10 +586,11 @@ function requestAsset(convId, assetId, requestOptions = null) {
   if (batchRead) {
     const subscribers = requestOptions ? [requestOptions] : [];
     const pending = { kind: "get", convId: normalizedConvId, assetId: normalizedAssetId };
-    batchRead.then(asset => notifyPendingGetSubscribers(subscribers, asset ? "onSuccess" : "onError",
+    const read = requestAssetsByIds(0n, [normalizedAssetId], { fullContent: true, force: true }).then(([asset]) => asset);
+    read.then(asset => notifyPendingGetSubscribers(subscribers, asset ? "onSuccess" : "onError",
       asset ? { kind: "get", asset, correlationId: 0 } : { message: "Asset not found" }, pending),
     error => notifyPendingGetSubscribers(subscribers, "onError", error, pending));
-    return batchRead;
+    return read;
   }
 
   const key = `${normalizedConvId}:${normalizedAssetId}`;
@@ -820,16 +627,7 @@ function sendListAssets(convId, assetType = null, fullContent = false, requestOp
 
   const correlationId = generateCorrelationId();
 
-  // Buffer: Opcode(2) + conv_id(8) + filter_by_type(1) + asset_type(2) + full_content(1) + correlation_id(4)
-  const buffer = new ArrayBuffer(18);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_ListAssets, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setUint8(10, assetType !== null ? 1 : 0);
-  view.setUint16(11, assetType !== null ? assetType : 0, false);
-  view.setUint8(13, fullContent ? 1 : 0);
-  view.setUint32(14, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeListAssets(convId, assetType, fullContent, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -881,30 +679,7 @@ function sendListAssetsPaged(
 
   const correlationId = generateCorrelationId();
 
-  // Wire format diverges by cursor presence for compatibility with the server parser:
-  // - has_cursor=1: opcode(2) + conv_id(8) + asset_type(2) + full_content(1) + limit(2)
-  //               + has_cursor(1) + cursor_updated_at(8) + cursor_asset_id(8) + correlation_id(4)
-  // - has_cursor=0: opcode(2) + conv_id(8) + asset_type(2) + full_content(1) + limit(2)
-  //               + has_cursor(1) + correlation_id(4) + legacy_padding(8)
-  const hasCursor = cursorUpdatedAt !== null && cursorAssetId !== null;
-  const buffer = new ArrayBuffer(hasCursor ? 36 : 28);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_ListAssetsPaged, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setUint16(10, assetType, false);
-  view.setUint8(12, fullContent ? 1 : 0);
-  view.setUint16(13, limit, false);
-  view.setUint8(15, hasCursor ? 1 : 0);
-  if (hasCursor) {
-    view.setBigInt64(16, BigInt(cursorUpdatedAt), false);
-    view.setBigUint64(24, BigInt(cursorAssetId), false);
-    view.setUint32(32, correlationId, false);
-  } else {
-    // correlation_id must be immediate when no cursor is present.
-    view.setUint32(16, correlationId, false);
-    view.setBigUint64(20, 0n, false);
-  }
+  const buffer = window.NRCAssetWire.encodeListAssetsPaged(convId, assetType, fullContent, limit, cursorUpdatedAt, cursorAssetId, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -963,7 +738,7 @@ function requestAllAssets(convId, assetType, options = {}) {
             const cache = roomAssets.get(normalizedConvId);
             for (const [assetId, cached] of cache) {
               if (cached.assetType === assetType && !snapshot.has(assetId) &&
-                  (assetMutationVersions.get(assetMutationKey(normalizedConvId, assetId)) ?? 0) <= startVersion) {
+                  (assetMutationVersions.get(assetMutationKey(normalizedConvId, assetId))?.version ?? 0) <= startVersion) {
                 cache.delete(assetId);
                 window.NRCCustomers?.onAssetDeleted?.(normalizedConvId, assetId);
               }
@@ -1033,8 +808,7 @@ function requestPersonList(opcode, { isCancelled } = {}) {
   return new Promise((resolve, reject) => {
     if (!ws || ws.readyState !== WebSocket.OPEN || !serverReady) return reject(new Error("Not connected"));
     const correlationId = generateCorrelationId();
-    const buffer = new ArrayBuffer(14), view = new DataView(buffer);
-    view.setUint16(0, opcode); view.setBigUint64(2, 0n); view.setUint32(10, correlationId);
+    const buffer = window.NRCAssetWire.encodePersonList(opcode, correlationId);
     const timer = setTimeout(() => settlePendingAssetRpc(correlationId, false, { message: "Person list timed out" }), 15000);
     registerPendingAssetRpc(correlationId, {
       kind: "person_list", originOpcode: opcode, convId: 0n, values: [], isCancelled,
@@ -1046,10 +820,10 @@ function requestPersonList(opcode, { isCancelled } = {}) {
 }
 
 function handlePersonList(view) {
-  const page = window.NRCFrames.decodeStringList(view);
+  const page = window.NRCFrames.decodeServerFrame(view);
   const id = page.correlationId;
   const request = pendingAssetRpcByCorrelation.get(id);
-  if (!request || request.kind !== "person_list" || view.getUint16(0) !== request.originOpcode + 106 || page.convId !== 0n) return;
+  if (!request || request.kind !== "person_list" || page.opcode !== request.originOpcode + 106 || page.convId !== 0n) return;
   if (request.isCancelled?.()) { settlePendingAssetRpc(id, false, { message: "Person list cancelled" }); return; }
   request.values.push(...page.values);
   if (!page.hasMore) settlePendingAssetRpc(id, true, request.values);
@@ -1057,14 +831,11 @@ function handlePersonList(view) {
 
 function sendTicketPage(query, { isCancelled } = {}) {
   return new Promise((resolve, reject) => {
-    const bytes = assetTextEncoder.encode(JSON.stringify(query));
+    const bytes = window.NRCAssetWire.encodeTicketQueryText(query);
     if (bytes.length > 65532) return reject(new Error("Ticket query exceeds 64 KiB"));
     if (!ws || ws.readyState !== WebSocket.OPEN || !serverReady) return reject(new Error("Not connected"));
     const correlationId = generateCorrelationId();
-    const buffer = new ArrayBuffer(6 + bytes.length), view = new DataView(buffer);
-    view.setUint16(0, Opcode.C_QueryTickets);
-    view.setUint32(2, correlationId);
-    new Uint8Array(buffer, 6).set(bytes);
+    const buffer = window.NRCAssetWire.encodeTicketPage(bytes, correlationId);
     registerPendingAssetRpc(correlationId, {
       kind: "ticket_query", originOpcode: AssetOriginOpcode.QueryTickets, convId: 0n,
       snapshotStartVersion: assetMutationSequence, isCancelled,
@@ -1083,30 +854,20 @@ function handleTicketPage(view) {
   const assets = [];
   for (const asset of page.assets) {
     if (page.fullContent) decodeFrameAssetPayload(asset);
-    const version = assetMutationVersions.get(assetMutationKey(0n, asset.assetId)) ?? 0;
-    if (version <= pending.snapshotStartVersion) storeAsset(asset);
-    assets.push(roomAssets.get(0n)?.get(asset.assetId) || asset);
+    const current = mergeAssetRead(asset, pending);
+    if (current) assets.push(current);
   }
   settlePendingAssetRpc(correlationId, true, { ...page.page, assets });
 }
 
 function requestCustomerPage(convId, options = {}) {
   convId = 0n;
-  const query = new TextEncoder().encode(options.query ?? "");
+  const query = window.NRCAssetWire.encodeCustomerSearchText(options.query);
   return new Promise((resolve, reject) => {
     if (query.length > 256) return reject(new Error("Search is limited to 256 UTF-8 bytes"));
     if (!ws || ws.readyState !== WebSocket.OPEN) return reject(new Error("Not connected"));
     const correlationId = generateCorrelationId();
-    const buffer = new ArrayBuffer(27 + query.length);
-    const view = new DataView(buffer);
-    view.setUint16(0, Opcode.C_SearchCustomers);
-    view.setBigUint64(2, BigInt(convId));
-    view.setUint16(10, options.limit ?? 50);
-    view.setBigUint64(12, options.afterId ?? 0n);
-    view.setUint8(20, options.includeArchived ? 1 : 0);
-    view.setUint16(21, query.length);
-    new Uint8Array(buffer, 23, query.length).set(query);
-    view.setUint32(23 + query.length, correlationId);
+    const buffer = window.NRCAssetWire.encodeCustomerPage(convId, query, options, correlationId);
     registerPendingAssetRpc(correlationId, {
       kind: "customer_search", originOpcode: AssetOriginOpcode.SearchCustomers, convId: BigInt(convId),
       snapshotStartVersion: assetMutationSequence,
@@ -1129,9 +890,7 @@ function handleCustomerSearchPage(view) {
   }
   const assets = [];
   for (const asset of page.assets) {
-    const version = assetMutationVersions.get(assetMutationKey(convId, asset.assetId)) ?? 0;
-    if (version <= pending.snapshotStartVersion) storeAsset(asset);
-    const stored = roomAssets.get(convId)?.get(asset.assetId);
+    const stored = mergeAssetRead(asset, pending);
     if (stored) assets.push(stored);
   }
   settlePendingAssetRpc(correlationId, true, {
@@ -1167,36 +926,7 @@ function sendListAssetsPagedByProject(
 
   const correlationId = generateCorrelationId();
 
-  const hasCursor = cursorUpdatedAt !== null && cursorAssetId !== null;
-  const projectBytes = assetTextEncoder.encode(project);
-  const baseSize = hasCursor ? 34 : 18; // opcode(2) + conv_id(8) + asset_type(2) + full_content(1) + limit(2) + has_cursor(1) + [cursor(16)] + project_len(2)
-  const buffer = new ArrayBuffer(baseSize + projectBytes.length + 4);
-  const view = new DataView(buffer);
-
-  let offset = 0;
-  view.setUint16(offset, Opcode.C_ListAssetsPagedByProject, false);
-  offset += 2;
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-  view.setUint16(offset, assetType, false);
-  offset += 2;
-  view.setUint8(offset, fullContent ? 1 : 0);
-  offset += 1;
-  view.setUint16(offset, limit, false);
-  offset += 2;
-  view.setUint8(offset, hasCursor ? 1 : 0);
-  offset += 1;
-  if (hasCursor) {
-    view.setBigInt64(offset, BigInt(cursorUpdatedAt), false);
-    offset += 8;
-    view.setBigUint64(offset, BigInt(cursorAssetId), false);
-    offset += 8;
-  }
-  view.setUint16(offset, projectBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer).set(projectBytes, offset);
-  offset += projectBytes.length;
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeListAssetsPagedByProject(project, convId, assetType, fullContent, limit, cursorUpdatedAt, cursorAssetId, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -1243,36 +973,7 @@ function sendListAssetsPagedByTag(
 
   const correlationId = generateCorrelationId();
 
-  const hasCursor = cursorUpdatedAt !== null && cursorAssetId !== null;
-  const tagBytes = assetTextEncoder.encode(tag);
-  const baseSize = hasCursor ? 34 : 18;
-  const buffer = new ArrayBuffer(baseSize + tagBytes.length + 4);
-  const view = new DataView(buffer);
-
-  let offset = 0;
-  view.setUint16(offset, Opcode.C_ListAssetsPagedByTag, false);
-  offset += 2;
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-  view.setUint16(offset, assetType, false);
-  offset += 2;
-  view.setUint8(offset, fullContent ? 1 : 0);
-  offset += 1;
-  view.setUint16(offset, limit, false);
-  offset += 2;
-  view.setUint8(offset, hasCursor ? 1 : 0);
-  offset += 1;
-  if (hasCursor) {
-    view.setBigInt64(offset, BigInt(cursorUpdatedAt), false);
-    offset += 8;
-    view.setBigUint64(offset, BigInt(cursorAssetId), false);
-    offset += 8;
-  }
-  view.setUint16(offset, tagBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer).set(tagBytes, offset);
-  offset += tagBytes.length;
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeListAssetsPagedByTag(tag, convId, assetType, fullContent, limit, cursorUpdatedAt, cursorAssetId, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -1304,12 +1005,7 @@ function sendListNoteProjects(convId, requestOptions = null) {
 
   const correlationId = generateCorrelationId();
 
-  const buffer = new ArrayBuffer(14); // opcode(2) + conv_id(8) + correlation_id(4)
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_ListNoteProjects, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setUint32(10, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeListNoteProjects(convId, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -1340,12 +1036,7 @@ function sendListNoteTags(convId, requestOptions = null) {
 
   const correlationId = generateCorrelationId();
 
-  const buffer = new ArrayBuffer(14);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_ListNoteTags, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setUint32(10, correlationId, false);
+  const buffer = window.NRCAssetWire.encodeListNoteTags(convId, correlationId);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -1473,7 +1164,7 @@ function setOnReminderChanged(callback) {
 
 function decodeFrameAssetPayload(asset) {
   try {
-    asset.payload = decodeAssetPayloadFromWire(asset.payloadEncoding, asset.payloadRawLen, asset.payload);
+    asset.payload = window.NRCAssetWire.decodeAssetPayloadFromWire(asset.payloadEncoding, asset.payloadRawLen, asset.payload, zstdStreamCodec);
   } catch (error) {
     console.error("[assets] Failed to decode asset payload", {
       assetId: asset.assetId.toString(),
@@ -1562,7 +1253,7 @@ function handleAssetUpdated(dataView) {
 
 function handleAssetDeleted(dataView) {
   const { convId, assetId, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
-  markAssetMutation(convId, assetId);
+  markAssetMutation(convId, assetId, true);
   const deletedAsset = roomAssets.get(convId)?.get(assetId) || null;
 
   settlePendingAssetRpc(correlationId, true, {
@@ -1616,7 +1307,9 @@ function handleAssetDeleted(dataView) {
 }
 
 function handleAssetFull(dataView) {
-  const { asset, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  let { asset, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  const pending = pendingAssetRpcByCorrelation.get(correlationId);
+  if (correlationId && !pending) return;
   decodeFrameAssetPayload(asset);
 
   if (asset.payload === null) {
@@ -1629,10 +1322,20 @@ function handleAssetFull(dataView) {
   const previousAsset = roomAssets.get(asset.convId)?.get(asset.assetId) || null;
   if (asset.assetType === AssetType.Slice) legacySlicePreviews.add(asset);
   if (!legacySlicePreviews.has(asset) || !previousAsset || legacySlicePreviews.has(previousAsset) || previousAsset.updatedAt < asset.updatedAt) {
-    storeAsset(asset);
+    asset = mergeAssetRead(asset, pending);
   } else if (previousAsset.updatedAt === asset.updatedAt && previousAsset.payload == null) {
     // Same revision: fill in the payload without replacing the stored preview.
-    storeAsset({ ...previousAsset, payload: asset.payload });
+    asset = mergeAssetRead({ ...previousAsset, payload: asset.payload }, pending);
+  } else {
+    asset = previousAsset;
+  }
+  if (!asset) {
+    settlePendingAssetRpc(correlationId, false, { kind: "get", correlationId, message: "Asset not found" });
+    return;
+  }
+  if (asset.payload == null) {
+    settlePendingAssetRpc(correlationId, false, { kind: "get", correlationId, message: "Asset changed during full read" });
+    return;
   }
   settlePendingAssetRpc(correlationId, true, {
     kind: "get",
@@ -1672,16 +1375,21 @@ function handleAssetList(dataView) {
     roomAssets.set(convId, new Map());
   }
 
-  for (const asset of listedAssets) {
+  const request = pendingAssetRpcByCorrelation.get(correlationId);
+  if (correlationId && !request) return correlationId;
+  const assets = [];
+  for (let asset of listedAssets) {
     if (fullContent) decodeFrameAssetPayload(asset);
-    storeAsset(asset);
+    asset = mergeAssetRead(asset, request);
+    if (!asset) continue;
+    assets.push(asset);
     if (asset.assetType === AssetType.RoomMapping) {
       window.NRCRooms?.handleRoomMappingAsset?.(asset);
     }
   }
 
   const pending = settlePendingAssetRpc(correlationId, true, {
-    kind: "list", convId, count, fullContent, correlationId, assets: listedAssets,
+    kind: "list", convId, count, fullContent, correlationId, assets,
   });
 
   // Update agenda display if this is current room
@@ -1717,6 +1425,7 @@ function handleAssetListPage(dataView) {
     roomAssets.set(convId, new Map());
   }
 
+  const currentAssets = [];
   for (const asset of assets) {
     if (fullContent) decodeFrameAssetPayload(asset);
     if (pending?.kind === "ids" && fullContent && asset.payload === null) {
@@ -1725,19 +1434,19 @@ function handleAssetListPage(dataView) {
       });
       return correlationId;
     }
-    const version = assetMutationVersions.get(assetMutationKey(convId, asset.assetId)) ?? 0;
-    if (pending?.snapshotStartVersion == null || version <= pending.snapshotStartVersion) storeAsset(asset);
+    const current = mergeAssetRead(asset, pending);
+    if (current) currentAssets.push(current);
   }
 
   if (pending?.kind === "ids") {
-    pending.records.push(...assets.map(asset => roomAssets.get(convId)?.get(asset.assetId) ?? asset));
+    pending.records.push(...currentAssets);
     if (!hasMore) settlePendingAssetRpc(correlationId, true, pending.records);
     return correlationId;
   }
 
   settlePendingAssetRpc(correlationId, true, {
     kind: "list_paged", convId, count, hasMore, nextCursorUpdatedAt,
-    nextCursorAssetId, totalCount, fullContent, correlationId, assets,
+    nextCursorAssetId, totalCount, fullContent, correlationId, assets: currentAssets,
   });
 
   if (onNoteChanged && pending?.assetType === AssetType.Note && pending.snapshotStartVersion != null) {
@@ -1774,7 +1483,7 @@ function handleNoteProjectList(dataView) {
 
   // Notify notes callback
   if (convId === 0n && onNoteChanged) {
-    onNoteChanged({ convId, projects, correlationId }, "project_list");
+    if (latestNoteFacets.get('list_projects') === correlationId) onNoteChanged({ convId, projects, correlationId }, "project_list");
   }
 
   return correlationId;
@@ -1792,7 +1501,7 @@ function handleNoteTagList(dataView) {
   });
 
   if (convId === 0n && onNoteChanged) {
-    onNoteChanged({ convId, tags, correlationId }, "tag_list");
+    if (latestNoteFacets.get('list_tags') === correlationId) onNoteChanged({ convId, tags, correlationId }, "tag_list");
   }
 
   return correlationId;
@@ -1885,6 +1594,8 @@ function handleAssetErrorResponse(originOpcode, correlationId, errorMsg = "") {
 }
 
 function clearPendingAssetRpc() {
+  latestNoteFacets.clear();
+  assetMutationVersions.clear();
   for (const [correlationId, pending] of pendingAssetRpcByCorrelation) {
     settlePendingAssetRpc(correlationId, false, {
       kind: pending.kind,

@@ -25,7 +25,6 @@ window.NRCCalendar = (() => {
   let rendered = false;
   let people = [], peopleGeneration = 0;
   let loadingIndicator = null;
-  const encoder = new TextEncoder();
   const active = () => window.NRCViewManager?.getActiveView?.() === "calendar";
   const ready = () => typeof serverReady !== "undefined" && serverReady && typeof ws !== "undefined" && ws?.readyState === WebSocket.OPEN;
   function visibleRange(month = state.month, mode = state.mode) {
@@ -53,20 +52,7 @@ window.NRCCalendar = (() => {
     render();
   }
   function encodeRequest(range, person, projectName, cursor, id) {
-    const assignee = encoder.encode(person);
-    const project = encoder.encode(projectName);
-    const buffer = new ArrayBuffer(54 + assignee.length + project.length), view = new DataView(buffer);
-    view.setUint16(0, 58); view.setBigUint64(2, 0n);
-    view.setBigInt64(10, range.start); view.setBigInt64(18, range.end); view.setUint16(26, 100);
-    view.setUint8(28, cursor ? 1 : 0); view.setBigInt64(29, cursor?.at ?? 0n);
-    view.setUint8(37, cursor?.kind ?? 0); view.setBigUint64(38, cursor?.id ?? 0n);
-    let offset = 46;
-    for (const bytes of [assignee, project]) {
-      view.setUint16(offset, bytes.length); offset += 2;
-      new Uint8Array(buffer, offset, bytes.length).set(bytes); offset += bytes.length;
-    }
-    view.setUint32(offset, id);
-    return buffer;
+    return window.NRCWorkspaceRequests.encodeCalendar(range, person, projectName, cursor, id);
   }
   function decodePage(view) {
     const page = window.NRCFrames.decodeCalendarPage(view);
@@ -91,7 +77,7 @@ window.NRCCalendar = (() => {
     sendPacket(encodeRequest(visibleRange(), state.person === "me" ? myNickname : state.person, state.project, cursor, id), id);
   }
   function handlePage(view) {
-    if (!pending || view.getUint32(view.byteLength - 4) !== pending.id) return;
+    if (!pending || window.NRCWorkspaceRequests.calendarCorrelation(view) !== pending.id) return;
     clearTimeout(pending.timeout);
     const previous = pending.cursor; pending = null;
     const { rows, more, cursor } = decodePage(view);
@@ -122,7 +108,7 @@ window.NRCCalendar = (() => {
         complete('projectWork');
       }).catch(()=>{if(scope===peopleGeneration){state.status='error';render();}});
     }
-    window.NRCAssets.requestPersonList(67, { isCancelled: () => scope !== peopleGeneration }).then(values => {
+    window.NRCAssets.requestPersonList(window.NRCOpcodes.C_ListCalendarPeople, { isCancelled: () => scope !== peopleGeneration }).then(values => {
       if (scope !== peopleGeneration) return;
       people = values; complete("assignees");
     }).catch(() => { if (scope === peopleGeneration) { state.status = "error"; render(); } });
@@ -130,6 +116,9 @@ window.NRCCalendar = (() => {
   }
   function refreshSoon() {
     if (!active() || timer !== null) return;
+    ++peopleGeneration;
+    if (pending) clearTimeout(pending.timeout);
+    pending = null;
     timer = setTimeout(() => { timer = null; refresh(); }, 400);
   }
   function disconnect() {

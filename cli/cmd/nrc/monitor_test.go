@@ -76,6 +76,20 @@ func TestMonitorCLI(t *testing.T) {
 			case p.C_GetAsset:
 				id := binary.BigEndian.Uint64(m.Data[8:])
 				writeAsset(&b, assets[id], true)
+			case p.C_ListIncidents, p.C_ListOpenIncidents:
+				code = p.S_IncidentPage
+				page := map[string]any{"version": 1, "cursor_id": "40", "cursor_opened_at": "1000", "cursor_priority": 1, "has_more": false}
+				row := map[string]string{"id": "40", "preview": assets[40].Preview, "payload": assets[40].Payload}
+				if m.Opcode == p.C_ListOpenIncidents {
+					code = p.S_OpenIncidentPage
+					page["cursor_id"] = "7"
+					delete(page, "cursor_opened_at")
+					delete(page, "cursor_priority")
+					delete(row, "payload")
+				}
+				page["rows"] = []map[string]string{row}
+				b.Write(m.Data[:4])
+				_ = json.NewEncoder(&b).Encode(page)
 			case p.C_ListAssetsPaged:
 				code = p.S_AssetListPage
 				kind := binary.BigEndian.Uint16(m.Data[8:])
@@ -564,6 +578,9 @@ func TestMonitorCLI(t *testing.T) {
 		t.Fatalf("bad incident: %+v", r)
 	}
 	if out := run("", true, "incident", "list", "--human"); !strings.Contains(out, "Disk full") || !strings.Contains(out, "alice") {
+		t.Fatal(out)
+	}
+	if out := run("", true, "incident", "list", "--open"); !strings.Contains(out, "Disk full") || strings.Contains(out, `"revision"`) || strings.Contains(out, `"total_count"`) {
 		t.Fatal(out)
 	}
 	run("", true, "incident", "assign", "40", "--clear")

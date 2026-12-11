@@ -52,5 +52,8 @@ func DecodeAuthResponse(data []byte) (*AuthResponse, error) {
 	}
 	resp.ErrorMsg = errorMsg
 
+	if buf.Len() != 0 {
+		return nil, fmt.Errorf("unexpected trailing bytes in auth response: %d", buf.Len())
+	}
 	return resp, nil
 }

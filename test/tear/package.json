@@ -1,0 +1,4 @@
+{
+  "private": true,
+  "dependencies": { "@anomaly/tear": "0.3.0" }
+}

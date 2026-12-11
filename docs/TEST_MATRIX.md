@@ -248,12 +248,57 @@ intentionally bypass it.
 
 ## Go client decoder fuzzing
 
+The regular matrix runs Go Hegel after the Go protocol suite. To reproduce that
+stage from the repository root with fresh response fixtures:
+
+```sh
+(
+  set -e
+  export NRC_WIRE_DIR="$(mktemp -d)"
+  trap 'rm -rf "$NRC_WIRE_DIR"' EXIT
+  ./test/run_odin_tests.sh . -define:ODIN_TEST_NAMES=main.test_client_wire_contracts
+  env -u HEGEL_LIBHEGEL_PATH go -C test/hegel_go test -count=1 ./...
+)
+```
+
+The Hegel role comparison covers every active Odin opcode. `TestRequestRoleParity`
+checks a representative generated model against Go's encoder and each available
+browser encoder, then sends the frames and malformed variants to Odin's parser.
+`TestResponseOpcodeParity` varies one field per response in an Odin seed or fresh
+server fixture, checks its value at every available decoder, and tests malformed
+frames. These properties do not cover every optional field or handler. Unsupported
+roles are distinct from malformed input. Review `get` requests have two accepted
+JSON representations because Go writes defaults that JS omits.
+
+`TestListIncidentsParity` checks complete request frames, including their opcode.
+Go and JS must match the model's 24 bytes, and Odin must read back its exact
+correlation, signed timestamp, unsigned incident ID, limit and priority. Bad
+limits, priorities and cursor pairs must fail. `TestTaskListPageParity` compares
+decoded response fields across all three languages, preserving 64-bit values.
+These tests require Odin and Node as well as Go. Other request properties compare
+encoder output with independently constructed wire fields. Response properties check public
+values, including nested rows, cursors and correlation IDs, for sessions, messages, tasks,
+assets, notes, edges, graph queries and customer projects. They also test malformed payloads.
+Only the test module depends on the Go Hegel binding and its bundled native library.
+
+Odin's corpus gate requires an accepted frame for every declared request opcode and every
+response with an Odin parser. `RESPONSE_OPCODES_WITHOUT_ODIN_PARSER` lists the exceptions;
+the regular matrix checks those at their client decoders. The normal and simulation root suites
+write fresh NRC frames using production serializers or SQLite handlers. The matrix requires
+byte-identical frames except for monitor status, which samples the wall clock, then decodes each build independently. The inventory requires a passing
+Go field check for each exception and a separate receipt for each JS wire test. Node loads the browser decoder
+directly; these checks do not require a browser or a live WebSocket connection. One fixture per
+opcode tests a representative wire shape, not every optional field or error boundary.
+
+In the opposite direction, `test/wire/requests.cjs` writes complete frames from the JS encoders
+for task assignees, technical history, filtered monitor status, open incidents and incident history. The Odin inventory
+suite parses them and checks the scope, IDs, limits, cursors and correlations.
+
 `protocol-go/fuzz_test.go` routes a server-to-client frame through the same
 decoders the CLI uses. It seeds from the Odin response corpus under
 `test/protocol_fuzz/corpus/`, so both implementations see the exact bytes the
-server serializers produce. A decoder error is a normal result; a panic, OOM or
-timeout fails the run. Opcodes without a Go decoder (`S_TaskAssignees`,
-`S_HistoryPage`, and the retired voice/screen-share range) are skipped.
+server serializers produce. Go must accept each baseline response. For mutated inputs a decoder error is a normal result; a panic, OOM or
+timeout fails the run. Unknown opcodes return a decoder error.
 
 ```bash
 cd protocol-go
@@ -301,7 +346,7 @@ expansion so it isolates the capacity cap from the global memory limit;
 
 ## JS client decoder fuzzing
 
-`client/protocol.js` holds the shared record decoders and `client/frames.js`
+`protocol-js/protocol.js` holds the shared record decoders and `protocol-js/frames.js`
 holds the shared whole-frame decoders. Both are ordinary browser scripts; the
 client loads them before the handlers, and the handlers in `app.js`, `tasks.js`,
 `assets.js`, `edges.js`, `calendar.js`, `history.js`, `overview.js`, `slices.js`,

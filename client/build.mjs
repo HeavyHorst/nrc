@@ -104,6 +104,7 @@ export async function buildClient({ sourceDir = clientDir, outDir = path.join(cl
   for (const entry of entries) {
     await cp(path.join(sourceDir, entry), path.join(outDir, entry), {
       recursive: true,
+      dereference: entry === 'protocol-js',
       filter: (file) => {
         const relative = path.relative(sourceDir, file);
         return file !== outDir && !relative.split(path.sep).some((part) => ["node_modules", "dist", "build"].includes(part)) &&

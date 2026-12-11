@@ -23,14 +23,11 @@ window.NRCChronicle = (() => {
   function clear() { entries = []; gaps = []; cursor = gapCursor = "0"; more = moreGaps = false; status = null; }
   function request(op, options = {}) {
     const correlation = getRpcCorrelationId();
-    const data = new TextEncoder().encode(JSON.stringify({ op, ...(kind === 2 ? { note_id: noteId } : {}), ...options }));
-    const view = new DataView(new ArrayBuffer(6 + data.length));
-    view.setUint16(0, Opcode.C_Chronicle); view.setUint32(2 + data.length, correlation);
-    new Uint8Array(view.buffer, 2, data.length).set(data);
+    const buffer = window.NRCWorkspaceRequests.encodeChronicle({ op, ...(kind === 2 ? { note_id: noteId } : {}), ...options }, correlation);
     return new Promise(resolve => {
       const timer = setTimeout(() => { requests.delete(correlation); resolve(null); }, 15000);
       requests.set(correlation, { resolve, timer });
-      sendPacket(view.buffer, correlation);
+      sendPacket(buffer, correlation);
     });
   }
   function handlePage(view) {

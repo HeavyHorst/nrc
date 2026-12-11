@@ -316,9 +316,10 @@ function fetchNotesPage(convId, { reset = false } = {}) {
   }
 
   state.loading = true;
+  state.pageChanged = false;
 
   if (notesTagFilter && window.NRCAssets?.sendListAssetsPagedByTag) {
-    window.NRCAssets.sendListAssetsPagedByTag(
+    state.requestId = window.NRCAssets.sendListAssetsPagedByTag(
       convId,
       window.NRCAssets.AssetType.Note,
       notesTagFilter,
@@ -328,7 +329,7 @@ function fetchNotesPage(convId, { reset = false } = {}) {
       state.nextCursorAssetId,
     );
   } else if (notesProjectFilter && window.NRCAssets?.sendListAssetsPagedByProject) {
-    window.NRCAssets.sendListAssetsPagedByProject(
+    state.requestId = window.NRCAssets.sendListAssetsPagedByProject(
       convId,
       window.NRCAssets.AssetType.Note,
       notesProjectFilter,
@@ -338,7 +339,7 @@ function fetchNotesPage(convId, { reset = false } = {}) {
       state.nextCursorAssetId,
     );
   } else if (window.NRCAssets?.sendListAssetsPaged) {
-    window.NRCAssets.sendListAssetsPaged(
+    state.requestId = window.NRCAssets.sendListAssetsPaged(
       convId,
       window.NRCAssets.AssetType.Note,
       false,
@@ -592,7 +593,8 @@ function renderNotesLocal(notesList, searchTerm, { append = false } = {}) {
   const showLoading = notesLoadingIndicator.update(pageState.loading);
   notesList.setAttribute("aria-busy", String(pageState.loading));
   notesList.inert = pageState.loading && !pageState.initialized;
-  if (pageState.loading && !pageState.initialized && !showLoading) return;
+  // Keep the previous rows during a fast reload only while they still match.
+  if (pageState.loading && !pageState.initialized && !showLoading && !pageState.pageChanged) return;
   if (!notesList.virtualList) {
     window.NRCVirtualList?.capture(notesList, document.querySelector("#notesPanel .notes-container"),
       notesList.querySelectorAll(".note-card"), (row) => `${row.dataset.convId}:${row.dataset.noteId}`);
@@ -2768,10 +2770,15 @@ function handleNoteCommand(args) {
 
 function handleNoteChanged(asset, eventType, previousAsset = null) {
   if (eventType === "list_page" && asset && asset.convId !== undefined) {
+    const state = getNotesPaginationState(asset.convId);
+    if (state.requestId && asset.correlationId !== state.requestId) return;
     const canAppend = !notesListDirty && renderedNotesRoomId === asset.convId;
     invalidateNotesList(asset.convId);
-    const state = getNotesPaginationState(asset.convId);
     state.loading = false;
+    if (state.pageChanged) {
+      fetchNotesPage(asset.convId);
+      return;
+    }
     state.initialized = true;
     state.hasMore = !!asset.hasMore;
     state.nextCursorUpdatedAt = asset.hasMore ? asset.nextCursorUpdatedAt : null;
@@ -2803,6 +2810,7 @@ function handleNoteChanged(asset, eventType, previousAsset = null) {
 
   if (asset && asset.convId !== undefined) {
     const state = getNotesPaginationState(asset.convId);
+    if (state.loading && (eventType === 'created' || eventType === 'deleted' || eventType === 'updated' && (notesTagFilter || notesProjectFilter))) state.pageChanged = true;
     if (eventType === "created" && Number.isFinite(state.totalCount)) {
       state.totalCount += 1;
     }

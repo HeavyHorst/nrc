@@ -159,6 +159,11 @@
     MAX_CONTENT_BYTES,
     createClientMessageId,
     clientMessageIdKey,
+    retrySend(frame, correlationId) {
+      const buffer = frame.slice(0);
+      new DataView(buffer).setUint32(26, correlationId);
+      return buffer;
+    },
     encodeSendMessage,
     encodeSubscribe,
     encodeRangeRequest,

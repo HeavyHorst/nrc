@@ -4,9 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-const framesSource = fs.readFileSync(path.resolve("client/protocol.js"), "utf8") + "\n" +
-  fs.readFileSync(path.resolve("client/frames.js"), "utf8");
+const framesSource = fs.readFileSync(path.resolve("client/protocol-js/protocol.js"), "utf8") + "\n" +
+  fs.readFileSync(path.resolve("client/protocol-js/frames.js"), "utf8");
 const source = framesSource +
+  fs.readFileSync(path.resolve("client/protocol-js/opcodes.js"), "utf8") +
+  fs.readFileSync(path.resolve("client/protocol-js/graph-requests.js"), "utf8") +
   fs.readFileSync(path.resolve("client/loading-indicator.js"), "utf8") +
   fs.readFileSync(path.resolve("client/slices.js"), "utf8");
 

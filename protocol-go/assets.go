@@ -397,7 +397,7 @@ func parseAssetAttachmentsStrict(data []byte, offset int) ([]Attachment, int, er
 		if len(data) < offset+8 {
 			return nil, start, fmt.Errorf("response too short: missing attachment size")
 		}
-		size := int64(binary.BigEndian.Uint64(data[offset:]))
+		size := binary.BigEndian.Uint64(data[offset:])
 		offset += 8
 
 		if len(data) < offset+2 {

@@ -7,7 +7,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { decodeServerFrame } = require("../frames.js");
+const { decodeServerFrame } = require("../../protocol-js/frames.js");
 
 const outDir = path.join(__dirname, "corpus");
 

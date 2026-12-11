@@ -1338,6 +1338,15 @@ const roomTasks = new Map(); // roomId (BigInt) -> Map<taskId (BigInt), Task>
 const pendingTaskUpdateCorrelations = new Set(); // Skip notifications for acknowledged local updates
 const pendingTaskDeletes = new Set(); // Track task IDs we're deleting (to skip self-notifications)
 const pendingTaskRpcs = new Map();
+let taskMutationSequence = 0;
+const taskMutationVersions = new Map();
+
+function mergeTaskRead(tasks, task, readVersion) {
+  const current = tasks.get(task.id);
+  if (taskMutationVersions.get(task.id)?.version > readVersion || current?.updatedAt > task.updatedAt) return current;
+  tasks.set(task.id, task);
+  return task;
+}
 const pendingExactTaskRequests = new Map();
 const taskPageState = new Map(); // `${convId}:${mask}` -> pagination state
 const taskMarkdownUpdates = new Map();
@@ -1405,142 +1414,19 @@ function sendCreateTask(
     correlationId = getRpcCorrelationId();
   }
 
-  const titleBytes = new TextEncoder().encode(title);
-  const descBytes = new TextEncoder().encode(description);
-  const extRefBytes = new TextEncoder().encode(externalRef);
-  const projectBytes = new TextEncoder().encode(project);
-  if (titleBytes.length > MAX_TASK_TITLE_LENGTH || descBytes.length > MAX_TASK_DESCRIPTION_LENGTH) {
+  const titleLength = new TextEncoder().encode(title).length;
+  const descriptionLength = new TextEncoder().encode(description).length;
+  if (titleLength > MAX_TASK_TITLE_LENGTH || descriptionLength > MAX_TASK_DESCRIPTION_LENGTH) {
     requestOptions?.onError?.({
       correlationId,
-      message: titleBytes.length > MAX_TASK_TITLE_LENGTH
+      message: titleLength > MAX_TASK_TITLE_LENGTH
         ? `Task title exceeds ${MAX_TASK_TITLE_LENGTH} UTF-8 bytes`
         : `Task description exceeds ${MAX_TASK_DESCRIPTION_LENGTH} UTF-8 bytes`,
     });
     return;
   }
 
-  // Encode attachments
-  const encodedAttachments = [];
-  for (const att of attachments) {
-    const fileIdBytes = new TextEncoder().encode(att.fileId);
-    const filenameBytes = new TextEncoder().encode(att.filename);
-    const mimeTypeBytes = new TextEncoder().encode(att.mimeType);
-
-    encodedAttachments.push({
-      fileId: fileIdBytes,
-      filename: filenameBytes,
-      size: att.size,
-      mimeType: mimeTypeBytes,
-      uploadedAt: att.uploadedAt,
-    });
-  }
-
-  // Calculate buffer size
-  // Opcode(2) + conv_id(8) + title_len(2) + title + desc_len(2) + desc + priority(1) + color(1) + ext_ref_len(2) + ext_ref + due_at(8) + att_count(2) + status(1) + correlation_id(4) + project_len(2) + project
-  let bufferSize =
-    2 +
-    8 +
-    2 +
-    titleBytes.length +
-    2 +
-    descBytes.length +
-    1 +
-    1 +
-    2 +
-    extRefBytes.length +
-    8 +
-    2 +
-    1 +
-    4 +
-    2 +
-    projectBytes.length;
-
-  // Add attachment sizes
-  for (const att of encodedAttachments) {
-    bufferSize +=
-      2 +
-      att.fileId.length +
-      2 +
-      att.filename.length +
-      8 +
-      2 +
-      att.mimeType.length +
-      8;
-  }
-
-  const buffer = new ArrayBuffer(bufferSize);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_CreateTask, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, titleBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, titleBytes.length).set(titleBytes);
-  offset += titleBytes.length;
-
-  view.setUint16(offset, descBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, descBytes.length).set(descBytes);
-  offset += descBytes.length;
-
-  view.setUint8(offset, priority);
-  offset += 1;
-
-  view.setUint8(offset, color);
-  offset += 1;
-
-  view.setUint16(offset, extRefBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, extRefBytes.length).set(extRefBytes);
-  offset += extRefBytes.length;
-
-  view.setBigInt64(offset, BigInt(dueAt), false);
-  offset += 8;
-
-  // Encode attachments count
-  view.setUint16(offset, encodedAttachments.length, false);
-  offset += 2;
-
-  // Encode each attachment
-  for (const att of encodedAttachments) {
-    view.setUint16(offset, att.fileId.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, att.fileId.length).set(att.fileId);
-    offset += att.fileId.length;
-
-    view.setUint16(offset, att.filename.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, att.filename.length).set(att.filename);
-    offset += att.filename.length;
-
-    view.setBigUint64(offset, att.size, false);
-    offset += 8;
-
-    view.setUint16(offset, att.mimeType.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, att.mimeType.length).set(att.mimeType);
-    offset += att.mimeType.length;
-
-    view.setBigInt64(offset, att.uploadedAt, false);
-    offset += 8;
-  }
-
-  // Status (default Backlog=0)
-  view.setUint8(offset, status);
-  offset += 1;
-
-  view.setUint32(offset, correlationId, false);
-  offset += 4;
-
-  view.setUint16(offset, projectBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, projectBytes.length).set(projectBytes);
-  offset += projectBytes.length;
+  const buffer = window.NRCTaskWire.encodeCreateTask(convId, title, description, priority, color, externalRef, dueAt, attachments, status, correlationId, project);
 
   if (requestOptions && typeof requestOptions === "object") {
     pendingTaskRpcs.set(correlationId, {
@@ -1692,150 +1578,7 @@ function sendUpdateTask(
 
   const correlationId = getRpcCorrelationId();
 
-  const titleBytes = new TextEncoder().encode(title);
-  const descBytes = new TextEncoder().encode(description);
-  const assigneeBytes = new TextEncoder().encode(assignee);
-  const extRefBytes = new TextEncoder().encode(externalRef);
-  const projectBytes = new TextEncoder().encode(project);
-
-  // Encode attachments
-  const encodedAttachments = [];
-  for (const att of attachments || []) {
-    const fileIdBytes = new TextEncoder().encode(att.fileId);
-    const filenameBytes = new TextEncoder().encode(att.filename);
-    const mimeTypeBytes = new TextEncoder().encode(att.mimeType);
-
-    encodedAttachments.push({
-      fileId: fileIdBytes,
-      filename: filenameBytes,
-      size: att.size,
-      mimeType: mimeTypeBytes,
-      uploadedAt: att.uploadedAt,
-    });
-  }
-
-  // Calculate buffer size
-  // Opcode(2) + conv_id(8) + task_id(8) + title_len(2) + title + desc_len(2) + desc +
-  // status(1) + assignee_len(2) + assignee + priority(1) + color(1) + ext_ref_len(2) + ext_ref +
-  // due_at(8) + blocked_by(8) + att_count(2) + correlation_id(4) + project_len(2) + project
-  let bufferSize =
-    2 +
-    8 +
-    8 +
-    2 +
-    titleBytes.length +
-    2 +
-    descBytes.length +
-    1 +
-    2 +
-    assigneeBytes.length +
-    1 +
-    1 +
-    2 +
-    extRefBytes.length +
-    8 +
-    8 +
-    2 +
-    4 +
-    2 +
-    projectBytes.length;
-
-  // Add attachment sizes
-  for (const att of encodedAttachments) {
-    bufferSize +=
-      2 +
-      att.fileId.length +
-      2 +
-      att.filename.length +
-      8 +
-      2 +
-      att.mimeType.length +
-      8;
-  }
-
-  const buffer = new ArrayBuffer(bufferSize);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_UpdateTask, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setBigUint64(offset, BigInt(taskId), false);
-  offset += 8;
-
-  view.setUint16(offset, titleBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, titleBytes.length).set(titleBytes);
-  offset += titleBytes.length;
-
-  view.setUint16(offset, descBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, descBytes.length).set(descBytes);
-  offset += descBytes.length;
-
-  view.setUint8(offset, status);
-  offset += 1;
-
-  view.setUint16(offset, assigneeBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, assigneeBytes.length).set(assigneeBytes);
-  offset += assigneeBytes.length;
-
-  view.setUint8(offset, priority);
-  offset += 1;
-
-  view.setUint8(offset, color);
-  offset += 1;
-
-  view.setUint16(offset, extRefBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, extRefBytes.length).set(extRefBytes);
-  offset += extRefBytes.length;
-
-  view.setBigInt64(offset, BigInt(dueAt), false);
-  offset += 8;
-
-  view.setBigUint64(offset, BigInt(blockedBy), false);
-  offset += 8;
-
-  // Encode attachments count
-  view.setUint16(offset, attachments === null ? 0xffff : encodedAttachments.length, false);
-  offset += 2;
-
-  // Encode each attachment
-  for (const att of encodedAttachments) {
-    view.setUint16(offset, att.fileId.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, att.fileId.length).set(att.fileId);
-    offset += att.fileId.length;
-
-    view.setUint16(offset, att.filename.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, att.filename.length).set(att.filename);
-    offset += att.filename.length;
-
-    view.setBigUint64(offset, att.size, false);
-    offset += 8;
-
-    view.setUint16(offset, att.mimeType.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, att.mimeType.length).set(att.mimeType);
-    offset += att.mimeType.length;
-
-    view.setBigInt64(offset, att.uploadedAt, false);
-    offset += 8;
-  }
-
-  view.setUint32(offset, correlationId, false);
-  offset += 4;
-
-  view.setUint16(offset, projectBytes.length, false);
-  offset += 2;
-  new Uint8Array(buffer, offset, projectBytes.length).set(projectBytes);
-  offset += projectBytes.length;
+  const buffer = window.NRCTaskWire.encodeUpdateTask(convId, taskId, title, description, status, assignee, priority, color, externalRef, dueAt, blockedBy, attachments, project, correlationId);
 
   // Track this update to skip self-notification
   pendingTaskUpdateCorrelations.add(correlationId);
@@ -1856,14 +1599,7 @@ function sendDeleteTask(convId, taskId) {
 
   const correlationId = getRpcCorrelationId();
 
-  // Opcode(2) + conv_id(8) + task_id(8) + correlation_id(4)
-  const buffer = new ArrayBuffer(22);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_DeleteTask, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setBigUint64(10, BigInt(taskId), false);
-  view.setUint32(18, correlationId, false);
+  const buffer = window.NRCTaskWire.encodeDeleteTask(convId, taskId, correlationId);
 
   // Track this delete to skip self-notification
   pendingTaskDeletes.add(BigInt(taskId));
@@ -1881,18 +1617,7 @@ function sendMoveTask(convId, taskId, status, requestOptions = null) {
 
   const correlationId = getRpcCorrelationId();
 
-  // Opcode(2) + conv_id(8) + task_id(8) + status(1) + flags(1) + order_index(2) + correlation_id(4)
-  const buffer = new ArrayBuffer(26);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_MoveTask, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setBigUint64(10, BigInt(taskId), false);
-  view.setUint8(18, status);
-  view.setUint8(19, TASK_MOVE_APPEND);
-  // The position the flag asks for is the server's to fold.
-  view.setUint16(20, 0, false);
-  view.setUint32(22, correlationId, false);
+  const buffer = window.NRCTaskWire.encodeMoveTask(convId, taskId, status, correlationId);
 
   if (requestOptions && typeof requestOptions === "object") {
     pendingTaskRpcs.set(correlationId, {
@@ -1911,14 +1636,9 @@ function sendGetTasks(convId) {
 
   const correlationId = getRpcCorrelationId();
 
-  // Opcode(2) + conv_id(8) + correlation_id(4)
-  const buffer = new ArrayBuffer(14);
-  const view = new DataView(buffer);
+  const buffer = window.NRCTaskWire.encodeGetTasks(convId, correlationId);
 
-  view.setUint16(0, Opcode.C_GetTasks, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setUint32(10, correlationId, false);
-
+  pendingTaskRpcs.set(correlationId, { readVersion: taskMutationSequence });
   sendPacket(buffer, correlationId);
 }
 
@@ -1944,20 +1664,8 @@ function sendListTasksPaged(convId, statusMask, limit = TASK_PAGE_SIZE, cursorSo
   if (!ws || ws.readyState !== WebSocket.OPEN || !serverReady) return;
   const correlationId = getRpcCorrelationId();
   const hasCursor = cursorSortAt !== null && cursorTaskId !== null;
-  const buffer = new ArrayBuffer(2 + 8 + 1 + 2 + 1 + (hasCursor ? 16 : 0) + 4);
-  const view = new DataView(buffer);
-  let offset = 0;
-  view.setUint16(offset, Opcode.C_ListTasksPaged, false); offset += 2;
-  view.setBigUint64(offset, BigInt(convId), false); offset += 8;
-  view.setUint8(offset, statusMask); offset += 1;
-  view.setUint16(offset, limit, false); offset += 2;
-  view.setUint8(offset, hasCursor ? 1 : 0); offset += 1;
-  if (hasCursor) {
-    view.setBigInt64(offset, BigInt(cursorSortAt), false); offset += 8;
-    view.setBigUint64(offset, BigInt(cursorTaskId), false); offset += 8;
-  }
-  view.setUint32(offset, correlationId, false);
-  pendingTaskRpcs.set(correlationId, { ...requestOptions, convId: BigInt(convId), statusMask, firstPage: !hasCursor });
+  const buffer = window.NRCTaskWire.encodeListTasksPaged(convId, statusMask, limit, hasCursor, cursorSortAt, cursorTaskId, correlationId);
+  pendingTaskRpcs.set(correlationId, { ...requestOptions, convId: BigInt(convId), statusMask, firstPage: !hasCursor, readVersion: taskMutationSequence });
   sendPacket(buffer, correlationId);
   return correlationId;
 }
@@ -1966,13 +1674,8 @@ function sendGetTask(convId, taskId, requestOptions = null) {
   convId = 0n;
   if (!ws || ws.readyState !== WebSocket.OPEN || !serverReady) return;
   const correlationId = getRpcCorrelationId();
-  const buffer = new ArrayBuffer(22);
-  const view = new DataView(buffer);
-  view.setUint16(0, Opcode.C_GetTask, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setBigUint64(10, BigInt(taskId), false);
-  view.setUint32(18, correlationId, false);
-  pendingTaskRpcs.set(correlationId, { ...requestOptions, convId: BigInt(convId), taskId: BigInt(taskId) });
+  const buffer = window.NRCTaskWire.encodeGetTask(convId, taskId, correlationId);
+  pendingTaskRpcs.set(correlationId, { ...requestOptions, convId: BigInt(convId), taskId: BigInt(taskId), readVersion: taskMutationSequence });
   sendPacket(buffer, correlationId);
   return correlationId;
 }
@@ -1980,13 +1683,7 @@ function sendGetTask(convId, taskId, requestOptions = null) {
 function sendListTaskDependents(taskId, afterTaskId, options) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !serverReady) return;
   const correlationId = getRpcCorrelationId();
-  const buffer = new ArrayBuffer(32), view = new DataView(buffer);
-  view.setUint16(0, Opcode.C_ListTaskDependents, false);
-  view.setBigUint64(2, 0n, false);
-  view.setBigUint64(10, taskId, false);
-  view.setUint16(18, 50, false);
-  view.setBigUint64(20, afterTaskId, false);
-  view.setUint32(28, correlationId, false);
+  const buffer = window.NRCTaskWire.encodeListTaskDependents(taskId, afterTaskId, correlationId);
   pendingTaskRpcs.set(correlationId, { ...options, dependents: true, taskId, afterTaskId });
   sendPacket(buffer, correlationId);
   return correlationId;
@@ -2082,23 +1779,20 @@ async function requestTasksByIds(convId, ids) {
       continue;
     }
     const correlationId = getRpcCorrelationId();
-    const buffer = new ArrayBuffer(17 + batch.length * 8);
-    const view = new DataView(buffer);
-    view.setUint16(0, Opcode.C_GetTasksByIDs, false);
-    view.setBigUint64(2, 0n, false);
-    view.setUint32(10, correlationId, false);
-    view.setUint8(14, 1);
-    view.setUint16(15, batch.length, false);
-    batch.forEach((entry, i) => view.setBigUint64(17 + 8 * i, entry.id, false));
+    const buffer = window.NRCTaskWire.encodeGetTasksByIds(batch.map(entry => entry.id), correlationId);
     pendingTaskRpcs.set(correlationId, {
-      kind: "ids", records: [],
+      kind: "ids", records: [], readVersion: taskMutationSequence,
       onSuccess: records => settle(records), onError: error => settle([], error),
     });
     sendPacket(buffer, correlationId);
   }
   const results = await Promise.allSettled(unique.map(id => reads.get(id)));
   for (const result of results) if (result.status === "rejected") throw result.reason;
-  return results.map(result => result.value).filter(Boolean);
+  const found = results.flatMap(({ value }) => value && !taskMutationVersions.get(value.id)?.deleted ? [value.id] : []);
+  const cache = roomTasks.get(0n);
+  // A page replacement can evict a found ID while another chunk is pending.
+  if (found.some(id => !cache?.has(id))) return requestTasksByIds(convId, found);
+  return found.map(id => cache.get(id));
 }
 
 function requestTask(convId, taskId, requestOptions = null) {
@@ -2107,8 +1801,8 @@ function requestTask(convId, taskId, requestOptions = null) {
   const cached = roomTasks.get(normalizedConvId)?.get(normalizedTaskId);
   if (cached && !requestOptions?.force) { requestOptions?.onSuccess?.({ task: cached }); return cached; }
 
-  const batchRead = pendingTaskBatchReads.get(normalizedTaskId);
-  if (batchRead) {
+  if (pendingTaskBatchReads.has(normalizedTaskId)) {
+    const batchRead = requestTasksByIds(0n, [normalizedTaskId]).then(([task]) => task);
     batchRead.then(task => task
       ? requestOptions?.onSuccess?.({ task })
       : requestOptions?.onError?.({ message: "Task not found" }),
@@ -2172,9 +1866,11 @@ function handleTaskListPage(dataView) {
       return;
     }
     if (!roomTasks.has(convId)) roomTasks.set(convId, new Map());
-    for (const task of tasks) roomTasks.get(convId).set(task.id, task);
+    for (const task of tasks) {
+      const current = mergeTaskRead(roomTasks.get(convId), task, pending.readVersion);
+      pending.records.push(current ?? task);
+    }
     invalidateTaskList(convId);
-    pending.records.push(...tasks);
     if (!hasMore) {
       pendingTaskRpcs.delete(correlationId);
       pending.onSuccess(pending.records);
@@ -2192,11 +1888,12 @@ function handleTaskListPage(dataView) {
   if (!roomTasks.has(convId)) roomTasks.set(convId, new Map());
   const tasksMap = roomTasks.get(convId);
   if (pending.firstPage) {
+    const pageIds = new Set(tasks.map(task => task.id));
     for (const [id, task] of tasksMap) {
-      if (maskIncludesStatus(pending.statusMask, task.status)) tasksMap.delete(id);
+      if (maskIncludesStatus(pending.statusMask, task.status) && !pageIds.has(id) && !(taskMutationVersions.get(id)?.version > pending.readVersion)) tasksMap.delete(id);
     }
   }
-  for (const task of tasks) tasksMap.set(task.id, task);
+  const currentTasks = tasks.map(task => mergeTaskRead(tasksMap, task, pending.readVersion)).filter(task => task && maskIncludesStatus(pending.statusMask, task.status));
   invalidateTaskList(convId);
   Object.assign(state, {
     loaded: true,
@@ -2205,27 +1902,34 @@ function handleTaskListPage(dataView) {
     cursorTaskId: hasMore ? nextCursorTaskId : null,
     totalCount,
   });
-  pending.onSuccess?.({ convId, tasks, hasMore, nextCursorSortAt, nextCursorTaskId, totalCount, correlationId });
+  pending.onSuccess?.({ convId, tasks: currentTasks, hasMore, nextCursorSortAt, nextCursorTaskId, totalCount, correlationId });
   if (convId === 0n && kanbanVisible) renderCurrentTaskView();
 }
 
 function handleTaskFull(dataView) {
   const { convId, success, hasTask, task, error, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
   const pending = pendingTaskRpcs.get(correlationId);
+  if (correlationId && !pending) return;
   if (pending) pendingTaskRpcs.delete(correlationId);
   if (!success || !hasTask) {
     pending?.onError?.({ convId, correlationId, message: error || "Task not found" });
     return;
   }
   if (!roomTasks.has(convId)) roomTasks.set(convId, new Map());
-  roomTasks.get(convId).set(task.id, task);
+  const current = mergeTaskRead(roomTasks.get(convId), task, pending?.readVersion);
+  if (!current && pending && !taskMutationVersions.get(task.id)?.deleted) {
+    if (!sendGetTask(convId, task.id, pending)) pending.onError?.({ message: "Task transport unavailable" });
+    return;
+  }
+  if (!current) { pending?.onError?.({ convId, correlationId, message: "Task not found" }); return; }
   invalidateTaskList(convId);
-  pending?.onSuccess?.({ convId, task, correlationId });
+  pending?.onSuccess?.({ convId, task: current, correlationId });
   if (convId === 0n && kanbanVisible) renderCurrentTaskView();
 }
 
 function handleTaskCreated(dataView) {
   const { task, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  taskMutationVersions.set(task.id, { version: ++taskMutationSequence });
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (pendingRpc) {
     pendingTaskRpcs.delete(correlationId);
@@ -2279,6 +1983,7 @@ function handleTaskErrorResponse(originOpcode, correlationId, errorMsg = "") {
 
 function handleTaskUpdated(dataView) {
   const { task, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  taskMutationVersions.set(task.id, { version: ++taskMutationSequence });
 
   // Get old task for comparison (before updating store)
   const oldTask = roomTasks.has(task.convId)
@@ -2354,6 +2059,7 @@ function notifyTaskChanged(task, reason) {
 
 function handleTaskDeleted(dataView) {
   const { taskId, convId, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  taskMutationVersions.set(taskId, { version: ++taskMutationSequence, deleted: true });
 
   // Remove from store
   if (roomTasks.has(convId)) {
@@ -2398,6 +2104,7 @@ function handleTaskDeleted(dataView) {
 function handleTaskMoved(dataView) {
   const { taskId, convId, status, orderIndex, completedAt, completedBy, correlationId } =
     window.NRCFrames.decodeServerFrame(dataView);
+  taskMutationVersions.set(taskId, { version: ++taskMutationSequence });
 
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (pendingRpc) {
@@ -2482,11 +2189,16 @@ function handleTaskListResponse(dataView) {
     return;
   }
 
-  // Clear existing tasks for this room and repopulate
-  roomTasks.set(convId, new Map());
+  const pending = pendingTaskRpcs.get(correlationId);
+  if (correlationId && !pending) return;
+  pendingTaskRpcs.delete(correlationId);
+  if (!roomTasks.has(convId)) roomTasks.set(convId, new Map());
   const tasksMap = roomTasks.get(convId);
-
-  for (const task of tasks) tasksMap.set(task.id, task);
+  const ids = new Set(tasks.map(task => task.id));
+  for (const id of tasksMap.keys()) {
+    if (!ids.has(id) && !(taskMutationVersions.get(id)?.version > pending?.readVersion)) tasksMap.delete(id);
+  }
+  for (const task of tasks) mergeTaskRead(tasksMap, task, pending?.readVersion);
   invalidateTaskList(convId);
 
   if (selectedTaskId && selectedTaskConvId === convId && !tasksMap.has(selectedTaskId)) {
@@ -2522,6 +2234,7 @@ function clearPendingTaskRpcs() {
   pendingTaskRpcs.clear();
   pendingTaskUpdateCorrelations.clear();
   taskPageState.clear();
+  taskMutationVersions.clear();
   roomTasks.clear();
   renderedTaskListRoomId = null;
   taskListDirty = true;
@@ -2609,7 +2322,7 @@ function prepareTaskRender() {
   );
   taskLoadingIndicator ||= window.createLoadingIndicator(() => renderCurrentTaskView());
   const loading = (querying && queryState.mode === "loading") || (searching && searchState.mode === "loading");
-  const showLoading = taskLoadingIndicator.update(loading);
+  const showLoading = taskLoadingIndicator.update(loading) || (querying && queryState.discardPrevious);
   let sourceTasks = tasksMap;
   let applyTextSearch = true;
   let ranked = false;
@@ -2990,10 +2703,6 @@ function createTaskRow(task, { draggable = true } = {}) {
 // and completed_by from the transition, exactly as it does for a drag.
 
 const TASK_STATUS_CLASSES = ["backlog", "todo", "inprogress", "done"];
-
-// MoveTaskFlags.Append: the move asks for the end of the target column, and the
-// position is the server's to fold. Mirrors protocol MoveTaskFlag_APPEND.
-const TASK_MOVE_APPEND = 0x01;
 
 function taskStatusClass(status) {
   return TASK_STATUS_CLASSES[status] || "";

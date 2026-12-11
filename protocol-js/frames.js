@@ -269,8 +269,8 @@ function decodeRoomPresenceUpdate(view) {
 }
 
 function decodePongResponse(view) {
-  const timestamp = u64(view, 2);
-  const serverTimestamp = u64(view, 10);
+  const timestamp = i64(view, 2);
+  const serverTimestamp = i64(view, 10);
   expectEnd(view, 18);
   return { timestamp, serverTimestamp };
 }
@@ -385,10 +385,19 @@ function decodeStringList(view) {
   const count = u16(view, 10);
   let offset = 12;
   const values = [];
+  let previous;
   for (let i = 0; i < count; i += 1) {
-    const value = exactWireString(view, offset);
-    values.push(value.value);
-    offset = value.newOffset;
+    const raw = bytes(view, offset + 2, u16(view, offset));
+    if (!raw.length) throw new ProtocolError('empty facet value');
+    if (previous) {
+      // Storage orders wire bytes, even for legacy non-UTF-8 assignee names.
+      let k = 0;
+      while (k < previous.length && k < raw.length && previous[k] === raw[k]) k++;
+      if (k === raw.length || (k < previous.length && previous[k] > raw[k])) throw new ProtocolError('facet values not strictly increasing');
+    }
+    values.push(exactTextDecoder.decode(raw));
+    previous = raw;
+    offset += 2 + raw.length;
   }
   const hasMore = flag(view, offset);
   offset += 1;
@@ -851,9 +860,32 @@ const SUPPORTED_OPCODES = Object.freeze([
   150, 151, 152, 153, 154, 155, 156, 157, // edges and graph results
   158, 159, // retained messages
   161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, // pages and lists
-  182, // review commands
+  176, 179, 180, 181, 182, // incident receipt, monitor status, chronicle, open incidents, review
   184, // incident history page
+  185, // customer project
 ]);
+
+function jsonBody(view) {
+  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes(view, 6, view.byteLength - 6))); }
+  catch { throw new ProtocolError('Invalid response JSON'); }
+}
+
+function incidentPage(view, history) {
+  if (view.byteLength > 131072) throw new ProtocolError('Incident page too large');
+  const page = jsonBody(view);
+  const uint = (s, max) => typeof s === 'string' && /^\d+$/.test(s) && BigInt(s) <= max;
+  const maxID = (1n << 64n) - 1n;
+  if (page?.version !== 1 || !Array.isArray(page.rows) || page.rows.length > 16 ||
+      typeof page.has_more !== 'boolean' || !uint(page.cursor_id, maxID) ||
+      (page.has_more && !page.rows.length) || (page.rows.length && BigInt(page.cursor_id) === 0n) ||
+      page.rows.some(r => !uint(r?.id, maxID) || BigInt(r.id) === 0n || typeof r.preview !== 'string' || (history && typeof r.payload !== 'string'))) {
+    throw new ProtocolError('Invalid incident page');
+  }
+  if (history && (!uint(page.cursor_opened_at, (1n << 63n) - 1n) || ![0, 1].includes(page.cursor_priority) ||
+      (BigInt(page.cursor_id) === 0n) !== (BigInt(page.cursor_opened_at) === 0n) ||
+      (page.rows.length && BigInt(page.rows.at(-1).id) !== BigInt(page.cursor_id)))) throw new ProtocolError('Invalid incident history cursor');
+  return page;
+}
 
 function decodeServerFrame(view) {
   if (view.byteLength < 2) throw new ProtocolError("frame too short");
@@ -943,6 +975,7 @@ function decodeServerFrame(view) {
       const parsed = parseTaskList(view, offset, count);
       offset = parsed.newOffset;
       const hasMore = flag(view, offset);
+      if (hasMore && !count) throw new ProtocolError("empty task page claims more");
       offset += 1;
       const nextCursorSortAt = i64(view, offset);
       offset += 8;
@@ -950,7 +983,7 @@ function decodeServerFrame(view) {
       offset += 8;
       const totalCount = u32(view, offset);
       offset += 4;
-      const error = wireString(view, offset);
+      const error = exactWireString(view, offset);
       offset = error.newOffset;
       const correlationId = u32(view, offset);
       expectEnd(view, offset + 4);
@@ -1358,6 +1391,25 @@ function decodeServerFrame(view) {
       return { opcode, kind: "workspace_overview", ...decodeWorkspaceOverview(view) };
     case 168: // S_HistoryPage
       return { opcode, kind: "history_page", ...decodeHistoryPage(view) };
+    case 176: { // S_IncidentActionApplied
+      expectEnd(view, 23);
+      const id = u64(view, 6), revision = i64(view, 14);
+      if (!id || revision <= 0n) throw new ProtocolError('Invalid incident receipt');
+      return { opcode, kind: 'incident_action_applied', correlationId: u32(view, 2), id, revision, replayed: flag(view, 22) };
+    }
+    case 179: { // S_MonitorStatusPage
+      const correlationId = u32(view, 2), page = jsonBody(view);
+      if (page?.version !== 1 || !Array.isArray(page.rows) || page.rows.length > 16) throw new ProtocolError('Invalid status page');
+      return { opcode, kind: 'monitor_status', correlationId, page };
+    }
+    case 185: { // S_CustomerProject
+      const correlationId = u32(view, 2), page = jsonBody(view);
+      if (typeof page?.status !== 'string' || !page.status) throw new ProtocolError('Invalid customer project status');
+      if (page.tasks != null && (!Array.isArray(page.tasks) || page.tasks.some(t =>
+        typeof t?.id !== 'string' || !t.id || typeof t.revision !== 'string' || !t.revision ||
+        ![0, 1, 2].includes(t.status)))) throw new ProtocolError('Invalid customer project task');
+      return { opcode, kind: 'customer_project', correlationId, page };
+    }
     case 180: // S_Chronicle
       return { opcode, kind: "chronicle", ...decodeChronicleResponse(view) };
     case 182: { // S_Review: leading correlation, then UTF-8 JSON
@@ -1366,22 +1418,19 @@ function decodeServerFrame(view) {
       try { page = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes(view, 6, view.byteLength - 6))); }
       catch { throw new ProtocolError('Invalid review JSON'); }
       if (!page || !['ok', 'changed', 'invalid', 'conflict', 'released', 'forbidden', 'closed', 'not_found', 'has_runs', 'archived'].includes(page.status)) throw new ProtocolError('Invalid review status');
+      if (page.status === 'ok' && page.form) {
+        const { title, build, environment, points } = page.form;
+        const hasNul = s => typeof s === 'string' && s.includes('\0');
+        if ([title, build, environment].some(hasNul) || (points != null && (!Array.isArray(points) ||
+            points.some(p => typeof p?.question !== 'string' || [p.question, p.instruction, p.expected, p.section].some(hasNul))))) {
+          throw new ProtocolError('Invalid review form text');
+        }
+      }
       return { opcode, kind: 'review', correlationId, page };
     }
-    case 184: { // S_IncidentPage: bounded history, integer cursors stay strings
-      const correlationId = u32(view, 2);
-      let page;
-      try { page = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes(view, 6, view.byteLength - 6))); }
-      catch { throw new ProtocolError('Invalid incident history JSON'); }
-      const integer = value => typeof value === 'string' && /^\d+$/.test(value);
-      if (!page || page.version !== 1 || !Array.isArray(page.rows) || page.rows.length > 16 ||
-          ![0, 1].includes(page.cursor_priority) ||
-          typeof page.has_more !== 'boolean' || !integer(page.cursor_id) || !integer(page.cursor_opened_at) ||
-          page.rows.some(row => !row || !integer(row.id) || BigInt(row.id) === 0n || typeof row.preview !== 'string' || typeof row.payload !== 'string')) {
-        throw new ProtocolError('Invalid incident history page');
-      }
-      return { opcode, kind: 'incident_page', correlationId, page };
-    }
+    case 181: // S_OpenIncidentPage
+    case 184: // S_IncidentPage
+      return { opcode, kind: opcode === 181 ? 'open_incidents' : 'incident_page', correlationId: u32(view, 2), page: incidentPage(view, opcode === 184) };
     case 169: // S_TicketPage
       return { opcode, kind: "ticket_page", ...decodeTicketPage(view) };
     case 170: // S_TaskDependentsPage
@@ -1397,9 +1446,28 @@ function decodeServerFrame(view) {
   }
 }
 
+  // Classify reply headers without parsing large record pages a second time.
+  const mutationRequests = {121:16, 122:17, 124:18, 130:20, 131:21, 132:22, 133:23, 140:30, 141:31, 142:32, 150:40, 151:41, 137:27};
+  function retryReceipt(view) {
+    const op = u16(view, 0);
+    if (op === 181 && view.byteLength >= 6) return { request: 76, id: u32(view, 2) };
+    if (mutationRequests[op] && view.byteLength >= 8) {
+      return { request: mutationRequests[op], id: u32(view, op === 137 || op === 122 ? 4 : view.byteLength - 4) };
+    }
+    return null;
+  }
+  function canCarryRefusal(view) {
+    const op = u16(view, 0);
+    return view.byteLength <= 1024 && ([104, 123, 168].includes(op) ||
+      [134, 135, 136, 138, 164, 167].includes(op) && view.byteLength > 10 && u8(view, 10) === 0);
+  }
   return {
     ProtocolError,
     SUPPORTED_OPCODES,
+    opcode: view => u16(view, 0),
+    trailingCorrelation: view => u32(view, view.byteLength - 4),
+    retryReceipt,
+    canCarryRefusal,
     decodeServerFrame,
     decodeServerReady,
     decodeNewMessage,

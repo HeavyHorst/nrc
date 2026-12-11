@@ -1506,10 +1506,7 @@ func printNoteAttachments(attachments []protocol.Attachment, proxyURL string) {
 	}
 }
 
-func formatAttachmentSize(size int64) string {
-	if size < 0 {
-		size = 0
-	}
+func formatAttachmentSize(size uint64) string {
 	units := []string{"B", "KB", "MB", "GB"}
 	value := float64(size)
 	unit := 0
@@ -1753,7 +1750,7 @@ var noteDownloadAttachmentCmd = &cobra.Command{
 		if destination == "" {
 			destination = filepath.Base(attachmentDisplayName(attachment))
 		}
-		output.Mutation("downloaded_attachment", "note", noteID, fmt.Sprintf("Downloaded %s to %s (%s)", attachmentDisplayName(attachment), destination, formatAttachmentSize(written)), nil, map[string]any{"path": destination, "bytes": written})
+		output.Mutation("downloaded_attachment", "note", noteID, fmt.Sprintf("Downloaded %s to %s (%s)", attachmentDisplayName(attachment), destination, formatAttachmentSize(uint64(written))), nil, map[string]any{"path": destination, "bytes": written})
 	},
 }
 

@@ -186,33 +186,29 @@ window.NRCMonitoring = (() => {
     if (result.version !== 1 || result.workspace !== currentWorkspaceId || result.monitor_id !== 'batch' || !Array.isArray(result.monitor_ids) || result.monitor_ids.join(',') !== ids.join(',') || !Array.isArray(result.results) || result.results.length !== ids.length || result.results.some((row, i) => row.monitor_id !== ids[i] || ![200, 404, 422].includes(row.status) || !Array.isArray(row.rows))) throw new Error('History scope mismatch.');
     return result.results.map(row => ({ ...row, pending_rollup_hours_global: result.pending_rollup_hours_global, ...(row.status === 200 ? {} : { error: `History unavailable (HTTP ${row.status}). Current NRC state is independent.` }) }));
   }
-  function rpc(buffer, response) {
+  function rpc(response, subject, encode) {
     if (!ready()) return Promise.reject(new Error('Offline. Reconnect before reading or changing state.'));
     const id = getRpcCorrelationId();
-    new DataView(buffer).setUint32(2, id);
+    const buffer = encode(id);
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => { pending.delete(id); reject(new Error('No response. Refresh before retrying an action.')); }, 15000);
-      pending.set(id, { resolve, reject, timeout, response, subject: String(new DataView(buffer).getBigUint64(6)) });
-      sendPacket(buffer, response === 181 ? id : 0);
+      pending.set(id, { resolve, reject, timeout, response, subject });
+      sendPacket(buffer, response === 'open_incidents' ? id : 0);
     });
   }
   function handlePage(view) {
-    if (view.byteLength < 6) return;
-    const id = view.getUint32(2), request = pending.get(id);
+    const id = window.NRCWorkspaceRequests.leadingCorrelation(view), request = pending.get(id);
     if (!request) return;
     pending.delete(id); clearTimeout(request.timeout);
     try {
-      if (view.getUint16(0) !== request.response) throw new Error('Unexpected monitoring response.');
-      if (request.response === 176) {
-        if (view.byteLength !== 23 || String(view.getBigUint64(6)) !== request.subject || view.getBigInt64(14) <= 0n || view.getUint8(22) > 1) throw new Error('Invalid incident receipt.');
+      const frame = NRCFrames.decodeServerFrame(view);
+      if (frame.kind !== request.response) throw new Error('Unexpected monitoring response.');
+      if (frame.kind === 'incident_action_applied') {
+        if (String(frame.id) !== request.subject) throw new Error('Invalid incident receipt.');
         request.resolve(null);
       } else {
-        const page = request.response === 184 ? NRCFrames.decodeServerFrame(view).page : JSON.parse(new TextDecoder().decode(new Uint8Array(view.buffer, view.byteOffset + 6, view.byteLength - 6)));
-        if (page.version !== 1 || !Array.isArray(page.rows) || page.rows.length > 16) throw new Error('Invalid status page.');
-        if (request.response === 181 || request.response === 184) {
-          if (typeof page.has_more !== 'boolean' || !/^\d+$/.test(page.cursor_id) || page.rows.some(row => !/^[1-9]\d*$/.test(row.id) || typeof row.preview !== 'string')) throw new Error('Invalid open incident page.');
-          if (request.response === 184 && (!/^\d+$/.test(page.cursor_opened_at) || page.rows.some(row => typeof row.payload !== 'string'))) throw new Error('Invalid incident history page.');
-        } else if (page.monitor_id !== request.subject) throw new Error('Status scope mismatch.');
+        const page = frame.page;
+        if (frame.kind === 'monitor_status' && page.monitor_id !== request.subject) throw new Error('Status scope mismatch.');
         request.resolve(page);
       }
     } catch (error) { request.reject(error); }
@@ -228,9 +224,7 @@ window.NRCMonitoring = (() => {
     let cursor = 0n;
     do {
       if (isCancelled()) throw new Error('Incident read cancelled.');
-      const view = new DataView(new ArrayBuffer(15));
-      view.setUint16(0, 76); view.setBigUint64(6, cursor); view.setUint8(14, 16);
-      const page = await rpc(view.buffer, 181);
+      const page = await rpc('open_incidents', null, id => window.NRCWorkspaceRequests.encodeOpenIncidents(cursor, 16, id));
       if (isCancelled()) throw new Error('Incident read cancelled.');
       for (const row of page.rows) {
         const assetId = BigInt(row.id);
@@ -243,28 +237,16 @@ window.NRCMonitoring = (() => {
     } while (true);
   }
   async function incidentQuery(cursor = null) {
-    const view = new DataView(new ArrayBuffer(24));
-    view.setUint16(0, 79); view.setBigInt64(6, BigInt(cursor?.cursor_opened_at || '0'));
-    view.setBigUint64(14, BigInt(cursor?.cursor_id || '0')); view.setUint8(22, 16);
-    view.setUint8(23, cursor?.cursor_priority || 0);
-    const next = await rpc(view.buffer, 184);
+    const next = await rpc('incident_page', null, id => window.NRCWorkspaceRequests.encodeIncidents(cursor, 16, id));
     if (next.has_more && (!next.rows.length || BigInt(next.cursor_opened_at) <= 0n || BigInt(next.cursor_id) <= 0n || cursor &&
       (next.cursor_priority > cursor.cursor_priority || next.cursor_priority === cursor.cursor_priority &&
       (BigInt(next.cursor_opened_at) > BigInt(cursor.cursor_opened_at) || next.cursor_opened_at === cursor.cursor_opened_at && BigInt(next.cursor_id) >= BigInt(cursor.cursor_id))))) throw new Error('Incident cursor did not advance.');
     return next;
   }
   function statusQuery(id = '0', cursor = null, retired = false) {
-    const search = new TextEncoder().encode(id === '0' ? el('monitorSearch').value.trim() : '');
-    if (search.length > 256) throw new Error('Search exceeds 256 UTF-8 bytes.');
-    const view = new DataView(new ArrayBuffer(id === '0' ? 34 + search.length : 33));
-    view.setUint16(0, 73); view.setBigUint64(6, BigInt(id));
-    view.setBigUint64(14, BigInt(cursor?.cursor_id || '0')); view.setUint8(22, cursor?.cursor_rank || 0);
-    view.setBigUint64(23, BigInt(cursor?.at || '0')); view.setUint8(31, 16); view.setUint8(32, Number(retired));
-    if (id === '0') {
-      view.setUint8(33, ['all', 'problems', 'healthy', 'paused'].indexOf(el('monitorStateFilter').value));
-      new Uint8Array(view.buffer, 34).set(search);
-    }
-    return rpc(view.buffer, 179);
+    const search = id === '0' ? el('monitorSearch').value.trim() : '';
+    const filter = id === '0' ? el('monitorStateFilter').value : '';
+    return rpc('monitor_status', id, correlation => window.NRCWorkspaceRequests.encodeMonitorStatus(id, cursor, retired, filter, search, correlation));
   }
   function assetRead(id) {
     return new Promise((resolve, reject) => window.NRCAssets.sendGetAsset(0n, BigInt(id), {
@@ -682,12 +664,9 @@ window.NRCMonitoring = (() => {
           <form id="incidentAssignment" class="customer-fields"><label class="detail-edit-field">ASSIGNEE<input class="task-detail-input" name="assignee" value="${esc(config.assigned_to)}" placeholder="Exact identity; empty clears assignment"></label><button class="btn" type="submit">ASSIGN</button></form><p id="incidentResult" role="status"></p>`;
         el('incidentMonitor').onclick = () => open('monitor', config.monitor_id);
         const act = async (action, assignee = '') => {
-          const bytes = new TextEncoder().encode(assignee);
-          if (bytes.length > 32) { el('incidentResult').textContent = 'Assignee exceeds 32 UTF-8 bytes.'; return; }
-          const view = new DataView(new ArrayBuffer(25 + bytes.length));
-          view.setUint16(0, 70); view.setBigUint64(6, BigInt(ref.id)); view.setBigUint64(14, BigInt(asset.updatedAt)); view.setUint8(22, action); view.setUint16(23, bytes.length); new Uint8Array(view.buffer, 25).set(bytes);
+          if (new TextEncoder().encode(assignee).length > 32) { el('incidentResult').textContent = 'Assignee exceeds 32 UTF-8 bytes.'; return; }
           record.inert = true;
-          try { await rpc(view.buffer, 176); if (valid()) { await showInspector(ref, stillCurrent); refresh(); } }
+          try { await rpc('incident_action_applied', String(ref.id), id => window.NRCWorkspaceRequests.encodeIncidentAction(ref.id, asset.updatedAt, action, assignee, id)); if (valid()) { await showInspector(ref, stillCurrent); refresh(); } }
           catch (error) { if (valid()) el('incidentResult').textContent = `${error.message} Refresh before retrying; the action may have succeeded.`; }
           finally { record.inert = false; }
         };

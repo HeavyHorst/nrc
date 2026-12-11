@@ -29,7 +29,7 @@ type Task struct {
 type Attachment struct {
 	FileID     string `json:"FileId"`
 	Filename   string `json:"Filename"`
-	Size       int64  `json:"Size"`
+	Size       uint64 `json:"Size"`
 	MimeType   string `json:"MimeType"`
 	UploadedAt int64  `json:"UploadedAt"`
 	URL        string `json:"url"`

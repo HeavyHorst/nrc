@@ -167,7 +167,7 @@ func ticketRecord(a protocol.Asset, payload bool) map[string]any {
 	}
 	files := make([]map[string]any, 0, len(a.Attachments))
 	for _, f := range a.Attachments {
-		files = append(files, map[string]any{"file_id": f.FileId, "filename": f.Filename, "mime_type": f.MimeType, "size": strconv.FormatInt(f.Size, 10)})
+		files = append(files, map[string]any{"file_id": f.FileId, "filename": f.Filename, "mime_type": f.MimeType, "size": strconv.FormatUint(f.Size, 10)})
 	}
 	r := map[string]any{"asset_id": strconv.FormatUint(a.AssetID, 10), "asset_type": assetTypeName(a.AssetType), "parent_id": strconv.FormatUint(a.ParentID, 10), "metadata": m, "updated_at": strconv.FormatInt(a.UpdatedAt, 10), "created_at": strconv.FormatInt(a.CreatedAt, 10), "attachments": files}
 	if payload {
@@ -683,5 +683,5 @@ func (c *NRCClient) uploadTicketText(ctx context.Context, f ticketGeneratedFile)
 	if !aiAttachmentID.MatchString(ack.FileID) || ack.Filename != f.Filename || ack.Size != int64(len(f.Content)) || len(ack.MimeType) > 100 {
 		return protocol.Attachment{}, fmt.Errorf("invalid blob upload acknowledgement")
 	}
-	return protocol.Attachment{FileId: ack.FileID, Filename: ack.Filename, Size: ack.Size, MimeType: ack.MimeType, UploadedAt: ack.UploadedAt}, nil
+	return protocol.Attachment{FileId: ack.FileID, Filename: ack.Filename, Size: uint64(ack.Size), MimeType: ack.MimeType, UploadedAt: ack.UploadedAt}, nil
 }

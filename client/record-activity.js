@@ -111,7 +111,7 @@ window.NRCRecordActivity = (() => {
       const next = result.assets.filter(a => a.parentType === 1);
       const parents = await window.NRCTasks.requestTasksByIds(0n, next.map(a => a.parentId));
       if (scope !== identity() || token !== generation) return;
-      if (revision !== taskRevision) { again = true; return; }
+      if (again || revision !== taskRevision) { again = true; return; }
       comments = next; tasks = new Map(parents.map(task => [task.id, task]));
       suspended = false;
       for (const watch of watches.values()) watch.acknowledge();

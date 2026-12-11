@@ -1665,6 +1665,7 @@ getSizeTaskListPage :: proc(msg: TaskListPage) -> int {
 
 serializeTaskListPage :: proc(msg: TaskListPage, buf: []byte) -> int {
 	if len(msg.tasks) > MAX_TASK_PAGE_SIZE || len(msg.error) > 65535 do return -1
+	if msg.has_more && len(msg.tasks) == 0 do return -1
 	total_size := getSizeTaskListPage(msg)
 	if len(buf) < total_size do return -1
 	endian.put_u16(buf[0:], .Big, u16(Opcode.S_TaskListPage))
@@ -1717,6 +1718,7 @@ parseTaskListPage :: proc(data: []byte, tasks: []Task, attachments: []Attachment
 	if offset + 1 + 8 + 8 + 4 + 2 + 4 > len(data) do return result, .TooShort
 	if data[offset] > 1 do return result, .InvalidContentType
 	result.has_more = data[offset] == 1
+	if result.has_more && count == 0 do return result, .InvalidContentType
 	offset += 1
 	next_sort_at, sort_ok := endian.get_i64(data[offset:], .Big)
 	if !sort_ok do return result, .TooShort

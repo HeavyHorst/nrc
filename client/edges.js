@@ -61,18 +61,7 @@ const pendingEdgeRpcByCorrelation = new Map();
 let edgeMutationSequence = 0;
 const edgeMutationVersions = new Map();
 
-const EdgeOriginOpcode = {
-  Create: 40,
-  Delete: 41,
-  List: 42,
-  ListAll: 43,
-  GraphQuery: 44,
-  GraphPath: 45,
-  GraphDegree: 46,
-  GraphCommon: 47,
-  ListAllPaged: 53,
-  ListPaged: 54,
-};
+const { EdgeOriginOpcode } = window.NRCGraphRequests;
 
 function normalizeEdgeRequestOptions(options) {
   return options && typeof options === "object" ? options : null;
@@ -206,33 +195,7 @@ function sendCreateEdge(convId, sourceType, sourceId, targetType, targetId, rela
 
   const correlationId = getRpcCorrelationId();
 
-  // Buffer: Opcode(2) + conv_id(8) + source_type(2) + source_id(8) + target_type(2) + target_id(8) + relation(2) + correlation_id(4)
-  const buffer = new ArrayBuffer(36);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_CreateEdge, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, sourceType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(sourceId), false);
-  offset += 8;
-
-  view.setUint16(offset, targetType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(targetId), false);
-  offset += 8;
-
-  view.setUint16(offset, relation, false);
-  offset += 2;
-
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCGraphRequests.createEdge(convId, sourceType, sourceId, targetType, targetId, relation, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -255,14 +218,7 @@ function sendDeleteEdge(convId, edgeId, requestOptions = null) {
 
   const correlationId = getRpcCorrelationId();
 
-  // Buffer: Opcode(2) + conv_id(8) + edge_id(8) + correlation_id(4)
-  const buffer = new ArrayBuffer(22);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_DeleteEdge, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setBigUint64(10, BigInt(edgeId), false);
-  view.setUint32(18, correlationId, false);
+  const buffer = window.NRCGraphRequests.deleteEdge(convId, edgeId, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -289,24 +245,7 @@ function sendListEdges(convId, targetType, targetId, requestOptions = null) {
 
   const correlationId = getRpcCorrelationId();
 
-  // Buffer: Opcode(2) + conv_id(8) + target_type(2) + target_id(8) + correlation_id(4)
-  const buffer = new ArrayBuffer(24);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_ListEdges, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, targetType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(targetId), false);
-  offset += 8;
-
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCGraphRequests.listEdges(convId, targetType, targetId, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -331,13 +270,7 @@ function sendListAllEdges(convId, requestOptions = null) {
 
   const correlationId = getRpcCorrelationId();
 
-  // Buffer: Opcode(2) + conv_id(8) + correlation_id(4)
-  const buffer = new ArrayBuffer(14);
-  const view = new DataView(buffer);
-
-  view.setUint16(0, Opcode.C_ListAllEdges, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setUint32(10, correlationId, false);
+  const buffer = window.NRCGraphRequests.listAllEdges(convId, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -359,19 +292,13 @@ function sendListAllEdgesPaged(convId, limit = 100, afterEdgeId = 0n, requestOpt
   convId = 0n;
   if (!ws || ws.readyState !== WebSocket.OPEN) return 0;
   const correlationId = getRpcCorrelationId();
-  const buffer = new ArrayBuffer(24);
-  const view = new DataView(buffer);
-  view.setUint16(0, Opcode.C_ListAllEdgesPaged, false);
-  view.setBigUint64(2, BigInt(convId), false);
-  view.setUint16(10, limit, false);
-  view.setBigUint64(12, BigInt(afterEdgeId), false);
-  view.setUint32(20, correlationId, false);
+  const buffer = window.NRCGraphRequests.listAllEdgesPaged(convId, limit, afterEdgeId, correlationId);
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
     kind: "list_all_paged", originOpcode: EdgeOriginOpcode.ListAllPaged,
     convId: BigInt(convId), onSuccess: opts?.onSuccess, onError: opts?.onError,
     context: opts?.context,
-    snapshotStartVersion: opts?.snapshotStartVersion,
+    snapshotStartVersion: opts?.snapshotStartVersion ?? edgeMutationSequence,
   });
   sendPacket(buffer, correlationId);
   return correlationId;
@@ -423,15 +350,7 @@ function requestEdgePage(convId, targetType, targetId, options = {}) {
     const cancelled = () => options.isCancelled?.();
     if (cancelled() || !ws || ws.readyState !== WebSocket.OPEN) return reject(new Error("Connection is not ready for edge pagination"));
     const correlationId = getRpcCorrelationId();
-    const buffer = new ArrayBuffer(34);
-    const view = new DataView(buffer);
-    view.setUint16(0, Opcode.C_ListEdgesPaged);
-    view.setBigUint64(2, convId);
-    view.setUint16(10, targetType);
-    view.setBigUint64(12, targetId);
-    view.setUint16(20, options.limit ?? 50);
-    view.setBigUint64(22, session.cursor);
-    view.setUint32(30, correlationId);
+    const buffer = window.NRCGraphRequests.listEdgesPaged(convId, targetType, targetId, options.limit ?? 50, session.cursor, correlationId);
     registerPendingEdgeRpc(correlationId, {
       kind: "list_paged", originOpcode: EdgeOriginOpcode.ListPaged, convId,
       onError: detail => reject(new Error(detail.message || "Edge page failed")),
@@ -448,6 +367,7 @@ function requestEdgePage(convId, targetType, targetId, options = {}) {
           if ((!detail.hasMore || edge.edgeId <= session.cursor) && !session.seen.has(edge.edgeId) &&
               (edgeMutationVersions.get(`${convId}:${edge.edgeId}`) ?? 0) <= session.startVersion) removeEdge(convId, edge.edgeId);
         }
+        detail.edges = detail.edges.map(edge => getEdge(convId, edge.edgeId)).filter(Boolean);
         resolve({ ...detail, session });
         // Reconciliation also changes reverse adjacency of linked entities.
         for (const listener of edgeChangeListeners) listener({ convId }, "cache");
@@ -469,35 +389,7 @@ function sendGraphQuery(convId, startType, startId, maxDepth, relationMask, dire
 
   const correlationId = getRpcCorrelationId();
 
-  const buffer = new ArrayBuffer(29);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_GraphQuery, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, startType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(startId), false);
-  offset += 8;
-
-  view.setUint8(offset, maxDepth);
-  offset += 1;
-
-  view.setUint16(offset, relationMask, false);
-  offset += 2;
-
-  view.setUint8(offset, direction);
-  offset += 1;
-
-  view.setUint8(offset, flags);
-  offset += 1;
-
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCGraphRequests.graphQuery(convId, startType, startId, maxDepth, relationMask, direction, flags, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -520,41 +412,7 @@ function sendShortestPath(convId, fromType, fromId, toType, toId, relationMask, 
 
   const correlationId = getRpcCorrelationId();
 
-  const buffer = new ArrayBuffer(39);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_GraphShortestPath, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, fromType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(fromId), false);
-  offset += 8;
-
-  view.setUint16(offset, toType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(toId), false);
-  offset += 8;
-
-  view.setUint16(offset, relationMask, false);
-  offset += 2;
-
-  view.setUint8(offset, direction);
-  offset += 1;
-
-  view.setUint8(offset, maxDepth);
-  offset += 1;
-
-  view.setUint8(offset, flags);
-  offset += 1;
-
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCGraphRequests.shortestPath(convId, fromType, fromId, toType, toId, relationMask, direction, maxDepth, flags, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -577,26 +435,7 @@ function sendDegreeQuery(convId, topN, typeFilter, relationMask, requestOptions 
 
   const correlationId = getRpcCorrelationId();
 
-  const buffer = new ArrayBuffer(20);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_GraphDegree, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, topN, false);
-  offset += 2;
-
-  view.setUint16(offset, typeFilter, false);
-  offset += 2;
-
-  view.setUint16(offset, relationMask, false);
-  offset += 2;
-
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCGraphRequests.degreeQuery(convId, topN, typeFilter, relationMask, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -619,35 +458,7 @@ function sendCommonNeighbors(convId, aType, aId, bType, bId, relationMask, direc
 
   const correlationId = getRpcCorrelationId();
 
-  const buffer = new ArrayBuffer(37);
-  const view = new DataView(buffer);
-  let offset = 0;
-
-  view.setUint16(offset, Opcode.C_GraphCommonNeighbors, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(convId), false);
-  offset += 8;
-
-  view.setUint16(offset, aType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(aId), false);
-  offset += 8;
-
-  view.setUint16(offset, bType, false);
-  offset += 2;
-
-  view.setBigUint64(offset, BigInt(bId), false);
-  offset += 8;
-
-  view.setUint16(offset, relationMask, false);
-  offset += 2;
-
-  view.setUint8(offset, direction);
-  offset += 1;
-
-  view.setUint32(offset, correlationId, false);
+  const buffer = window.NRCGraphRequests.commonNeighbors(convId, aType, aId, bType, bId, relationMask, direction, correlationId);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
@@ -712,6 +523,7 @@ function handleEdgeList(dataView) {
   const count = edges.length;
   console.log("[NRCEdges] EdgeList for convId:", convId, "targetType:", targetType, "targetId:", targetId, "count:", count);
   const pending = pendingEdgeRpcByCorrelation.get(correlationId);
+  if (correlationId && !pending) return;
   for (const edge of edges) {
     const version = edgeMutationVersions.get(`${convId}:${edge.edgeId}`) ?? 0;
     if (pending?.snapshotStartVersion == null || version <= pending.snapshotStartVersion) storeEdge(edge);
@@ -726,19 +538,20 @@ function handleEdgeList(dataView) {
     }
   }
 
+  const current = getEdgesForEntity(convId, targetType, targetId);
   settlePendingEdgeRpc(correlationId, true, {
     kind: "list",
     convId,
     targetType,
     targetId,
-    count,
-    edges,
+    count: current.length,
+    edges: current,
     correlationId,
   });
 
   console.log("[NRCEdges] Stored edges:", edges.length, "listeners:", edgeChangeListeners.length);
   for (const listener of edgeChangeListeners) {
-    listener({ convId, targetType, targetId, edges }, "list");
+    listener({ convId, targetType, targetId, edges: current }, "list");
   }
 }
 
@@ -746,6 +559,7 @@ function handleAllEdgeList(dataView) {
   const { convId, edges, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
   const count = edges.length;
   const pending = pendingEdgeRpcByCorrelation.get(correlationId);
+  if (correlationId && !pending) return;
   for (const edge of edges) {
     const version = edgeMutationVersions.get(`${convId}:${edge.edgeId}`) ?? 0;
     if (pending?.snapshotStartVersion == null || version <= pending.snapshotStartVersion) storeEdge(edge);
@@ -757,16 +571,17 @@ function handleAllEdgeList(dataView) {
     pending?.snapshotStartVersion ?? edgeMutationSequence,
   );
 
+  const current = getEdgesForRoom(convId);
   settlePendingEdgeRpc(correlationId, true, {
     kind: "list_all",
     convId,
-    count,
-    edges,
+    count: current.length,
+    edges: current,
     correlationId,
   });
 
   for (const listener of edgeChangeListeners) {
-    listener({ convId, edges }, "all");
+    listener({ convId, edges: current }, "all");
   }
 }
 
@@ -774,16 +589,18 @@ function handleAllEdgeListPage(dataView) {
   const { convId, hasMore, nextEdgeId, totalCount, edges, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
   const count = edges.length;
   const pending = pendingEdgeRpcByCorrelation.get(correlationId);
+  if (correlationId && !pending) return;
   for (const edge of edges) {
     const version = edgeMutationVersions.get(`${convId}:${edge.edgeId}`) ?? 0;
     if (pending?.snapshotStartVersion == null || version <= pending.snapshotStartVersion) storeEdge(edge);
   }
+  const current = edges.map(edge => getEdge(convId, edge.edgeId)).filter(Boolean);
   settlePendingEdgeRpc(correlationId, true, {
     kind: "list_all_paged", convId, hasMore, nextEdgeId, totalCount,
-    count, correlationId, edges,
+    count, correlationId, edges: current,
   });
   // Page notifications are deliberately distinct from complete snapshots.
-  for (const listener of edgeChangeListeners) listener({ convId, edges, hasMore }, "all_page");
+  for (const listener of edgeChangeListeners) listener({ convId, edges: current, hasMore }, "all_page");
   return correlationId;
 }
 

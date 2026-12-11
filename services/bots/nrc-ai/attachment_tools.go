@@ -117,7 +117,7 @@ func newAttachmentTools(wm *WorkspaceManager, search *SearchClient, cfg Config) 
 		}
 		rows := make([]map[string]any, 0, len(items))
 		for _, a := range items {
-			rows = append(rows, map[string]any{"file_id": a.FileId, "filename": a.Filename, "mime_type": a.MimeType, "size": strconv.FormatInt(a.Size, 10), "uploaded_at": strconv.FormatInt(a.UploadedAt, 10)})
+			rows = append(rows, map[string]any{"file_id": a.FileId, "filename": a.Filename, "mime_type": a.MimeType, "size": strconv.FormatUint(a.Size, 10), "uploaded_at": strconv.FormatInt(a.UploadedAt, 10)})
 		}
 		b, err := json.Marshal(map[string]any{"attachments": rows, "count": len(rows), "complete": true})
 		return fantasy.NewTextResponse(string(b)), err

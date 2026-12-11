@@ -11,7 +11,7 @@ import (
 type Attachment struct {
 	FileId     string
 	Filename   string
-	Size       int64
+	Size       uint64
 	MimeType   string
 	UploadedAt int64
 }
@@ -900,7 +900,7 @@ func DecodeAttachments(buf *bytes.Reader) ([]Attachment, error) {
 		if err != nil {
 			return nil, err
 		}
-		var size int64
+		var size uint64
 		if err := binary.Read(buf, binary.BigEndian, &size); err != nil {
 			return nil, err
 		}

@@ -23,6 +23,13 @@ func TestMetadataListCodecs(t *testing.T) {
 		binary.Write(b, binary.BigEndian, uint32(34))
 		return b.Bytes()
 	}
+	assignees, err := DecodeTaskAssignees(wire([]string{"alice", "\xfe", "\xff"}))
+	if err != nil || len(assignees.Values) != 3 || assignees.Values[0] != "alice" || assignees.Values[1] != "\xfe" || assignees.Values[2] != "\xff" {
+		t.Fatalf("assignee bytes: %#v, %v", assignees, err)
+	}
+	if _, err := DecodeTaskAssignees(wire([]string{"\xff", "\xfe"})); err == nil {
+		t.Fatal("accepted unsorted assignee bytes")
+	}
 	for _, decode := range []func([]byte) (*StringList, error){DecodeSliceOwners, DecodeTicketAssignees, DecodeCalendarPeople} {
 		good := wire([]string{"alice", "é"})
 		r, err := decode(good)

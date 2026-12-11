@@ -44,6 +44,7 @@ const (
 	C_GetWorkspaceOverview   uint16 = 59
 	C_GetTasksByIDs          uint16 = 60
 	C_GetAssetsByIDs         uint16 = 61
+	C_ListHistory            uint16 = 62
 	C_QueryTickets           uint16 = 63
 	C_ListTaskDependents     uint16 = 64
 	C_ListSliceOwners        uint16 = 65
@@ -146,6 +147,7 @@ const (
 	S_TaskAssignees             uint16 = 165
 	S_CalendarPage              uint16 = 166
 	S_WorkspaceOverview         uint16 = 167
+	S_HistoryPage               uint16 = 168
 	S_TaskDependentsPage        uint16 = 170
 	S_SliceOwners               uint16 = 171
 	S_TicketAssignees           uint16 = 172

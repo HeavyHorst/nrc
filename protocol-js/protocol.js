@@ -2,7 +2,7 @@
 // NRC PROTOCOL DECODERS
 // =============================================================================
 // Pure server-to-client record decoders shared by the browser client and the
-// frame dispatcher in client/frames.js. Nothing here touches the DOM or client
+// frame dispatcher in frames.js. Nothing here touches the DOM or client
 // state: malformed input raises ProtocolError, and a successful decode returns
 // plain records. The browser handlers in tasks.js, assets.js, edges.js and the
 // other client modules call these functions so the fuzzer exercises the same
@@ -21,7 +21,7 @@
 })(typeof window !== "undefined" ? window : globalThis, function () {
   "use strict";
 
-  const textDecoder = new TextDecoder();
+  const textDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
   class ProtocolError extends Error {
     constructor(message) {

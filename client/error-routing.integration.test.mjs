@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import NRCAssetWire from "./protocol-js/asset-requests.js";
+import NRCGraphRequests from './protocol-js/graph-requests.js';
 
 const clientDir = path.resolve("./client");
-const protocolSource = fs.readFileSync(path.join(clientDir, "protocol.js"), "utf8");
-const framesSource = fs.readFileSync(path.join(clientDir, "frames.js"), "utf8");
+const protocolSource = fs.readFileSync(path.join(clientDir, "protocol-js/protocol.js"), "utf8");
+const framesSource = fs.readFileSync(path.join(clientDir, "protocol-js/frames.js"), "utf8");
 
 function makeCustomEventClass() {
   return class CustomEvent {
@@ -24,6 +26,7 @@ function loadAssetsModule() {
   const CustomEvent = makeCustomEventClass();
   const sandboxWindow = {
     zstdCodec: null,
+    NRCAssetWire,
   };
 
   const sandbox = {
@@ -61,8 +64,8 @@ function loadAssetsModule() {
   };
 
   const source = fs.readFileSync(path.join(clientDir, "assets.js"), "utf8");
-  vm.runInNewContext(protocolSource, sandbox, { filename: "protocol.js" });
-  vm.runInNewContext(framesSource, sandbox, { filename: "frames.js" });
+  vm.runInNewContext(protocolSource, sandbox, { filename: "protocol-js/protocol.js" });
+  vm.runInNewContext(framesSource, sandbox, { filename: "protocol-js/frames.js" });
   vm.runInNewContext(source, sandbox, { filename: "assets.js" });
 
   return {
@@ -183,7 +186,8 @@ function loadEdgesModule() {
   };
 
   const source = fs.readFileSync(path.join(clientDir, "edges.js"), "utf8");
-  vm.runInNewContext(protocolSource, sandbox, { filename: "protocol.js" });
+  sandbox.window.NRCGraphRequests = NRCGraphRequests;
+  vm.runInNewContext(protocolSource, sandbox, { filename: "protocol-js/protocol.js" });
   vm.runInNewContext(source, sandbox, { filename: "edges.js" });
 
   return {

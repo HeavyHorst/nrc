@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import NRCFrames from "./protocol-js/frames.js";
 
 function harness() {
   let now = 0, serial = 0, response;
   let socket = { readyState: 1 };
-  const timers = new Map(), sent = [], dispatched = [], window = {};
+  const timers = new Map(), sent = [], dispatched = [], window = { NRCFrames };
   vm.runInNewContext(fs.readFileSync(new URL("./db-retry.js", import.meta.url), "utf8"), {
     window, ArrayBuffer, DataView, performance: { now: () => now }, Math: { random: () => 0 },
     setTimeout: (fn, delay) => { timers.set(++serial, { fn, at: now + delay }); return serial; },
@@ -98,7 +99,7 @@ test("task mutation refusals use the legacy task-list error envelope", () => {
   const window = {};
   const context = { window, ArrayBuffer, DataView, Uint8Array, TextDecoder, TextEncoder,
     performance, setTimeout, clearTimeout, console };
-  for (const file of ["protocol.js", "frames.js", "db-retry.js"]) {
+  for (const file of ["protocol-js/protocol.js", "protocol-js/frames.js", "db-retry.js"]) {
     vm.runInNewContext(fs.readFileSync(new URL(file, import.meta.url), "utf8"), context);
   }
   const socket = { readyState: 1 };

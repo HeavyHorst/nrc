@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import NRCTaskWire from "./protocol-js/task-requests.js";
 
 const read = (name) => fs.readFileSync(path.resolve(`client/${name}`), "utf8");
 
@@ -84,6 +85,7 @@ function makeHarness({ realPicker = false } = {}) {
   const sent = [];
   const pickers = [];
   const window = {
+    NRCTaskWire,
     NRCAssets: { getCommentCount: () => 0 },
     NRCLinksUI: { loadLinks: async () => {} },
     NRCColumnResize: { init() {} },
@@ -140,8 +142,8 @@ function makeHarness({ realPicker = false } = {}) {
   vm.runInContext(read("task-search.js"), sandbox);
   if (realPicker) vm.runInContext(read("custom-picker.js"), sandbox);
   vm.runInContext(read("loading-indicator.js"), sandbox);
-  vm.runInContext(read("protocol.js"), sandbox);
-  vm.runInContext(read("frames.js"), sandbox);
+  vm.runInContext(read("protocol-js/protocol.js"), sandbox);
+  vm.runInContext(read("protocol-js/frames.js"), sandbox);
   vm.runInContext(`${read("tasks.js")}\nwindow.__renderTaskList = renderTaskList; window.__closeStatusMenuFor = closeStatusMenuFor;`, sandbox);
   return { sandbox, window, elements, document, sent, pickers };
 }

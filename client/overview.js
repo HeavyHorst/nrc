@@ -13,11 +13,7 @@ window.NRCOverview = (() => {
     return new Promise(resolve => {
       const timeout = setTimeout(() => { pending.delete(id); resolve(null); }, 15000);
       pending.set(id, { resolve, timeout });
-      const view = new DataView(new ArrayBuffer(14));
-      view.setUint16(0, Opcode.C_GetWorkspaceOverview);
-      view.setBigUint64(2, 0n); // Canonical workspace data scope.
-      view.setUint32(10, id);
-      sendPacket(view.buffer, id);
+      sendPacket(window.NRCWorkspaceRequests.encodeOverview(id), id);
     });
   }
   function handlePage(view) {
@@ -59,6 +55,7 @@ window.NRCOverview = (() => {
   }
   function refreshSoon() {
     if (!active()) return;
+    generation++;
     clearTimeout(timer); timer = setTimeout(refresh, 150);
   }
   function segments(counts, total, interactive = false) {

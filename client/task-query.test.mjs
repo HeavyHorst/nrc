@@ -2,16 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import NRCTaskWire from "./protocol-js/task-requests.js";
 
-const framesSource = fs.readFileSync(new URL("./protocol.js", import.meta.url), "utf8") + "\n" +
-  fs.readFileSync(new URL("./frames.js", import.meta.url), "utf8");
+const framesSource = fs.readFileSync(new URL("protocol-js/protocol.js", import.meta.url), "utf8") + "\n" +
+  fs.readFileSync(new URL("protocol-js/frames.js", import.meta.url), "utf8");
 const source = framesSource + fs.readFileSync(new URL("./task-query.js", import.meta.url), "utf8");
 const readString = (view, offset) => {
   const size = view.getUint16(offset, false);
   return { value: new TextDecoder().decode(new Uint8Array(view.buffer, view.byteOffset + offset + 2, size)), newOffset: offset + 2 + size };
 };
 function harness(t, onAssignees, onMetadataError) {
-  const window = {};
+  const window = { NRCTaskWire };
   vm.runInNewContext(source, { window, TextEncoder, TextDecoder, ArrayBuffer, DataView, Uint8Array, setTimeout, clearTimeout });
   const filters = { status: null, assignee: null, color: null, project: null, blocked: null, overdue: null, search: "" };
   const sort = { column: "priority", direction: "desc" };

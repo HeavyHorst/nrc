@@ -12,7 +12,6 @@
 // task belong to more than one slice. Closure is an act by the owner, not a
 // consequence of the members reaching Done.
 (function () {
-  const LIST_TASK_SLICES = 56;
   const SLICE_ASSET_TYPE = 11;
   const SLICE_GROUP_ASSET_TYPE = 20;
   const NOTE_ASSET_TYPE = 5;
@@ -45,7 +44,6 @@
   const FLAG_CLOSED = 1;
 
   const encoder = new TextEncoder();
-  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const loadingIndicator = window.createLoadingIndicator(render);
 
   // Entity and relation kinds come from the edge module, so a slice and a link
@@ -436,55 +434,9 @@
   // Wire
   // ---------------------------------------------------------------------------
 
-  // One page of a listing is one request. The cursor is the last slice of the
-  // previous page, carried in the register's own order, so a continued listing asks
-  // where the previous page stopped.
   function encodeListRequest(correlationId, cursor, filters, includeClosed) {
-    const ownerBytes = encoder.encode(ownerName(filters.owner));
-    const nameBytes = encoder.encode(String(filters.query ?? "").trim());
-    const projectBytes = encoder.encode(filters.project || "");
-    const hasName = nameBytes.length > 0;
-    // opcode, conv id, the two flags, the owner and its length, the name flag and
-    // its length, the page bound, the cursor flag, the correlation id, the
-    // project and its length, and the review counts opt-in.
-    const group = filters.group || "";
-    const buffer = new ArrayBuffer(27 + ownerBytes.length + nameBytes.length + (cursor ? 17 : 0) + projectBytes.length + (group ? 8 : 0));
-    const view = new DataView(buffer);
-    view.setUint16(0, LIST_TASK_SLICES, false);
-    view.setBigUint64(2, state.roomId, false);
-    view.setUint8(10, includeClosed ? 1 : 0);
-    view.setUint8(11, filters.owner !== null && filters.owner !== undefined ? 1 : 0);
-    view.setUint16(12, ownerBytes.length, false);
-    let offset = 14;
-    new Uint8Array(buffer, offset, ownerBytes.length).set(ownerBytes);
-    offset += ownerBytes.length;
-    view.setUint8(offset, hasName ? 1 : 0);
-    offset += 1;
-    view.setUint16(offset, nameBytes.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, nameBytes.length).set(nameBytes);
-    offset += nameBytes.length;
-    view.setUint16(offset, PAGE_SIZE, false);
-    offset += 2;
-    view.setUint8(offset, cursor ? 1 : 0);
-    offset += 1;
-    if (cursor) {
-      view.setUint8(offset, cursor.closed ? 1 : 0);
-      offset += 1;
-      view.setBigInt64(offset, BigInt(cursor.sortAt), false);
-      offset += 8;
-      view.setBigUint64(offset, BigInt(cursor.sliceId), false);
-      offset += 8;
-    }
-    view.setUint32(offset, correlationId, false);
-    offset += 4;
-    view.setUint16(offset, projectBytes.length, false);
-    offset += 2;
-    new Uint8Array(buffer, offset, projectBytes.length).set(projectBytes);
-    offset += projectBytes.length;
-    view.setUint8(offset++, group ? 7 : 3);
-    if (group) view.setBigUint64(offset, BigInt(group), false);
-    return buffer;
+    const owner = filters.owner == null ? null : ownerName(filters.owner);
+    return window.NRCGraphRequests.listSlices(state.roomId, PAGE_SIZE, correlationId, cursor, { ...filters, owner }, includeClosed);
   }
 
   // requestPage asks for one page: the first when the cursor is null, the next one
@@ -689,6 +641,12 @@
   function invalidate({ debounce = true } = {}) {
     window.NRCOverview?.refreshSoon();
     clearTimeout(listRefreshTimer);
+    if (pendingList) {
+      clearTimeout(pendingList.timer);
+      pendingList.settle?.(false);
+      pendingList = null;
+      state.loadingMore = false;
+    }
     if (!debounce) {
       requestList({ force: true });
       return;
@@ -1586,6 +1544,7 @@
   // and ticket mutations also affect other slices and their project choices.
   function onAssetChanged(asset, reason, correlationId) {
     if (reason !== "mutation" || asset?.convId !== state.roomId) return;
+    if (detailLoading && [NOTE_ASSET_TYPE, FILE_ASSET_TYPE, TICKET_ASSET_TYPE, REVIEW_FORM_ASSET_TYPE].includes(asset.assetType)) loadDetail();
     if (asset.assetType === SLICE_GROUP_ASSET_TYPE) {
       groups.set(String(asset.assetId), asset.preview);
       render();
@@ -1643,6 +1602,7 @@
   // status, so the confirmation is what the member rows read. Nothing is written
   // here: the register already wrote the move, and this follows its answer.
   function onTaskMoved(taskId, status, orderIndex) {
+    if (detailLoading) loadDetail();
     let changed = false;
     for (const task of state.members.tasks) {
       if (task.id !== taskId) continue;

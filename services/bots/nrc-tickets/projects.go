@@ -234,7 +234,7 @@ func (s *portal) projects(w http.ResponseWriter, r *http.Request, who account) {
 				s.unavailable(w)
 				return
 			}
-			q.Op, q.FileID, q.Filename, q.Size = "attach", f.FileId, f.Filename, f.Size
+			q.Op, q.FileID, q.Filename, q.Size = "attach", f.FileId, f.Filename, int64(f.Size)
 		default:
 			w.WriteHeader(405)
 			return

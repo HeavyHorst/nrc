@@ -478,11 +478,15 @@ func databaseCorrelation(msg *protocol.Message) (uint32, bool) {
 			return 0, false
 		}
 		return binary.BigEndian.Uint32(b[4:]), true
-	case 62: // C_ListHistory: fixed binary body, correlation follows limit.
+	case protocol.C_ListHistory: // Fixed binary body, correlation follows limit.
 		if len(b) != 31 {
 			return 0, false
 		}
 		return binary.BigEndian.Uint32(b[27:]), true
+	case protocol.C_ListOpenIncidents:
+		return binary.BigEndian.Uint32(b), len(b) == 13
+	case protocol.C_ListIncidents:
+		return binary.BigEndian.Uint32(b), len(b) == 22
 	case protocol.C_QueryTickets: // Tickets prefix their JSON with correlation.
 		return binary.BigEndian.Uint32(b), true
 	case protocol.C_QueryTasks:

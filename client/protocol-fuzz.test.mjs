@@ -7,11 +7,12 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import test from "node:test";
+import { parse } from 'acorn';
 
 const require = createRequire(import.meta.url);
-const protocol = require("./protocol.js");
-const retained = require("./retained-messages.js");
-const { decodeServerFrame, SUPPORTED_OPCODES } = require("./frames.js");
+const protocol = require("./protocol-js/protocol.js");
+const retained = require("./protocol-js/retained-messages.js");
+const { decodeServerFrame, SUPPORTED_OPCODES } = require("./protocol-js/frames.js");
 
 const corpusDirs = [
   new URL("../test/protocol_fuzz/corpus/", import.meta.url),
@@ -33,6 +34,20 @@ function readSeed(name) {
 function viewOf(bytes) {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
+
+test('chat, DM and ping requests match the Odin serializer corpus', () => {
+  const {chat} = require('../protocol-js');
+  const ids = [1n, 42n, 9001n], correlation = 0x01020304;
+  for (const [name, frame] of [
+    ['send_message_legacy', chat.encodeLegacyMessage(42n, 7, 0, new TextEncoder().encode('hello from the fuzzer'))],
+    ['subscribe_convs', chat.encodeLegacySubscribe(ids)],
+    ['unsubscribe_convs', chat.encodeUnsubscribe(ids, correlation)],
+    ['start_dm', chat.encodeStartDM('rene', correlation)],
+    ['list_dms', chat.encodeListDMs(correlation)],
+    ['leave_dm', chat.encodeLeaveDM(42n, correlation)],
+    ['ping', chat.encodePing(1700000000000000000n)],
+  ]) assert.deepEqual(Buffer.from(frame), readSeed(`${name}.bin`), name);
+});
 
 function supportedSeeds() {
   const seeds = [];
@@ -111,25 +126,54 @@ const RESPONSE_KINDS = {
   171: "slice_owners",
   172: "ticket_assignees",
   173: "calendar_people",
+  176: "incident_action_applied",
+  179: "monitor_status",
+  180: "chronicle",
+  181: "open_incidents",
   182: "review",
   184: "incident_page",
+  185: "customer_project",
 };
 
-test("every supported response opcode maps to its frame kind", () => {
-  assert.deepEqual(Object.keys(RESPONSE_KINDS).map(Number), [...SUPPORTED_OPCODES]);
-  for (const seed of supportedSeeds()) {
-    const decoded = decodeServerFrame(viewOf(seed.bytes));
-    assert.equal(decoded.kind, RESPONSE_KINDS[seed.opcode], `${seed.name} kind`);
+test('every browser dispatch case that consumes a response has a corpus decoder', () => {
+  const program = parse(fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8'), { ecmaVersion: 'latest' });
+  const numbers = require('./protocol-js/opcodes.js');
+  const handler = program.body.find(n => n.id?.name === 'handleBinaryMessage');
+  const dispatch = handler.body.body.find(n => n.type === 'TryStatement').block.body.find(n => n.type === 'SwitchStatement');
+  const handled = new Set();
+  for (const branch of dispatch.cases) {
+    if (!branch.test) continue; // default: unknown opcode
+    const key = branch.test.property?.name;
+    if (key === 'S_StatsResponse') {
+      assert.deepEqual(branch.consequent.map(n => n.type), ['BreakStatement'], 'server stats are deliberately ignored');
+      continue;
+    }
+    const opcode = branch.test.type === 'Literal' ? branch.test.value : numbers[key];
+    assert.ok(SUPPORTED_OPCODES.includes(opcode), `missing corpus decoder: ${key ?? opcode}`);
+    handled.add(opcode);
   }
+  assert.deepEqual(handled, new Set(SUPPORTED_OPCODES));
 });
 
-test("committed response seeds decode through the shared decoder", () => {
+test('customer project preserves the unsigned correlation, task ID and UTF-8 title', () => {
+  const seed = readSeed('response_customer_project.hex');
+  const frame = decodeServerFrame(viewOf(seed));
+  assert.equal(frame.correlationId, 0xfedcba98);
+  assert.deepEqual(frame.page, { status: 'ok', tasks: [{ id: '9007199254740993', revision: '7', title: 'Grüße', status: 2 }] });
+  const invalid = Buffer.from(seed);
+  invalid[invalid.lastIndexOf(Buffer.from(':2}')) + 1] = 0x33;
+  assert.throws(() => decodeServerFrame(viewOf(invalid)), isProtocolError);
+});
+
+test("committed response seeds decode with their opcode and frame kind", () => {
+  assert.deepEqual(Object.keys(RESPONSE_KINDS).map(Number), [...SUPPORTED_OPCODES]);
   const seeds = supportedSeeds();
   assert.ok(seeds.length > 0, "no supported response seeds found");
   for (const seed of seeds) {
     const decoded = decodeServerFrame(viewOf(seed.bytes));
     assert.ok(decoded, `${seed.name} decoded to null`);
     assert.equal(decoded.opcode, seed.opcode, `${seed.name} opcode changed`);
+    assert.equal(decoded.kind, RESPONSE_KINDS[seed.opcode], `${seed.name} kind`);
   }
 });
 

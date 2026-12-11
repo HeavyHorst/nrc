@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 )
 
 // MaxProtocolPayloadSize includes the opcode but excludes the WebSocket frame header.
@@ -62,8 +63,11 @@ func readString(buf *bytes.Reader) (string, error) {
 	if err := binary.Read(buf, binary.BigEndian, &length); err != nil {
 		return "", err
 	}
+	if int(length) > buf.Len() {
+		return "", io.ErrUnexpectedEOF
+	}
 	data := make([]byte, length)
-	if _, err := buf.Read(data); err != nil {
+	if _, err := io.ReadFull(buf, data); err != nil {
 		return "", err
 	}
 	return string(data), nil

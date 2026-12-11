@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/heavyhorst/nrc/cli/pkg/conn"
 	"github.com/heavyhorst/nrc/cli/pkg/output"
@@ -23,6 +24,8 @@ func fetchMetadataList(s *conn.Session, request, response uint16) ([]string, err
 		}
 		var page *p.StringList
 		switch response {
+		case p.S_TaskAssignees:
+			page, err = p.DecodeTaskAssignees(r.Data)
 		case p.S_SliceOwners:
 			page, err = p.DecodeSliceOwners(r.Data)
 		case p.S_TicketAssignees:
@@ -80,7 +83,7 @@ func metadataListCommand(name, header string, request, response uint16) *cobra.C
 			}
 			table := tablewriter.NewTable(os.Stdout, tablewriter.WithHeader([]string{header}))
 			for _, v := range values {
-				table.Append(v)
+				table.Append(strings.ToValidUTF8(v, "�"))
 			}
 			table.Render()
 		},
@@ -89,6 +92,7 @@ func metadataListCommand(name, header string, request, response uint16) *cobra.C
 }
 
 func init() {
+	taskCmd.AddCommand(metadataListCommand("assignees", "ASSIGNEE", p.C_ListTaskAssignees, p.S_TaskAssignees))
 	sliceCmd.AddCommand(metadataListCommand("owners", "OWNER", p.C_ListSliceOwners, p.S_SliceOwners))
 	calendar := &cobra.Command{Use: "calendar", Short: "Read workspace calendar metadata"}
 	people := metadataListCommand("people", "PERSON", p.C_ListCalendarPeople, p.S_CalendarPeople)

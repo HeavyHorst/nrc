@@ -1,0 +1,6 @@
+{
+  "name": "@nrc/protocol-js",
+  "private": true,
+  "type": "commonjs",
+  "main": "index.js"
+}

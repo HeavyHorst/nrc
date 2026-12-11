@@ -2,9 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import fs from "node:fs";
+import NRCWorkspaceRequests from "./protocol-js/workspace-requests.js";
 
-const framesSource = fs.readFileSync(new URL("./protocol.js", import.meta.url), "utf8") + "\n" +
-  fs.readFileSync(new URL("./frames.js", import.meta.url), "utf8");
+const framesSource = fs.readFileSync(new URL("protocol-js/protocol.js", import.meta.url), "utf8") + "\n" +
+  fs.readFileSync(new URL("protocol-js/frames.js", import.meta.url), "utf8");
 
 function fixture() {
   const nodes = new Map();
@@ -14,7 +15,7 @@ function fixture() {
   }, addEventListener() {} };
   const requests = [], timers = new Map();
   let sequence = 0, view = "chat";
-  const context = vm.createContext({ window: {}, document, DataView, Uint8Array, TextDecoder, TextEncoder,
+  const context = vm.createContext({ window: { NRCWorkspaceRequests }, document, DataView, Uint8Array, TextDecoder, TextEncoder,
     serverReady: true, ws: { readyState: 1 }, WebSocket: { OPEN: 1 }, Opcode: { C_ListHistory: 62, C_Chronicle: 68 },
     getRpcCorrelationId: () => ++sequence, sendPacket: buffer => requests.push(new DataView(buffer)),
     setTimeout: fn => { timers.set(sequence, fn); return sequence; }, clearTimeout: id => timers.delete(id) });

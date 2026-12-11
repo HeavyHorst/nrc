@@ -160,7 +160,7 @@ func TestBrowserLimitsMatchProtocol(t *testing.T) {
 		"MAX_PAYLOAD_LENGTH":          MaxPayloadLength,
 	}
 	browserLimits := map[string]int{}
-	for _, path := range []string{"client/tasks.js", "client/attachments.js", "client/assets.js"} {
+	for _, path := range []string{"client/tasks.js", "client/attachments.js", "client/assets.js", "protocol-js/asset-requests.js"} {
 		for name, value := range readConstants(t, path, `(?m)^\s*const\s+(MAX_[A-Z0-9_]+)\s*=\s*([0-9]+)\s*;`) {
 			if _, shared := protocolLimits[name]; shared {
 				browserLimits[name] = value

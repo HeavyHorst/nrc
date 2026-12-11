@@ -4,9 +4,9 @@
 // for mutated input; any other exception is a finding. The decoder requires the
 // whole frame to be consumed, so trailing bytes also surface as ProtocolError.
 
-const protocol = require("../protocol.js");
-const retained = require("../retained-messages.js");
-const { decodeServerFrame } = require("../frames.js");
+const protocol = require("../../protocol-js/protocol.js");
+const retained = require("../../protocol-js/retained-messages.js");
+const { decodeServerFrame } = require("../../protocol-js/frames.js");
 
 const MAX_FRAME_BYTES = 128 * 1024;
 

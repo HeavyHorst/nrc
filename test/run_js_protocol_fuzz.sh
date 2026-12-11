@@ -2,7 +2,7 @@
 # Coverage-guided fuzzing for the shared JS protocol decoder.
 #
 # The target is client/fuzz/protocol.fuzz.cjs, which drives the shared
-# client/protocol.js and client/frames.js decoders with the same server frames
+# protocol-js/protocol.js and protocol-js/frames.js decoders with the same server frames
 # the Odin and Go fuzzers use. This
 # tier is opt-in because it installs Jazzer.js and its native addon; the normal
 # node --test tier runs client/protocol-fuzz.test.mjs instead.
