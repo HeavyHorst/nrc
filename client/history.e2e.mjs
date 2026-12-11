@@ -79,7 +79,12 @@ try {
   // Real inspector navigation remains on History and exposes the selected record.
   await page.evaluate(() => {
     NRCLinksUI.loadLinks = async () => {};
-    NRCTasks.requestTask = (_room, id, options) => options.onSuccess({ task: { id, convId: 0n, title: "Prepare customer proposal", description: "Current task contents", status: 1, priority: 128, orderIndex: 0, color: 0, assignee: "", project: "", attachments: [], createdAt: 1n, updatedAt: 1n } });
+    NRCTasks.requestTask = (room, id, options) => {
+      const task = { id, convId: room, title: "Prepare customer proposal", description: "Current task contents", status: 1, priority: 128, orderIndex: 0, color: 0, assignee: "", project: "", attachments: [], createdAt: 1n, updatedAt: 1n };
+      if (!NRCTasks.roomTasks.has(room)) NRCTasks.roomTasks.set(room, new Map());
+      NRCTasks.roomTasks.get(room).set(id, task);
+      options.onSuccess({ task });
+    };
   });
   await page.locator('#historyBody [data-history-record="task"]').first().click();
   await page.waitForFunction(() => NRCInspector.current()?.id === 9007199254740993n && !NRCInspector.isLoading());

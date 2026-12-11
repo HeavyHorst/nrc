@@ -317,7 +317,7 @@ try {
     window.replyProject = (id, fields) => {
       const bytes = new TextEncoder().encode(JSON.stringify(fields));
       const view = new DataView(new ArrayBuffer(6 + bytes.length));
-      view.setUint32(2,id); new Uint8Array(view.buffer,6).set(bytes);
+      view.setUint16(0,Opcode.S_CustomerProject); view.setUint32(2,id); new Uint8Array(view.buffer,6).set(bytes);
       NRCCustomerProjects.handlePage(view);
     };
     sendPacket = buffer => {
