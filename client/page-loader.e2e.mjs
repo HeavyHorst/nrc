@@ -113,7 +113,7 @@ try {
     NRCAssets.roomAssets.set(0n, notes);
     Object.assign(getNotesPaginationState(0n), { initialized: true, loading: false, hasMore: true, totalCount: 127, nextCursorUpdatedAt: 901n, nextCursorAssetId: 57n });
     window.pageRequests = [];
-    NRCAssets.sendListAssetsPaged = (...args) => pageRequests.push(args);
+    NRCAssets.sendListAssetsPaged = (...args) => { pageRequests.push(args); return 701; };
     invalidateNotesList(0n);
     showNotesView();
   });
@@ -145,7 +145,7 @@ try {
     showNotesView();
   });
   assert.equal(await page.evaluate(() => pageRequests.length), 1, "view return while loading does not duplicate page");
-  await page.evaluate(() => handleNoteChanged({ convId: 0n, hasMore: false, totalCount: 125 }, "list_page"));
+  await page.evaluate(() => handleNoteChanged({ convId: 0n, correlationId: 701, hasMore: false, totalCount: 125 }, "list_page"));
   assert.equal(await page.locator("#notesList nrc-page-loader").count(), 0, "last page removes control and observer");
 
   // Initial register errors must retry the first page, not an invalid continuation.
