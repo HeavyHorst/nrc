@@ -35,34 +35,22 @@ window.NRCDBRetry = {
     }
     function receive(view) {
       if (!pending.size || view.byteLength < 2) return false;
-      const opcode = view.getUint16(0);
-      // Open incident pages put the correlation ID before the JSON body.
-      if (opcode === 181 && view.byteLength >= 6) {
-        const id = view.getUint32(2), entry = pending.get(id);
-        if (entry && new DataView(entry.packet).getUint16(0) === 76) remove(id);
+      const wire = window.NRCFrames;
+      const receipt = wire.retryReceipt(view);
+      if (receipt) {
+        const entry = pending.get(receipt.id);
+        if (entry && wire.opcode(new DataView(entry.packet)) === receipt.request) remove(receipt.id);
         return false;
       }
-      // Mutation replies end in their correlation ID; transaction results put
-      // it after the version. Clear before normal dispatch, even for large bodies.
-      const mutationRequests = {121:16, 122:17, 124:18, 130:20, 131:21, 132:22, 133:23, 140:30, 141:31, 142:32, 150:40, 151:41, 137:27};
-      if (mutationRequests[opcode] && view.byteLength >= 8) {
-        const id = view.getUint32(opcode === 137 || opcode === 122 ? 4 : view.byteLength - 4);
-        const entry = pending.get(id);
-        if (entry && new DataView(entry.packet).getUint16(0) === mutationRequests[opcode]) remove(id);
-        return false;
-      }
-      if (view.byteLength > 1024) return false;
-      // Only error-capable small frames are decoded here. Large record pages
-      // are not parsed a second time and cannot be admission refusals.
-      if (![104, 123, 168].includes(opcode) &&
-          !([134, 135, 136, 138, 164, 167].includes(opcode) && view.byteLength > 10 && view.getUint8(10) === 0)) return false;
+      if (!wire.canCarryRefusal(view)) return false;
+      const opcode = wire.opcode(view);
       let response;
       try { response = decode(view); } catch { return false; }
       const code = response?.errorMsg ?? response?.error ?? response?.message ?? response?.page?.error;
       const id = response.correlationId >>> 0;
       const entry = pending.get(id);
       if (!entry) return false;
-      const requestOpcode = new DataView(entry.packet).getUint16(0);
+      const requestOpcode = wire.opcode(new DataView(entry.packet));
       if (opcode === 104) {
         if (response.originOpcode !== requestOpcode) return false;
       } else {

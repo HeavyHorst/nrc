@@ -1,6 +1,6 @@
 {
   "private": true,
-  "description": "Opt-in Jazzer.js harness for client/protocol.js and client/frames.js",
+  "description": "Opt-in Jazzer.js harness for protocol-js/protocol.js and protocol-js/frames.js",
   "scripts": {
     "fuzz": "jazzer protocol.fuzz.cjs"
   },

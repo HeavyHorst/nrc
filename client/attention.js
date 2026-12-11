@@ -637,6 +637,7 @@ window.NRCAttention = (() => {
   // background too: it is what keeps the sidebar count current.
   let refreshTimer = null;
   function refreshSoon() {
+    countQuery = null;
     if (refreshTimer !== null) return;
     refreshTimer = setTimeout(() => { refreshTimer = null; refresh(); }, REFRESH_DEBOUNCE_MS);
   }

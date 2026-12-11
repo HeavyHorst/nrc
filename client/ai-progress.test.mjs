@@ -5,8 +5,8 @@ import vm from "node:vm";
 import { parse } from "acorn";
 
 const source = readFileSync(new URL("app.js", import.meta.url), "utf8");
-const framesSource = readFileSync(new URL("protocol.js", import.meta.url), "utf8") + "\n" +
-  readFileSync(new URL("frames.js", import.meta.url), "utf8");
+const framesSource = readFileSync(new URL("protocol-js/protocol.js", import.meta.url), "utf8") + "\n" +
+  readFileSync(new URL("protocol-js/frames.js", import.meta.url), "utf8");
 const names = new Set(["getMessageText", "isSullivanAuthor", "isAiAnswerMessage", "normalizeAiRunStep", "parseNewMessage"]);
 const functions = parse(source, { ecmaVersion: "latest" }).body
   .filter((node) => node.type === "FunctionDeclaration" && names.has(node.id.name))

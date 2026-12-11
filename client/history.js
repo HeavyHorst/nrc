@@ -68,13 +68,10 @@ window.NRCHistory = (() => {
     if (!ready()) { mode = "offline"; render(); return; }
     const correlation = getRpcCorrelationId();
     pending = { correlation, cursor: more ? before : "0", limit: Math.min(50, 1000 - events.length) };
-    const view = new DataView(new ArrayBuffer(33));
-    view.setUint16(0, Opcode.C_ListHistory); view.setBigUint64(2, 0n);
-    view.setUint8(10, kind); view.setBigUint64(11, BigInt(entityId));
-    view.setBigUint64(19, BigInt(pending.cursor)); view.setUint16(27, pending.limit); view.setUint32(29, correlation);
+    const buffer = window.NRCWorkspaceRequests.encodeHistory(kind, entityId, pending.cursor, pending.limit, correlation);
     mode = "loading"; render();
     timer = setTimeout(() => { pending = null; mode = "error"; render(); }, 15000);
-    sendPacket(view.buffer, correlation);
+    sendPacket(buffer, correlation);
   }
   function handlePage(view) {
     const decoded = window.NRCFrames.decodeHistoryPage(view);

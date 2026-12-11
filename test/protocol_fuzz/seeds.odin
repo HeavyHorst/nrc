@@ -365,14 +365,7 @@ build_request_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	for entry in ([?]struct {
 			op:   pr.Opcode,
 			name: string,
-		} {
-			{.C_ListTaskProjects, "list_task_projects"},
-			{.C_ListTaskAssignees, "list_task_assignees"},
-			{.C_ListSliceOwners, "list_slice_owners"},
-			{.C_ListTicketAssignees, "list_ticket_assignees"},
-			{.C_ListCalendarPeople, "list_calendar_people"},
-			{.C_GetWorkspaceOverview, "workspace_overview"},
-		}) {
+		}{{.C_ListTaskProjects, "list_task_projects"}, {.C_ListTaskAssignees, "list_task_assignees"}, {.C_ListSliceOwners, "list_slice_owners"}, {.C_ListTicketAssignees, "list_ticket_assignees"}, {.C_ListCalendarPeople, "list_calendar_people"}, {.C_GetWorkspaceOverview, "workspace_overview"}}) {
 		n = pr.serializeListTaskProjectsRequest(42, 0x01020304, buf, entry.op)
 		assert(n > 0)
 		add_seed(seeds, entry.name, buf[:n])
@@ -540,31 +533,7 @@ build_request_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	// Chronicle JSON requests own decoded strings; include escaped text and
 	// identities above signed-64-bit range in serializer-generated seeds.
 	chronicle_names := [4]string{"chronicle_status", "chronicle_claim", "chronicle_chunk", "chronicle_commit"}
-	for request, i in ([?]pr.Chronicle_Request {
-			{op = "status"},
-			{op = "claim", consumer = pr.CHRONICLE_CONSUMER_VERSION, limit = 32},
-			{
-				op = "chunk",
-				consumer = pr.CHRONICLE_CONSUMER_VERSION,
-				epoch = "1",
-				generation = "9007199254740993",
-				cursor = "18446744073709551615",
-				field = 5,
-				length = 16384,
-			},
-			{
-				op = "commit",
-				consumer = pr.CHRONICLE_CONSUMER_VERSION,
-				epoch = "1",
-				generation = "9007199254740993",
-				sources = {"9007199254740993", "18446744073709551615"},
-				outcome = "result",
-				summary = "Notiz: \"α\" wurde geändert.",
-				model = "fake",
-				prompt_version = "test",
-				schema_version = "s1",
-			},
-		}) {
+	for request, i in ([?]pr.Chronicle_Request{{op = "status"}, {op = "claim", consumer = pr.CHRONICLE_CONSUMER_VERSION, limit = 32}, {op = "chunk", consumer = pr.CHRONICLE_CONSUMER_VERSION, epoch = "1", generation = "9007199254740993", cursor = "18446744073709551615", field = 5, length = 16384}, {op = "commit", consumer = pr.CHRONICLE_CONSUMER_VERSION, epoch = "1", generation = "9007199254740993", sources = {"9007199254740993", "18446744073709551615"}, outcome = "result", summary = "Notiz: \"α\" wurde geändert.", model = "fake", prompt_version = "test", schema_version = "s1"}}) {
 		n = pr.serializeChronicleRequest(request, 0x01020304, buf)
 		assert(n > 0)
 		add_seed(seeds, chronicle_names[i], buf[:n])
@@ -587,6 +556,39 @@ build_request_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	n = pr.serializeListIncidentsRequest({correlation_id = 0x01020304, cursor_opened_at = max(i64), cursor_id = max(u64), limit = 1, cursor_priority = 1}, buf)
 	assert(n > 0)
 	add_seed(seeds, "list_incidents_cursor", buf[:n])
+
+	n = pr.serializeApplyMonitorRunRequest({correlation_id = 31, monitor_id = 7, revision = 11, sequence = 13, observations = {{"worker", 1, 1.25}}}, buf)
+	assert(n > 0)
+	add_seed(seeds, "apply_monitor_run", buf[:n])
+	n = pr.serializeControlMonitorInstanceRequest({31, 7, 11, 17, 2}, buf)
+	assert(n > 0)
+	add_seed(seeds, "control_monitor_instance", buf[:n])
+	n = pr.serializeActOnIncidentRequest({31, 7, 11, 1, "ops"}, buf)
+	assert(n > 0)
+	add_seed(seeds, "act_on_incident", buf[:n])
+	n = pr.serializeMonitorDeliveryRequest({31, 7, 1, 6, 0, 0, ""}, buf)
+	assert(n > 0)
+	add_seed(seeds, "monitor_delivery", buf[:n])
+
+	// Read requests encoded only by clients. Start from zero for optional cursors.
+	for item in ([?]struct {
+			op:   pr.Opcode,
+			name: string,
+			size: int,
+		}{{.C_GetMonitorState, "get_monitor_state", 14}, {.C_MonitorHistory, "monitor_history", 39}, {.C_QueryMonitorStatus, "query_monitor_status", 33}, {.C_ListOpenIncidents, "list_open_incidents", 15}}) {
+		for &b in buf[:item.size] do b = 0
+		endian.put_u16(buf, .Big, u16(item.op))
+		endian.put_u32(buf[2:], .Big, 31)
+		endian.put_u64(buf[6:], .Big, 7)
+		if item.op == .C_QueryMonitorStatus do buf[31] = 16
+		if item.op == .C_ListOpenIncidents do buf[14] = 16
+		add_seed(seeds, item.name, buf[:item.size])
+	}
+	account := bstr(`{"op":"list","cursor":"9007199254740993"}`)
+	endian.put_u16(buf, .Big, u16(pr.Opcode.C_PortalAccount))
+	copy(buf[2:], account)
+	endian.put_u32(buf[2 + len(account):], .Big, 31)
+	add_seed(seeds, "portal_account_list", buf[:6 + len(account)])
 
 	// Tickets: the body is the raw query payload behind a correlation id.
 	n = pr.serializeTicketQueryRequest(0x01020304, bstr(`{"ticket":1}`), buf)

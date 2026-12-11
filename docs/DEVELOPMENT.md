@@ -1140,10 +1140,16 @@ Follow [AGENTS.md](../AGENTS.md) and [client guidance](../client/AGENTS.md)
 when you edit code. Format Odin with `odinfmt -w .`.
 For frontend changes, also update the PWA cache contract.
 
+`protocol-js/` owns the browser's NRC wire formats. In Node, `require('./protocol-js')`
+from the repository root exposes the opcode table, request encoders and frame decoders without
+a DOM or socket. For example, `workspace.encodeHistory(...)` returns a complete `ArrayBuffer`,
+and `frames.decodeServerFrame(view)` reads a response including its opcode. The client serves
+the same modules through `client/protocol-js`. Keep transport, retries and view state in `client/`.
+
 Coverage-guided protocol fuzzing is a separate, opt-in tier because it needs a
 clang toolchain in addition to Odin: `./test/run_protocol_fuzz.sh` builds a
 libFuzzer + AddressSanitizer binary from the Odin parsers. The JS client's
-shared decoders (`client/protocol.js` and `client/frames.js`) have their own
+shared decoders (`protocol-js/protocol.js` and `protocol-js/frames.js`) have their own
 opt-in tier: `./test/run_js_protocol_fuzz.sh` drives every client-handled
 server-to-client frame through Jazzer.js from the same server-frame corpus. See
 [TEST_MATRIX.md](TEST_MATRIX.md#protocol-fuzzing-coverage-guided) and

@@ -138,7 +138,9 @@
       window.NRCLinksUI.loadLinks(ref.roomId, isTask ? 2 : 1, ref.id, isCancelled, { prefetch }),
     ]);
     for (const result of results) if (result.status === "rejected") throw result.reason;
-    const entity = results[0].value;
+    // The body may have changed or disappeared while the links were loading.
+    const entity = isTask ? window.NRCTasks.roomTasks.get(ref.roomId)?.get(ref.id)
+      : window.NRCAssets.roomAssets.get(ref.roomId)?.get(ref.id);
     if (!entity || ref.type === "note" && entity.assetType !== AssetType.Note) throw new Error("Record not found");
     return entity;
   }

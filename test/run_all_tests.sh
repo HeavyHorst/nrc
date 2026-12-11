@@ -22,8 +22,13 @@ run() {
 run env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_*.py'
 
 # Main package in both production and deterministic-simulation configurations.
-run "$odin_tests" . "${odin_common[@]}" "${odin_hegel[@]}"
-run "$odin_tests" . "${odin_common[@]}" -define:NRC_SIMULATION=true "${odin_hegel[@]}"
+wire_dir=$(mktemp -d "${TMPDIR:-/tmp}/nrc-wire.XXXXXXXX")
+trap 'rm -rf "$wire_dir"' EXIT
+mkdir "$wire_dir/normal" "$wire_dir/simulation"
+run env NRC_WIRE_DIR="$wire_dir/normal" "$odin_tests" . "${odin_common[@]}" "${odin_hegel[@]}"
+run env NRC_WIRE_DIR="$wire_dir/simulation" "$odin_tests" . "${odin_common[@]}" -define:NRC_SIMULATION=true "${odin_hegel[@]}"
+# Status pages sample the wall clock. Both decoders check that page separately.
+run diff -qr -x 179.bin "$wire_dir/normal" "$wire_dir/simulation"
 
 # Odin subpackages containing tests. Persistence has simulation-specific coverage.
 run "$odin_tests" websocket/ "${odin_common[@]}" "${odin_hegel[@]}"
@@ -44,14 +49,19 @@ run "$odin_tests" spsc/ "${odin_common[@]}" "${odin_hegel[@]}"
 run "$odin_tests" clock/ "${odin_common[@]}"
 run "$odin_tests" nbio/ "${odin_common[@]}"
 run "$odin_tests" hegel/ "${odin_common[@]}" "${odin_hegel[@]}"
-# The fuzz target's own package: it checks that every client opcode is dispatched.
-run "$odin_tests" test/protocol_fuzz/ "${odin_common[@]}"
 # The fuzz corpus is generated from the protocol serializers; this fails when a
 # wire change leaves it stale. It needs Odin only, not the fuzzing toolchain.
 run ./test/run_protocol_fuzz.sh --check-seeds
 
 # Go protocol, CLI, and real-process server tests.
-run go -C protocol-go test -v -count=1 -timeout=5m ./...
+run env NRC_WIRE_DIR="$wire_dir/normal" go -C protocol-go test -v -count=1 -timeout=5m ./...
+run env NRC_WIRE_DIR="$wire_dir/simulation" go -C protocol-go test -run '^TestOdinWire' -count=1 ./...
+for mode in normal simulation; do
+	run env NRC_WIRE_DIR="$wire_dir/$mode" node --test test/wire/*.cjs
+	run env NRC_WIRE_DIR="$wire_dir/$mode" "$odin_tests" test/protocol_fuzz/ "${odin_common[@]}"
+done
+# The Go binding ships its own native library; an Odin override must not reach it.
+run env -u HEGEL_LIBHEGEL_PATH NRC_WIRE_DIR="$wire_dir/normal" go -C test/hegel_go test -v -count=1 -timeout=5m ./...
 # The AI sidecar reads the same protocol enums as the server: its relation mask
 # and its asset names follow the protocol table, so it is tested with it.
 # nrc-search is not here: it links libtokenizers, which is not a build

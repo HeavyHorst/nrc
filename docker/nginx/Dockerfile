@@ -3,6 +3,7 @@ WORKDIR /build/client
 COPY client/package.json client/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY client/ ./
+COPY protocol-js/ /build/protocol-js/
 RUN npm run build
 
 FROM alpine:3.24

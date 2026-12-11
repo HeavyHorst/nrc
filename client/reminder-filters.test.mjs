@@ -49,7 +49,7 @@ function harness() {
     AssetType: { Reminder: 9 }, currentRoomId: 7n,
     localStorage: { getItem: () => saved || null, setItem: (_key, value) => { saved = value; } },
   });
-  for (const file of ["protocol.js", "task-state.js", "tasks.js"]) {
+  for (const file of ["protocol-js/protocol.js", "task-state.js", "tasks.js"]) {
     vm.runInContext(fs.readFileSync(`client/${file}`, "utf8"), context);
   }
   vm.runInContext("initTaskViewState(); renderReminderQueue();", context);

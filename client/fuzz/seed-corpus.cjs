@@ -8,9 +8,9 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const protocol = require("../protocol.js");
-const retained = require("../retained-messages.js");
-const { decodeServerFrame, SUPPORTED_OPCODES } = require("../frames.js");
+const protocol = require("../../protocol-js/protocol.js");
+const retained = require("../../protocol-js/retained-messages.js");
+const { decodeServerFrame, SUPPORTED_OPCODES } = require("../../protocol-js/frames.js");
 
 const repoRoot = path.resolve(__dirname, "../..");
 const sourceDirs = [

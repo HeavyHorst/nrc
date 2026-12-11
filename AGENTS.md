@@ -88,6 +88,26 @@ Theme values are defined in `client/css/foundation.css`, not in this document.
 
 ## Testing
 
+### Where to add a test
+
+Extend the smallest existing suite that can observe the failure. Add a second layer when it answers a different question: a parser test can prove which revision arrived; only a client test can prove which revision the user sees.
+
+- For a server rule, query, or persistence change, extend the owning Odin package's `*_test.odin` or the matching root handler/SQLite test. For CLI output or service behavior, use `*_test.go` in the owning Go package. Use `test/e2e/` when the assertion needs a running server, such as authorization across two connections or state after restart.
+- For a new opcode or changed wire field, extend the role comparison in `test/hegel_go/`: `request_roles_test.go` for requests, `response_models_test.go` and `response_parity_test.go` for responses. Exercise the production encoders and decoders that exist for that direction. Derive expected bytes or values independently. Check the changed field on the receiving side: an opcode inventory entry, a successful parse, or a same-language roundtrip can all miss two swapped fields.
+- For a server response without an Odin decoder, emit a fixture from the real serializer in the root `wire*_test.odin` tests. Check the decoded fields in `protocol-go/wire_*_test.go` and `test/wire/*.cjs` for the receivers that support it. The matrix passes these fixtures through `NRC_WIRE_DIR` in normal and simulation mode; do not add a test-only decoder in place of a real receiver.
+- For a field rule, pin the known failure and a nearby valid control. For example, give both pages zero rows and the same cursor, then change only `has_more`. Enumerate the few cases that change validity; let Hegel generate IDs, strings and nested records within each case. Use `protocol/hegel*_test.odin` for Odin-specific properties and `test/hegel_go/` for shared contracts. Test encoder limits at the public encoder too: receiver rejection cannot prove the encoder refused to send.
+- For unexpected byte sequences, extend the shared corpus/dispatch in `test/protocol_fuzz/` and the affected Go (`protocol-go/fuzz_test.go`) or JS (`client/fuzz/`) target. Update generated seeds through `test/run_protocol_fuzz.sh`. Keep a minimized failure as a fixed regression with an expected outcome; a fuzz run need not rediscover it.
+
+Check `test/run_all_tests.sh` when adding a suite. It discovers client unit tests by glob but lists browser E2E scripts individually. Its seed checks run in the regular matrix; extended fuzzing and Tear exploration are opt-in.
+
+#### Frame order: Tear, simulation or client test?
+
+- To find which sequence of client actions triggers a failure, use Tear in `test/tear/`. Shrink and replay the sequence, then keep the confirmed order as a regression in the smallest regular suite that observes the failure.
+- To force a new ordering of existing server events, extend the relevant root `*_simulation_test.odin` using the existing simulation helpers. Keep the ordering and its assertion in the test, for example whether an older page can follow a newer broadcast.
+- Extend `runtime_simulation.odin` only when the test needs control over an environmental effect the runtime cannot yet schedule, delay or fail. Cover the new control in `simulation_helpers_test.odin`; keep the application scenario in its own simulation test.
+- To check which revision the client keeps, deliver both frame orders in `client/*.test.mjs` and assert the cached revision.
+- To check which revision the user sees, use `client/*.e2e.mjs`. Deliver the reload reply before and after the newer broadcast and assert the displayed revision in both cases.
+
 ### Running tests:
 ```bash
 # Run the complete local test matrix: normal and simulation root suites, all Odin

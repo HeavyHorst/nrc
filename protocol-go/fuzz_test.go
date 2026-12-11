@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,11 +10,10 @@ import (
 
 // decodeServerFrame routes one server-to-client frame to the same decoder the
 // CLI uses. A decoder error is a normal result for mutated input; a panic, OOM
-// or timeout is the finding. Opcodes without a Go decoder (S_TaskAssignees,
-// S_HistoryPage and the retired voice/screen-share range) return without work.
-func decodeServerFrame(data []byte) {
+// or timeout is the finding. Unknown opcodes return a decoder error.
+func decodeServerFrame(data []byte) error {
 	if len(data) < 2 {
-		return
+		return fmt.Errorf("missing opcode")
 	}
 	opcode := binary.BigEndian.Uint16(data[:2])
 	payload := data[2:]
@@ -73,6 +73,14 @@ func decodeServerFrame(data []byte) {
 		_, err = DecodeTaskQueryPage(payload)
 	case S_TaskProjects:
 		_, err = DecodeTaskProjects(payload)
+	case S_TaskAssignees:
+		_, err = DecodeTaskAssignees(payload)
+	case S_HistoryPage:
+		_, err = DecodeHistoryPage(payload)
+	case S_OpenIncidentPage:
+		_, err = DecodeOpenIncidentPage(payload)
+	case S_IncidentPage:
+		_, err = DecodeIncidentPage(payload)
 	case S_TaskSliceList:
 		_, err = DecodeTaskSliceList(payload)
 	case S_CalendarPage:
@@ -138,9 +146,11 @@ func decodeServerFrame(data []byte) {
 		_, err = DecodeMessagePage(payload)
 	case S_GraphRankResult:
 		_, err = DecodeGraphRankResult(payload)
+	default:
+		return fmt.Errorf("no Go decoder for opcode %d", opcode)
 	}
 
-	_ = err
+	return err
 }
 
 // FuzzDecodeServerFrame fuzzes every server response decoder with the same
@@ -150,14 +160,17 @@ func FuzzDecodeServerFrame(f *testing.F) {
 	project := binary.BigEndian.AppendUint16(nil, S_CustomerProject)
 	project = binary.BigEndian.AppendUint32(project, 0xf1234567)
 	f.Add(append(project, `{"status":"ok","tasks":[{"id":"9007199254740993","revision":"2","title":"Review \"α\"","tags":["A","B"],"status":2}]}`...))
-	seeds, _ := filepath.Glob(filepath.Join("..", "test", "protocol_fuzz", "corpus", "*.bin"))
+	seeds, err := filepath.Glob(filepath.Join("..", "test", "protocol_fuzz", "corpus", "response_*.bin"))
+	if err != nil || len(seeds) == 0 {
+		f.Fatalf("missing Odin response seeds: %v", err)
+	}
 	for _, path := range seeds {
 		data, err := os.ReadFile(path)
-		if err != nil || len(data) < 2 {
-			continue
+		if err != nil {
+			f.Fatal(err)
 		}
-		if binary.BigEndian.Uint16(data[:2]) < 100 {
-			continue
+		if err := decodeServerFrame(data); err != nil {
+			f.Fatalf("Go rejected Odin's %s: %v", filepath.Base(path), err)
 		}
 		f.Add(data)
 	}

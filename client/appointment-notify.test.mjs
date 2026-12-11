@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import NRCWorkspaceRequests from './protocol-js/workspace-requests.js';
 
-const framesSource = fs.readFileSync(new URL("./protocol.js", import.meta.url), "utf8") + "\n" +
-  fs.readFileSync(new URL("./frames.js", import.meta.url), "utf8");
+const framesSource = fs.readFileSync(new URL("protocol-js/protocol.js", import.meta.url), "utf8") + "\n" +
+  fs.readFileSync(new URL("protocol-js/frames.js", import.meta.url), "utf8");
 const calendar = framesSource + fs.readFileSync(new URL("./calendar.js", import.meta.url), "utf8");
 const source = fs.readFileSync(new URL("./appointment-notify.js", import.meta.url), "utf8");
 const base = Date.parse("2026-09-28T12:00:00Z");
@@ -34,7 +35,7 @@ function harness(stored = new Map(), locks = null) {
   let time = base, id = 0, success = true;
   const sent = [], delivered = [], opened = [], listeners = {}, timers = new Map();
   const document = { addEventListener: (event, fn) => { listeners[event] = fn; }, hidden: true };
-  const window = { navigator: { locks }, addEventListener: (event, fn) => { listeners[event] = fn; }, focus() {},
+  const window = { NRCWorkspaceRequests, navigator: { locks }, addEventListener: (event, fn) => { listeners[event] = fn; }, focus() {},
     NRCInspector: { openEntity: ref => opened.push(ref) } };
   class Clock extends Date { constructor(...args) { super(...(args.length ? args : [time])); } static now() { return time; } }
   const context = vm.createContext({ window, document, Date: Clock, Intl, TextEncoder, TextDecoder, ArrayBuffer, Uint8Array, DataView,

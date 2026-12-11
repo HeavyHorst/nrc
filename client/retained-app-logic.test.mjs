@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import NRCChatWire from "./protocol-js/chat-requests.js";
 
 const appSource = readFileSync(new URL("app.js", import.meta.url), "utf8");
 
@@ -16,6 +17,30 @@ function extractFunction(name) {
   }
   throw new Error(`unterminated ${name}`);
 }
+
+test("a delayed DM list cannot resubscribe a conversation after leaving it", () => {
+  const requests = [];
+  let nextId = 10;
+  const dm = { convId: 42n, username: 'peer', lastSeen: 0n };
+  const ctx = {
+    activeDMs: new Map([[dm.convId, dm]]), subscribedRooms: new Set([dm.convId]),
+    pendingDMList: null, pendingLeaveDMs: new Set(), currentRoomId: 0n,
+    pendingDMStarts: new Map(), pendingOptimisticDMs: new Map(),
+    window: { NRCChatWire, NRCAssets: { generateCorrelationId: () => ++nextId }, NRCFrames: { decodeDMList: f => f, decodeDMLeft: f => f } },
+    WebSocket: { OPEN: 1 }, ws: { readyState: 1 }, Opcode: { C_ListDMs: 22 },
+    sendPacket: (_, id) => requests.push(id), updateDMListUI() {}, updateRoomUI() {},
+    subscribeToConversations() {}, clearDMRetention() {}, logSystem() {},
+  };
+  vm.runInNewContext(['requestDMList', 'parseDMList', 'parseDMLeft'].map(extractFunction).join('\n'), ctx);
+  ctx.requestDMList();
+  ctx.parseDMLeft({ convId: dm.convId });
+  ctx.parseDMList({ correlationId: requests[0], entries: [dm] });
+  assert.equal(ctx.activeDMs.has(dm.convId), false);
+  assert.equal(ctx.subscribedRooms.has(dm.convId), false);
+  assert.equal(requests.length, 2);
+  ctx.parseDMList({ correlationId: requests[1], entries: [{ ...dm, convId: 43n }] });
+  assert.ok(ctx.activeDMs.has(43n));
+});
 
 test("mixed retained and legacy records use a transitive timestamp-first order", () => {
   const context = {};
@@ -49,7 +74,7 @@ test("room sends wait for an explicit retention decision and disabled rooms use 
     Opcode: { C_SendMessage: 1 },
     ContentType: { PlainText: 0 },
     sendPacket: (buffer) => sent.push(buffer),
-    window: {},
+    window: { NRCChatWire },
   };
   vm.runInNewContext(`${extractFunction("sendRawProtocolMessage")}; this.sendRawProtocolMessage = sendRawProtocolMessage;`, context);
 
@@ -93,12 +118,12 @@ function retainedSession() {
     Opcode: { C_SendMessage: 1, C_SendMessageV2: 48 },
     ContentType: { PlainText: 0 },
     sendPacket: (buffer) => sent.push(buffer.slice(0)),
-    window: {},
+    window: { NRCChatWire },
     globalThis: { crypto: { getRandomValues: (id) => { id.fill(7); return id; } } },
   };
-  vm.runInNewContext(readFileSync(new URL("retained-messages.js", import.meta.url), "utf8"), context);
-  vm.runInNewContext(readFileSync(new URL("protocol.js", import.meta.url), "utf8"), context);
-  vm.runInNewContext(readFileSync(new URL("frames.js", import.meta.url), "utf8"), context);
+  vm.runInNewContext(readFileSync(new URL("protocol-js/retained-messages.js", import.meta.url), "utf8"), context);
+  vm.runInNewContext(readFileSync(new URL("protocol-js/protocol.js", import.meta.url), "utf8"), context);
+  vm.runInNewContext(readFileSync(new URL("protocol-js/frames.js", import.meta.url), "utf8"), context);
   vm.runInNewContext([
     "sendRawProtocolMessage", "queuePendingRetainedSend", "finishPendingRetainedSend",
     "drainRetainedOperationQueue", "queueRetainedOperation", "completeRetainedOperation",

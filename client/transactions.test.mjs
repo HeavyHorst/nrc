@@ -3,9 +3,11 @@ import test from "node:test";
 import vm from "node:vm";
 import { readFile } from "node:fs/promises";
 
-const framesSource = await readFile(new URL("./protocol.js", import.meta.url), "utf8") + "\n" +
-  await readFile(new URL("./frames.js", import.meta.url), "utf8");
-const source = framesSource + await readFile(new URL("./transactions.js", import.meta.url), "utf8");
+const framesSource = await readFile(new URL("protocol-js/protocol.js", import.meta.url), "utf8") + "\n" +
+  await readFile(new URL("protocol-js/frames.js", import.meta.url), "utf8");
+const source = framesSource + await readFile(new URL("./protocol-js/opcodes.js", import.meta.url), "utf8") +
+  await readFile(new URL("./protocol-js/transaction-requests.js", import.meta.url), "utf8") +
+  await readFile(new URL("./transactions.js", import.meta.url), "utf8");
 
 function fixture() {
   const packets = [];

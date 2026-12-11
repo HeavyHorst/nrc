@@ -104,6 +104,9 @@ func UploadFile(filePath, proxyURL, workspace string) (*protocol.Attachment, err
 	}
 
 	// Validate response
+	if uploadResp.Size < 0 {
+		return nil, fmt.Errorf("invalid upload response: negative size")
+	}
 	if uploadResp.FileId == "" || uploadResp.Filename == "" {
 		return nil, fmt.Errorf("invalid upload response: missing fileId or filename")
 	}
@@ -111,7 +114,7 @@ func UploadFile(filePath, proxyURL, workspace string) (*protocol.Attachment, err
 	return &protocol.Attachment{
 		FileId:     uploadResp.FileId,
 		Filename:   uploadResp.Filename,
-		Size:       uploadResp.Size,
+		Size:       uint64(uploadResp.Size),
 		MimeType:   uploadResp.MimeType,
 		UploadedAt: uploadResp.UploadedAt,
 	}, nil

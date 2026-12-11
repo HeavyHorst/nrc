@@ -679,7 +679,7 @@ func (c *mailChannel) outbound(ctx context.Context, j *mailJob) error {
 			data, e := io.ReadAll(io.LimitReader(resp.Body, mailRawLimit+1))
 			resp.Body.Close()
 			total += len(data)
-			if e != nil || resp.StatusCode != 200 || int64(len(data)) != attachment.Size || total > mailRawLimit {
+			if e != nil || resp.StatusCode != 200 || uint64(len(data)) != attachment.Size || total > mailRawLimit {
 				return errors.New("mail attachment unavailable or too large")
 			}
 			files = append(files, mailAttachment{attachment.Filename, attachment.MimeType, data})

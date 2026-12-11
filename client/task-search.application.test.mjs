@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import NRCTaskWire from "./protocol-js/task-requests.js";
 
 const read = (name) => fs.readFileSync(path.resolve(`client/${name}`), "utf8");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -96,6 +97,7 @@ function makeHarness({ now = null } = {}) {
   const sent = [];
   const fetches = [];
   const window = {
+    NRCTaskWire,
     NRCAssets: { getCommentCount: () => 0 },
     NRCLinksUI: { loadLinks: async () => {} },
     NRCColumnResize: { init() {} },
@@ -134,12 +136,151 @@ function makeHarness({ now = null } = {}) {
   vm.runInContext(read("query-controller.js"), sandbox);
   vm.runInContext(read("task-search.js"), sandbox);
   vm.runInContext(read("loading-indicator.js"), sandbox);
-  vm.runInContext(read("protocol.js"), sandbox);
-  vm.runInContext(read("frames.js"), sandbox);
+  vm.runInContext(read("protocol-js/protocol.js"), sandbox);
+  vm.runInContext(read("protocol-js/frames.js"), sandbox);
   vm.runInContext(`${read("tasks.js")}\nwindow.__renderTaskList = renderTaskList; window.__renderTaskListIfNeeded = renderTaskListIfNeeded; window.__invalidateTaskList = invalidateTaskList; window.__expireTaskList = () => { taskListValidUntilMs = 0; }; window.__getTaskListValidUntil = getTaskListValidUntil; window.__loadMoreTasksNearEnd = loadMoreTasksNearEnd; window.__handleCommentChanged = handleCommentChanged; window.__setKanbanVisible = (visible) => { kanbanVisible = visible; };`, sandbox);
   vm.runInContext(read("inspector.js"), sandbox);
   return { sandbox, window, elements, sent, fetches };
 }
+
+test("a task page and a live update leave the newest task cached in either arrival order", () => {
+  for (const pageFirst of [true, false]) {
+    const { window, sandbox } = makeHarness();
+    const api = window.NRCTasks;
+    window.NRCFrames = { decodeServerFrame: frame => frame };
+    window.NRCAssets.generateCorrelationId = () => 91;
+    sandbox.document.dispatchEvent = () => {};
+    sandbox.CustomEvent = class {};
+    const old = { id: 7n, convId: 0n, title: "old", status: 1, updatedAt: 9007199254740992n };
+    const current = { ...old, title: "edited", updatedAt: old.updatedAt + 1n };
+    const correlationId = api.sendListTasksPaged(0n, 15);
+    const page = () => api.handleTaskListPage({ convId: 0n, success: true, tasks: [old], correlationId });
+    const update = () => api.handleTaskUpdated({ task: current, correlationId: 0 });
+    for (const deliver of pageFirst ? [page, update] : [update, page]) deliver();
+    assert.equal(api.roomTasks.get(0n).get(7n).title, "edited");
+    assert.equal(api.roomTasks.get(0n).get(7n).updatedAt, current.updatedAt);
+  }
+});
+
+test("deleting a task during a read keeps it out of the cache and its caller's result", async () => {
+  for (const path of ['exact', 'batch', 'page', 'list', 'query']) {
+    const { window, sandbox, sent } = makeHarness();
+    const api = window.NRCTasks;
+    window.NRCFrames = { decodeServerFrame: frame => frame, decodeTaskQueryPage: frame => frame };
+    let id = 90;
+    window.NRCAssets.generateCorrelationId = () => ++id;
+    sandbox.document.dispatchEvent = () => {};
+    sandbox.CustomEvent = class {};
+    const task = { id: 7n, convId: 0n, status: 1, title: 'deleted' };
+    let result, response, correlationId;
+    if (path === 'exact') {
+      correlationId = api.sendGetTask(0n, task.id, { onError: error => result = error.message });
+      response = () => api.handleTaskFull({ success: true, hasTask: true, convId: 0n, task, correlationId });
+    } else if (path === 'list') {
+      api.sendGetTasks(0n);
+      correlationId = new DataView(sent.at(-1)).getUint32(10);
+      response = () => api.handleTaskListResponse({ success: true, convId: 0n, tasks: [task], correlationId });
+    } else if (path === 'query') {
+      vm.runInContext(read('task-query.js'), sandbox);
+      result = window.NRCTaskQuery.requestPage({ sort: 'workOrder' }).then(page => page.tasks);
+      correlationId = new DataView(sent.at(-1)).getUint32(sent.at(-1).byteLength - 4);
+      response = () => window.NRCTaskQuery.handlePage({ success: true, convId: 0n, tasks: [task], correlationId });
+    } else {
+      if (path === 'batch') {
+        result = api.requestTasksByIds(0n, [task.id]);
+        correlationId = new DataView(sent.at(-1)).getUint32(10);
+      } else {
+        correlationId = api.sendListTasksPaged(0n, 15, 50, null, null, { onSuccess: page => result = page.tasks });
+      }
+      response = () => api.handleTaskListPage({ success: true, convId: 0n, tasks: [task], correlationId });
+    }
+    api.handleTaskDeleted({ taskId: task.id, convId: 0n, correlationId: 0 });
+    response();
+    if (path === 'query') {
+      const fresh = sent.at(-1);
+      window.NRCTaskQuery.handlePage({ success: true, convId: 0n, tasks: [], totalCount: 0,
+        correlationId: new DataView(fresh).getUint32(fresh.byteLength - 4) });
+    }
+    assert.equal(api.roomTasks.get(0n)?.has(task.id), false, path);
+    if (path === 'exact') assert.equal(result, 'Task not found');
+    else if (path !== 'list') assert.equal((await result).length, 0, path);
+    window.NRCTaskQuery?.disconnect();
+  }
+});
+
+test("an exact task read survives eviction into the unloaded Done window", async () => {
+  const { window, sandbox, sent } = makeHarness();
+  const api = window.NRCTasks;
+  window.NRCFrames = { decodeServerFrame: f => f };
+  sandbox.document.dispatchEvent = () => {}; sandbox.CustomEvent = class {};
+  let cid = 90; window.NRCAssets.generateCorrelationId = () => ++cid;
+  const old = { id: 7n, convId: 0n, status: 1, title: 'open' };
+  const done = { ...old, status: 3, title: 'completed' };
+  api.roomTasks.set(0n, new Map([[7n, old]]));
+  const read = new Promise((resolve, reject) => api.requestTask(0n, 7n, { force: true, onSuccess: resolve, onError: reject }));
+  const reply = task => api.handleTaskFull({ success: true, hasTask: true, convId: 0n, task, correlationId: new DataView(sent.at(-1)).getUint32(18) });
+  api.handleTaskUpdated({ task: done, correlationId: 0 });
+  assert.equal(api.roomTasks.get(0n).has(7n), false);
+  reply(old); reply(done);
+  assert.equal((await read).task.title, 'completed');
+});
+
+test("a task batch drops a warm ID deleted while a miss is pending", async () => {
+  const { window, sandbox, sent } = makeHarness();
+  const api = window.NRCTasks;
+  window.NRCFrames = { decodeServerFrame: f => f };
+  sandbox.document.dispatchEvent = () => {}; sandbox.CustomEvent = class {};
+  const task = { id: 8n, convId: 0n, status: 1, title: 'warm' };
+  api.roomTasks.set(0n, new Map([[8n, task]]));
+  const read = api.requestTasksByIds(0n, [8n, 9n]);
+  api.handleTaskDeleted({ taskId: 8n, convId: 0n, correlationId: 0 });
+  api.handleTaskListPage({ success: true, convId: 0n, tasks: [{ ...task, id: 9n }], correlationId: new DataView(sent.at(-1)).getUint32(10) });
+  assert.deepEqual(Array.from(await read, t => t.id), [9n]);
+});
+
+test("a project change during a scoped query returns fresh membership and cursor for the original filter", async () => {
+  const { window, sandbox, sent } = makeHarness();
+  vm.runInContext(read('task-query.js'), sandbox);
+  window.NRCFrames = { decodeServerFrame: f => f, decodeTaskQueryPage: f => f };
+  sandbox.document.dispatchEvent = () => {}; sandbox.CustomEvent = class {};
+  let cid = 90; window.NRCAssets.generateCorrelationId = () => ++cid;
+  const query = { project: 'A', sort: 'title' };
+  const old = { id: 8n, convId: 0n, status: 1, project: 'A' };
+  const page = window.NRCTaskQuery.requestPage(query);
+  const first = sent.at(-1);
+  query.project = 'B';
+  window.NRCTasks.handleTaskUpdated({ task: { ...old, project: 'B' }, correlationId: 0 });
+  const reply = (packet, task) => window.NRCTaskQuery.handlePage({ success: true, convId: 0n, tasks: [task], totalCount: 1,
+    hasMore: true, nextCursorTaskId: task.id, correlationId: new DataView(packet).getUint32(packet.byteLength - 4) });
+  reply(first, old);
+  const second = sent.at(-1);
+  assert.notEqual(second, first);
+  assert.deepEqual(new Uint8Array(second.slice(0, -4)), new Uint8Array(first.slice(0, -4)));
+  reply(second, { ...old, id: 9n });
+  const result = await page;
+  assert.deepEqual(Array.from(result.tasks, t => t.id), [9n]);
+  assert.equal(result.cursor.taskId, 9n);
+  window.NRCTaskQuery.disconnect();
+});
+
+test("a late open-task page excludes a now-completed task without evicting its body", async () => {
+  const { window, sandbox, sent } = makeHarness();
+  vm.runInContext(read('task-query.js'), sandbox);
+  const api = window.NRCTasks;
+  window.NRCFrames = { decodeTaskQueryPage: page => page };
+  const old = { id: 7n, status: 0, updatedAt: 1n };
+  const control = { ...old, id: 8n };
+  const query = window.NRCTaskQuery.requestPage({ statusMask: 7, sort: 'priority' });
+  const request = sent.at(-1);
+  const current = { ...old, status: 3, updatedAt: 2n };
+  api.roomTasks.set(0n, new Map([[7n, current]]));
+  window.NRCTaskQuery.handlePage({ success: true, convId: 0n, tasks: [old, control], totalCount: 2,
+    correlationId: new DataView(request).getUint32(request.byteLength - 4) });
+  const page = await query;
+  assert.deepEqual(Array.from(page.tasks, task => task.id), [8n]);
+  assert.equal(page.total, 1);
+  assert.equal(api.roomTasks.get(0n).get(7n), current);
+});
 
 test("workspace task keyboard navigation follows selection and clamps at list boundaries", () => {
   const { sandbox, elements } = makeHarness();

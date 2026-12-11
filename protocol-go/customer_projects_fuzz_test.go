@@ -1,14 +1,39 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
+
+func TestCustomerProjectBrowserFrame(t *testing.T) {
+	seed, err := os.ReadFile("../client/fuzz/corpus/response_customer_project.hex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := hex.DecodeString(strings.TrimSpace(string(seed)))
+	if err != nil || len(frame) < 6 || binary.BigEndian.Uint16(frame) != S_CustomerProject {
+		t.Fatal("invalid fixture", err)
+	}
+	body := frame[2:]
+	got, err := DecodeCustomerProjectResponse(body)
+	want := CustomerProjectResponse{CorrelationID: 0xfedcba98, Status: "ok", Tasks: []CustomerProjectTask{{ID: "9007199254740993", Revision: "7", Title: "Grüße", Status: 2}}}
+	if err != nil || !reflect.DeepEqual(got, &want) {
+		t.Fatalf("decoded %#v, error %v", got, err)
+	}
+	for _, invalid := range [][]byte{body[:len(body)-1], append(bytes.Clone(body), 0x5a), bytes.Replace(body, []byte(`:2}`), []byte(`:3}`), 1)} {
+		if _, err := DecodeCustomerProjectResponse(invalid); err == nil {
+			t.Fatal("accepted invalid customer project response")
+		}
+	}
+}
 
 func FuzzCustomerProjectWire(f *testing.F) {
 	f.Add(uint64(9007199254740993), uint32(0xf1234567), "Review \"α\"\n\\", int8(2))

@@ -15,12 +15,10 @@
   const write = send => new Promise((resolve,reject) => { if (!send({onSuccess:resolve,onError:e=>reject(Error(e?.message || 'Reference update failed'))})) reject(Error('Not connected')); });
   function request(op, fields = {}) {
     if (!connected()) return Promise.reject(Error('OFFLINE · reconnect first'));
-    const id = getRpcCorrelationId(), data = new TextEncoder().encode(JSON.stringify({op,...fields}));
-    const view = new DataView(new ArrayBuffer(data.length + 6));
-    view.setUint16(0,77); view.setUint32(data.length+2,id); new Uint8Array(view.buffer,2,data.length).set(data);
+    const id = getRpcCorrelationId(), buffer = window.NRCWorkspaceRequests.encodeReview({op,...fields}, id);
     return new Promise((resolve,reject) => {
       const timer = setTimeout(() => { requests.delete(id); reject(Error('Outcome unknown · REFRESH before retrying')); },15000);
-      requests.set(id,{resolve,reject,timer}); sendPacket(view.buffer,id);
+      requests.set(id,{resolve,reject,timer}); sendPacket(buffer,id);
     });
   }
   function settle(id, page, error) {

@@ -93,6 +93,46 @@ func TestSessionRetriesHistoryWithNonzeroCorrelation(t *testing.T) {
 	request := &protocol.Message{Opcode: 62, Data: make([]byte, 31)}
 	binary.BigEndian.PutUint16(request.Data[25:], 10)
 	binary.BigEndian.PutUint32(request.Data[27:], correlation)
+	refusal := binary.BigEndian.AppendUint16(nil, protocol.S_HistoryPage)
+	refusal = append(binary.BigEndian.AppendUint32(refusal, correlation), `{"error":"db_worker_overloaded"}`...)
+	checkPageRetry(t, request, refusal, protocol.S_HistoryPage, correlation, `{"events":[],"nextBefore":"0"}`)
+}
+
+func TestSessionRetriesIncidentPages(t *testing.T) {
+	const correlation = 0x92345678
+	open, err := protocol.EncodeListOpenIncidents(protocol.ListOpenIncidentsRequest{CorrelationID: correlation, CursorID: 17, Limit: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := protocol.EncodeListIncidents(protocol.ListIncidentsRequest{CorrelationID: correlation, CursorID: 21, CursorOpenedAt: 37, CursorPriority: 1, Limit: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		wire  []byte
+		reply uint16
+		page  string
+	}{
+		{"open", open, protocol.S_OpenIncidentPage, `{"version":1,"rows":[],"cursor_id":"17","has_more":false}`},
+		{"history", history, protocol.S_IncidentPage, `{"version":1,"rows":[],"cursor_id":"21","cursor_opened_at":"37","cursor_priority":1,"has_more":false}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := protocol.ReadMessage(tc.wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refusal := binary.BigEndian.AppendUint16(nil, protocol.S_ErrorResponse)
+			refusal = binary.BigEndian.AppendUint16(refusal, request.Opcode)
+			refusal = binary.BigEndian.AppendUint16(refusal, uint16(len(protocol.DBWorkerOverloaded)))
+			refusal = append(refusal, protocol.DBWorkerOverloaded...)
+			checkPageRetry(t, request, binary.BigEndian.AppendUint32(refusal, correlation), tc.reply, correlation, tc.page)
+		})
+	}
+}
+
+func checkPageRetry(t *testing.T, request *protocol.Message, refusal []byte, reply uint16, correlation uint32, page string) {
+	t.Helper()
 	wire, _ := request.Write()
 	upgrader := websocket.Upgrader{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -102,18 +142,15 @@ func TestSessionRetriesHistoryWithNonzeroCorrelation(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		for _, body := range []string{`{"error":"db_worker_overloaded"}`, `{"events":[],"nextBefore":"0"}`} {
+		success := binary.BigEndian.AppendUint16(nil, reply)
+		for _, response := range [][]byte{refusal, append(binary.BigEndian.AppendUint32(success, correlation), page...)} {
 			_, data, err := c.ReadMessage()
 			if err != nil {
 				return
 			}
 			if !bytes.Equal(data, wire) {
-				t.Error("history retry changed request bytes")
+				t.Error("page retry changed request bytes")
 			}
-			response := make([]byte, 6+len(body))
-			binary.BigEndian.PutUint16(response, 168)
-			binary.BigEndian.PutUint32(response[2:], correlation)
-			copy(response[6:], body)
 			if err := c.WriteMessage(websocket.BinaryMessage, response); err != nil {
 				t.Error(err)
 				return
@@ -134,8 +171,8 @@ func TestSessionRetriesHistoryWithNonzeroCorrelation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.Opcode != 168 || len(response.Data) < 4 || binary.BigEndian.Uint32(response.Data) != correlation || string(response.Data[4:]) != `{"events":[],"nextBefore":"0"}` {
-		t.Fatalf("history did not recover from overload: %+v", response)
+	if response.Opcode != reply || len(response.Data) < 4 || binary.BigEndian.Uint32(response.Data) != correlation || string(response.Data[4:]) != page {
+		t.Fatalf("page did not recover from overload: %+v", response)
 	}
 }
 

@@ -57,145 +57,7 @@ let pendingInitialization = null; // Store initialization function to call when 
 // =============================================================================
 // PROTOCOL DEFINITIONS
 // =============================================================================
-const Opcode = {
-  C_ListHistory: 62,
-  S_HistoryPage: 168,
-  C_Chronicle: 74,
-  S_Chronicle: 180,
-  C_QueryTickets: 63,
-  S_TicketPage: 169,
-  C_SendMessage: 1,
-  C_SubscribeConvs: 2,
-  C_UnsubscribeConvs: 3,
-  // 4, 5 reserved (formerly C_SetAgenda, C_GetAgenda - now handled via asset infrastructure)
-  // 6, 7 reserved (formerly C_SetDiagram, C_GetDiagram)
-  C_Stats: 8,
-  C_Ping: 19,
-  // 10-15 reserved (formerly C_JoinVoice, C_LeaveVoice, C_AudioFrame, C_StartScreenshare, C_StopScreenshare, C_ScreenFrame)
-  S_ServerReady: 100,
-  S_NewMessage: 102,
-  S_AckSendMessage: 103,
-  S_ErrorResponse: 104,
-  // 105, 106 reserved (formerly S_AgendaResponse, S_AgendaUpdated - now handled via asset infrastructure)
-  // 107, 108 reserved (formerly S_DiagramResponse, S_DiagramUpdated)
-  S_RoomPresenceUpdate: 109,
-  S_StatsResponse: 110,
-  S_Pong: 126,
-  S_AckUnsubscribeConvs: 127,
-  // 112-120 reserved (formerly S_VoiceJoined, S_VoiceLeft, S_AudioFrame, S_Speaking, S_VoiceMetrics, S_ScreenshareStarted, S_ScreenshareEnded, S_ScreenFrame, S_ScreenshareMetrics)
-  // Direct Messages (Client -> Server)
-  C_StartDM: 16,
-  C_ListDMs: 17,
-  C_LeaveDM: 18,
-  // Direct Messages (Server -> Client)
-  S_DMStarted: 121,
-  S_DMList: 122,
-  S_DMError: 123,
-  S_DMLeft: 124,
-  S_DMPartnerStatus: 125,
-  // Tasks/Kanban (Client -> Server)
-  C_CreateTask: 20,
-  C_UpdateTask: 21,
-  C_DeleteTask: 22,
-  C_MoveTask: 23,
-  C_GetTasks: 24,
-  C_ListTasksPaged: 25,
-  C_GetTask: 26,
-  C_ListTaskProjects: 29,
-  C_ListTaskSlices: 56,
-  C_ListTaskAssignees: 57,
-  C_GetWorkspaceOverview: 59,
-  C_GetTasksByIDs: 60,
-  C_GetAssetsByIDs: 61,
-  C_ListTaskDependents: 64,
-  C_ListSliceOwners: 65,
-  C_ListTicketAssignees: 66,
-  C_ListCalendarPeople: 67,
-  C_QueryMonitorStatus: 73,
-  C_ListOpenIncidents: 76,
-  S_OpenIncidentPage: 181,
-  C_ListIncidents: 79,
-  S_IncidentPage: 184,
-  C_CustomerProject: 80,
-  S_CustomerProject: 185,
-  C_Review: 77,
-  S_Review: 182,
-  C_ActOnIncident: 70,
-  S_MonitorStatusPage: 179,
-  S_IncidentActionApplied: 176,
-  // Tasks/Kanban (Server -> Client)
-  S_TaskCreated: 130,
-  S_TaskUpdated: 131,
-  S_TaskDeleted: 132,
-  S_TaskMoved: 133,
-  S_TaskListResponse: 134,
-  S_TaskListPage: 135,
-  S_TaskFull: 136,
-  S_TaskQueryPage: 138,
-  S_TaskProjects: 139,
-  S_TaskSliceList: 164,
-  S_TaskAssignees: 165,
-  S_CalendarPage: 166,
-  S_WorkspaceOverview: 167,
-  S_TaskDependentsPage: 170,
-  S_SliceOwners: 171,
-  S_TicketAssignees: 172,
-  S_CalendarPeople: 173,
-  // Assets (Client -> Server)
-  C_CreateAsset: 30,
-  C_UpdateAsset: 31,
-  C_DeleteAsset: 32,
-  C_GetAsset: 33,
-  C_ListAssets: 34,
-  C_ListAssetsPaged: 35,
-  C_ListAssetsPagedByProject: 36,
-  C_ListNoteProjects: 37,
-  C_ListAssetsPagedByTag: 38,
-  C_ListNoteTags: 39,
-  // Assets (Server -> Client)
-  S_AssetCreated: 140,
-  S_AssetUpdated: 141,
-  S_AssetDeleted: 142,
-  S_AssetFull: 143,
-  S_AssetList: 144,
-  S_AssetListPage: 145,
-  S_NoteProjectList: 146,
-  S_NoteTagList: 147,
-  C_SearchCustomers: 55,
-  S_CustomerSearchPage: 163,
-  C_ApplyTransaction: 27,
-  S_TransactionResult: 137,
-  // Edges/Knowledge Graph (Client -> Server)
-  C_CreateEdge: 40,
-  C_DeleteEdge: 41,
-  C_ListEdges: 42,
-  C_ListAllEdges: 43,
-  C_ListAllEdgesPaged: 53,
-  C_ListEdgesPaged: 54,
-  // Edges/Knowledge Graph (Server -> Client)
-  S_EdgeCreated: 150,
-  S_EdgeDeleted: 151,
-  S_EdgeList: 152,
-  S_AllEdgeList: 153,
-  S_AllEdgeListPage: 161,
-  S_EdgeListPage: 162,
-  // Graph Queries (Client -> Server)
-  C_GraphQuery: 44,
-  C_GraphShortestPath: 45,
-  C_GraphDegree: 46,
-  C_GraphCommonNeighbors: 47,
-  C_SendMessageV2: 48,
-  C_SubscribeConvsV2: 49,
-  C_ListMessagesBefore: 50,
-  C_ReplayMessagesAfter: 51,
-  // Graph Queries (Server -> Client)
-  S_GraphQueryResult: 154,
-  S_GraphShortestPathResult: 155,
-  S_GraphDegreeResult: 156,
-  S_GraphCommonNeighborsResult: 157,
-  S_SubscriptionReady: 158,
-  S_MessagePage: 159,
-};
+const Opcode = window.NRCOpcodes;
 
 const EXPECTED_PROTOCOL_VERSION = 10;
 
@@ -254,6 +116,7 @@ let roomPresenceSequences = new Map(); // Store latest presence sequence per roo
 // DIRECT MESSAGES (DM)
 // =============================================================================
 let activeDMs = new Map(); // conv_id (BigInt) -> {username, authenticated, online, lastSeen, unread, optimistic}
+let pendingDMList = null;
 const DM_CONV_FLAG = 0x8000000000000000n; // High bit marks DM conversations
 const AI_BOT_PREFIX = "sullivan-";
 const lastDMStartTimes = new Map();
@@ -1504,6 +1367,7 @@ async function connectWebSocket() {
     connectionStartTime = 0;
     updateConnectionStatsDisplay();
     stopPresenceReconciliation(); // Stop reconciliation timer
+    pendingDMList = null;
     clearPendingOptimisticDMs();
     const wasCleanClose = event.wasClean;
     const closeCode = event.code;
@@ -1855,7 +1719,7 @@ function handleBinaryMessage(arrayBuffer) {
   lastPacketTime = Date.now();
 
   const dataView = new DataView(arrayBuffer);
-  const opcode = dataView.getUint16(0, false); // Big Endian
+  const opcode = window.NRCFrames.opcode(dataView);
 
   try {
     if (dbRetries.receive(dataView)) return;
@@ -2498,16 +2362,7 @@ function sendStartDM(targetUsername, options = {}) {
     updateDMListUI();
   }
 
-  const usernameBytes = new TextEncoder().encode(targetUsername);
-  const buf = new ArrayBuffer(2 + 2 + usernameBytes.length + 4);
-  const view = new DataView(buf);
-
-  view.setUint16(0, Opcode.C_StartDM, false);
-  view.setUint16(2, usernameBytes.length, false);
-  new Uint8Array(buf, 4).set(usernameBytes);
-  view.setUint32(4 + usernameBytes.length, correlationId, false);
-
-  sendPacket(buf, correlationId);
+  sendPacket(window.NRCChatWire.encodeStartDM(targetUsername, correlationId), correlationId);
   return true;
 }
 
@@ -2519,11 +2374,8 @@ function requestDMList() {
       ? window.NRCAssets.generateCorrelationId()
       : 0;
 
-  const buf = new ArrayBuffer(6);
-  const view = new DataView(buf);
-  view.setUint16(0, Opcode.C_ListDMs, false);
-  view.setUint32(2, correlationId, false);
-  sendPacket(buf, correlationId);
+  pendingDMList = { correlationId, changed: false };
+  sendPacket(window.NRCChatWire.encodeListDMs(correlationId), correlationId);
 }
 
 function sendLeaveDM(convId) {
@@ -2539,16 +2391,12 @@ function sendLeaveDM(convId) {
       ? window.NRCAssets.generateCorrelationId()
       : 0;
 
-  const buf = new ArrayBuffer(2 + 8 + 4);
-  const view = new DataView(buf);
-  view.setUint16(0, Opcode.C_LeaveDM, false);
-  view.setBigUint64(2, convIdBig, false);
-  view.setUint32(10, correlationId, false);
-  sendPacket(buf, correlationId);
+  sendPacket(window.NRCChatWire.encodeLeaveDM(convIdBig, correlationId), correlationId);
 }
 
 function parseDMStarted(dataView) {
   const started = window.NRCFrames.decodeDMStarted(dataView);
+  if (pendingDMList) pendingDMList.changed = true;
   const convId = started.convId;
   const username = started.username;
   const authenticated = started.authenticated;
@@ -2608,6 +2456,10 @@ function parseDMStarted(dataView) {
 function parseDMList(dataView) {
   const list = window.NRCFrames.decodeDMList(dataView);
   const correlationId = list.correlationId;
+  if (pendingDMList?.correlationId !== correlationId) return;
+  const changed = pendingDMList.changed;
+  pendingDMList = null;
+  if (changed) { requestDMList(); return; }
 
   // Preserve unread counts from existing DMs
   const oldUnreads = new Map();
@@ -2727,6 +2579,7 @@ function parseDMError(dataView) {
 
 function parseDMLeft(dataView) {
   const left = window.NRCFrames.decodeDMLeft(dataView);
+  if (pendingDMList) pendingDMList.changed = true;
   const convId = left.convId;
   const correlationId = left.correlationId;
   pendingLeaveDMs.delete(convId);
@@ -2753,6 +2606,7 @@ function parseDMLeft(dataView) {
 
 function parseDMPartnerStatus(dataView) {
   const status = window.NRCFrames.decodeDMPartnerStatus(dataView);
+  if (pendingDMList) pendingDMList.changed = true;
   const convId = status.convId;
   const online = status.online;
   const lastSeen = Number(status.lastSeen) * 1000; // Convert to ms
@@ -3535,8 +3389,7 @@ function finishPendingRetainedSend(logicalId, pending) {
 function queuePendingRetainedSend(logicalId, pending) {
   if (pending.attempt || pending.attempts >= MAX_RETAINED_SEND_ATTEMPTS || Date.now() < pending.retryAt) return;
   const correlationId = pending.attempts === 0 ? logicalId : (clientRequestIdCounter = (clientRequestIdCounter + 1) >>> 0);
-  const buffer = pending.buffer.slice(0);
-  new DataView(buffer).setUint32(26, correlationId, false);
+  const buffer = window.NRCRetainedMessages.retrySend(pending.buffer, correlationId);
   pending.attempt = { phase: "queued", correlationId };
   queueRetainedOperation(correlationId, "send", buffer, () => {
     if (pendingMessages.get(logicalId) !== pending || retainedRoomStates.get(pending.convId) !== "enabled" ||
@@ -3731,34 +3584,7 @@ function sendRawProtocolMessage(content) {
     return { clientReqId, clientMessageId, retained: true };
   }
 
-  // Calculate buffer size: Opcode(2) + ConvID(8) + ClientReqID(4) + ContentType(1) + ContentLength(2) + ContentBytes
-  const payloadSize = 8 + 4 + 1 + 2 + contentBytes.byteLength;
-  const bufferSize = 2 + payloadSize;
-  const buffer = new ArrayBuffer(bufferSize);
-  const dataView = new DataView(buffer);
-
-  let offset = 0;
-
-  // Write Opcode (u16, Big Endian)
-  dataView.setUint16(offset, Opcode.C_SendMessage, false);
-  offset += 2;
-  // Write ConversationID (u64, Big Endian)
-  dataView.setBigUint64(offset, currentRoomId, false);
-  offset += 8;
-  // Write ClientReqID (u32, Big Endian)
-  dataView.setUint32(offset, clientReqId, false);
-  offset += 4;
-  // Write ContentType (u8)
-  dataView.setUint8(offset, ContentType.PlainText);
-  offset += 1;
-  // Write Content Length (u16, Big Endian)
-  dataView.setUint16(offset, contentBytes.byteLength, false);
-  offset += 2;
-  // Write Content Bytes
-  new Uint8Array(buffer, offset).set(contentBytes);
-
-  // Send the ArrayBuffer
-  sendPacket(buffer);
+  sendPacket(window.NRCChatWire.encodeLegacyMessage(currentRoomId, clientReqId, ContentType.PlainText, contentBytes));
   return { clientReqId, clientMessageId: null, retained: false };
 }
 
@@ -4048,12 +3874,7 @@ function subscribeToConversations(convIds) {
 
   for (let start = 0; start < legacyIds.length; start += 64) {
     const batch = legacyIds.slice(start, start + 64);
-    const buffer = new ArrayBuffer(4 + batch.length * 8);
-    const dataView = new DataView(buffer);
-    dataView.setUint16(0, Opcode.C_SubscribeConvs, false);
-    dataView.setUint16(2, batch.length, false);
-    batch.forEach((convId, index) => dataView.setBigUint64(4 + index * 8, convId, false));
-    sendPacket(buffer);
+    sendPacket(window.NRCChatWire.encodeLegacySubscribe(batch));
   }
 
   const roomNames = convIds.map(id => getRoomName(id)).join(", ");
@@ -4067,28 +3888,7 @@ function unsubscribeFromConversations(convIds) {
   }
 
   const correlationId = (clientRequestIdCounter = (clientRequestIdCounter + 1) >>> 0);
-  // Opcode(2) + Count(2) + ConvIDs(8 * count) + CorrelationID(4)
-  const bufferSize = 2 + 2 + convIds.length * 8 + 4;
-  const buffer = new ArrayBuffer(bufferSize);
-  const dataView = new DataView(buffer);
-
-  let offset = 0;
-
-  // Write Opcode (u16, Big Endian)
-  dataView.setUint16(offset, Opcode.C_UnsubscribeConvs, false);
-  offset += 2;
-  // Write Count (u16, Big Endian)
-  dataView.setUint16(offset, convIds.length, false);
-  offset += 2;
-  // Write Conversation IDs (u64 each, Big Endian)
-  for (const convId of convIds) {
-    dataView.setBigUint64(offset, convId, false);
-    offset += 8;
-  }
-  dataView.setUint32(offset, correlationId, false);
-
-  // Send the ArrayBuffer
-  sendPacket(buffer);
+  sendPacket(window.NRCChatWire.encodeUnsubscribe(convIds, correlationId));
   const roomNames = convIds.map(id => getRoomName(id)).join(", ");
   logSystem(`UNSUBSCRIBED FROM ${roomNames}`, "websocket", "DEBUG");
 }
@@ -6831,14 +6631,7 @@ function sendPing() {
   const beforeCreateTime = performance.now();
   const sendTime = Date.now();
   const timestamp = BigInt(sendTime) * 1000000n; // Convert to nanoseconds
-  const buffer = new ArrayBuffer(2 + 8); // opcode + timestamp
-  const dataView = new DataView(buffer);
-
-  // Write opcode
-  dataView.setUint16(0, Opcode.C_Ping, false); // Big Endian
-
-  // Write timestamp
-  dataView.setBigUint64(2, timestamp, false); // Big Endian
+  const buffer = window.NRCChatWire.encodePing(timestamp);
 
   const beforeSendTime = performance.now();
 

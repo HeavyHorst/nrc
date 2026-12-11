@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import assetWire from "./protocol-js/asset-requests.js";
 
 const source = fs.readFileSync(new URL("./appointments.js", import.meta.url), "utf8");
 const listeners = {};
@@ -11,11 +12,9 @@ vm.runInNewContext(source, { window, document, Date, Intl, BigInt, Number, Strin
 const api = window.NRCAppointments;
 
 test("empty asset payloads remain plain even when the compression codec is ready", () => {
-  const assets = fs.readFileSync(new URL("./assets.js", import.meta.url), "utf8");
-  const context = { assetTextEncoder: new TextEncoder(), MAX_PAYLOAD_LENGTH: 65535,
-    PayloadEncoding: { Plain: 0, Zstd: 1 }, zstdStreamCodec: { compress() { throw new Error("empty payload must not be compressed"); } } };
-  vm.runInNewContext(assets.slice(assets.indexOf("function encodeAssetPayloadForWire("), assets.indexOf("function decodeAssetPayloadFromWire(")), context);
-  const wire = context.encodeAssetPayloadForWire("");
+  let compressed = false;
+  const wire = assetWire.encodeAssetPayloadForWire("", { compress() { compressed = true; } });
+  assert.equal(compressed, false);
   assert.equal(wire.payloadEncoding, 0);
   assert.equal(wire.payloadRawLen, 0);
   assert.equal(wire.payloadBytes.length, 0);

@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import NRCAssetWire from "./protocol-js/asset-requests.js";
+import NRCGraphRequests from './protocol-js/graph-requests.js';
 
 const enc = new TextEncoder();
 const quiet = { log() {}, warn() {}, error() {} };
@@ -13,7 +15,7 @@ function customEvent() {
 function load(file) {
   const packets = [];
   let correlation = 100;
-  const window = { zstdCodec: null };
+  const window = { zstdCodec: null, NRCAssetWire, NRCGraphRequests };
   window.NRCAssets = { generateCorrelationId: () => ++correlation };
   const context = vm.createContext({
     window, console: quiet, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, DataView, BigInt,
@@ -30,8 +32,8 @@ function load(file) {
       C_QueryTickets: 63,
     },
   });
-  vm.runInContext(fs.readFileSync(new URL("protocol.js", import.meta.url), "utf8"), context, { filename: "protocol.js" });
-  vm.runInContext(fs.readFileSync(new URL("frames.js", import.meta.url), "utf8"), context, { filename: "frames.js" });
+  vm.runInContext(fs.readFileSync(new URL("protocol-js/protocol.js", import.meta.url), "utf8"), context, { filename: "protocol-js/protocol.js" });
+  vm.runInContext(fs.readFileSync(new URL("protocol-js/frames.js", import.meta.url), "utf8"), context, { filename: "protocol-js/frames.js" });
   vm.runInContext(fs.readFileSync(new URL(file, import.meta.url), "utf8"), context, { filename: file });
   return { api: file === "assets.js" ? window.NRCAssets : window.NRCEdges, packets, context };
 }
@@ -319,7 +321,7 @@ test("incident pages prune only covered endpoint IDs and preserve live changes",
   f.api.handleEdgeDeleted(edgeEvent(151, 0, future, true));
   f.api.handleEdgeCreated(edgeEvent(150, 0, { id: 11n, sourceId: 10n, targetId: 80n }));
   f.api.handleEdgeListPage(incidentPage(new DataView(f.packets.at(-1)).getUint32(30), [future]));
-  await promise;
+  assert.equal((await promise).edges.length, 0, 'a removed edge must not escape to the caller');
   assert.equal(f.api.getEdgesForRoom(0n).map(e => e.edgeId).sort().join(","), "11,2,4");
 });
 
@@ -369,6 +371,87 @@ test("asset paging follows hasMore on short pages and accumulates customer 8/9/1
     assert.equal((await promise).assets.map(a => a.assetId).join(","), `${type * 10},${type * 10 + 1}`);
   }
   assert.equal(f.api.roomAssets.get(0n).size, 6);
+});
+
+test("note pages cannot replace a live revision or restore a deleted note", () => {
+  for (const method of ['sendListAssetsPaged', 'sendListAssetsPagedByProject', 'sendListAssetsPagedByTag']) {
+    for (const pageFirst of [false, true]) {
+      const { api } = load('assets.js');
+      const old = { type: 5, id: 9n, updated: 1n, preview: 'old' };
+      const next = { ...old, preview: 'edited', payload: '', updated: 2n };
+      let result;
+      const args = method === 'sendListAssetsPaged' ? [] : ['release'];
+      const id = api[method](0n, 5, ...args, false, 50, null, null, { onSuccess: detail => result = detail.assets });
+      const page = () => api.handleAssetListPage(assetPage(id, [old, { ...old, id: 10n }]));
+      const live = () => {
+        api.handleAssetUpdated(fullAsset(141, 0, next));
+        api.handleAssetDeleted(fullAsset(142, 0, { id: 10n }, true));
+      };
+      for (const deliver of pageFirst ? [page, live] : [live, page]) deliver();
+      const cache = api.roomAssets.get(0n);
+      assert.equal(cache.get(9n).payload, '');
+      assert.equal(cache.get(9n).preview, 'edited');
+      assert.equal(cache.has(10n), false);
+      if (!pageFirst) { assert.equal(result.length, 1); assert.equal(result[0], cache.get(9n)); }
+    }
+  }
+});
+
+test("exact, list and streamed asset reads do not return a concurrently deleted record", async () => {
+  for (const path of ['exact', 'list', 'batch']) {
+    const { api, packets } = load('assets.js');
+    const row = { type: 5, id: 8n, payload: '' };
+    let answer, reply;
+    if (path === 'batch') {
+      answer = api.requestAssetsByIds(0n, [8n, 9n]);
+      const id = new DataView(packets[0]).getUint32(10);
+      api.handleAssetListPage(assetPage(id, [row], { more: true }));
+      reply = () => api.handleAssetListPage(assetPage(id, [{ ...row, id: 9n }]));
+    } else if (path === 'exact') {
+      const id = api.sendGetAsset(0n, 8n, { onError: error => answer = error.message });
+      reply = () => api.handleAssetFull(fullAsset(143, id, row));
+    } else {
+      const id = api.sendListAssets(0n, 5, false, { onSuccess: page => answer = page.assets });
+      const w = writer(); w.u16(144); w.u64(0n); w.u8(0); w.u16(1); w.u32(id); w.bytes(assetBytes(row));
+      reply = () => api.handleAssetList(w.done());
+    }
+    api.handleAssetDeleted(fullAsset(142, 0, row, true));
+    reply();
+    assert.ok(!api.roomAssets.get(0n)?.has(8n));
+    if (path === 'exact') assert.equal(answer, 'Asset not found');
+    else assert.equal((await answer).map(asset => asset.assetId).join(','), path === 'batch' ? '9' : '');
+  }
+});
+
+test("a full read cannot deliver a newer header as a complete asset", async () => {
+  for (const batch of [false, true]) {
+    const { api, packets } = load('assets.js');
+    const read = batch ? api.requestAssetsByIds(0n, [8n], { fullContent: true }) :
+      new Promise((resolve, reject) => api.requestAsset(0n, 8n, { onSuccess: resolve, onError: reject }));
+    const request = new DataView(packets[0]);
+    const cid = request.getUint32(batch ? 10 : 18);
+    api.handleAssetListPage(assetPage(0, [{ id: 8n, updated: 2n }]));
+    const old = fullAsset(143, cid, { id: 8n, updated: 1n, payload: '' });
+    if (batch) {
+      const w = writer(); w.u16(145); w.u64(0); w.u8(1); w.u8(0); w.i64(0); w.u64(0); w.u32(1); w.u16(1); w.u32(cid);
+      w.bytes(new Uint8Array(old.buffer).slice(2, -4)); api.handleAssetListPage(w.done());
+    } else api.handleAssetFull(old);
+    await assert.rejects(read, e => e.message === 'Asset changed during full read');
+    assert.equal(api.roomAssets.get(0n).get(8n).updatedAt, 2n);
+    const retry = new Promise((resolve, reject) => api.requestAsset(0n, 8n, { onSuccess: resolve, onError: reject }));
+    api.handleAssetFull(fullAsset(143, new DataView(packets.at(-1)).getUint32(18), { id: 8n, updated: 2n, payload: '' }));
+    assert.equal((await retry).asset.payload, '');
+  }
+});
+
+test("asset batch omits warm and first-chunk records deleted before the last chunk", async () => {
+  const { api, packets } = load('assets.js');
+  api.handleAssetListPage(assetPage(0, [{ id: 1n }]));
+  const read = api.requestAssetsByIds(0n, Array.from({ length: 66 }, (_, i) => BigInt(i + 1)));
+  api.handleAssetListPage(assetPage(new DataView(packets[0]).getUint32(10), [{ id: 2n }]));
+  for (const id of [1n, 2n]) api.handleAssetDeleted(fullAsset(142, 0, { id }, true));
+  api.handleAssetListPage(assetPage(new DataView(packets[1]).getUint32(10), [{ id: 66n }]));
+  assert.deepEqual(Array.from(await read, a => a.assetId), [66n]);
 });
 
 test("asset snapshot does not lose create/delete/update mutations received while loading", async () => {

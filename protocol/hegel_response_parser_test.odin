@@ -179,6 +179,23 @@ prop_promoted_response_parser_roundtrips :: proc(tc: ^hgl.Test_Case, _: rawptr) 
 	for task, i in parsed_tasks.tasks {
 		if !hegel_task_equal(task, task_msg.tasks[i]) do return hgl.interesting("decode task list response task")
 	}
+	full := TaskFull {
+		conv_id        = conv_id,
+		success        = task_msg.success,
+		has_task       = task_count > 0,
+		task           = tasks[0],
+		error          = task_msg.error,
+		correlation_id = correlation_id,
+	}
+	full_size := 18 + error_len
+	if full.has_task do full_size += hegel_task_wire_size(full.task)
+	n := serializeTaskFull(full, task_buf[:])
+	if n != full_size do return hgl.interesting("task full frame size")
+	got_full, full_err := parseTaskFull(task_buf[:n], decoded_attachments[:])
+	if full_err != nil || got_full.conv_id != conv_id || got_full.success != full.success || got_full.has_task != full.has_task || got_full.correlation_id != correlation_id || !bytes_equal(got_full.error, full.error) || full.has_task && !hegel_task_equal(got_full.task, full.task) do return hgl.interesting("task full fields")
+	task_buf[11] = 2
+	_, full_err = parseTaskFull(task_buf[:n], decoded_attachments[:])
+	if full_err == nil do return hgl.interesting("task full accepted invalid presence flag")
 
 	// ID batches reuse list pages. A non-final chunk must preserve correlation,
 	// total count and records just like the final chunk, without a paging cursor.
@@ -199,6 +216,10 @@ prop_promoted_response_parser_roundtrips :: proc(tc: ^hgl.Test_Case, _: rawptr) 
 		for task in msg.tasks do expected_size += hegel_task_wire_size(task)
 		page_buf: [2049]byte
 		written := serializeTaskListPage(msg, page_buf[:])
+		if has_more && task_count == 0 {
+			if written != -1 do return hgl.interesting("serialized empty continuation chunk")
+			continue
+		}
 		if written != expected_size do return hgl.interesting("task batch chunk independent size")
 		parsed, err := parseTaskListPage(page_buf[:written], decoded_tasks[:], decoded_attachments[:])
 		if err != nil ||
@@ -287,6 +308,23 @@ prop_promoted_response_parser_roundtrips :: proc(tc: ^hgl.Test_Case, _: rawptr) 
 	for edge, i in parsed_all_edges.edges {
 		if !hegel_edge_equal(edge, all_edge_msg.edges[i]) do return hgl.interesting("decode all edge list response edge")
 	}
+	page := AllEdgeListPageMessage {
+		conv_id,
+		correlation_id & 1 != 0,
+		EdgeID(1) << 63 + EdgeID(edge_count),
+		u32(edge_count + 3),
+		edges[:edge_count],
+		correlation_id,
+	}
+	n = serializeAllEdgeListPageMessage(page, all_edge_buf[:])
+	page_size := 29
+	for edge in page.edges do page_size += hegel_edge_wire_size(edge)
+	if n != page_size do return hgl.interesting("edge page frame size")
+	got_page, page_err := parseAllEdgeListPageMessage(all_edge_buf[:n], decoded_all_edges[:])
+	if page_err != nil || got_page.conv_id != conv_id || got_page.has_more != page.has_more || got_page.total_count != page.total_count || got_page.next_edge_id != page.next_edge_id || got_page.correlation_id != correlation_id || len(got_page.edges) != edge_count do return hgl.interesting("edge page header")
+	for edge, i in got_page.edges {if !hegel_edge_equal(edge, edges[i]) do return hgl.interesting("edge page row")}
+	_, page_err = parseAllEdgeListPageMessage(all_edge_buf[:n - 1], decoded_all_edges[:])
+	if page_err == nil do return hgl.interesting("edge page accepted truncated row or header")
 
 	asset_count: int
 	asset_count, draw_result, draw_ok = hegel_draw_len(tc, 3, "draw asset page response count")

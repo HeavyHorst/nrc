@@ -40,12 +40,7 @@
   }
 
   function send(fields,id) {
-    const data = new TextEncoder().encode(JSON.stringify(fields));
-    const frame = new DataView(new ArrayBuffer(6 + data.length));
-    frame.setUint16(0, Opcode.C_CustomerProject);
-    new Uint8Array(frame.buffer, 2, data.length).set(data);
-    frame.setUint32(data.length + 2, id);
-    sendPacket(frame.buffer);
+    sendPacket(window.NRCWorkspaceRequests.encodeCustomerProject(fields,id));
   }
   function readPage(fields) {
     if(!serverReady || ws?.readyState !== WebSocket.OPEN) return Promise.reject(Error('offline'));
@@ -559,8 +554,9 @@
     locate();
   }
   window.NRCCustomerProjects = {work,seen,openTask,handleError:(id,message) => settle(id,null,message), handlePage(view) {
-    const id=view.getUint32(2);
-    try {settle(id, JSON.parse(new TextDecoder().decode(new Uint8Array(view.buffer,view.byteOffset+6,view.byteLength-6))));}
-    catch {settle(id,null,'INVALID PROJECT RESPONSE');}
+    let frame;
+    try { frame = window.NRCFrames.decodeServerFrame(view); }
+    catch { const id = window.NRCWorkspaceRequests.leadingCorrelation(view); if (id !== null) settle(id,null,'INVALID PROJECT RESPONSE'); return; }
+    settle(frame.correlationId,frame.page);
   }};
 })();

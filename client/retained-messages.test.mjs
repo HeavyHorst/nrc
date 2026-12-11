@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("retained-messages.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("protocol-js/retained-messages.js", import.meta.url), "utf8");
 
 function loadCodec(crypto = globalThis.crypto) {
   const window = {};

@@ -361,7 +361,9 @@ test("deleting another customer does not invalidate the current entity load", as
   await inspector.openEntity({ type: "task", id: 99n });
   assert.equal(inspector.entityDeleted({ type: "contact", id: 100n }), false);
   assert.equal(inspector.entityDeleted({ type: "contact", id: 90n }), true);
-  finish({ task: { convId: 0n, id: 99n } });
+  const task = { convId: 0n, id: 99n };
+  window.NRCTasks.roomTasks.get(0n).set(99n, task);
+  finish({ task });
   await flush();
   assert.deepEqual(selected, [99n]);
 });
@@ -546,7 +548,10 @@ test(`preview-only notes load body and links concurrently (${first} first)`, asy
   assert.equal(header.controls.length, 0, "loading header must remove previous controls");
 
   const hydrated = { ...previewOnlyNote, payload: "Full note" };
-  const finishBody = () => pendingRequest.onSuccess({ asset: hydrated });
+  const finishBody = () => {
+    window.NRCAssets.roomAssets.get(0n).set(44n, hydrated);
+    pendingRequest.onSuccess({ asset: hydrated });
+  };
   const finishLinks = () => first === "links-error"
     ? pendingLinks.reject(new Error("Relationship read failed")) : pendingLinks.resolve();
   (first === "body" ? finishBody : finishLinks)();
@@ -568,6 +573,7 @@ test(`preview-only notes load body and links concurrently (${first} first)`, asy
   await window.NRCInspector.close();
   pendingRequest = null;
   pendingLinks = null;
+  window.NRCAssets.roomAssets.get(0n).set(44n, previewOnlyNote);
   selections.length = 0;
   await window.NRCInspector.openEntity(
     { roomId: 1n, type: "note", id: 44n },
@@ -648,6 +654,18 @@ function loadNotePrefetchInspector() {
     edgeMutation: action => edgeListener({}, action),
   };
 }
+
+test("a foreground note open follows the current body while relationships are loading", async () => {
+  const f = loadNotePrefetchInspector();
+  const note = { convId: 0n, assetId: 1n, assetType: 5, payload: 'old' };
+  f.assets.set(1n, note);
+  let visible;
+  f.window.NRCNotes.selectNote = (asset, options) => { if (options.loadDetail !== false) visible = asset.payload; };
+  await f.open(1n);
+  f.assets.set(1n, { ...note, payload: 'edited' });
+  await f.finish(1n);
+  assert.equal(visible, 'edited');
+});
 
 test("click adopts an in-flight prefetch; completed prefetch bypasses keyboard delay", async () => {
   const f = loadNotePrefetchInspector();

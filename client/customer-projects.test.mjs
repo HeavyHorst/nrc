@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
+import frames from './protocol-js/frames.js';
+import NRCWorkspaceRequests from './protocol-js/workspace-requests.js';
 
 class Element extends EventTarget {
   children = [];
@@ -31,6 +33,8 @@ test('project selection, status totals, filtered task paging and direct versus i
   let opened;
   const window = {NRCViewManager:{setActiveView() {}}, NRCTickets:{statusLabels:{open:'OPEN'},open:(company,id)=>opened=id}, NRCReviews:{open:id=>opened=id},NRCDialog:{prompt:async()=>'Delivery',confirm:async()=>true}};
   const fields = new Map();
+  window.NRCFrames = frames;
+  window.NRCWorkspaceRequests = NRCWorkspaceRequests;
   let picker;
   window.NRCLinksUI={openEntityPicker:options=>picker=options};
   window.NRCReviews.request=async(op,{run_id})=>({run:{id:run_id,form_id:'71'}});
@@ -52,7 +56,7 @@ test('project selection, status totals, filtered task paging and direct versus i
   });
   const reply = (fields,rpc=id) => {
     const data = new TextEncoder().encode(JSON.stringify({status:'ok',...fields}));
-    const view = new DataView(new ArrayBuffer(data.length+6)); view.setUint32(2,rpc); new Uint8Array(view.buffer,6).set(data);
+    const view = new DataView(new ArrayBuffer(data.length+6)); view.setUint16(0,185); view.setUint32(2,rpc); new Uint8Array(view.buffer,6).set(data);
     window.NRCCustomerProjects.handlePage(view);
   };
   const {projectRows:master, projectInspector:record} = elements;
@@ -61,7 +65,7 @@ test('project selection, status totals, filtered task paging and direct versus i
   assert.ok(record.hidden); assert.ok(master.find('30 TASKS'));
   master.onkeydown({key:'ArrowDown',target:master.find('Other'),preventDefault() {}});
   reply({projects:[pilot]});
-  reply({tasks:[{id:'8',title:'Routine',status:0,assignee:'nrc:3'}],cursor:'1'});
+  reply({tasks:[{id:'8',revision:'1',title:'Routine',status:0,assignee:'nrc:3'}],cursor:'1'});
   assert.deepEqual(request,{op:'groups',project_id:'7',cursor:''}); reply({groups:[]});
   reply({people:[{key:'nrc:3',name:'Ada'}]});
   const owner = fields.get('project-task-assignee-8');
@@ -73,12 +77,12 @@ test('project selection, status totals, filtered task paging and direct versus i
   assert.equal(record.find('BOARD'),undefined);
   record.find('URGENT ONLY').onclick();
   assert.deepEqual(request,{op:'tasks',project_id:'7',cursor:'',urgent_only:true});
-  reply({tasks:[{title:'Urgent open',status:0,urgent:true}],cursor:'43'});
+  reply({tasks:[{id:'9',revision:'1',title:'Urgent open',status:0,urgent:true}],cursor:'43'});
   reply({groups:[]}); reply({people:[]});
   assert.equal(record.find('Routine'),undefined);
   record.find('NEXT PAGE').onclick();
   assert.deepEqual(request,{op:'tasks',project_id:'7',cursor:'43',urgent_only:true});
-  reply({tasks:[{title:'Signed off',status:2,urgent:true,group_id:'3'},{title:'New ungrouped task',status:0,urgent:true}]});
+  reply({tasks:[{id:'10',revision:'1',title:'Signed off',status:2,urgent:true,group_id:'3'},{id:'11',revision:'1',title:'New ungrouped task',status:0,urgent:true}]});
   reply({groups:[{id:'3',title:'Intake',open_count:10,active_count:2,done_count:1}],cursor:'3'});
   assert.equal(request.cursor,'3'); reply({groups:[{id:'4',title:'Release',open_count:10,active_count:4,done_count:3}]});
   reply({people:[]}); assert.ok(record.find('1 / 13 DONE')); assert.ok(record.find('New ungrouped task')); assert.ok(record.find('▾ UNGROUPED'));
@@ -111,4 +115,7 @@ test('project selection, status totals, filtered task paging and direct versus i
   assert.equal(master.find('Pilot').focused,true); assert.ok(record.hidden);
   elements.projectsBtn.click(); reply({projects:[{id:'7',title:'Legacy project'}]});
   assert.equal(elements.projectsStatus.textContent,'SERVER UPDATE REQUIRED FOR PROJECT DETAILS');
+  elements.projectsBtn.click(); reply({tasks:[{id:'8',revision:'1',status:3}]});
+  assert.equal(elements.projectsStatus.textContent,'INVALID PROJECT RESPONSE');
+  assert.equal(elements.projectsPanel.inert,false);
 });

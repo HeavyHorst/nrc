@@ -584,6 +584,8 @@ requested page rather than loading all tasks to sort locally.
 ```
 [ConversationID: 8 bytes] [Success: 1 byte] [TaskCount: 2 bytes] [Tasks: variable] [HasMore: 1 byte] [NextCursorSortAt: 8 bytes] [NextCursorTaskID: 8 bytes] [TotalCount: 4 bytes] [ErrorLength: 2 bytes] [Error: variable] [CorrelationID: 4 bytes]
 ```
+An empty page is final: decoders reject `TaskCount = 0` with `HasMore = 1`, regardless of `Success` or `TotalCount`.
+A nonempty ID-batch chunk can set `HasMore = 1` with both cursor fields zero; the server sends the next chunk automatically.
 
 #### S_TaskFull (Server → Client)
 ```

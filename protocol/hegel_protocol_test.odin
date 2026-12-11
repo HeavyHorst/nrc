@@ -16,89 +16,6 @@ import "core:testing"
 
 import hgl "../hegel"
 
-DECLARED_PROTOCOL_OPCODES :: [?]Opcode {
-	.C_SendMessage,
-	.C_SubscribeConvs,
-	.C_UnsubscribeConvs,
-	.C_Stats,
-	.C_StartDM,
-	.C_ListDMs,
-	.C_LeaveDM,
-	.C_Ping,
-	.C_CreateTask,
-	.C_UpdateTask,
-	.C_DeleteTask,
-	.C_MoveTask,
-	.C_GetTasks,
-	.C_GetTasksByIDs,
-	.C_GetAssetsByIDs,
-	.C_CreateAsset,
-	.C_UpdateAsset,
-	.C_DeleteAsset,
-	.C_GetAsset,
-	.C_ListAssets,
-	.C_ListAssetsPaged,
-	.C_ListAssetsPagedByProject,
-	.C_ListNoteProjects,
-	.C_ListAssetsPagedByTag,
-	.C_ListNoteTags,
-	.C_CreateEdge,
-	.C_DeleteEdge,
-	.C_ListEdges,
-	.C_ListAllEdges,
-	.C_ListAllEdgesPaged,
-	.C_ListEdgesPaged,
-	.C_SearchCustomers,
-	.C_CustomerProject,
-	.C_GraphQuery,
-	.C_GraphShortestPath,
-	.C_GraphDegree,
-	.C_GraphCommonNeighbors,
-	.C_GraphRank,
-	.C_ListIncidents,
-	.S_IncidentPage,
-	.S_ServerReady,
-	.S_NewMessage,
-	.S_AckSendMessage,
-	.S_ErrorResponse,
-	.S_RoomPresenceUpdate,
-	.S_StatsResponse,
-	.S_AuthResponse,
-	.S_DMStarted,
-	.S_DMList,
-	.S_DMError,
-	.S_DMLeft,
-	.S_DMPartnerStatus,
-	.S_Pong,
-	.S_AckUnsubscribeConvs,
-	.S_TaskCreated,
-	.S_TaskUpdated,
-	.S_TaskDeleted,
-	.S_TaskMoved,
-	.S_TaskListResponse,
-	.S_AssetCreated,
-	.S_AssetUpdated,
-	.S_AssetDeleted,
-	.S_AssetFull,
-	.S_AssetList,
-	.S_AssetListPage,
-	.S_NoteProjectList,
-	.S_NoteTagList,
-	.S_EdgeCreated,
-	.S_EdgeDeleted,
-	.S_EdgeList,
-	.S_AllEdgeList,
-	.S_AllEdgeListPage,
-	.S_EdgeListPage,
-	.S_CustomerSearchPage,
-	.S_CustomerProject,
-	.S_GraphQueryResult,
-	.S_GraphShortestPathResult,
-	.S_GraphDegreeResult,
-	.S_GraphCommonNeighborsResult,
-	.S_GraphRankResult,
-}
-
 task_status_by_index :: proc(index: int) -> (TaskStatus, bool) {
 	type_info := runtime.type_info_base(type_info_of(TaskStatus))
 	#partial switch info in type_info.variant {
@@ -245,7 +162,7 @@ stats_response_base_equal :: proc(a, b: StatsResponse) -> bool {
 @(test)
 test_get_opcode_declared_opcodes :: proc(t: ^testing.T) {
 	buf: [2]byte
-	for opcode in DECLARED_PROTOCOL_OPCODES {
+	for opcode in Opcode {
 		endian.put_u16(buf[:], .Big, u16(opcode))
 		testing.expect_value(t, get_opcode(buf[:]), opcode)
 	}

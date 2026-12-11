@@ -33,7 +33,9 @@ nrc incident list --limit 50
 nrc incident get 789 --pretty
 ```
 
-`monitor list` und `source list` liefern Konfigurationsseiten nach jüngster Änderung, keine nach Problemen sortierte Statusübersicht. `monitor get` liefert `id`, `revision`, `name`, `type`, `config` und `check`; Quellen haben `config`, aber normalerweise kein `check`. `incident get` liefert dagegen die Incident-Felder direkt. `incident list` enthält auch geschlossene Incidents und sortiert ebenfalls nach Änderung. Diese Listen liefern `entries`, `total_count`, `has_more` und `next_cursor`; `--limit` erlaubt 1–250, Standard 50.
+`monitor list` und `source list` liefern Konfigurationsseiten nach jüngster Änderung mit `total_count`. `monitor get` liefert `id`, `revision`, `name`, `type`, `config` und `check`; Quellen haben `config`, aber normalerweise kein `check`.
+
+`incident list` zeigt auch geschlossene Incidents: zuerst die feuernden, innerhalb jeder Gruppe die zuletzt eröffneten zuerst. `incident list --open` zeigt nur offene Incidents nach aufsteigender Instanz-ID. Behalte beim Weiterblättern denselben `--open`-Modus bei. Beide Listen liefern `entries`, `has_more` und `next_cursor`, ohne Gesamtzahl oder Revision. Für die Revision `incident get <id>` verwenden. `--limit` erlaubt bei allen drei Listen 1–250 Einträge, Standard 50.
 
 Bei `has_more:true` mit `--cursor '<next_cursor>'` und demselben Ressourcentyp weiterlesen. Die Befehle haben kein `--all`. Nur für eine angeforderte vollständige Inventur alle Seiten abrufen; andernfalls Umfang und verbleibende Seiten nennen. Eine kurze Seite beweist keine Vollständigkeit. Ein Monitorname oder eine Incident-Liste ist kein Ersatz für den aktuellen Instanzzustand.
 

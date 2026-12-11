@@ -22,6 +22,7 @@ func TestMetadataLists(t *testing.T) {
 		path              []string
 		request, response uint16
 	}{
+		{[]string{"task", "assignees"}, 57, 165},
 		{[]string{"slice", "owners"}, 65, 171}, {[]string{"ticket", "assignees"}, 66, 172}, {[]string{"calendar", "people"}, 67, 173},
 	} {
 		t.Run(strings.Join(tc.path, "_"), func(t *testing.T) {

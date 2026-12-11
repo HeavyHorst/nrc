@@ -180,6 +180,14 @@ fi
                                  ["prepare", "sync", "config", "build"] +
                                  (["switch"] if failure == "false" else []))
 
+    def test_codec_only_change_plans_client_tests_and_nginx_rebuild(self):
+        self.configure("docker_sqlite-migrated")
+        self.tool("rsync", "cat >/dev/null; echo protocol-js/frames.js")
+        result = self.deploy("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Services to rebuild: nginx\n", result.stdout)
+        self.assertIn("Client tests selected", result.stdout)
+
     def test_rollback_image_ids_do_not_hide_a_pending_image_update(self):
         self.configure("docker_sqlite-migrated")
         self.tool("rsync", "cat >/dev/null")

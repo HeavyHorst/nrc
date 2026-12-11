@@ -235,7 +235,7 @@ if $full; then
 else
     for path in "${changed_files[@]}"; do
         case "$path" in
-            client/*)
+            client/*|protocol-js/*)
                 client=true
                 nginx=true
                 ;;
@@ -373,6 +373,7 @@ if ! $full && ((${#changed_files[@]} == 0 && ${#update_services[@]} == 0)); then
 fi
 
 if $dry_run; then
+    if $client && ! $skip_tests; then echo "Client tests selected"; fi
     sync_source -nv
     echo "Dry run complete; production was not changed."
     exit 0

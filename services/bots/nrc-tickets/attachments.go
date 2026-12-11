@@ -80,13 +80,14 @@ func (s httpFiles) upload(ctx context.Context, header *multipart.FileHeader) (p.
 	}
 	var result struct {
 		FileID, Filename, MimeType string
-		Size, UploadedAt           int64
+		Size                       uint64
+		UploadedAt                 int64
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&result); err != nil {
 		return p.Attachment{}, err
 	}
 	a := p.Attachment{FileId: result.FileID, Filename: result.Filename, Size: result.Size, MimeType: result.MimeType, UploadedAt: result.UploadedAt}
-	if !validAttachment(a) || a.Size != header.Size || a.Filename != header.Filename {
+	if !validAttachment(a) || a.Size != uint64(header.Size) || a.Filename != header.Filename {
 		return p.Attachment{}, fmt.Errorf("invalid upload acknowledgement")
 	}
 	return a, nil
@@ -97,7 +98,7 @@ func (s httpFiles) open(ctx context.Context, id string) (*http.Response, error) 
 }
 
 func validAttachment(a p.Attachment) bool {
-	return fileIDPattern.MatchString(a.FileId) && a.Size >= 0 && a.Size <= maxUploadBytes &&
+	return fileIDPattern.MatchString(a.FileId) && a.Size <= maxUploadBytes &&
 		validFilename(a.Filename) && len(a.MimeType) <= 100
 }
 
@@ -107,7 +108,7 @@ func validFilename(name string) bool {
 
 type publicAttachment struct {
 	Filename   string `json:"filename"`
-	Size       int64  `json:"size"`
+	Size       uint64 `json:"size"`
 	URL        string `json:"url"`
 	PreviewURL string `json:"preview_url,omitempty"`
 }
@@ -179,7 +180,8 @@ func (s *portal) download(w http.ResponseWriter, r *http.Request, ticket p.Asset
 			return
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || resp.ContentLength != attachment.Size {
+		size := int64(attachment.Size) // validAttachment bounds this to maxUploadBytes.
+		if resp.StatusCode != http.StatusOK || resp.ContentLength != size {
 			s.unavailable(w)
 			return
 		}
@@ -200,15 +202,15 @@ func (s *portal) download(w http.ResponseWriter, r *http.Request, ticket p.Asset
 			}
 			w.Header().Set("Content-Type", contentType)
 			w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": attachment.Filename}))
-			w.Header().Set("Content-Length", strconv.FormatInt(attachment.Size, 10))
-			io.CopyN(w, io.MultiReader(bytes.NewReader(prefix[:n]), resp.Body), attachment.Size)
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+			io.CopyN(w, io.MultiReader(bytes.NewReader(prefix[:n]), resp.Body), size)
 			return
 		}
 		// Downloads stay inert, even for HTML/SVG or a forged image MIME.
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": attachment.Filename}))
-		w.Header().Set("Content-Length", strconv.FormatInt(attachment.Size, 10))
-		io.CopyN(w, resp.Body, attachment.Size)
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		io.CopyN(w, resp.Body, size)
 		return
 	}
 	http.NotFound(w, r)

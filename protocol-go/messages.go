@@ -125,6 +125,7 @@ const pongPayloadSize = 16
 type PresenceUser struct {
 	Username        string
 	IsAuthenticated bool
+	UserType        uint8
 }
 
 // PresenceUpdate represents S_RoomPresenceUpdate data
@@ -134,6 +135,7 @@ type PresenceUpdate struct {
 	Sequence    int64
 	Username    string
 	IsAuth      bool
+	UserType    uint8
 	OldUsername string
 	Users       []PresenceUser
 }
@@ -205,6 +207,9 @@ func EncodePing(timestamp int64) []byte {
 func ParseServerReady(data []byte) (*ServerReady, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("server ready message too short: need at least 2 bytes for opcode, got %d", len(data))
+	}
+	if opcode := binary.BigEndian.Uint16(data); opcode != S_ServerReady {
+		return nil, fmt.Errorf("unexpected server ready opcode: %d", opcode)
 	}
 
 	payload := data[2:] // Skip opcode
@@ -301,6 +306,9 @@ func DecodeChatMessage(data []byte) (*ChatMessage, error) {
 	}
 	msg.Content = content
 
+	if buf.Len() != 0 {
+		return nil, fmt.Errorf("unexpected trailing bytes in chat message: %d", buf.Len())
+	}
 	return msg, nil
 }
 
@@ -693,8 +701,7 @@ func DecodePresenceUpdate(data []byte) (*PresenceUpdate, error) {
 	}
 	update.IsAuth = isAuth == 1
 
-	var userType uint8
-	if err := binary.Read(buf, binary.BigEndian, &userType); err != nil {
+	if err := binary.Read(buf, binary.BigEndian, &update.UserType); err != nil {
 		return nil, err
 	}
 
@@ -726,8 +733,12 @@ func DecodePresenceUpdate(data []byte) (*PresenceUpdate, error) {
 		update.Users = append(update.Users, PresenceUser{
 			Username:        name,
 			IsAuthenticated: auth == 1,
+			UserType:        uType,
 		})
 	}
 
+	if buf.Len() != 0 {
+		return nil, fmt.Errorf("unexpected trailing bytes in presence update: %d", buf.Len())
+	}
 	return update, nil
 }

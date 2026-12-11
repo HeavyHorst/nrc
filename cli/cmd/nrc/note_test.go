@@ -125,13 +125,13 @@ func TestNormalizeNoteTags(t *testing.T) {
 func TestFormatAttachmentSize(t *testing.T) {
 	tests := []struct {
 		name string
-		size int64
+		size uint64
 		want string
 	}{
 		{name: "bytes", size: 42, want: "42 B"},
 		{name: "kilobytes", size: 1536, want: "1.5 KB"},
 		{name: "megabytes", size: 3*1024*1024 + 512*1024, want: "3.5 MB"},
-		{name: "negative", size: -1, want: "0 B"},
+		{name: "empty", size: 0, want: "0 B"},
 	}
 
 	for _, tt := range tests {
