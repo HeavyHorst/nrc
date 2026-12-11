@@ -576,7 +576,11 @@ Test the runner itself with:
 
 ## Local targeted mutation audit
 
-Check whether tests detect six deliberately introduced faults:
+On 2026-12-11, all four simulation tests passed against unchanged Odin source at
+`830f33a`. Each test then detected its corresponding fault. In the ACK case the
+sender received two frames before fsync completed; the unchanged server sent none.
+
+To repeat the audit:
 
 ```bash
 python3 test/run_mutation_audit.py
@@ -584,22 +588,24 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p test_mutation_
 ```
 
 The runner audits **committed HEAD**, excluding staged, unstaged, and untracked changes.
-It creates a detached temporary worktree and builds the clean six-test baseline, then
-one mutant at a time: ACK before fsync, socket lookup instead of generational I/O-context
-lookup, catalog checksum bypass, and omitted replay application while the task floor is
-zero, plus bypassed DM membership authorization and message fanout across workspaces.
-The workspace mutant broadcasts to every workspace's matching conversation rather than
-only the sender's workspace; its detector requires a frame at the wrong-workspace recipient.
-The fixture collides both recipient usernames and conversation IDs. The DM detector requires evidence of
-an unauthorized message reaching a legitimate participant, not merely a changed error
-response. All seven optimized simulation builds run sequentially, with required Hegel,
-generation seed 12345, one test thread, and fatal memory checks. Each test process gets
-fresh disposable data and a fresh Hegel database. No hosted CI is used.
+It builds all four tests against unchanged code in a temporary worktree. It then
+introduces one fault at a time and runs only the corresponding test.
+
+| Fault | Evidence the test must observe |
+|---|---|
+| Retained outbox treats appended WAL records as durable | The sender receives a frame before fsync completes. |
+| I/O completion looks up a socket without checking its generation | The stale context resolves to the replacement connection. |
+| DM send skips the membership check | A participant receives a message from a non-member. |
+| Message fanout crosses workspace boundaries | A subscriber in another workspace receives a frame for the same conversation ID. |
+
+All five optimized simulation builds run sequentially with required Hegel, seed
+12345, one test thread, and fatal memory checks. Each test process gets fresh
+disposable data and a fresh Hegel database.
 
 Success requires the baseline to pass and each mutant to produce its specific expected
 assertion/property failure. A surviving mutant, changed source anchor, compiler error,
 crash, memory error, unexpected failure, or timeout makes the audit fail. This is a
-six-fault sensitivity check, not a general mutation score or proof of correctness.
+four-fault sensitivity check, not a general mutation score or proof of correctness.
 Changed code or test diagnostics may require explicitly updating the audit anchors.
 
 `--timeout 300` sets the limit in seconds **per build and per test process**, not for the
