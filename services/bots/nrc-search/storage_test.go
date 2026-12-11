@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -13,6 +14,146 @@ import (
 )
 
 const testStorageWorkspace = "test-ws"
+
+// Independent fixture for the layout written before Attachment.Size became uint64.
+type signedSizeAttachmentFixture struct {
+	FileId, Filename string
+	Size             int64
+	MimeType         string
+	UploadedAt       int64
+}
+
+func TestStoredSignedAttachmentSizes(t *testing.T) {
+	for _, withAttachments := range []bool{false, true} {
+		t.Run(fmt.Sprint(withAttachments), func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := NewStorage(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var oldAttachments []signedSizeAttachmentFixture
+			var attachments []protocol.Attachment
+			if withAttachments {
+				oldAttachments = []signedSizeAttachmentFixture{{"file-a", "report.pdf", math.MaxInt64, "application/pdf", 123}, {"file-b", "empty.txt", 0, "text/plain", 456}}
+				attachments = []protocol.Attachment{{FileId: "file-a", Filename: "report.pdf", Size: math.MaxInt64, MimeType: "application/pdf", UploadedAt: 123}, {FileId: "file-b", Filename: "empty.txt", Size: 0, MimeType: "text/plain", UploadedAt: 456}}
+			}
+			oldQueue := struct {
+				ConvID      uint64
+				AssetType   uint16
+				Content     string
+				Preview     string
+				Metadata    SearchMetadata
+				Version     uint64
+				Attachments []signedSizeAttachmentFixture
+			}{7, 8, "body", "title", SearchMetadata{AssetType: 8}, 19, oldAttachments}
+			oldAsset := struct {
+				AssetType       uint16
+				AssetID         uint64
+				ParentType      uint16
+				ParentID        uint64
+				Owner           string
+				CreatedAt       int64
+				UpdatedAt       int64
+				ConvID          uint64
+				PayloadEncoding uint8
+				PayloadRawLen   uint32
+				Preview         string
+				Payload         string
+				Attachments     []signedSizeAttachmentFixture
+			}{8, 12, 2, 31, "owner", 111, 222, 7, 1, 4, "title", "body", oldAttachments}
+			queueData, err := gobEncode(oldQueue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assetData, err := gobEncode(oldAsset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity := taskIdentity("ws", 42, 7)
+			err = s.db.Update(func(tx *bbolt.Tx) error {
+				for _, name := range [][]byte{bucketQueue, bucketEntityQueue} {
+					bucket, err := s.workspaceBucket(tx, name, "ws")
+					if err != nil {
+						return err
+					}
+					key := uint64ToKey(12)
+					if string(name) == string(bucketEntityQueue) {
+						key, _ = entityStorageKey(identity)
+					}
+					if err := bucket.Put(key, queueData); err != nil {
+						return err
+					}
+				}
+				bucket, err := tx.CreateBucketIfNotExists([]byte("customer_inventory_records/ws/7"))
+				if err != nil {
+					return err
+				}
+				return bucket.Put(customerRecordKey('a', 12), assetData)
+			})
+			closeErr := s.Close()
+			if err != nil || closeErr != nil {
+				t.Fatalf("seed/close: %v / %v", err, closeErr)
+			}
+			s, err = NewStorage(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			wantQueue := QueueEntry{ConvID: 7, AssetType: 8, Content: "body", Preview: "title", Metadata: SearchMetadata{AssetType: 8}, Version: 19, Attachments: attachments}
+			jobs, err := s.PeekEmbedJobs("ws", map[entityKey]bool{}, 10)
+			if err != nil || len(jobs) != 2 {
+				t.Fatalf("read old jobs: %v, %v", jobs, err)
+			}
+			for _, job := range jobs {
+				if !reflect.DeepEqual(job.Entry, wantQueue) {
+					t.Fatalf("queue changed: %#v, want %#v", job.Entry, wantQueue)
+				}
+				if committed, err := s.CommitEntityEmbedding(job.Identity, job.Entry, StoredEmbedding{ConvID: 7, Payload: job.Entry.Content}); err != nil || !committed {
+					t.Fatalf("consume old job: %v, %v", committed, err)
+				}
+			}
+			wantAsset := protocol.Asset{AssetType: 8, AssetID: 12, ParentType: 2, ParentID: 31, Owner: "owner", CreatedAt: 111, UpdatedAt: 222, ConvID: 7, PayloadEncoding: 1, PayloadRawLen: 4, Preview: "title", Payload: "body", Attachments: attachments}
+			inventory, err := s.customerInventory("ws", 7, nil)
+			if err != nil || !reflect.DeepEqual(inventory.Assets[12], wantAsset) {
+				t.Fatalf("read old inventory: %#v, %v", inventory, err)
+			}
+			assets, err := s.customerAssets("ws", 7, []uint64{12})
+			if err != nil || !reflect.DeepEqual(assets[12], wantAsset) {
+				t.Fatalf("read old customer: %#v, %v", assets, err)
+			}
+			// Updating old inventory must write a current-format record, preserving attachments.
+			wantAsset.Preview = "updated"
+			if _, err := s.customerInventory("ws", 7, func(inv *customerInventory) { inv.Assets[12] = wantAsset }); err != nil {
+				t.Fatal(err)
+			}
+			assets, err = s.customerAssets("ws", 7, []uint64{12})
+			if err != nil || !reflect.DeepEqual(assets[12], wantAsset) {
+				t.Fatalf("read updated customer: %#v, %v", assets, err)
+			}
+		})
+	}
+}
+
+func TestStoredUnsignedAttachmentSizes(t *testing.T) {
+	s := newTestStorage(t)
+	attachments := []protocol.Attachment{{FileId: "large", Size: math.MaxUint64}}
+	entry := QueueEntry{ConvID: 7, Content: "current", Attachments: attachments}
+	if err := s.EnqueueAsset("ws", 12, entry); err != nil {
+		t.Fatal(err)
+	}
+	_, got, ok, err := s.DequeueAsset("ws")
+	if err != nil || !ok || !reflect.DeepEqual(got, entry) {
+		t.Fatalf("unsigned queue: %#v, %v, %v", got, ok, err)
+	}
+	want := protocol.Asset{AssetID: 12, ConvID: 7, Attachments: attachments}
+	if err := s.mutateCustomerRecord("ws", 7, 'a', 12, want); err != nil {
+		t.Fatal(err)
+	}
+	assets, err := s.customerAssets("ws", 7, []uint64{12})
+	if err != nil || !reflect.DeepEqual(assets[12], want) {
+		t.Fatalf("unsigned inventory: %#v, %v", assets, err)
+	}
+}
 
 func newTestStorage(t *testing.T) *Storage {
 	t.Helper()
