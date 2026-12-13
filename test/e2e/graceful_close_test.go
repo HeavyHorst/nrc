@@ -43,7 +43,7 @@ func buildServerBinaryWithDefines(t *testing.T, defines map[string]int64) string
 func startServerWithDefines(t *testing.T, defines map[string]int64) *serverProcess {
 	t.Helper()
 
-	stopSharedServerIfRunning()
+	stopSharedServerIfRunning(t)
 
 	workDir := t.TempDir()
 	binPath := buildServerBinaryWithDefines(t, defines)
@@ -53,7 +53,7 @@ func startServerWithDefines(t *testing.T, defines map[string]int64) *serverProce
 		t.Fatalf("failed to start configured server process: %v", err)
 	}
 
-	t.Cleanup(func() { stopServerProcess(proc) })
+	t.Cleanup(func() { proc.stop(t) })
 
 	return proc
 }

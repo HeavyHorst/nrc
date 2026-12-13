@@ -520,8 +520,18 @@ func TestHistoryHTTPWriterLifecycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.duckdb")
 	go func() { defer close(done); h.serve(ctx, path) }()
 	defer func() { cancel(); <-done }()
-	h.offer(historyRun{ID: "visible-after-write", Workspace: "ops", Acceptance: "confirmed", ObservedAt: now.UnixNano(), Run: p.ApplyMonitorRun{CorrelationID: 1, MonitorID: 2, Revision: 3, Sequence: 1, Observations: []p.MonitorObservation{{Identity: "disk", Value: 17}}}})
+	// Let the startup maintenance tick open the database before offering work.
+	// The first write then runs after its checkpoints, which would otherwise
+	// wait for the snapshot we hold until the failed write below.
 	deadline := time.Now().Add(5 * time.Second)
+	for h.db.Load() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("writer never opened history")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.offer(historyRun{ID: "visible-after-write", Workspace: "ops", Acceptance: "confirmed", ObservedAt: now.UnixNano(), Run: p.ApplyMonitorRun{CorrelationID: 1, MonitorID: 2, Revision: 3, Sequence: 1, Observations: []p.MonitorObservation{{Identity: "disk", Value: 17}}}})
+	deadline = time.Now().Add(5 * time.Second)
 	for {
 		w := read()
 		if w.Code == 200 && strings.Contains(w.Body.String(), `"value":17`) {

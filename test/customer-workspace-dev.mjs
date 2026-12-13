@@ -20,10 +20,10 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nrc-customers-"));
 fs.mkdirSync(path.join(dir, "data"));
 const secret = crypto.randomBytes(32).toString("hex");
 const backend = spawn(binary, [], { cwd: dir, env: { ...process.env, NRC_PORT: String(backendPort), NRC_JWT_SECRET: secret, NRC_THREAD_COUNT: "1", NRC_DISABLE_CPU_AFFINITY: "1", NRC_LOG_LEVEL: "error" }, stdio: "inherit" });
-function token(username = 'customer-preview') {
+function token(username, workspace) {
   const now = Math.floor(Date.now() / 1000);
   const encode = data => Buffer.from(JSON.stringify(data)).toString("base64url");
-  const input = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({ sub: username, username, iss: "nrc-tailscale-proxy", aud: "nrc", nbf: now - 2, exp: now + 300 })}`;
+  const input = `${encode({ alg: "HS256", typ: "JWT" })}.${encode({ sub: username, username, workspace, iss: "nrc-tailscale-proxy", aud: "nrc", nbf: now - 2, exp: now + 300 })}`;
   return input + "." + crypto.createHmac("sha256", secret).update(input).digest("base64url");
 }
 // Attachment stand-in. The disposable fixture has no tailscale-proxy, so uploads
@@ -101,6 +101,12 @@ server.on("upgrade", (req, socket, head) => {
   // Test-only identity selection enables genuine two-user subscription checks.
   const candidate = req.headers['x-nrc-test-user'];
   const username = typeof candidate === 'string' && /^[a-z0-9_-]{1,48}$/.test(candidate) ? candidate : 'customer-preview';
+  // Tear exercises Odin's scope check. Only the disposable proxy signs test identities.
+  let workspace;
+  if (process.env.NRC_TEAR_PORT) {
+    const scope = req.headers['x-nrc-test-scope'];
+    if (scope !== 'missing') workspace = scope === 'foreign' ? 'other-workspace' : req.url.slice(1);
+  }
   const upstream = net.connect(backendPort, "127.0.0.1", () => {
     // Portal requests carry cookies and proxy metadata that the NRC handshake
     // does not need and that can exceed its deliberately small header budget.
@@ -109,7 +115,7 @@ server.on("upgrade", (req, socket, head) => {
       .filter(([key, value]) => forwarded.has(key) && value !== undefined)
       .map(([key, value]) => `${key}: ${value}`);
     headers.unshift("Host: 127.0.0.1:8080", "Connection: Upgrade", "Upgrade: websocket");
-    upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${headers.join("\r\n")}\r\nX-NRC-Auth: ${token(username)}\r\n\r\n`);
+    upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${headers.join("\r\n")}\r\nX-NRC-Auth: ${token(username, workspace)}\r\n\r\n`);
     if (head.length) upstream.write(head);
     socket.pipe(upstream);
     let response = Buffer.alloc(0);
@@ -139,10 +145,10 @@ function stop() {
 }
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
-backend.on("exit", code => {
+backend.on("exit", (code, signal) => {
   fs.rmSync(dir, { recursive: true, force: true });
-  if (!stopping) console.error("Fixture backend exited", code);
-  process.exit(code || 0);
+  if (!stopping || code !== 0) console.error("Fixture backend exited", signal ?? code);
+  process.exit(stopping && code === 0 ? 0 : code || 1);
 });
 server.listen(httpPort, "127.0.0.1", () => console.log(`Customer fixture on port ${httpPort}; fake identity, disposable data.`));
 

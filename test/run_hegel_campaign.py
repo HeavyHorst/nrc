@@ -2,7 +2,6 @@
 """Build once, then run isolated, strictly memory-checked Hegel seed campaigns."""
 
 import argparse
-import datetime
 import json
 import os
 from pathlib import Path
@@ -14,12 +13,19 @@ import subprocess
 import tempfile
 import time
 
+from campaign_report import campaign_report, pinned_hegel
+
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = [
     "test_hegel_sqlite_histories_match_model",
     "test_hegel_sqlite_commands_match_model",
     "test_hegel_sqlite_command_fields",
+    "test_hegel_sqlite_commit_interleavings",
+    "test_hegel_sqlite_multi_worker_interleavings",
+    "test_hegel_sqlite_post_commit_faults",
+    "test_hegel_sqlite_authorization_interleavings",
+    "test_hegel_sqlite_stream_interleavings",
     "test_hegel_retained_expiry_cancel_rollover_crash_histories",
     "test_hegel_global_event_interleaving_campaign",
     "test_hegel_cached_dm_transport_authorization_and_ownership",
@@ -50,51 +56,36 @@ def main():
     args = parser.parse_args()
     if args.seed >= 2**64 or (args.runs and args.seed + args.runs > 2**64):
         parser.error("seeds must fit a nonzero unsigned 64-bit integer")
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = (args.output or ROOT / ".amp/in/artifacts" / f"hegel-campaign-{stamp}").resolve()
-    output.mkdir(parents=True, exist_ok=False)
+    with campaign_report(ROOT, "hegel-campaign", args) as (source, output, report):
+        return campaign(args, source, output, report)
+
+
+def campaign(args, source, output, report):
     odin = os.environ.get("ODIN_BIN", "odin")
-    fetch_env = {key: value for key, value in os.environ.items() if key != "HEGEL_LIBHEGEL_PATH"}
-    library = subprocess.check_output([str(ROOT / "test/fetch_libhegel.sh")],
-                                      env=fetch_env, text=True).strip()
+    library = pinned_hegel(ROOT, source)
     flags = ["-o:speed", "-build-mode:test", "-define:NRC_SIMULATION=true",
              "-define:HEGEL_REQUIRED=true", "-define:ODIN_TEST_THREADS=1",
              "-define:ODIN_TEST_RANDOM_SEED=12345", "-define:ODIN_TEST_LOG_LEVEL=error",
              "-define:ODIN_TEST_TRACK_MEMORY=true", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
              "-define:ODIN_TEST_NAMES=" + ",".join("main." + name for name in TESTS)]
     metadata = {
-        "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "commit": report["commit"], "tree": report["tree"],
         "odin": subprocess.check_output([odin, "version"], cwd=ROOT, text=True).strip(),
         "seconds": args.seconds, "run_timeout": args.run_timeout,
         "first_seed": args.seed, "tests": TESTS, "build_flags": flags,
         "database": "empty at start of every process", "multiplier": 1,
     }
-    untracked = subprocess.check_output(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=ROOT)
-    untracked_paths = [os.fsdecode(path) for path in untracked.split(b"\0") if path]
-    metadata["source_snapshot"] = {
-        "complete_for_git_visible_files": not untracked_paths,
-        "untracked_paths_not_archived": untracked_paths,
-        "ignored_files_archived": False,
-    }
-    source_warning = (
-        "INCOMPLETE SOURCE SNAPSHOT: untracked files listed in metadata.json are NOT archived. "
-        "Commit plus source.patch cannot reconstruct this run; retain the original working tree.\n"
-        if untracked_paths else
-        "Source snapshot covers Git-visible files only; ignored dependencies and toolchains are not archived.\n")
-    (output / "SOURCE_SNAPSHOT.txt").write_text(source_warning)
-    print(source_warning, end="", flush=True)
+    report.update(odin=metadata["odin"], seed=args.seed)
     (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    (output / "source.patch").write_bytes(subprocess.check_output(["git", "diff", "--binary", "--full-index", "HEAD"], cwd=ROOT))
-    shutil.copy2(__file__, output / "runner.py")
     results = []
     with tempfile.TemporaryDirectory(prefix="nrc-hegel-campaign-") as scratch:
         binary = Path(scratch) / "nrc-tests"
         print(f"Building once; output: {output}", flush=True)
         with (output / "build.log").open("w") as log:
-            build = subprocess.run([odin, "build", str(ROOT), *flags, f"-out:{binary}"],
-                                   cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+            build = subprocess.run([odin, "build", str(source), *flags, f"-out:{binary}"],
+                                   cwd=source, stdout=log, stderr=subprocess.STDOUT)
         if build.returncode:
+            report.update(status="build-failed", build_exit=build.returncode)
             print("Build failed; see build.log", flush=True)
             return build.returncode
         started = time.monotonic()
@@ -176,9 +167,8 @@ def main():
                     if (work / ".hegel").exists():
                         shutil.copytree(work / ".hegel", output / f"seed-{seed}-hegel")
                     (output / "REPRODUCE.txt").write_text(
-                        source_warning + f"Commit: {metadata['commit']}; source.patch covers tracked changes only.\n"
-                        "runner.py is a saved copy. Check SOURCE_SNAPSHOT.txt and metadata.json before reconstruction.\n"
-                        "Copy runner.py to test/run_hegel_campaign.py if the checkout lacks it.\n"
+                        f"Apply source.patch (if nonempty) with git apply --index in a clean checkout of {metadata['commit']}.\n"
+                        f"Verify git write-tree prints {metadata['tree']}.\n"
                         "From that repository checkout (fresh example DB is automatic):\n"
                         f"python3 test/run_hegel_campaign.py --seed {seed} --runs 1 "
                         f"--seconds {args.run_timeout + 10} --run-timeout {args.run_timeout}\n"
@@ -189,7 +179,7 @@ def main():
                    "completed_seeds": sum(r["status"] == "passed" for r in results),
                    "executed_cases": sum(r["executed_cases"] for r in results),
                    "elapsed_seconds": round(time.monotonic() - started, 3)}
-        (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        report.update(summary)
         print(json.dumps(summary), flush=True)
         return 0 if results and status == "passed" else 1
 

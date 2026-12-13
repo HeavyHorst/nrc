@@ -58,14 +58,14 @@ try {
       const type = id === 100n ? 9 : id === 101n ? 10 : 8;
       const asset = { ...company(id, id === 99n ? "Exact Nordwerk company" : id === 100n ? "Exact Anna contact" : id === 101n ? "Exact rollout activity" : "Regular company"), assetType: type,
         preview: JSON.stringify({ version: 1, title: id === 99n ? "Exact Nordwerk company" : id === 100n ? "Exact Anna contact" : id === 101n ? "Exact rollout activity" : "Regular company", email: "anna@example.com", role: "Engineer", kind: "Meeting" }), payload: "Authoritative activity body" };
+      if (!NRCAssets.roomAssets.has(0n)) NRCAssets.roomAssets.set(0n, new Map());
+      NRCAssets.roomAssets.get(0n).set(id, asset);
       options.onSuccess({ asset });
     };
     NRCEdges.requestEdgePage = async () => ({ session: { seen: new Set() }, hasMore: false });
     NRCEdges.getEdgesForEntity = () => [];
     NRCAssets.requestAssetsByIds = (_room, ids) => Promise.all(ids.map(id => new Promise(resolve =>
       NRCAssets.requestAsset(0n, id, { onSuccess: detail => {
-        if (!NRCAssets.roomAssets.has(0n)) NRCAssets.roomAssets.set(0n, new Map());
-        NRCAssets.roomAssets.get(0n).set(id, detail.asset);
         resolve(detail.asset);
       } }))));
     NRCViewManager.setActiveView("customers");

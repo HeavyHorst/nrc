@@ -27,7 +27,7 @@ try {
     el.classList.add("slice-view");
     el.dataset.sliceMobileDetail = "true";
   });
-  const record = page.locator(".slice-identity").first();
+  const record = page.locator(".catalog-slice-layout .slice-identity-actions").first();
   const close = record.getByRole("button", { name: "CLOSE SLICE", exact: true });
   const remove = record.getByRole("button", { name: "DELETE SLICE", exact: true });
   assert.equal(await close.getAttribute("class"), "btn", "reversible closure is neutral");

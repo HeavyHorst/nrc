@@ -42,6 +42,7 @@ sqlite_assets_bench_sizes :: proc(t: ^testing.T, flag: string, writes: bool) {
 	defer delete(base)
 	fmt.println(writes ? "suite,case,assets,children,rounds,elapsed_ns" : "suite,case,assets,events,rounds,elapsed_ns")
 	for n in ([3]int{1000, 10000, 100000}) {
+		if COMPARE && n > COMPARE_MAX do break
 		dir, err := os.make_directory_temp(base, "nrc-sqlite-assets-history-bench-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -53,6 +54,10 @@ sqlite_assets_bench_sizes :: proc(t: ^testing.T, flag: string, writes: bool) {
 		if !testing.expect_value(t, rc, sql.OK) do return
 		defer db.close(&store)
 		sqlite_assets_history_bench_seed(&store, n)
+		if COMPARE {
+			if !sqlite_assets_bench_pages(t, &store, n) do return
+			continue
+		}
 		if writes {
 			reader, reader_rc := db.open(path, read_only = true)
 			if !testing.expect_value(t, reader_rc, sql.OK) do return
@@ -394,6 +399,7 @@ sqlite_assets_bench_pages :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 			label:  string,
 			opcode: pr.Opcode,
 		}{{"type", .C_ListAssetsPaged}, {"project", .C_ListAssetsPagedByProject}, {"tag", .C_ListAssetsPagedByTag}}) {
+		if COMPARE && f.label != "tag" do continue
 		corr :: ASSETS_HISTORY_BENCH_CORRELATION
 		count :: ASSETS_HISTORY_BENCH_PAGE
 		cursor: u64
@@ -454,6 +460,7 @@ sqlite_assets_bench_pages :: proc(t: ^testing.T, store: ^db.Store, n: int) -> bo
 			label_buf: [64]byte
 			label := fmt.bprintf(label_buf[:], "%s_%s", f.label, part == 0 ? "first" : "next")
 			if !sqlite_assets_history_bench_time(t, store, &request, label, n) do return false
+			if COMPARE do break
 		}
 	}
 	return true

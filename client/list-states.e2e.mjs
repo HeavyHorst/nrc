@@ -12,7 +12,7 @@ const families = [
   [".note-card", "note-selected"],
   [".reminder-row", "reminder-row-selected"],
   [".customer-row", "aria-pressed"],
-  [".customer-contact", "aria-pressed"],
+  [".customer-contact-head + .customer-contact", "aria-pressed"],
   [".customer-event", null],
   [".system-log-table tbody tr", "system-log-row-selected"],
   [".slice-row", "aria-pressed"],

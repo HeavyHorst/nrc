@@ -106,13 +106,19 @@ root = pathlib.Path(os.environ["FETCH_TEST_ROOT"])
 assert pathlib.Path.cwd() == root / "test"
 assert os.environ["HEGEL_LIBHEGEL_PATH"] == str(root / ".hegel/libhegel-0.47.1/libhegel-linux-amd64.so")
 assert sys.argv.count("-define:HEGEL_REQUIRED=true") == 1
+for name in ("ODIN_TEST_TRACK_MEMORY", "ODIN_TEST_FAIL_ON_BAD_MEMORY"):
+    prefix = "-define:" + name + "="
+    assert [arg for arg in sys.argv if arg.startswith(prefix)] == [prefix + os.environ["EXPECTED_MEMORY"]]
 output = pathlib.Path(next(arg.removeprefix("-out:") for arg in sys.argv if arg.startswith("-out:")))
 output.write_text("#!/usr/bin/env bash\\ntest -f \\\"$HEGEL_LIBHEGEL_PATH\\\"\\n")
 output.chmod(0o755)
 ''')
-        for flags in ([], ["-define:HEGEL_REQUIRED=true"]):
+        for expected, flags in (("true", []), ("false", ["-define:HEGEL_REQUIRED=true",
+                                                        "-define:ODIN_TEST_TRACK_MEMORY=false",
+                                                        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=false"])):
             result = subprocess.run([str(self.root / "test/run_odin_tests.sh"), ".", *flags],
-                                    cwd=self.root / "test", env={**self.env, "ODIN_BIN": str(self.bin / "odin")},
+                                    cwd=self.root / "test", env={**self.env, "ODIN_BIN": str(self.bin / "odin"),
+                                                                 "EXPECTED_MEMORY": expected},
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 

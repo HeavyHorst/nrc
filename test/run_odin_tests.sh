@@ -10,11 +10,12 @@ if [[ ! "$runs" =~ ^[1-9][0-9]{0,5}$ ]]; then
 fi
 library="$("$repo_root/test/fetch_libhegel.sh")"
 export HEGEL_LIBHEGEL_PATH="$library"
-hegel_flags=(-define:HEGEL_REQUIRED=true)
-for argument in "$@"; do
-	if [[ "$argument" == -define:HEGEL_REQUIRED=* ]]; then
-		hegel_flags=()
-	fi
+defaults=()
+for name in HEGEL_REQUIRED ODIN_TEST_TRACK_MEMORY ODIN_TEST_FAIL_ON_BAD_MEMORY; do
+	for argument in "$@"; do
+		[[ "$argument" == -define:"$name"=* ]] && continue 2
+	done
+	defaults+=("-define:$name=true")
 done
 
 # Preserve the caller's working directory for package paths and test fixtures.
@@ -22,7 +23,7 @@ done
 test_dir="$(mktemp -d "${TMPDIR:-/tmp}/nrc-tests.XXXXXXXX")"
 trap 'rm -rf "$test_dir"' EXIT
 
-"${ODIN_BIN:-odin}" build "$@" "${hegel_flags[@]}" -build-mode:test -out:"$test_dir/nrc-tests"
+"${ODIN_BIN:-odin}" build "$@" "${defaults[@]}" -build-mode:test -out:"$test_dir/nrc-tests"
 for ((sample=1; sample<=runs; sample++)); do
 	if ((runs > 1)); then printf 'ODIN_TEST_SAMPLE,%d\n' "$sample"; fi
 	"$test_dir/nrc-tests"

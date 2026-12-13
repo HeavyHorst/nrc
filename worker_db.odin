@@ -105,7 +105,7 @@ worker_db_drain :: proc() -> (did_work: bool) {
 	port := state.port
 	if port == nil do return false
 	for _ in 0 ..< WORKER_DB_COMPLETION_BUDGET {
-		job, ok := db.receive(port)
+		job, ok := nrc_db_receive(port)
 		if !ok do break
 		did_work = true
 		pending, exists := state.pending[job.request.request_id]
@@ -121,6 +121,8 @@ worker_db_drain :: proc() -> (did_work: bool) {
 			   c.verified_subject != pending.subject ||
 			   c.chronicle_access != pending.chronicle_access ||
 			   job.request.chronicle_access != pending.chronicle_access ||
+			   c.portal_account_admin != job.request.portal_account_admin ||
+			   c.portal_account_bot != job.request.portal_account_bot ||
 			   c.user_type != pending.user_type {
 				c = nil
 			}
@@ -141,16 +143,20 @@ worker_db_drain :: proc() -> (did_work: bool) {
 				worker_db_resync_workspace(job.request.workspace)
 			}
 		}
-		if !job.result.command.more {
-			delete_key(&state.pending, job.request.request_id)
-			delete(pending.username, worker_backing_allocator())
-			delete(pending.subject, worker_backing_allocator())
-		}
-		db.release_completion(port, job)
+		worker_db_release(job, pending)
 	}
 	// Also re-signal a remaining batch so a budget yield never sleeps on work.
 	db.rearm_completions(port)
 	return
+}
+
+worker_db_release :: proc(job: ^db.Completion, pending: Worker_DB_Pending) {
+	if !job.result.command.more {
+		delete_key(&td.database.pending, job.request.request_id)
+		delete(pending.username, worker_backing_allocator())
+		delete(pending.subject, worker_backing_allocator())
+	}
+	db.release_completion(td.database.port, job)
 }
 
 worker_db_resync_client :: proc(client: ^NRC_Connection) {

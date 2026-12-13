@@ -76,7 +76,7 @@ ordering and resources; it must not learn Task, Asset, Edge, DM, or retained-mes
 - one explicitly owned payload.
 
 The kernel supports timer, send, shutdown-send, receive, close, fsync, file-read, compaction-job,
-compaction-result, worker driver-action, and process-crash domains. Domain-filtered helpers are views over
+compaction-result, SQLite completion, worker driver-action, and process-crash domains. Domain-filtered helpers are views over
 the same queue; they cannot advance time past globally runnable work.
 
 Canonical order is `(ready_at, event_id)`. Generated campaigns select a rank from that ordered runnable
@@ -93,6 +93,19 @@ Each payload has exactly one terminal disposition:
 Dispatch and destruction enter the captured worker TLS before touching worker-local handles, pools, writers,
 or connections. A process-crash event advances the incarnation without graceful callbacks; stale payloads
 later run only their ownership-release path.
+
+### SQLite completion delivery
+
+`simulation_test_start_db` attaches a real SQLite executor to the current worker. Pair it with
+`defer simulation_test_stop_db(database)` before tearing down the simulation. After submitting a request,
+`simulation_test_capture_db` waits on the executor wake FD without advancing virtual time. It queues one
+`DB_Completion` event for the worker. Other events can run before delivery, including a disconnect and
+socket reuse. Dispatching the event runs the normal worker completion and output paths.
+
+The driver can hold one result per worker because receiving it advances the executor's ordering cursor.
+For a streamed response, each chunk needs a separate dispatch. Use `simulation_test_drain_db` when a
+test only needs the final output. SQLite execution, disk writes and races between independent executor
+lanes still run on the host. A simulated crash suppresses pending replies; it does not undo SQLite commits.
 
 ### Explicit Virtual Storage
 

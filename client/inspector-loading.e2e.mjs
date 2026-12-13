@@ -154,13 +154,11 @@ try {
   await page.setViewportSize({ width: 1440, height: 1000 });
   const target = await page.evaluate(async () => {
     await NRCInspector.close();
-    const rpc = send => new Promise((resolve, reject) => send({ onSuccess: resolve, onError: reject }));
-    for (let start = 2; start < 897; start += 25) {
-      await Promise.all(Array.from({ length: Math.min(25, 897 - start) }, (_, j) => {
-        const i = start + j;
-        return rpc(o => NRCAssets.sendCreateAsset(0n, 5, 0, 0n,
-          JSON.stringify({ title: `Prefetch ${i}`, format: "markdown" }), `Body for prefetch ${i}`, 0, o));
-      }));
+    // Leave room for background reads during setup.
+    for (let i = 2; i < 897; i++) {
+      await new Promise((resolve, reject) => NRCAssets.sendCreateAsset(0n, 5, 0, 0n,
+        JSON.stringify({ title: `Prefetch ${i}`, format: "markdown" }), `Body for prefetch ${i}`, 0,
+        { onSuccess: resolve, onError: error => reject(new Error(`Note ${i}: ${error.message}`)) }));
     }
     NRCNotes.showNotesView();
     const state = getNotesPaginationState(0n);

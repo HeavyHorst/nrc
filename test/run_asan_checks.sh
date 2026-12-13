@@ -15,6 +15,20 @@ names+=,main.test_linux_connection_close_barrier_partial_send
 names+=,main.test_linux_connection_close_barrier_partial_writev
 names+=,main.test_send_shared_presence_to_subscribers_large_room_not_truncated
 names+=,main.test_sparse_fanout_at_snapshot_boundary
+names+=,main.test_worker_db_eventloop_routing_and_disconnect
+names+=,main.test_worker_db_budget_and_shutdown
+names+=,main.test_worker_db_task_protocol
+names+=,main.test_worker_db_spool_failure_resync
+names+=,main.test_worker_db_query_oom_resync_only_requester
+names+=,main.test_worker_db_shared_frame_oom_resync
+sim_names=main.test_simulation_db_completion_order_and_discard
+sim_names+=,main.test_simulation_db_shutdown_with_held_result
+sim_names+=,main.test_simulation_task_commit_across_socket_reuse
+sim_names+=,main.test_hegel_sqlite_commit_interleavings
+sim_names+=,main.test_hegel_sqlite_multi_worker_interleavings
+sim_names+=,main.test_hegel_sqlite_post_commit_faults
+sim_names+=,main.test_hegel_sqlite_authorization_interleavings
+sim_names+=,main.test_hegel_sqlite_stream_interleavings
 
 for quarantine in false true; do
 	echo "ASan checks: TLSF_ASAN_QUARANTINE=$quarantine"
@@ -64,8 +78,10 @@ for quarantine in false true; do
 		echo "Detected $probe: $expected"
 	done
 	./test/run_odin_tests.sh vendor/tlsf/ "${flags[@]}" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
-	./test/run_odin_tests.sh . "${flags[@]}" \
-		-define:ODIN_TEST_TRACK_MEMORY=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
-		-define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names"
+	flags+=(-define:ODIN_TEST_TRACK_MEMORY=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1)
+	./test/run_odin_tests.sh workspace_db/ "${flags[@]}"
+	./test/run_odin_tests.sh . "${flags[@]}" -define:ODIN_TEST_NAMES="$names"
+	HEGEL_SEED=12345 HEGEL_TEST_CASE_MULTIPLIER=1 ./test/run_odin_tests.sh . "${flags[@]}" \
+		-define:NRC_SIMULATION=true -define:ODIN_TEST_NAMES="$sim_names"
 done
-echo 'ASan detector, allocator and real io_uring checks passed with and without quarantine.'
+echo 'ASan detector, allocator, io_uring and SQLite checks passed with and without quarantine.'

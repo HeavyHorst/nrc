@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Check targeted faults against committed HEAD in a disposable worktree."""
+"""Check targeted faults in a disposable snapshot of the working tree."""
 
 import argparse
-import datetime
 import difflib
-import json
 import os
 from pathlib import Path
 import re
@@ -13,9 +11,25 @@ import signal
 import subprocess
 import tempfile
 
+from campaign_report import campaign_report, pinned_hegel
+
 
 ROOT = Path(__file__).resolve().parent.parent
 # Exact anchors intentionally fail closed when implementation or diagnostics drift.
+CREDIT = """if !job.result.command.more do job.order.received += 1
+\t\t\treturn job, true
+\t\t}
+\t\tif job.lane == 0 do writer_blocked = true
+\t\tprevious = job
+\t}
+\treturn nil, false
+}
+
+// Worker-only, exactly once after receive, including disconnected recipients.
+// Do not retain any pointers into the completion after this call.
+release_completion :: proc(port: ^Worker_Port, job: ^Completion) {
+\tif !job.result.command.more {
+\t\tport.in_flight -= 1"""
 MUTATIONS = [
     dict(name="ack-before-fsync", file="websocket_handler.odin",
          old="item.message_record <= store.wal.durable_record_count",
@@ -40,6 +54,75 @@ MUTATIONS = [
              "mutation_broadcast_in_workspace :: proc(msg: pr.NewMessageEvent, sender_sock: net.TCP_Socket, ws: ^Workspace_State) {",
          test="test_simulation_send_sink_captures_message_fanout_with_workspace_isolation",
          failure="expected nrc_sim_client_frame_count(&ctx.sim, conn_c.sock) to be 0, got 1"),
+    dict(name="sqlite-drop-disconnected-commit", file="worker_db.odin",
+         old="if !pending.resync_started && !job.result.delivery_failed {",
+         new="if (c != nil || job.request.operation != .Create_Task) && !pending.resync_started && !job.result.delivery_failed {",
+         test="test_hegel_sqlite_commit_interleavings",
+         failure="hegel native failure origin: missing, duplicate or stale creation"),
+    dict(name="sqlite-publish-cancelled-suffix", file="runtime_simulation.odin",
+         old="if value.job.result.command.more {\n\t\t\t\tpending.resync_started = true",
+         new="if value.job.result.command.more {\n\t\t\t\tpending.resync_started = false",
+         test="test_hegel_sqlite_stream_interleavings",
+         failure="hegel native failure origin: missing stream frames or visible discarded suffix"),
+    *[dict(name=f"sqlite-stale-portal-{role}", file="worker_db.odin",
+           old=f"c.portal_account_{role} != job.request.portal_account_{role} ||",
+           new="",
+           test="test_hegel_sqlite_authorization_interleavings",
+           failure="hegel native failure origin: SQLite authorization recipient mismatch")
+      for role in ("admin", "bot")],
+    dict(name="sqlite-early-credit", file="workspace_db/executor_linux.odin",
+         old=CREDIT, new=CREDIT.removesuffix("\n\t\tport.in_flight -= 1").replace(
+             "do job.order.received += 1", "{job.order.received += 1; port.in_flight -= 1}"),
+         test="test_simulation_db_completion_order_and_discard",
+         failure="expected port.in_flight to be 2, got 1"),
+    dict(name="sqlite-double-callback", file="worker_db.odin",
+         old="pending.callback(c, pending.correlation, job)",
+         new="for _ in 0 ..< 2 do pending.callback(c, pending.correlation, job)",
+         test="test_simulation_db_completion_order_and_discard",
+         failure="expected worker_db_test_count to be 1, got 2"),
+    dict(name="sqlite-internal-correlation", file="worker_db.odin",
+         old="correlation      = correlation,", new="correlation      = u32(id),",
+         test="test_simulation_db_completion_order_and_discard",
+         failure="expected worker_db_test_results[0].correlation to be 73, got 1"),
+    dict(name="broadcast-publisher-ref", file="subscriptions.odin",
+         old="shared_frame_release(shared_buf)\n\n\treturn sent_count", new="return sent_count",
+         test="test_send_shared_to_subscribers_releases_publisher_ref_with_stale_entries",
+         failure="expected shared.ref_count to be 9, got 10"),
+    dict(name="broadcast-before-fsync", file="websocket_handler.odin",
+         old="!shard_independent && store != nil {",
+         new="!shard_independent && store != nil && (lease.(Shared_Frame_Lease) or_else Shared_Frame_Lease{}).buffer == nil {",
+         test="test_retained_group_commit_ack_history_duplicate_and_failure",
+         failure="expected nrc_sim_client_frame_count(&ctx.sim, peer.sock) to be 0, got 1"),
+    dict(name="sqlite-no-read-resync", file="worker_db.odin",
+         old="if c != nil do worker_db_resync_client(connection_get_by_handle(pending.handle))", new="",
+         test="test_worker_db_query_oom_resync_only_requester",
+         failure="delivery failure left affected client open"),
+    dict(name="sqlite-requester-only-write-resync", file="worker_db.odin",
+         old="worker_db_resync_workspace(job.request.workspace)", new="worker_db_resync_client(c)",
+         test="test_worker_db_spool_failure_resync",
+         failure="delivery failure left affected client open"),
+    dict(name="task-cursor-first-id", file="sqlite_task_reads.odin",
+         old="page.next_cursor_task_id = id", new="page.next_cursor_task_id = tasks[0].id",
+         test="test_worker_db_task_protocol",
+         failure="expected page.next_cursor_task_id to be 1, got 9"),
+    dict(name="task-cursor-unsigned-time", file="sqlite_task_reads.odin",
+         old="page.next_cursor_sort_at = sql.column_int64(s, 1)",
+         new="page.next_cursor_sort_at = abs(sql.column_int64(s, 1))",
+         test="test_worker_db_task_protocol",
+         failure="expected page.next_cursor_sort_at to be -9, got 9"),
+    dict(name="slice-count-all-assigned", file="sqlite_slices.odin",
+         old="msg.assigned_tasks = u32(covered)", new="msg.assigned_tasks = u32(all)",
+         test="test_worker_db_task_protocol",
+         failure="expected page.assigned_tasks to be 3, got 4"),
+    dict(name="slice-blocked-from-backlog", file="sqlite_slices.odin",
+         old="s.done,s.blocked,s.notes,s.files,s.tickets,s.oldest",
+         new="s.done,s.backlog,s.notes,s.files,s.tickets,s.oldest",
+         test="test_worker_db_task_protocol",
+         failure="expected entry.blocked to be 1, got 0"),
+    dict(name="sqlite-stale-slice-membership", file="sqlite_task_query.odin",
+         old=" AND changes=total_changes()", new="",
+         test="test_work_order_cache_current_data_and_rollback",
+         failure="slice cache survived membership deletion"),
 ]
 FLAGS = ["-build-mode:test", "-o:speed", "-define:NRC_SIMULATION=true",
          "-define:HEGEL_REQUIRED=true", "-define:ODIN_TEST_THREADS=1",
@@ -73,6 +156,10 @@ def classify(code, log, mutation=None):
             return "invalid-output"
         return "survived" if mutation else "passed"
     if mutation and code == 1 and re.search(r"Finished 1 test in .*The test failed\.", log):
+        if mutation["test"].startswith("test_hegel_") and not re.search(
+                r"\[hegel diag\] finish .*?caller=" + re.escape(mutation["test"]) +
+                r" .*?executed=[1-9]\d* interesting=[1-9]\d* passed=false err=Property_Failed\b", log):
+            return "unexpected-failure"
         if (mutation["failure"] in log and
                 re.search(r"^ - main\." + re.escape(mutation["test"]) + r"\s", log, re.M)):
             return "detected"
@@ -142,40 +229,23 @@ def main():
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("timeout must be positive")
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = (args.output or ROOT / ".amp/in/artifacts" / f"mutation-audit-{stamp}").resolve()
-    output.mkdir(parents=True, exist_ok=False)
     odin = shutil.which(os.environ.get("ODIN_BIN", "odin"))
     if not odin:
         parser.error("Odin not found; set ODIN_BIN")
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    env = {**os.environ, "HEGEL_SEED": "12345", "HEGEL_DIAGNOSTICS": "1",
-           "HEGEL_TEST_CASE_MULTIPLIER": "1"}
-    env.pop("HEGEL_LIBHEGEL_PATH", None)
-    env["HEGEL_LIBHEGEL_PATH"] = subprocess.check_output(
-        [str(ROOT / "test/fetch_libhegel.sh")], env=env, text=True).strip()
-    report = {"commit": commit, "source": "committed HEAD; working-tree changes excluded",
-              "seed": 12345, "timeout": args.timeout, "mutations": MUTATIONS,
-              "odin": subprocess.check_output([odin, "version"], text=True).strip(),
-              "status": "incomplete", "results": []}
-    shutil.copy2(__file__, output / "runner.py")
-    print(f"Auditing committed HEAD {commit}; output: {output}", flush=True)
     try:
-        with tempfile.TemporaryDirectory(prefix="nrc-mutation-audit-") as scratch:
-            work = Path(scratch) / "repo"
-            subprocess.run(["git", "worktree", "add", "--detach", str(work), commit], cwd=ROOT, check=True)
-            try:
-                passed = audit(work, output, odin, env, args.timeout, report["results"])
-                report["status"] = "passed" if passed else "failed"
-            finally:
-                subprocess.run(["git", "worktree", "remove", "--force", str(work)], cwd=ROOT, check=True)
+        with campaign_report(ROOT, "mutation-audit", args) as (work, output, report):
+            report.update(seed=12345, timeout=args.timeout, mutations=MUTATIONS, results=[],
+                          odin=subprocess.check_output([odin, "version"], text=True).strip())
+            env = {**os.environ, "HEGEL_SEED": "12345", "HEGEL_DIAGNOSTICS": "1",
+                   "HEGEL_TEST_CASE_MULTIPLIER": "1"}
+            env["HEGEL_LIBHEGEL_PATH"] = pinned_hegel(ROOT, work)
+            passed = audit(work, output, odin, env, args.timeout, report["results"])
+            report["status"] = "passed" if passed else "failed"
     except KeyboardInterrupt:
-        report["status"] = "interrupted"
+        return 130
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        report["status"] = "error"
-        report["error"] = str(error)
-    finally:
-        (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Audit error: {error}", flush=True)
+        return 1
     print(f"Audit {report['status']}; see {output / 'summary.json'}", flush=True)
     return 0 if report["status"] == "passed" else 1
 

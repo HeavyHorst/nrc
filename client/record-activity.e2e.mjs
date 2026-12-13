@@ -28,7 +28,12 @@ try {
     return { mine: String(mine), inbox: String(inbox), task: String(task.id) };
   });
   await page.bringToFront();
-  await page.click('#attentionBtn');
+  // The sidebar button toggles back to chat if reload already restored Attention.
+  const openAttention = async () => {
+    if (!await page.evaluate(() => NRCAttention.isActive())) await page.click('#attentionBtn');
+    await page.locator('#attentionBody').waitFor();
+  };
+  await openAttention();
   await page.waitForFunction(() => NRCAttention.getState().rows.some(r => r.kind === 'COMMENT'));
   await page.waitForFunction(() => NRCAttention.getState().rows.filter(r => r.kind === 'TICKET').length === 2);
   assert.equal(await page.textContent('#ticketsUnreadCount'), '2');
@@ -67,7 +72,7 @@ try {
   await page.locator(`[data-attention-key="TICKET:${ids.mine}"] .attention-title`).click();
   await page.locator('#ticketConversation > section').first().locator('article').last().scrollIntoViewIfNeeded();
   await page.waitForFunction(id => NRCRecordActivity.cursor('ticket', BigInt(id)) > BigInt(id), ids.mine);
-  await page.click('#attentionBtn');
+  await openAttention();
   await page.waitForFunction(id => NRCAttention.getState().rows.some(r => r.key === `TICKET:${id}` && r.chip.label === 'REPLY NEEDED' && !r.detail.includes('UNREAD')), ids.mine);
   // Public reply clears reply debt; an internal note cannot.
   await author.evaluate(async id => {
@@ -80,9 +85,11 @@ try {
   }, ids.mine);
   await page.waitForFunction(id => !NRCAttention.getState().rows.some(r => r.key === `TICKET:${id}`), ids.mine);
   // Reload reconstructs notifications but does not forget read acknowledgements.
-  await page.reload(); await page.waitForFunction(() => serverReady);
-  await page.click('#attentionBtn');
-  await page.waitForFunction(() => NRCTickets.state.tickets.length === 3);
+  await page.reload();
+  await page.waitForFunction(() => serverReady && NRCTickets.state.tickets.length === 3);
+  await openAttention();
+  // The ticket cache fills before Attention publishes the rebuilt inbox.
+  await page.locator(`[data-attention-key="TICKET:${ids.inbox}"]`).waitFor();
   assert.equal(await page.locator('[data-kind=comment]').count(), 0);
   assert.equal(await page.locator('[data-kind=ticket]').count(), 1);
   // Own task comments must not generate a notification.
@@ -97,7 +104,7 @@ try {
   }, ids.task);
   await page.waitForFunction(() => NRCRecordActivity.snapshot().some(s => s.count === 1));
   assert.equal(await page.textContent('#tasksUnreadCount'), '1');
-  await page.click('#attentionBtn');
+  await openAttention();
   await page.click('[data-attention-filter="all"]');
   // A read, closed ticket becomes actionable from time alone, without another write.
   const scheduled = await page.evaluate(async () => {
@@ -124,7 +131,7 @@ try {
   await page.locator('#ticketConversation article').last().scrollIntoViewIfNeeded();
   await page.waitForFunction(({ id, entry }) => NRCRecordActivity.cursor('ticket', BigInt(id)) >= BigInt(entry), { id: scheduled, entry: incoming });
   await page.click('#ticketInspectorClose');
-  await page.click('#attentionBtn');
+  await openAttention();
   await page.locator(`[data-attention-key="TICKET:${scheduled}"]`).waitFor({ state: 'visible' });
   assert.equal(await page.locator(`[data-attention-key="TICKET:${scheduled}"]`).count(), 1, 'reading must not clear a due follow-up');
   if (process.env.NRC_ACTIVITY_SCREENSHOTS) {
@@ -142,7 +149,7 @@ try {
   await page.waitForFunction(id => NRCTickets.snapshot().some(r => String(r.asset.assetId) === id && r.followUpDue && !r.waiting), scheduled);
   await page.locator(`[data-attention-key="TICKET:${scheduled}"] .attention-title`).click();
   await page.getByRole('button', { name: /^Edit FOLLOW-UP/ }).click();
-  await page.getByRole('button', { name: 'CLEAR', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'No date', exact: true }).click();
   await page.waitForFunction(id => !NRCAttention.getState().rows.some(r => r.key === `TICKET:${id}`), scheduled);
   assert.deepEqual(errors, []);
   console.log('PASS: two-user activity, reading/replies, reload, automatic timed follow-up in Attention, retained after reading/public reply, cleared via editor');

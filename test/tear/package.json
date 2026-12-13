@@ -1,4 +1,8 @@
 {
   "private": true,
-  "dependencies": { "@anomaly/tear": "0.3.0" }
+  "dependencies": {
+    "@anomaly/tear": "0.3.0",
+    "dompurify": "3.5.1",
+    "marked": "16.1.1"
+  }
 }

@@ -90,7 +90,7 @@ func TestOutsideInSQLiteWriteErrorRecoversAcknowledgedPrefixAndContinues(t *test
 
 func startServerIgnoringFileSizeSignal(t *testing.T, workDir string, extraEnv map[string]string) *serverProcess {
 	t.Helper()
-	stopSharedServerIfRunning()
+	stopSharedServerIfRunning(t)
 	binPath := buildServerBinaryOnce(t)
 	prepareServerLayout(t, binPath, workDir)
 	cmd := exec.Command("sh", "-c", `trap '' XFSZ; exec "$1"`, "sh", binPath)
@@ -106,7 +106,7 @@ func startServerIgnoringFileSizeSignal(t *testing.T, workDir string, extraEnv ma
 		t.Fatal(err)
 	}
 	if err := waitForServerReady(proc.cmd, 30*time.Second); err != nil {
-		stopServerProcess(proc)
+		proc.stop(t)
 		t.Fatalf("fault-test server did not become ready: %v\n%s", err, proc.logs.String())
 	}
 	return proc

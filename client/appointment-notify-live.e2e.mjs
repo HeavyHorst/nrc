@@ -58,7 +58,7 @@ try {
   await open(); await a.locator(".inline-field-editor input").fill("ALPHA");
   await a.locator(".inline-field-editor input").press("Enter");
   assert.deepEqual(await a.evaluate(() => pickerWrites), ["ALPHA"]);
-  await a.locator(".inline-field-editor [data-value='']").click();
+  assert.equal(await a.locator(".inline-field-editor [data-value='']").evaluate(el => !!el.closest('[inert]')), true);
   await a.evaluate(() => finishPicker());
   await a.waitForFunction(() => !document.querySelector(".inline-field-editor"));
   assert.equal(await a.locator("#pickerE2E button").textContent(), "ALPHA");

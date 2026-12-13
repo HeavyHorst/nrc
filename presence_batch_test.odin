@@ -227,13 +227,15 @@ when !NRC_SIMULATION {
 		testing.expect(t, ok)
 		nrc_sim_run_all_send_completions(&ctx.sim)
 		nrc_sim_run_all_shutdown_sends(&ctx.sim)
-		nrc_sim_run_all_timers(&ctx.sim)
-		nrc_sim_run_all_close_completions(&ctx.sim)
+		// The simulator cannot advance to mobile's delay while desktop's close is runnable.
+		testing.expect(t, nrc_sim_run_next_close_completion(&ctx.sim))
 		ctx.conns[1] = nil
 		connection_test_live_count -= 1
 		testing.expect_value(t, td.presence.dm_conflict_closes, u64(1))
 		testing.expect(t, nrc_sim_client_has_close_frame(&ctx.sim, mobile.sock, 1013, "Server too busy"))
 		testing.expect_value(t, td.presence.live, u32(0))
+		testing.expect(t, nrc_sim_run_next_timer(&ctx.sim))
+		testing.expect(t, nrc_sim_run_next_close_completion(&ctx.sim))
 		ctx.conns[2] = nil
 		connection_test_live_count -= 1
 		testing.expect_value(t, td.spool.used, u64(0))

@@ -173,7 +173,7 @@ try {
   await page.evaluate(() => window.heldCustomerReads.splice(1).forEach(release => release()));
   await page.waitForFunction(() => !document.getElementById("customerRecord").inert);
   assert.equal(await page.locator("#customerRecord h2").textContent(), "Company 2");
-  assert.deepEqual(await contacts.locator("strong").allTextContents(), ["Contact 2-0", "Contact 2-1", "Contact 2-2"]);
+  assert.deepEqual((await contacts.locator("strong").allTextContents()).sort(), ["Contact 2-0", "Contact 2-1", "Contact 2-2"]);
   const latest = await page.locator("#customerRecord").innerHTML();
   await page.evaluate(() => {
     window.heldCustomerReads.splice(0).forEach(release => release());

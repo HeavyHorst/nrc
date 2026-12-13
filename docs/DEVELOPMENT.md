@@ -1103,13 +1103,21 @@ edges are not deleted along with the Slice; those edges count toward the limit.
 ## Tests
 
 Run the core and simulation suites one after the other. Do not run them in
-parallel. For the full test matrix, install Playwright/Chromium first.
+parallel. The full matrix needs Node 22+ and Playwright with Chromium. Its
+browser stage ends with a [Tear smoke test](../test/tear/README.md) against
+a disposable Odin server. The core-only runner does not launch a browser.
+Add each `*.e2e.mjs` to [browser-tests.txt](../test/browser-tests.txt) once.
+Run `python3 -B test/run_browser_tests.py --check` to check the inventory
+without compiling the server or starting Chromium.
 The Odin test wrapper downloads the pinned Hegel library on Linux amd64 and
 checks its SHA256 before use. Later runs use the local cache without a download.
 See [TEST_MATRIX.md](TEST_MATRIX.md).
 
 ```sh
-# Core and simulation suites: run sequentially, not in parallel.
+# All Odin suites, wire comparison and seed checks, as used by server deployment.
+./test/run_core_tests.sh
+
+# Root package only: run sequentially, not in parallel.
 ./test/run_odin_tests.sh . -define:ODIN_TEST_LOG_LEVEL=error
 ./test/run_odin_tests.sh . -define:NRC_SIMULATION=true -define:ODIN_TEST_LOG_LEVEL=error
 
@@ -1124,6 +1132,9 @@ npm run test:build --prefix client
 
 The test wrapper releases compiler memory before running tests and requires
 Hegel by default, so an unloadable library does not silently skip properties.
+It also enables `ODIN_TEST_TRACK_MEMORY` and `ODIN_TEST_FAIL_ON_BAD_MEMORY`.
+Leaks and invalid frees reported by the tracking allocator fail the test.
+Explicit `-define:` values take precedence for benchmarks and diagnostics.
 For offline setup or another platform, set `HEGEL_LIBHEGEL_PATH` to a trusted
 libhegel 0.47.1 build. Explicit overrides are not checked against the Linux digest;
 the Odin loader checks the version. Direct `odin test` does not download anything:

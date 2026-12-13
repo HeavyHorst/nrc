@@ -351,7 +351,7 @@ func TestMetricsCollectorReconnectionAfterServerRestart(t *testing.T) {
 	waitForWorkspacesConnected(t, metrics.healthURL(), 1, 10*time.Second)
 
 	// Stop the shared e2e server (but keep metrics collector running).
-	stopSharedServerIfRunning()
+	stopSharedServerIfRunning(t)
 
 	// Verify metrics shows degraded/disconnected state.
 	deadline := time.Now().Add(12 * time.Second)

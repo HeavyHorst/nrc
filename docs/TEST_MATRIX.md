@@ -2,6 +2,27 @@
 
 NRC separates fast correctness checks, deterministic simulation, real-process behavior, scheduled fault campaigns, and performance monitoring. Use the narrowest tier that exercises the changed boundary.
 
+## Browser coverage
+
+`test/run_all_tests.sh` checks [the browser inventory](../test/browser-tests.txt) before
+the Odin build. It fails if a tracked or non-ignored untracked `*.e2e.mjs` has no entry,
+appears twice, or names an unknown group. Deleted scripts must also leave the inventory.
+
+After `npm ci --prefix client` and `npm run build --prefix client`, run
+`python3 -B test/run_browser_tests.py` to repeat just the local scripts. The runner
+executes each group in file order and stops at the first failure.
+
+| Group | How the script runs |
+| --- | --- |
+| `regular` | Node starts the script with its own mocks or server. |
+| `static` | Chromium loads the source client from a loopback HTTP server. |
+| `fixture` | The scripts share a disposable Odin server and JWT proxy. Use a distinct workspace per test. |
+| `extended` | A Go acceptance test owns the stack. The entry names the test and its opt-in variables. |
+| `external` | The entry describes the additional infrastructure, such as Nginx for Lighthouse. |
+
+The last two groups require a reason after `#` and run separately. Chronicle acceptance
+and the fixed-budget Tear smoke test have their own commands in the full matrix.
+
 ## Verification record — 2026-09-10
 
 The verification work completed against committed
@@ -79,6 +100,12 @@ tests and five existing Linux connection-close-barrier tests with ASan and fatal
 Odin memory checks. The lifecycle tests use one thread and exercise deferred
 send, writev and shutdown, partial sends/writes, terminal callbacks and FD reuse
 over real loopback sockets and io_uring. Compiler and tests run sequentially.
+
+The same check runs the full `workspace_db` package and six worker tests for
+request ownership, disconnects, shutdown, spool failures and allocation errors.
+The simulation build adds three fixed SQLite completion tests and five Hegel
+campaigns (seed 12345, multiplier 1). ASan instruments the Odin
+code around SQLite, not the system SQLite library.
 
 The runner repeats this with `TLSF_ASAN_QUARANTINE=false` and `true`. An extra
 stale-pointer probe deliberately reallocates the same payload size after free:
@@ -460,7 +487,44 @@ for every selected property. Native errors, interesting cases and duplicate or
 missing finishes fail coverage even if the test process exits zero. This proves
 execution, not that a property body contains meaningful assertions.
 
-The SQLite property generates 40 histories per seed, each with 16 transactions
+Five properties schedule real SQLite results in simulated workers. Each case
+starts a fresh executor with temporary databases. Hegel shrinks the delivery choices. Host
+thread timing and SQLite disk recovery remain outside the simulation.
+
+- `test_hegel_sqlite_commit_interleavings` (32 cases per seed) places EOF and
+  socket reuse between completions for one to four task creates. The same user
+  reconnects and creates another task. The subscriber must see every task once
+  in ID order. Only the originating connection may receive a correlated reply.
+- `test_hegel_sqlite_multi_worker_interleavings` (32 cases per seed) merges two
+  workers' completion queues in FIFO order per worker. One worker can make
+  progress while the other holds a result. Six clients in three workspaces
+  check who receives each reply and broadcast after socket reuse or a failed
+  insert. Both workers shut down with two reads pending each. The test checks
+  that callbacks finish without recipients and both ports return all credits.
+- `test_hegel_sqlite_post_commit_faults` (32 cases per seed) truncates a spool
+  or fails an allocation for a reply, event, shared buffer or recipient list.
+  Hegel varies the chunk, subscriber count and whether the requester can queue
+  a close frame. Clients must see an ordered prefix and no broken suffix.
+  A failed write delivery closes the workspace's connections with code 1011;
+  a failed read closes only the requester. If the close queue is full, the
+  requester disconnects immediately. A separate SQLite connection checks that
+  the committed task survived and that the read-only control wrote nothing.
+- `test_hegel_sqlite_authorization_interleavings` (16 cases per seed) holds
+  three Portal or Chronicle replies. Each case changes one permission, identity
+  or connection attribute at a time, then tries a generated combination and an
+  unchanged control. Hegel chooses when to revoke and restore access. Only the
+  original connection with matching rights may receive a reply. The test checks
+  both the callback recipient and the frames delivered, then checks that the
+  worker returned all credits. DM history uses a separate file-read path:
+  `test_retained_dm_committed_membership_and_leave_during_history` covers leaving
+  and rejoining before or after the pending read completes.
+- `test_hegel_sqlite_stream_interleavings` (40 cases per seed) schedules a
+  200-frame spool fixture ahead of a read. It checks frame order and credit
+  release at each chunk. Cancellation suppresses the remaining frames but lets
+  the read finish. Revoking authentication removes the read recipient. A
+  simulated crash suppresses both the stream suffix and the read callback.
+
+The SQLite model property generates 40 histories per seed, each with 16 transactions
 of three mutations across two workspaces, four tasks, two Notes, one File,
 one Ticket and two Slices per workspace.
 It compares canonical tasks/assets and memberships, Slice counters/extrema/order keys,
@@ -558,15 +622,9 @@ or timeout stops the campaign and returns nonzero; an interrupted run is not a p
 Ctrl-C during a seed stops its process group, preserves the database and reproduction
 instructions, and records an `interrupted` result before removing temporary files.
 
-Results default to a new `.amp/in/artifacts/hegel-campaign-<UTC timestamp>/` directory, or
-use `--output <new-directory>`. It contains compiler/source metadata, the tracked source diff,
-a runner snapshot, per-seed logs, case counts, and a summary. Failures also retain the Hegel
-database and a reproduction command. `source.patch` includes binary tracked changes,
-but untracked files are not copied. `SOURCE_SNAPSHOT.txt`, the console warning and
-the failure instructions explicitly mark such snapshots incomplete; `metadata.json`
-lists the missing paths. Keep the original working tree, or commit the sources
-before generating a reconstructible Git-visible snapshot. Ignored dependencies
-and toolchains are never archived. With diagnostics enabled, native failures print their
+Hegel writes compiler metadata, per-seed logs and case counts alongside the shared
+campaign report. Failures also retain the Hegel database and a reproduction command.
+With diagnostics enabled, native failures print their
 minimized reproduction blobs even when the caller suppresses its logger. A native error or
 timeout may not produce a minimized example. Successful campaigns demonstrate only the
 selected histories, not exhaustive correctness. These runs measure correctness, not throughput.
@@ -574,7 +632,44 @@ selected histories, not exhaustive correctness. These runs measure correctness, 
 Test the runner itself with:
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p test_hegel_campaign.py`.
 
+## Campaign reports and source replay
+
+Hegel, the Odin mutation audit and Tear build and run in disposable copies of the
+Git-visible working tree. A temporary index captures staged and unstaged edits,
+deletions and non-ignored new files, including binary files. The working copy wins
+over an earlier staged version. Local edits after capture cannot change the copy.
+Run in a clean checkout to test committed HEAD alone.
+
+Each runner accepts `--output <new-directory>` and defaults to
+`.amp/in/artifacts/<campaign>-<UTC timestamp>/`. Keep reports outside the source
+tree or under an ignored directory. Review `source.patch` before sharing: it can
+contain any non-ignored new file. Toolchains and ignored dependencies are not
+archived. Tear records the SHA-256 of an external `--server` instead of claiming
+that the source tree produced that binary.
+
+Compare `tree` in `summary.json` across runs, not just the base `commit`.
+The summary also records campaign, UTC start, duration in seconds, options, seed,
+tool versions and status. To replay in a fresh checkout, set `report` to the
+absolute results directory and run:
+
+```bash
+git switch --detach "$(jq -r .commit "$report/summary.json")"
+if test -s "$report/source.patch"; then git apply --index "$report/source.patch"; fi
+test "$(git write-tree)" = "$(jq -r .tree "$report/summary.json")"
+```
+
+Only proceed if the tree IDs match. Install the same dependencies and rerun the
+recorded options with a new output directory. A clean run has an empty patch.
+
 ## Local targeted mutation audit
+
+On 2026-12-13, all 13 baseline tests passed. The tests detected all 20 targeted
+Odin faults, each with the expected failure. All 21 builds succeeded and no build
+or test timed out. The audit took 45 min 50 s with Odin `dev-2026-12-nightly:709b1cf`.
+
+The run used working tree `de4c1194b1f05a8146e7c6de5d4822c1aff830eb`, including
+uncommitted changes on top of `693a7eb`. To reproduce it, [restore the campaign
+source](#campaign-reports-and-source-replay) from `mutation-audit-20261213T111413Z`.
 
 On 2026-12-11, all four simulation tests passed against unchanged Odin source at
 `830f33a`. Each test then detected its corresponding fault. In the ACK case the
@@ -587,9 +682,9 @@ python3 test/run_mutation_audit.py
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p test_mutation_audit.py
 ```
 
-The runner audits **committed HEAD**, excluding staged, unstaged, and untracked changes.
-It builds all four tests against unchanged code in a temporary worktree. It then
-introduces one fault at a time and runs only the corresponding test.
+The runner builds 13 distinct tests against the unmodified snapshot. It then
+introduces each of 20 Odin faults separately and runs only the corresponding test.
+The [Tear audit](#tear-mutation-audit-2026-12-12) covers five additional client faults.
 
 | Fault | Evidence the test must observe |
 |---|---|
@@ -597,27 +692,43 @@ introduces one fault at a time and runs only the corresponding test.
 | I/O completion looks up a socket without checking its generation | The stale context resolves to the replacement connection. |
 | DM send skips the membership check | A participant receives a message from a non-member. |
 | Message fanout crosses workspace boundaries | A subscriber in another workspace receives a frame for the same conversation ID. |
+| SQLite skips the task creation callback after disconnect | The subscriber misses a committed task. |
+| The simulator discards a cancelled SQLite chunk without suppressing the suffix | The requester receives frames from a later chunk. |
+| SQLite ignores a changed portal admin or bot flag (two separate mutations) | The original connection receives a reply after its rights change. |
+| SQLite returns a worker credit on receipt | Only one of two requests remains charged while the first completion is held. |
+| SQLite calls the completion twice | One dispatched event invokes two callbacks. |
+| SQLite substitutes the internal request ID | The first callback receives 1 instead of correlation 73. |
+| Fanout keeps the publisher reference | The shared buffer retains ten references instead of nine. |
+| Shared broadcasts skip the durability check | A peer receives a frame before fsync. |
+| Read delivery skips resync | The requester stays connected after losing its response. |
+| Write delivery resyncs only the requester | An observer stays connected after missing a committed update. |
+| Task pagination uses the first ID | The cursor points to task 9 instead of 1. |
+| Task pagination drops the timestamp sign | The cursor reports 9 instead of −9. |
+| Slice coverage counts every task as assigned | Four tasks appear assigned instead of three. |
+| Slice summaries take blocked counts from backlog | One blocked task disappears. |
+| Slice cache ignores local writes | The cache still hits after membership deletion. |
 
-All five optimized simulation builds run sequentially with required Hegel, seed
+All 21 optimized simulation builds run sequentially with required Hegel, seed
 12345, one test thread, and fatal memory checks. Each test process gets fresh
 disposable data and a fresh Hegel database.
 
 Success requires the baseline to pass and each mutant to produce its specific expected
-assertion/property failure. A surviving mutant, changed source anchor, compiler error,
+assertion/property failure. For mutations targeting a Hegel property, Hegel must report the expected
+failure origin and finish the named property with `Property_Failed`.
+A surviving mutant, changed source anchor, compiler error,
 crash, memory error, unexpected failure, or timeout makes the audit fail. This is a
-four-fault sensitivity check, not a general mutation score or proof of correctness.
+targeted sensitivity check, not a general mutation score or proof of correctness.
 Changed code or test diagnostics may require explicitly updating the audit anchors.
 
 `--timeout 300` sets the limit in seconds **per build and per test process**, not for the
 whole audit. Timeout or Ctrl-C stops the process group before cleanup. The disposable
-worktree is removed on completion or handled failure; the original worktree is untouched.
-An uncatchable kill of the runner can require manual removal with `git worktree remove`.
+copy is removed on completion or handled failure; the original worktree is untouched.
 
 Results default to `.amp/in/artifacts/mutation-audit-<UTC timestamp>/`; `--output` accepts
 a new directory. `summary.json` records the source commit, compiler version, fixed seed,
 build commands, statuses, and exact mutation definitions. Each case retains build/test
-logs, a mutation patch, and any Hegel reproduction database. A runner snapshot is also
-saved. To reproduce a failure, create a disposable worktree at the recorded commit,
+logs, a mutation patch, and any Hegel reproduction database. To reproduce a failure,
+[restore the campaign source](#campaign-reports-and-source-replay) first,
 apply that case's patch with `git apply`, and use its recorded build flags (replace the
 temporary `-out:` path). Run with `HEGEL_SEED=12345 HEGEL_DIAGNOSTICS=1
 HEGEL_TEST_CASE_MULTIPLIER=1` and `HEGEL_LIBHEGEL_PATH` pointing to the downloaded
@@ -633,6 +744,99 @@ HEGEL_DIAGNOSTICS=1 odin test . -o:speed \
   -define:NRC_SIMULATION=true \
   -define:HEGEL_REQUIRED=true \
   -define:ODIN_TEST_LOG_LEVEL=error
+```
+
+## Server resource soak
+
+The regular Go E2E suite runs each soak for three rounds after warmup. Both
+wait for the server to open all 256 shard WALs before sampling descriptors.
+Write counts alone include client operations and can signal readiness too soon.
+To keep one server under load for 30 minutes, select one workload from the repo root:
+
+```bash
+NRC_SOAK_DURATION=30m go -C test/e2e test -race -count=1 -timeout=40m -v -run '^TestServerResourceSoak$' .
+NRC_SOAK_DURATION=30m go -C test/e2e test -race -count=1 -timeout=40m -v -run '^TestMixedServerResourceSoak$' .
+```
+
+Each of two workers hosts one workspace with a permanent observer. Each round
+reconnects four clients per worker, moves an existing task, checks the broadcast
+and verifies three pipelined reads per client. Each client sends one more read
+and disconnects without waiting for the reply. The test checks that each worker
+returns to one connection within ten seconds, drains the observer's send queue,
+returns all SQLite credits and completes every admitted job. It also checks for
+DB errors, rejections, pending I/O growth and buffer pool growth.
+
+`TestMixedServerResourceSoak` adds a second workspace on each worker. A client
+with a small receive buffer requests four 48 KiB documents and waits to read
+them until healthy clients have finished their queries. The test verifies the
+payload and order of every delayed reply. Each round also updates a note,
+adds or removes its slice membership, checks the slice count, applies a monitor
+observation, reopens a DM and verifies both room and DM delivery. Live records
+stay bounded while history grows. The test limits each active SQLite WAL to
+16 MiB of growth above its warm size, allowing several default checkpoint cycles.
+
+Both tests report p50, p95 and p99 upper bounds for a wave and the time from
+client closure until both workers report idle. The mixed test also times paged
+task queries. Buckets span 100 µs; the overflow bucket reports the maximum.
+These are client timings, including scheduling and polling, without latency gates.
+Stats expose the observer's queue depth and whole-percent worker pool usage.
+The worker checks for zero live byte-pool allocations at shutdown.
+
+The test samples the Linux server process through `/proc` after each round.
+It allows no sustained increase in open descriptors and up to 32 MiB of RSS
+growth over the warm baseline for caches and allocator reuse. The reported peak
+is the largest post-round sample. This check can miss smaller leaks and spikes
+between samples. `-race` covers the Go harness; run ASan separately for Odin.
+
+## Tear mutation audit, 2026-12-12
+
+`python3 test/run_tear_campaign.py --audit --seed 12345` detected all five
+browser faults. Each reduced sequence failed twice at the expected assertion
+with the fault and passed twice on the unchanged client. A separate run of
+all nine campaigns without faults passed 45 trials (372 actions).
+
+| Campaign | Fault in the reader | First failing trial |
+|---|---|---:|
+| `task-reconnect` | Prefer the offline cache over the committed task | 1 |
+| `project-change-during-query` | Accept the old project page after a move | 1 |
+| `delete-between-id-batches` | Restore a deleted task from a late batch | 3 |
+| `note-revisions` | Leave the deleted note open after a cache reset | 9 |
+| `slice-membership` | Return the slice ID instead of its member ID | 1 |
+
+The batch fault survived 15 trials when the test only deleted a task from the
+first, already delivered batch. The generator now also deletes the task in the
+held reply. With the fault, releasing that reply put `omega` back in the cache
+even though the returned list correctly omitted it.
+
+## Tear and server soak results, 2026-12-12
+
+Both runs exited with code 0 on Linux x64. The [Tear browser campaigns](../test/tear/README.md)
+used seed 12345 and reached the 180-second budget for each test. The table
+excludes an earlier run that stopped at Tear's default of 50 trials per test.
+
+| Tear test | Passed / attempted | Actions |
+|---|---:|---:|
+| `task-reconnect` | 151 / 151 | 2,416 |
+| `task-page-live-update` | 261 / 261 | 2,088 |
+| `project-change-during-query` | 251 / 251 | 753 |
+| `delete-between-id-batches` | 242 / 242 | 726 |
+| `task-multi-client` | 137 / 137 | 2,192 |
+| Total | 1,042 / 1,042 | 8,175 |
+
+The server completed 95,193 rounds in one hour after warmup: 761,544 reconnects,
+2,284,632 verified reads and 190,386 moves. Open descriptors showed no sustained
+growth above the baseline of 790. RSS rose from 477,728 KiB to a sampled peak of
+488,660 KiB, a 10.7 MiB increase against the 32 MiB allowance.
+
+The recorded run predates `note-revisions`, `slice-membership`,
+`workspace-authorization` and `dm-privacy`. To give each of the nine current
+tests the same 180 seconds, use 1,620 seconds overall.
+The runner now supplies the recorded `--runs 1000000` ceiling for timed runs.
+The number of trials depends on machine speed.
+
+```bash
+python3 test/run_tear_campaign.py --seconds 1620 --seed 12345
+NRC_SOAK_DURATION=1h go -C test/e2e test -race -count=1 -timeout=75m -v -run '^TestServerResourceSoak$' .
 ```
 
 ## Local real-environment faults
@@ -651,11 +855,30 @@ real kernel, filesystem, process lifecycle, and WebSocket stack rather than simu
 `SIGKILL` coverage verifies kernel-accepted bytes; deterministic WAL crash tests model loss of
 un-fsynced bytes.
 
+`TestRepeatedCrashRecovery` keeps one reference model across three process kills
+and four starts with 1, 3, 4 and 1 workers. The first kill interrupts a task
+before SQLite commits it. The second follows a successful commit before the reply.
+The third follows acknowledged writes. The test drains the connection after each
+kill and checks that only the committed candidate survives, exactly once.
+
+After each restart the test compares live tasks and their ordered history, checks
+for reused task IDs, verifies membership history and monitor observations, and
+runs SQLite integrity and foreign-key checks on the affected shard. On the first
+restart it resumes writes before reading the other views. Subsequent checks compare
+assets and edges, slice counts, customer search, DM membership and monitor state.
+The regular Go E2E suite includes this test. Replay its logged seed from the repo root:
+
+```bash
+NRC_FAULT_CAMPAIGN_SEED=12345 go -C test/e2e test -race -count=1 -run '^TestRepeatedCrashRecovery$' -v
+```
+
+Run the wider fault suite:
+
 ```bash
 cd test/e2e
 NRC_FAULT_CAMPAIGN_SEED=12345 NRC_FAULT_CAMPAIGN_STEPS=60 NRC_FAULT_CAMPAIGN_RUNS=4 \
 go test -race -count=1 -timeout=20m \
-  -run '^(TestOutsideInFaultCampaign|TestOutsideInMultiClientFaultCampaign|TestOutsideInConcurrentMultiWorkspaceCrash|TestOutsideInWALWriteErrorRecoversAcknowledgedPrefixAndContinues|TestOutsideInPartialWALWriteTruncatesTailAndContinues|TestOutsideInNonWritableShardDirectoryDefersRotationAndRecovers|TestDirtyRestartRecoversKernelAcceptedTaskAssetEdgeState|TestDirtyRestartTruncatesTrailingShardWALGarbage|TestCompactionCrashBoundariesRecoverExactStateAndContinueWriting|TestWorkerCountResizeReassignsReplaysAndContinuesWrites|TestSlowReaderBackpressureDoesNotStopHealthyPeer)$' -v
+  -run '^(TestOutsideInFaultCampaign|TestOutsideInMultiClientFaultCampaign|TestOutsideInConcurrentMultiWorkspaceCrash|TestOutsideInWALWriteErrorRecoversAcknowledgedPrefixAndContinues|TestOutsideInPartialWALWriteTruncatesTailAndContinues|TestOutsideInNonWritableShardDirectoryDefersRotationAndRecovers|TestRepeatedCrashRecovery|TestDirtyRestartRecoversKernelAcceptedTaskAssetEdgeState|TestDirtyRestartTruncatesTrailingShardWALGarbage|TestCompactionCrashBoundariesRecoverExactStateAndContinueWriting|TestWorkerCountResizeReassignsReplaysAndContinuesWrites|TestSlowReaderBackpressureDoesNotStopHealthyPeer)$' -v
 ```
 
 Replay one failed campaign with its logged seed, preserving the step count and selecting only
@@ -668,4 +891,6 @@ go test -race -count=1 -timeout=20m \
   -run '^TestOutsideInFaultCampaign$/^seed-12345$' -v
 ```
 
-For controlled load testing, microbenchmarks, masking throughput, WAL/compaction workloads, and comparison tools, see `docs/BENCHMARKS.md`.
+For the opt-in [paired performance comparison](BENCHMARKS.md#compare-a-revision-with-local-changes),
+run `python3 -B test/run_perf_comparison.py` separately on an idle host. Timing
+warnings do not block the correctness matrix.

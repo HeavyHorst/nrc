@@ -217,6 +217,7 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 	if enabled != "1" do return
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
 	for n in ([4]int{100, 1_000, 10_000, 100_000}) {
+		if COMPARE && (n < 1000 || n > COMPARE_MAX) do continue
 		dir, err := os.make_directory_temp(base, "nrc-sqlite-graph-bench-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -328,6 +329,7 @@ benchmark_sqlite_graph_queries :: proc(t: ^testing.T) {
 			elapsed := i64(time.diff(start, clock.now_monotonic()))
 			testing.expect_value(t, checksum, expected * u64(rounds))
 			fmt.printf("SQLITE_GRAPH,%s,%d,%d,%d,%d\n", label, n, edge_count, rounds, elapsed)
+			if COMPARE do break
 		}
 	}
 }

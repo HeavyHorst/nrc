@@ -316,6 +316,18 @@ worker_db_test_spool_callback :: proc(c: ^NRC_Connection, correlation: u32, job:
 	worker_db_test_count += 1
 	assert(job.result.status == sql.OK && job.result.command.more)
 	fault := Worker_DB_Test_Fault(job.request.task_id)
+	worker_db_test_deliver_fault(c, correlation, job, fault)
+	if fault != .Spool do return
+	assert(job.result.command.count > 0 && job.result.command.count < 200)
+	for sock in td.active_sockets {
+		client := connection_get(sock)
+		if client.workspace_id == job.request.workspace {
+			assert(send_queue_len(client) == job.result.command.count)
+		}
+	}
+}
+
+worker_db_test_deliver_fault :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completion, fault: Worker_DB_Test_Fault) {
 	if fault != .Spool {
 		// The frame allocator logs the injected failure as an error.
 		context.logger = {}
@@ -336,16 +348,10 @@ worker_db_test_spool_callback :: proc(c: ^NRC_Connection, correlation: u32, job:
 		return
 	}
 	worker_db_complete_command(c, correlation, job)
-	assert(job.result.command.count > 0 && job.result.command.count < 200)
-	for sock in td.active_sockets {
-		client := connection_get(sock)
-		if client.workspace_id == job.request.workspace {
-			assert(send_queue_len(client) == job.result.command.count)
-		}
-	}
 	// The worker owns this completion until release; the executor cannot read
 	// the next chunk yet. Truncate only this disposable, already committed job.
-	assert(linux.ftruncate(job.result.command.spool.fd, 0) == .NONE)
+	err := linux.ftruncate(job.result.command.spool.fd, 0)
+	assert(err == .NONE)
 }
 
 worker_db_test_spool_failure :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring, fault: Worker_DB_Test_Fault) {
@@ -396,7 +402,7 @@ worker_db_test_spool_failure :: proc(t: ^testing.T, c: ^NRC_Connection, path: cs
 			testing.expect_value(t, send_queue_len(observer), 0)
 			continue
 		}
-		testing.expect(t, client.state >= .Will_Close)
+		testing.expect(t, client.state >= .Will_Close, "delivery failure left affected client open")
 		events := 0; closes := 0
 		for send_queue_len(client) > 0 {
 			item := send_queue_pop(client); defer frame_lease_dispose(&item.lease)

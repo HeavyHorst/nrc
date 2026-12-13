@@ -19,6 +19,7 @@ benchmark_sqlite_workspace :: proc(t: ^testing.T) {
 	if enabled != "1" do return
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
 	for n in ([3]int{1000, 10000, 100000}) {
+		if COMPARE && n > COMPARE_MAX do break
 		dir, err := os.make_directory_temp(base, "nrc-sqlite-workspace-bench-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -67,6 +68,7 @@ benchmark_sqlite_workspace :: proc(t: ^testing.T) {
 		}
 		assert(db.commit(&store) == sql.OK)
 		for label in ([?]string{"calendar_first", "calendar_cursor", "customers_first", "customers_archived", "customers_search_cursor", "customers_contact_cursor", "customers_rare_cursor", "customers_no_match", "overview", "overview_open_slices"}) {
+			if COMPARE && label != "overview" do continue
 			wire: [256]byte
 			length: int
 			request := db.Request {

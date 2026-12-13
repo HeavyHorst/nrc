@@ -18,6 +18,7 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 	if enabled != "1" do return
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
 	for n in ([3]int{1000, 10000, 100000}) {
+		if COMPARE && n > COMPARE_MAX do break
 		dir, err := os.make_directory_temp(base, "nrc-slice-register-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -65,7 +66,9 @@ benchmark_sqlite_slice_register :: proc(t: ^testing.T) {
 		assert(db.commit(&store) == sql.OK)
 		for label in ([?]string{"first", "middle_cursor", "owner", "project", "name", "name_next", "name_sparse", "name_sparse_next", "ungrouped", "owners_facet"}) {
 			if !sqlite_slice_register_bench_case(t, &store, n, label) do return
+			if COMPARE do break
 		}
+		if COMPARE do continue
 		assert(db.begin(&store) == sql.OK)
 		group := pr.Asset {
 			asset_id   = u64(n + 1),

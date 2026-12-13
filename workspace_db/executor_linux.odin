@@ -622,6 +622,11 @@ take_lane_job :: proc(port: ^Worker_Lane, group: []^Completion = nil, bytes_left
 executor_run :: proc(e: ^Executor, lane: int) {
 	context.allocator = e.allocator
 	context.logger = e.logger
+	when #config(NRC_SIMULATION, false) {
+		// New executor threads per generated case would otherwise spend up to
+		// two seconds calibrating TSC on virtual hosts before the first job.
+		clock.initialize_timing(use_tsc = false)
+	}
 	if lane == 0 && e.startup.impl != nil {
 		valid := true
 		for path in e.paths {

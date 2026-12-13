@@ -205,12 +205,12 @@ sync_tsc_with_clock :: proc "contextless" () -> bool {
 	return true
 }
 
-initialize_timing :: proc "contextless" () {
+initialize_timing :: proc "contextless" (use_tsc := true) {
 	if tsc_checked {
 		return
 	}
 
-	success := sync_tsc_with_clock()
+	success := use_tsc && sync_tsc_with_clock()
 	tsc_checked = true
 	tsc_available = success
 

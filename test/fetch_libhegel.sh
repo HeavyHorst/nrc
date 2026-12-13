@@ -20,7 +20,7 @@ fi
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version=0.47.1
 sha256=280753533a47f4b226cf9665f4de52a35562aa9918194db5ed6db97608cb6113
-cache="$repo_root/.hegel/libhegel-$version"
+cache="${HEGEL_CACHE_DIR:-$repo_root/.hegel}/libhegel-$version"
 library="$cache/libhegel-linux-amd64.so"
 
 if [[ -f "$library" ]]; then

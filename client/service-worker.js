@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261211codec3";
+const CACHE_NAME = "nrc-terminal-20261212escape1";
 
 const APP_SHELL = [
   "./",
@@ -42,7 +42,7 @@ const APP_SHELL = [
   "./edges.js?v=20261211codec1",
   "./files.js?v=20261207noteshare1",
   "./links-ui.js?v=20261209projectrows1",
-  "./inspector.js?v=20261210cache2",
+  "./inspector.js?v=20261212escape1",
   "./view-manager.js?v=20261208projects1",
   "./list-navigation.js?v=20260805b",
   "./virtual-list.js?v=20260908a",
@@ -67,7 +67,7 @@ const APP_SHELL = [
   "./chronicle.js?v=20261211codec1",
   "./history.js?v=20261211codec1",
   "./note-html.js?v=20261007fragments1",
-  "./notes.js?v=20261210membership1",
+  "./notes.js?v=20261212delete1",
   "./task-references.js?v=20260914workspace1",
   "./personal-memory.js?v=20261108memory9",
   "./ai.js?v=20261108memory9",

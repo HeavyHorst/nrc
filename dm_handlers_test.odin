@@ -579,35 +579,8 @@ when NRC_SIMULATION {
 		simulation_test_begin(&ctx)
 		defer simulation_test_end(&ctx)
 		workspace :: "dm-async-order"
-		dir, dir_err := os.make_directory_temp("", "nrc-dm-order-", context.allocator)
-		if !testing.expect_value(t, dir_err, nil) do return
-		defer {
-			_ = os.remove_all(dir)
-			delete(dir)
-		}
-		path_str := fmt.aprintf("%s/shard.db", dir); defer delete(path_str)
-		path := strings.clone_to_cstring(path_str); defer delete(path)
-		paths: [LOGICAL_SHARD_COUNT]cstring
-		paths[shard_for_workspace(transmute([]byte)string(workspace))] = path
-		executor, start_err := db.start_executor(
-			paths[:],
-			1,
-			8,
-			mem.Megabyte,
-			4096,
-			ctx.backing,
-			create_databases = true,
-			command_handler = sqlite_execute_command,
-		)
-		if !testing.expect_value(t, start_err, .None) do return
-		defer db.destroy_executor(executor)
-		worker_db_attach(&executor.ports[0])
-		defer {
-			worker_db_begin_shutdown()
-			for len(td.database.pending) > 0 do _ = worker_db_drain()
-			db.join_executor(executor)
-			worker_db_detach()
-		}
+		database := simulation_test_start_db(workspace)
+		defer simulation_test_stop_db(database)
 		alice := simulation_test_install_client(&ctx.sim, 0, workspace, "alice", true)
 		bob := simulation_test_install_client(&ctx.sim, 1, workspace, "bob", true)
 		ctx.conns[0], ctx.conns[1] = alice, bob
@@ -640,15 +613,10 @@ when NRC_SIMULATION {
 		testing.expect(t, alice.presence_input.queued && alice.presence_input.request_id != 0, "async StartDM must hold per-connection barrier")
 		testing.expect(t, !alice.rooms[99], "subsequent SubscribeConvs must not overtake in-flight StartDM")
 
-		// Wait for SQLite executor completion and let the worker wake and drain.
-		deadline := time.time_add(time.now(), 5 * time.Second)
-		for len(td.database.pending) > 0 {
-			begin_input_turn()
-			begin_presence_batch_wave()
-			_, ok := worker_finish_callback_wave(); testing.expect(t, ok)
-			if len(td.database.pending) > 0 do time.sleep(time.Millisecond)
-			if time.diff(time.now(), deadline) <= 0 do testing.fail_now(t, "timed out waiting for StartDM completion")
-		}
+		_ = simulation_test_capture_db(t, &ctx.sim)
+		testing.expect(t, simulation_test_publish_output(&ctx.sim))
+		testing.expect(t, !alice.rooms[99] && alice.presence_input.queued, "commit alone must not release the input barrier")
+		testing.expect(t, sim_world_run_runnable_rank(&ctx.sim.world, 0, .DB_Completion))
 		testing.expect(t, simulation_test_publish_output(&ctx.sim))
 		dm_id := pr.make_dm_conversation_id("alice", "bob")
 		testing.expect(t, alice.rooms[dm_id], "StartDM must have subscribed alice to DM")

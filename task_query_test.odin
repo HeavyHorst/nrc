@@ -514,6 +514,9 @@ test_work_order_cache_current_data_and_rollback :: proc(t: ^testing.T) {
 	testing.expect_value(t, db.begin(&store), sql.OK)
 	testing.expect_value(t, sql.exec(store.db, "DELETE FROM edges", nil, nil, nil), sql.OK)
 	testing.expect_value(t, db.commit(&store), sql.OK)
+	hit, cache_rc = sqlite_work_order_cache(&store, "w", req, &total)
+	if !testing.expect_value(t, cache_rc, sql.OK) do return
+	if !testing.expect(t, !hit, "slice cache survived membership deletion") do return
 	task_query_cache_expect(t, &store, "w", req, nil, 0, 0, false)
 	task_query_cache_expect(t, &store, "w", req, nil, 0, 0, false)
 }

@@ -41,6 +41,7 @@ try {
   assert.match(await page.locator("#appointmentValidationError").textContent(), /AFTER START/);
   await page.locator("#appointmentEnd").fill("2026-09-28T14:45");
   await page.locator("#appointmentDescription").fill("Review the release plan and agree the next milestone.");
+  await page.locator("#appointmentConference").selectOption("external");
   await page.locator("#appointmentUrl").fill("https://meet.example.test/release-review");
   await page.getByRole("button", { name: "Edit PROJECT: empty", exact: true }).click();
   await page.locator(".inline-field-editor input").fill("NRC");
@@ -79,7 +80,7 @@ try {
   await page.locator("#appointmentCancel").click();
   await page.getByRole("button", { name: "Cancel", exact: true }).last().click();
   assert.equal(await page.locator("#appointmentTitle").inputValue(), "Unsaved replacement");
-  await page.locator("#appointmentCancel").click();
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Discard", exact: true }).click();
   assert.equal(await page.locator(".schedule-detail h2").textContent(), "Video call with Alex · confirmed");
   await page.evaluate(() => NRCInspector.close());

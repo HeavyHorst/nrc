@@ -151,7 +151,7 @@ func TestDatabaseStatsProcessGeneration(t *testing.T) {
 	if first.Generation != second.Generation || second.Sequence <= first.Sequence {
 		t.Fatalf("order must span WebSocket connections: first=%+v second=%+v", first, second)
 	}
-	stopSharedServerIfRunning()
+	stopSharedServerIfRunning(t)
 	server = startServer(t)
 	defer server.stop(t)
 	restarted := snapshot()

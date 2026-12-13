@@ -1,16 +1,8 @@
-// From the repo root, with the repo's Playwright and Chromium installed:
-// npm install --prefix test/tear --no-package-lock && odin build . -out:/tmp/nrc-tear-server
-// NRC_TEST_SERVER=/tmp/nrc-tear-server NRC_TEST_BACKEND_PORT=18190 NRC_TEST_HTTP_PORT=18191 node test/customer-workspace-dev.mjs
-// In a second terminal (stop the disposable fixture afterwards):
-// test/tear/node_modules/.bin/tear test --host 'node test/tear/reconnect.mjs' --seed 37 --plant-bug
+// python3 test/run_tear_campaign.py --test task-reconnect --seed 37 --plant-bug
 // Replace --seed 37 with --replay TOKEN; replace --plant-bug with --fixed for the control.
-import { randomUUID } from 'node:crypto';
-import { chromium } from 'playwright';
-import { host, choice, serveTests, expect } from '@anomaly/tear/host';
+import { choice, expect } from '@anomaly/tear/host';
+import { browserHost, Opcode, ready, serve } from './fixture.mjs';
 
-const origin = 'http://127.0.0.1:18191'; // disposable customer-workspace-dev fixture
-let browser;
-const ready = page => page.waitForFunction(() => typeof serverReady !== 'undefined' && serverReady);
 const reload = page => page.evaluate(() => new Promise((resolve, reject) => {
   const socket = ws;
   const row = t => [String(t.id), t.title, String(t.updatedAt)];
@@ -33,21 +25,9 @@ const reload = page => page.evaluate(() => new Promise((resolve, reject) => {
   if (id == null) { socket.removeEventListener('message', onFrame); reject(new Error('Reload not sent')); }
 }));
 
-const clients = host({
-  async open({ bug, setupReader }) {
-    // Chromium and the external Odin fixture must share the real clock and sockets.
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('TEAR_') && k !== 'LD_PRELOAD'));
-    browser ??= await chromium.launch({ env });
-    const url = `${origin}/#workspace=tear-${randomUUID()}`;
-    const [a, b] = await Promise.all(['writer', 'reader'].map(async name => {
-      const page = await browser.newPage({ serviceWorkers: 'block', extraHTTPHeaders: { 'x-nrc-test-user': name } });
-      if (process.env.DEBUG_PILOT) page.on('console', msg => console.error(name, msg.text()));
-      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-      if (name === 'reader') await setupReader?.(page);
-      await page.goto(url);
-      await ready(page);
-      return page;
-    }));
+const clients = {
+  async open({ bug }, connect) {
+    const [a, b] = await Promise.all([connect('writer'), connect('reader')]);
     const commit = await a.evaluate(() => new Promise((resolve, reject) => {
       sendCreateTask(0n, 'revision-0', '', 128, 0, '', 0n, [], 0, 0, '', {
         onError: reject, onSuccess: ({ task }) => resolve([String(task.id), task.title, String(task.updatedAt)]),
@@ -96,25 +76,10 @@ const clients = host({
     }
     return null;
   },
-  close: app => Promise.all([app.a.close(), app.b.close()]),
-});
+};
 
-// Optionally delay one outbound reload, never modify or reorder server frames.
-const racingClients = host({
-  async open(ctx) {
-    const gate = {};
-    const app = await clients.open({ ...ctx, bug: null, setupReader: page => page.routeWebSocket('**/*', ws => {
-      const server = ws.connectToServer();
-      ws.onMessage(bytes => {
-        if (gate.capture && Buffer.isBuffer(bytes) && bytes.readUInt16BE() === gate.opcode) {
-          gate.capture(() => server.send(bytes));
-          gate.capture = null;
-        } else server.send(bytes);
-      });
-    }) });
-    gate.opcode = await app.b.evaluate(() => Opcode.C_ListTasksPaged);
-    return { ...app, gate };
-  }, close: clients.close,
+const racingClients = browserHost({
+  open: clients.open,
   async act(app, { op }) {
     const { b } = app;
     await b.evaluate(id => {
@@ -132,17 +97,21 @@ const racingClients = host({
         ws.addEventListener('message', onFrame);
       });
     }, app.commit[0]);
-    const read = () => reload(b);
+    const previous = app.commit[1];
     const edit = () => clients.act(app, { op: 'edit' });
-    if (op === 'delayOutgoingRead') {
-      const captured = new Promise(resolve => { app.gate.capture = resolve; });
-      const pending = read();
-      const release = await captured;
+    if (op === 'launchEditFirst') {
+      const captured = b.gate.hold((dir, code) => dir === 'in' && code === Opcode.S_TaskUpdated);
       await edit();
-      await b.evaluate(() => sawUpdate);
-      release();
-      await pending;
-    } else await Promise.all(op === 'launchReadFirst' ? [read(), edit()] : [edit(), read()]);
+      const release = await captured;
+      await Promise.all([reload(b), b.waitForFunction(() => raceTrace.includes('request')).then(release)]);
+    } else {
+      const captured = b.gate.holdPage(15, { outgoing: op === 'delayOutgoingRead' });
+      await Promise.all([reload(b), captured.then(async release => {
+        await edit();
+        if (op === 'delayOutgoingRead') await b.evaluate(() => sawUpdate);
+        release();
+      })]);
+    }
     const { update, cache, trace } = await b.evaluate(async () => ({
       update: await sawUpdate,
       cache: [...roomTasks.get(0n).values()].map(t => [String(t.id), t.title, String(t.updatedAt)]),
@@ -151,15 +120,16 @@ const racingClients = host({
     if (process.env.TRACE_RACE) console.error(JSON.stringify({ op, trace, cached: cache.map(t => t[1]), committed: app.commit[1] }));
     expect(update, 'broadcast matches writer ack').toEqual(app.commit);
     expect(cache, 'reader after page and update').toEqual([app.commit]);
-    if (op === 'delayOutgoingRead') expect(trace, 'update during pending reload').toEqual(['request', `update:${app.commit[1]}`, `page:${app.commit[1]}`]);
+    expect(trace, 'delivery order').toEqual(op === 'launchReadFirst'
+      ? ['request', `page:${previous}`, `update:${app.commit[1]}`]
+      : ['request', `update:${app.commit[1]}`, `page:${app.commit[1]}`]);
     return { trace };
   },
 });
 
-try {
-  await serveTests([{
+await serve([{
     kind: 'tear-test', id: 'task-reconnect', bug: 'stale-cache', maxSteps: 16,
-    hosts: { clients }, state: () => ({ online: true, revision: 0 }),
+    hosts: { clients: browserHost(clients) }, state: () => ({ online: true, revision: 0 }),
     choices: ({ state }) => (state.online ? ['disconnect', 'readReader', 'edit', 'readWriter'] : ['edit', 'reconnect', 'readWriter']).map(op => choice({ op })),
     act(w, action) {
       if (action.op === 'edit') w.state.revision++;
@@ -175,4 +145,3 @@ try {
     choices: () => ['launchReadFirst', 'launchEditFirst', 'delayOutgoingRead'].map(op => choice({ op })),
     act(w, action) { w.hosts.clients.send(action); },
   }]);
-} finally { await browser?.close(); }

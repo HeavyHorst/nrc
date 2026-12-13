@@ -20,6 +20,7 @@ import nbio "nbio/poly"
 import "persistence"
 import "storage_io"
 import ws "websocket"
+import db "workspace_db"
 
 when !NRC_SIMULATION {
 	_ :: queue.len
@@ -37,6 +38,7 @@ when !NRC_SIMULATION {
 	_ :: persistence.wal_write_with_test_faults
 	_ :: storage_io.Context
 	_ :: ws.readFrameHeader
+	_ :: db.Completion
 }
 
 when NRC_SIMULATION {
@@ -56,6 +58,7 @@ when NRC_SIMULATION {
 		File_Read,
 		File_Write,
 		Input_Turn,
+		DB_Completion,
 	}
 
 	Sim_Event_Target_Kind :: enum u8 {
@@ -87,6 +90,9 @@ when NRC_SIMULATION {
 
 	Sim_Process_Crash_Event :: struct {}
 	Sim_Input_Turn_Event :: struct {}
+	Sim_DB_Completion :: struct {
+		job: ^db.Completion,
+	}
 	Sim_Input_Key :: struct {
 		worker_index: int,
 		handle:       Connection_Handle,
@@ -114,6 +120,7 @@ when NRC_SIMULATION {
 		Sim_File_Open_Completion,
 		Sim_File_Write_Completion,
 		Sim_Input_Turn_Event,
+		Sim_DB_Completion,
 	}
 
 	Sim_Event :: struct {
@@ -136,6 +143,8 @@ when NRC_SIMULATION {
 		next_event_id:        u64,
 		events:               [dynamic]Sim_Event,
 		callback_wave_active: bool,
+		ready_db:             ^db.Completion,
+		db_workers:           [dynamic]int,
 		blocked_input:        map[Sim_Input_Key]bool,
 		storage:              storage_io.Virtual_FS,
 		worker_context:       rawptr,
@@ -157,6 +166,7 @@ when NRC_SIMULATION {
 		if world == nil do return
 		for event in world.events do sim_world_discard_event(world, event)
 		delete(world.events)
+		delete(world.db_workers)
 		delete(world.blocked_input)
 		storage_io.virtual_fs_destroy(&world.storage)
 		world^ = {}
@@ -179,6 +189,17 @@ when NRC_SIMULATION {
 		if world == nil do return
 		storage_io.virtual_fs_crash(&world.storage, torn_path, persist_unsynced_prefix)
 		world.process_incarnation = world.storage.incarnation
+		// The real executor can still return jobs that were not captured at
+		// the crash boundary. Return their credits without publishing them.
+		for worker in world.db_workers {
+			entered := sim_world_enter_event_worker(world, {worker_index = worker})
+			for id in td.database.pending {
+				pending := td.database.pending[id]
+				pending.resync_started = true
+				td.database.pending[id] = pending
+			}
+			sim_world_leave_event_worker(world, entered)
+		}
 	}
 
 	nrc_sim_process_crash_discard_connections :: proc(sim: ^Sim_Runtime, conns: []^NRC_Connection, world_already_crashed: bool = false) -> bool {
@@ -237,6 +258,16 @@ when NRC_SIMULATION {
 		case Sim_Storage_Result_Event:
 			result := value.result
 			destroy_storage_service_result(&result)
+		case Sim_DB_Completion:
+			id := value.job.request.request_id
+			pending, exists := td.database.pending[id]
+			assert(exists)
+			// Discarding a chunk must also suppress the rest of its stream.
+			if value.job.result.command.more {
+				pending.resync_started = true
+				td.database.pending[id] = pending
+			}
+			worker_db_release(value.job, pending)
 		case Sim_Driver_Action_Event:
 		case Sim_Process_Crash_Event:
 		case Sim_File_Read_Completion:
@@ -473,13 +504,13 @@ when NRC_SIMULATION {
 		switch domain {
 		case .Timer, .Send, .Shutdown_Send, .Receive, .Close, .Fsync, .File_Read, .File_Write:
 			return true
-		case .Storage_Job, .Storage_Result, .Driver_Action, .Process_Crash, .Input_Turn:
+		case .Storage_Job, .Storage_Result, .Driver_Action, .Process_Crash, .Input_Turn, .DB_Completion:
 			return false
 		}
 		return false
 	}
 
-	sim_world_dispatch_event_payload :: proc(world: ^Sim_World, event: Sim_Event) {
+	sim_world_dispatch_event_payload :: proc(world: ^Sim_World, event: Sim_Event) -> bool {
 		#partial switch payload in event.payload {
 		case Sim_Timer_Event:
 			payload.callback(payload.completion)
@@ -490,12 +521,18 @@ when NRC_SIMULATION {
 		case Sim_Receive_Event:
 			on_recv_websocket_fixed(payload.ctx, payload.received, payload.buf, payload.endpoint, payload.err)
 			delete(payload.buf)
-		case Sim_Input_Turn_Event:
+		case Sim_DB_Completion, Sim_Input_Turn_Event:
+			if completion, ok := event.payload.(Sim_DB_Completion); ok {
+				assert(world.ready_db == nil)
+				world.ready_db = completion.job
+			}
 			world.callback_wave_active = true
 			defer {world.callback_wave_active = false}
 			begin_input_turn()
 			begin_presence_batch_wave()
-			_, _ = worker_finish_callback_wave()
+			_, ok := worker_finish_callback_wave()
+			assert(world.ready_db == nil)
+			return ok
 		case Sim_Close_Event:
 			payload.callback(payload.ctx, payload.shutdown, true)
 		case Sim_Fsync_Completion:
@@ -548,6 +585,7 @@ when NRC_SIMULATION {
 			}
 			payload.callback(payload.user, read, err)
 		}
+		return true
 	}
 
 	// Dispatch an explicit set of already-runnable completions as one io_uring
@@ -602,7 +640,7 @@ when NRC_SIMULATION {
 		defer if world.worker_leave != nil do world.worker_leave(world.worker_context)
 		begin_input_turn()
 		begin_presence_batch_wave()
-		for event in claimed_events do sim_world_dispatch_event_payload(world, event)
+		for event in claimed_events do _ = sim_world_dispatch_event_payload(world, event)
 		_, ok := worker_finish_callback_wave()
 		return ok
 	}
@@ -618,8 +656,7 @@ when NRC_SIMULATION {
 			sim_event_payload_destroy(event.payload)
 			return true
 		}
-		sim_world_dispatch_event_payload(world, event)
-		return true
+		return sim_world_dispatch_event_payload(world, event)
 	}
 
 	sim_world_run_runnable_rank :: proc(world: ^Sim_World, rank: int, domain: Maybe(Sim_Event_Domain) = nil) -> bool {
@@ -710,6 +747,41 @@ when NRC_SIMULATION {
 		next_queued_send_partial:     int,
 		next_writev_partial:          int,
 		storage_job_event_submission: bool,
+	}
+
+	// Only capture the port's next eligible result. db.receive advances the
+	// ordering cursor, so a second capture could let a later write overtake it.
+	nrc_sim_db_event_index :: proc(world: ^Sim_World) -> int {
+		for event, i in world.events {
+			if event.domain == .DB_Completion && event.worker_index == td.thread_index do return i
+		}
+		return -1
+	}
+
+	nrc_sim_capture_db_completion :: proc(sim: ^Sim_Runtime) -> u64 {
+		world := &sim.world
+		port := td.database.port
+		if port == nil || world.callback_wave_active || nrc_sim_db_event_index(world) >= 0 do return 0
+		job, ok := db.receive(port)
+		db.rearm_completions(port)
+		if !ok do return 0
+		return sim_world_enqueue_event(world, world.now, {kind = .Worker, id = u64(td.thread_index)}, .DB_Completion, Sim_DB_Completion{job})
+	}
+
+	nrc_sim_db_receive :: proc(sim: ^Sim_Runtime, port: ^db.Worker_Port) -> (^db.Completion, bool) {
+		if job := sim.world.ready_db; job != nil {
+			sim.world.ready_db = nil
+			return job, true
+		}
+		if !td.database.stopping do return nil, false
+		// Teardown must drain even if the driver stopped with a held result.
+		if i := nrc_sim_db_event_index(&sim.world); i >= 0 {
+			event := sim.world.events[i]
+			ordered_remove(&sim.world.events, i)
+			if event.process_incarnation == sim.world.process_incarnation do return event.payload.(Sim_DB_Completion).job, true
+			sim_event_payload_destroy(event.payload)
+		}
+		return db.receive(port)
 	}
 
 	Sim_File_Write_Completion :: struct {

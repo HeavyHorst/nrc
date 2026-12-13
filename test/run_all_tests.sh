@@ -6,10 +6,6 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 export ODIN_BIN="${ODIN_BIN:-odin}"
-odin_bin="$ODIN_BIN"
-odin_tests="$repo_root/test/run_odin_tests.sh"
-odin_common=(-o:speed -define:ODIN_TEST_LOG_LEVEL=error)
-odin_hegel=(-define:HEGEL_REQUIRED=true)
 
 run() {
 	printf '\n==> '
@@ -18,47 +14,21 @@ run() {
 	"$@"
 }
 
-# Local verification runners (unit tests only; no campaigns or mutations).
+# Check inventory and runners before building.
+run python3 -B test/run_browser_tests.py --check
 run env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_*.py'
 
 # Main package in both production and deterministic-simulation configurations.
 wire_dir=$(mktemp -d "${TMPDIR:-/tmp}/nrc-wire.XXXXXXXX")
 trap 'rm -rf "$wire_dir"' EXIT
-mkdir "$wire_dir/normal" "$wire_dir/simulation"
-run env NRC_WIRE_DIR="$wire_dir/normal" "$odin_tests" . "${odin_common[@]}" "${odin_hegel[@]}"
-run env NRC_WIRE_DIR="$wire_dir/simulation" "$odin_tests" . "${odin_common[@]}" -define:NRC_SIMULATION=true "${odin_hegel[@]}"
-# Status pages sample the wall clock. Both decoders check that page separately.
-run diff -qr -x 179.bin "$wire_dir/normal" "$wire_dir/simulation"
-
-# Odin subpackages containing tests. Persistence has simulation-specific coverage.
-run "$odin_tests" websocket/ "${odin_common[@]}" "${odin_hegel[@]}"
-run "$odin_tests" protocol/ "${odin_common[@]}" "${odin_hegel[@]}"
-run "$odin_tests" persistence/ "${odin_common[@]}"
-run "$odin_tests" persistence/ "${odin_common[@]}" -define:NRC_SIMULATION=true
-run "$odin_tests" storage_io/ "${odin_common[@]}"
-run "$odin_tests" storage_io/ "${odin_common[@]}" -define:NRC_SIMULATION=true
-run "$odin_tests" sqlite/ "${odin_common[@]}"
-run "$odin_tests" benchmark/sqlite/ "${odin_common[@]}"
-run "$odin_tests" workspace_db/ "${odin_common[@]}"
-run "$odin_tests" btree/ "${odin_common[@]}" "${odin_hegel[@]}"
-run "$odin_tests" work_order/ "${odin_common[@]}"
-run "$odin_tests" monitoring/ "${odin_common[@]}"
-run "$odin_tests" vendor/tlsf/ "${odin_common[@]}"
-run "$odin_tests" byte_pool/ "${odin_common[@]}" "${odin_hegel[@]}"
-run "$odin_tests" spsc/ "${odin_common[@]}" "${odin_hegel[@]}"
-run "$odin_tests" clock/ "${odin_common[@]}"
-run "$odin_tests" nbio/ "${odin_common[@]}"
-run "$odin_tests" hegel/ "${odin_common[@]}" "${odin_hegel[@]}"
-# The fuzz corpus is generated from the protocol serializers; this fails when a
-# wire change leaves it stale. It needs Odin only, not the fuzzing toolchain.
-run ./test/run_protocol_fuzz.sh --check-seeds
+run ./test/run_core_tests.sh "$wire_dir"
 
 # Go protocol, CLI, and real-process server tests.
 run env NRC_WIRE_DIR="$wire_dir/normal" go -C protocol-go test -v -count=1 -timeout=5m ./...
 run env NRC_WIRE_DIR="$wire_dir/simulation" go -C protocol-go test -run '^TestOdinWire' -count=1 ./...
 for mode in normal simulation; do
 	run env NRC_WIRE_DIR="$wire_dir/$mode" node --test test/wire/*.cjs
-	run env NRC_WIRE_DIR="$wire_dir/$mode" "$odin_tests" test/protocol_fuzz/ "${odin_common[@]}"
+	run env NRC_WIRE_DIR="$wire_dir/$mode" ./test/run_odin_tests.sh test/protocol_fuzz/ -o:speed -define:ODIN_TEST_LOG_LEVEL=error
 done
 # The Go binding ships its own native library; an Odin override must not reach it.
 run env -u HEGEL_LIBHEGEL_PATH NRC_WIRE_DIR="$wire_dir/normal" go -C test/hegel_go test -v -count=1 -timeout=5m ./...
@@ -93,36 +63,10 @@ run npm run build --prefix client
 
 # Browser E2E. This requires Playwright and its Chromium browser to be installed.
 run env NRC_CHRONICLE_CLIENT_ACCEPTANCE=1 go -C test/e2e test -v -count=1 -timeout=5m -run '^TestChronicleFakeWorkerProcess$' .
-run node services/bots/nrc-publish/browser.e2e.mjs
-run node services/bots/nrc-tickets/browser.e2e.mjs
-run node services/bots/nrc-tickets/reviews.browser.e2e.mjs
-run node client/build/production.e2e.mjs
-run env ODIN_BIN="$odin_bin" node client/command-palette.e2e.mjs
-run node client/virtual-list.e2e.mjs
-run node client/entity-tables.e2e.mjs
-run node client/dialog.e2e.mjs
-run node client/attachment-list.e2e.mjs
-run node client/file-details.e2e.mjs
-run node client/custom-select.e2e.mjs
-run node client/link-picker.e2e.mjs
-run node client/page-loader.e2e.mjs
-run node client/slices-keyboard.e2e.mjs
-run node client/slice-filters.e2e.mjs
-run node client/task-status.e2e.mjs
-run node client/task-assignee.e2e.mjs
-run node client/task-description.e2e.mjs
-run node client/note-surfaces.e2e.mjs
-run node client/note-html.e2e.mjs
-run node client/record-document.e2e.mjs
-run node client/mobile-shell.e2e.mjs
-run node client/subsystems.e2e.mjs
-run node client/reminder-notify.e2e.mjs
-run node client/attention.e2e.mjs
-run node client/overview.e2e.mjs
-run node client/history.e2e.mjs
-run node client/chronicle.e2e.mjs
-run node client/newsletter.e2e.mjs
-run node client/calls.e2e.mjs
-run node client/appointments.e2e.mjs
+run python3 -B test/run_browser_tests.py
+
+# Fixed trial budget per Tear scenario. Timed campaigns and mutations stay opt-in.
+run npm ci --prefix test/tear --no-audit --no-fund
+run python3 -B test/run_tear_campaign.py --runs 3 --seed 12345
 
 printf '\nAll test suites passed.\n'

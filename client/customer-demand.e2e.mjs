@@ -60,9 +60,11 @@ try {
   // edge page is read. The independent contact review queue reads one bounded
   // preview page, not whole collections or the whole edge set.
   assert.ok(!sent.some(b => [34, 43, 53].includes(b.readUInt16BE(0))), "register does not read whole collections or the whole edge set");
-  const reviewPages = sent.filter(b => b.readUInt16BE(0) === 35);
+  const pages = sent.filter(b => b.readUInt16BE(0) === 35);
+  // The slice group filter can finish loading independently of the register.
+  assert.ok(pages.every(b => [9, 20].includes(b.readUInt16BE(10))), "only contact and slice group pages");
+  const reviewPages = pages.filter(b => b.readUInt16BE(10) === 9);
   assert.equal(reviewPages.length, 1, "one contact review page");
-  assert.equal(reviewPages[0].readUInt16BE(10), 9, "only contacts");
   assert.equal(reviewPages[0][12], 0, "previews only");
   assert.equal(reviewPages[0].readUInt16BE(13), 100, "bounded review page");
   assert.equal(reviewPages[0][15], 0, "first page only");

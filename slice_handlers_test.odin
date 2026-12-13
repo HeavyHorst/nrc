@@ -656,7 +656,13 @@ worker_db_test_slice_expect :: proc(t: ^testing.T, c: ^NRC_Connection, req: pr.L
 	expected := want; expected.correlation_id = req.correlation_id
 	encoded: [4096]byte
 	written := pr.serializeTaskSliceList(expected, encoded[:]); assert(written > 0)
-	testing.expect_value(t, string(frame[offset:]), string(encoded[:written]))
+	page, err := pr.parseTaskSliceList(frame[offset:]); defer delete(page.slices)
+	if !testing.expect(t, err == nil) do return
+	testing.expect_value(t, page.assigned_tasks, expected.assigned_tasks)
+	if testing.expect_value(t, len(page.slices), len(expected.slices)) {
+		for entry, i in page.slices do testing.expect_value(t, entry.blocked, expected.slices[i].blocked)
+	}
+	testing.expect(t, string(frame[offset:]) == string(encoded[:written]), "slice list differs from expected wire response")
 }
 
 worker_db_test_slices :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstring) {

@@ -52,7 +52,10 @@ func TestMain(m *testing.M) {
 	serverPort = port
 
 	code := m.Run()
-	cleanupSharedServer()
+	if err := cleanupSharedServer(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
 	if serverLayoutDir != "" {
 		_ = os.RemoveAll(serverLayoutDir)
 	}
@@ -109,7 +112,7 @@ func startServerInWorkDir(t *testing.T, serverWorkDir string) *serverProcess {
 func startServerInWorkDirWithEnv(t *testing.T, serverWorkDir string, extraEnv map[string]string) *serverProcess {
 	t.Helper()
 
-	stopSharedServerIfRunning()
+	stopSharedServerIfRunning(t)
 
 	binPath := buildServerBinaryOnce(t)
 	prepareServerLayout(t, binPath, serverWorkDir)
@@ -158,7 +161,6 @@ func bootstrapServerLayout(t *testing.T, binPath string) string {
 	if err != nil {
 		t.Fatalf("cold server bootstrap: %v", err)
 	}
-	defer stopServerProcess(proc)
 	proc.stopGracefully(t)
 	sidecars, err := filepath.Glob(filepath.Join(workDir, "data", "sharded-*", "shard_*", "workspace.sqlite3-*"))
 	if err != nil || len(sidecars) != 0 {
@@ -212,8 +214,8 @@ func startServerProcessWithTimeout(binPath, workDir string, extraEnv map[string]
 	}
 
 	if err := waitForServerReady(proc.cmd, timeout); err != nil {
-		stopServerProcess(proc)
-		return nil, fmt.Errorf("server did not become ready: %v\nserver logs:\n%s", err, proc.logs.String())
+		stopErr := proc.shutdown()
+		return nil, fmt.Errorf("server did not become ready: %v\nserver logs:\n%s", errors.Join(err, stopErr), proc.logs.String())
 	}
 
 	return proc, nil
@@ -256,30 +258,38 @@ func (p *serverProcess) stop(t *testing.T) {
 		return
 	}
 
-	stopServerProcess(p)
+	p.stopGracefully(t)
 }
 
 func (p *serverProcess) stopGracefully(t *testing.T) {
 	t.Helper()
+	if err := p.shutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *serverProcess) shutdown() error {
 	if p == nil || p.cmd == nil || p.cmd.Process == nil || p.exited {
-		return
+		return nil
 	}
-	if err := p.cmd.Process.Signal(syscall.SIGINT); err != nil {
-		t.Fatalf("failed to signal server for graceful stop: %v", err)
-	}
+	signalErr := p.cmd.Process.Signal(syscall.SIGINT)
+	return errors.Join(signalErr, p.waitForShutdown())
+}
+
+func (p *serverProcess) waitForShutdown() error {
+	defer func() { p.exited = true }()
 	done := make(chan error, 1)
 	go func() { done <- p.cmd.Wait() }()
 	select {
 	case err := <-done:
-		p.exited = true
 		if err != nil {
-			t.Fatalf("server exited unsuccessfully during graceful stop: %v\nlogs:\n%s", err, p.logs.String())
+			return fmt.Errorf("server exited unsuccessfully during graceful stop: %w\nlogs:\n%s", err, p.logs.String())
 		}
+		return nil
 	case <-time.After(5 * time.Second):
 		_ = p.cmd.Process.Kill()
 		<-done
-		p.exited = true
-		t.Fatalf("server did not complete graceful stop within 5 seconds\nlogs:\n%s", p.logs.String())
+		return fmt.Errorf("server did not complete graceful stop within 5 seconds\nlogs:\n%s", p.logs.String())
 	}
 }
 
@@ -301,44 +311,25 @@ func (p *serverProcess) killAndWait(t *testing.T) {
 	}
 }
 
-func stopServerProcess(p *serverProcess) {
-	if p == nil || p.cmd == nil || p.cmd.Process == nil || p.exited {
-		return
+func stopSharedServerIfRunning(t *testing.T) {
+	t.Helper()
+	if err := cleanupSharedServer(); err != nil {
+		t.Fatal(err)
 	}
-
-	_ = p.cmd.Process.Signal(syscall.SIGINT)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- p.cmd.Wait()
-	}()
-
-	select {
-	case <-time.After(5 * time.Second):
-		_ = p.cmd.Process.Kill()
-		<-done
-	case <-done:
-	}
-	p.exited = true
 }
 
-func stopSharedServerIfRunning() {
+func cleanupSharedServer() error {
 	sharedServerMu.Lock()
 	defer sharedServerMu.Unlock()
 
-	if sharedServerProc != nil {
-		stopServerProcess(sharedServerProc)
-		sharedServerProc = nil
-	}
+	err := sharedServerProc.shutdown()
+	sharedServerProc = nil
 
 	if sharedServerWorkDir != "" {
 		_ = os.RemoveAll(sharedServerWorkDir)
 		sharedServerWorkDir = ""
 	}
-}
-
-func cleanupSharedServer() {
-	stopSharedServerIfRunning()
+	return err
 }
 
 func waitForServerReady(cmd *exec.Cmd, timeout time.Duration) error {

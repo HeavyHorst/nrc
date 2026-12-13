@@ -1,0 +1,80 @@
+# One entry per *.e2e.mjs, in execution order within each tier.
+regular services/bots/nrc-publish/browser.e2e.mjs
+regular services/bots/nrc-tickets/browser.e2e.mjs
+regular services/bots/nrc-tickets/reviews.browser.e2e.mjs
+regular client/build/production.e2e.mjs
+regular client/command-palette.e2e.mjs
+regular client/virtual-list.e2e.mjs
+regular client/entity-tables.e2e.mjs
+regular client/dialog.e2e.mjs
+regular client/attachment-list.e2e.mjs
+regular client/file-details.e2e.mjs
+regular client/custom-select.e2e.mjs
+regular client/link-picker.e2e.mjs
+regular client/page-loader.e2e.mjs
+regular client/slices-keyboard.e2e.mjs
+regular client/slice-filters.e2e.mjs
+regular client/task-status.e2e.mjs
+regular client/task-assignee.e2e.mjs
+regular client/task-description.e2e.mjs
+regular client/note-surfaces.e2e.mjs
+regular client/note-html.e2e.mjs
+regular client/record-document.e2e.mjs
+regular client/mobile-shell.e2e.mjs
+regular client/subsystems.e2e.mjs
+regular client/reminder-notify.e2e.mjs
+regular client/attention.e2e.mjs
+regular client/overview.e2e.mjs
+regular client/history.e2e.mjs
+regular client/chronicle.e2e.mjs
+regular client/newsletter.e2e.mjs
+regular client/calls.e2e.mjs
+regular client/appointments.e2e.mjs
+regular client/files-share.e2e.mjs
+regular client/customer-search.e2e.mjs
+regular client/list-states.e2e.mjs
+regular client/inline-edit.e2e.mjs
+regular client/inspector-metadata.e2e.mjs
+regular client/inspector-visualizations.e2e.mjs
+regular client/monitoring.e2e.mjs
+regular client/personal-memory.e2e.mjs
+regular client/record-messages.e2e.mjs
+regular client/voice.e2e.mjs
+regular client/workspace-search.e2e.mjs
+
+# Static client with no authenticated WebSocket.
+static client/chat-navigation.e2e.mjs
+static client/chat.e2e.mjs
+static client/header-register.e2e.mjs
+static client/theme-danger.e2e.mjs
+
+# Disposable authenticated Odin server.
+fixture client/appointment-notify-live.e2e.mjs
+fixture client/appointment-races.e2e.mjs
+fixture client/appointments-live.e2e.mjs
+fixture client/attention-live.e2e.mjs
+fixture client/batch-reads.e2e.mjs
+fixture client/calendar-live.e2e.mjs
+fixture client/contact-card.e2e.mjs
+fixture client/customer-demand.e2e.mjs
+fixture client/customer-keyboard.e2e.mjs
+fixture client/customer-loading.e2e.mjs
+fixture client/customer-review.e2e.mjs
+fixture client/customer-ticket-groups.e2e.mjs
+fixture client/customers.e2e.mjs
+fixture client/db-retry.e2e.mjs
+fixture client/files.e2e.mjs
+fixture client/inspector-loading.e2e.mjs
+fixture client/inspector-visibility.e2e.mjs
+fixture client/notification-navigation.e2e.mjs
+fixture client/record-activity.e2e.mjs
+fixture client/tickets.e2e.mjs
+fixture client/work-order.e2e.mjs
+fixture client/workspace-data.e2e.mjs
+
+# The Go harness owns these scripts, including portal startup and persistence checks.
+extended client/reviews-fixes.e2e.mjs # TestReviewClientPublicUI with NRC_REVIEW_CLIENT_E2E=1
+extended client/reviews-identity.e2e.mjs # TestReviewClientPublicUI with NRC_REVIEW_CLIENT_E2E=1 NRC_REVIEW_IDENTITY=1
+extended services/bots/nrc-tickets/reviews.sessions.e2e.mjs # TestReviewGuestInvitationBrowser with NRC_REVIEW_GUEST_E2E=1
+extended services/bots/nrc-tickets/reviews.walkthrough.e2e.mjs # TestReviewRealStackWalkthrough with NRC_REVIEW_WALKTHROUGH_E2E=1
+external test/lighthouse-local.e2e.mjs # Requires Nginx serving precompressed production assets on port 8000.

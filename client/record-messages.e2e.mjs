@@ -1,6 +1,6 @@
 // A record panel is a document surface plus one messages block. The block
 // closes to a register line so the document keeps the panel, renders messages
-// as markdown, and keeps ENTER for newlines.
+// as markdown, and keeps SHIFT+ENTER for newlines.
 // node client/record-messages.e2e.mjs
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
@@ -92,7 +92,10 @@ try {
     ]));
     NRCLinksUI.loadLinks = async () => {};
     window.__sends = [];
-    ws.send = () => { window.__sends.push(1); };
+    ws.send = packet => {
+      // Opening the stream also acknowledges activity. Only count comment writes.
+      if (new DataView(packet).getUint16(0) === Opcode.C_CreateAsset) window.__sends.push(1);
+    };
     NRCViewManager.setActiveView("tasks");
   });
 
@@ -102,8 +105,10 @@ try {
   assert.equal(await page.locator("#inspectorHeader .inspector-view-cell").count(), 0,
     "the record header carries no mode register either: STATE and the EDIT operation already name the mode");
 
+  assert.equal((await messageState()).open, "true", "existing comments open the block");
+  await page.locator("#inspectorEntityHost [data-messages-toggle]").click();
   const closed = await messageState();
-  assert.equal(closed.open, "false", "the messages block starts closed");
+  assert.equal(closed.open, "false", "the strip closes the block");
   assert.match(closed.strip, /^MESSAGES 2 /, `the strip counts the messages (${closed.strip})`);
   assert.match(closed.strip, /tester: Shim liegt im Werkzeugkasten/, "the strip previews the last message");
   assert.ok(closed.documentHeight > 500, `the document owns the closed panel (${closed.documentHeight}px)`);
@@ -122,7 +127,7 @@ try {
   assert.equal(await page.locator("#inspectorEntityHost .record-message .record-message-delete").count(), 1, "only own messages offer delete");
   assert.equal(await page.locator("#inspectorEntityHost .record-message[data-asset-id='1817'] .record-message-delete").count(), 1, "the own message carries the delete action");
 
-  // M opens the block and the composer, ENTER keeps the draft, CTRL+ENTER sends.
+  // M opens the block and the composer, SHIFT+ENTER keeps the draft, ENTER sends.
   await page.keyboard.press("Escape");
   assert.equal((await messageState()).open, "false", "ESC collapses the block before the panel");
   await page.keyboard.press("m");
@@ -133,15 +138,15 @@ try {
 
   await page.evaluate(() => { window.__sends = []; });
   await page.keyboard.type("erste Zeile");
-  await page.keyboard.press("Enter");
+  await page.keyboard.press("Shift+Enter");
   await page.keyboard.type("zweite Zeile");
   await page.waitForTimeout(50);
-  assert.equal(await page.evaluate(() => window.__sends.length), 0, "ENTER writes a newline instead of sending");
+  assert.equal(await page.evaluate(() => window.__sends.length), 0, "SHIFT+ENTER writes a newline instead of sending");
   assert.equal(await page.locator("#taskCommentInput").inputValue(), "erste Zeile\nzweite Zeile", "the draft keeps its line break");
 
-  await page.keyboard.press("Control+Enter");
+  await page.keyboard.press("Enter");
   await page.waitForTimeout(100);
-  assert.equal(await page.evaluate(() => window.__sends.length), 1, "CTRL+ENTER sends once");
+  assert.equal(await page.evaluate(() => window.__sends.length), 1, "ENTER sends once");
   assert.equal(await page.locator("#taskCommentInput").inputValue(), "", "sending clears the draft");
   assert.equal((await messageState()).composerOpen, "true", "the composer stays open while the caret is in it");
 
@@ -162,19 +167,20 @@ try {
   }), 0, "an open block returns to its newest message after a re-render");
   await page.locator("#taskCommentInput").fill("");
 
-  // SEND returns the space to the document.
+  // Tasks keep a persistent composer after sending.
   await page.locator("#taskCommentInput").fill("kurz");
   await page.locator("#taskCommentSend").click();
   await page.waitForTimeout(100);
   assert.equal(await page.evaluate(() => window.__sends.length), 2, "SEND sends once");
-  assert.equal((await messageState()).composerOpen, "false", "SEND collapses the composer");
+  assert.equal((await messageState()).composerOpen, "true", "SEND leaves the composer open");
+  assert.equal(await page.locator("#taskCommentInput").inputValue(), "");
 
   // Resource registers: files and links close to one line each and open in
   // place, so the document keeps the panel. The line's count comes from the
   // module that owns the section.
   const resourceState = () => page.evaluate(() => {
     const host = document.querySelector("#inspectorEntityHost");
-    return [...host.querySelectorAll("[data-resource]")].map((block) => {
+    return [...host.querySelectorAll('[data-resource="files"], [data-resource="links"]')].map((block) => {
       const section = block.querySelector(".record-resource-body > .file-assets-section, .record-resource-body > .task-detail-links-section");
       const titleRow = section?.querySelector(".panel-header, .note-links-header, .task-detail-links-header");
       return {
@@ -183,7 +189,7 @@ try {
         line: block.querySelector("[data-resource-toggle]").textContent.replace(/\s+/g, " ").trim(),
         bodyVisible: block.querySelector(".record-resource-body").offsetParent !== null,
         sections: block.querySelectorAll(".file-assets-section, .task-detail-links-section").length,
-        titleRow: titleRow ? getComputedStyle(titleRow).display : null,
+        titleVisible: !!titleRow?.getClientRects().length,
         documentHeight: Math.round(host.querySelector(".task-detail-tab-content").getBoundingClientRect().height),
       };
     });
@@ -191,7 +197,7 @@ try {
 
   const closedResources = await resourceState();
   assert.deepEqual(closedResources.map((register) => register.resource), ["files", "links"],
-    "a record without payload attachments carries a register for files and links only");
+    "the files and links registers appear once in document order");
   assert.deepEqual(closedResources.map((register) => register.open), ["false", "false"],
     "resource registers start closed");
   assert.deepEqual(closedResources.map((register) => register.line),
@@ -210,7 +216,7 @@ try {
   const openLinks = (await resourceState()).find((register) => register.resource === "links");
   assert.equal(openLinks.open, "true", "the register line opens the links");
   assert.equal(openLinks.bodyVisible, true, "the links section is on screen");
-  assert.equal(openLinks.titleRow, "none", "the register line replaces the section's own title row");
+  assert.equal(openLinks.titleVisible, false, "the register line replaces the section's own title row");
   assert.equal(await page.evaluate(() => document.querySelector("#taskDetailLinksList").dataset.probe), "kept",
     "opening a register does not re-render the panel");
   assert.equal(await page.locator("#inspectorEntityHost .task-detail-link-item").count(), 1,
@@ -220,8 +226,10 @@ try {
 
   await page.locator('#inspectorEntityHost [data-resource="files"] [data-resource-toggle]').click();
   const openFiles = (await resourceState()).find((register) => register.resource === "files");
-  assert.equal(openFiles.open, "true", "the files register opens too");
-  assert.equal(openFiles.titleRow, "none", "the files ledger's own title row yields to the register line");
+  assert.equal(openFiles.open, "true", "the files register opens");
+  assert.deepEqual((await resourceState()).map(register => register.open), ["true", "false"],
+    "switching to files closes links");
+  assert.equal(openFiles.titleVisible, false, "the files ledger's own title row yields to the register line");
   assert.equal(await page.locator("#inspectorEntityHost .file-assets-row .note-link-target").first().textContent(),
     "Wartungsvertrag 2026", "the files section renders its rows");
 
@@ -229,27 +237,26 @@ try {
   // own, the way the composer draft does.
   await page.evaluate(() => { NRCTasks.selectTask(NRCTasks.roomTasks.get(0n).get(412n)); });
   await page.locator("#inspectorEntityHost [data-messages-area]").waitFor({ state: "visible" });
-  assert.deepEqual((await resourceState()).map((register) => register.open), ["true", "true"],
+  assert.deepEqual((await resourceState()).map((register) => register.open), ["true", "false"],
     "a re-render keeps the registers as the operator left them");
 
-  // Edit mode keeps the flat resource sections: the form needs its + ADD and
-  // + LINK controls rather than a collapsed line.
+  // Edit mode keeps the same resource strip and attachment and link actions.
   await page.locator("#taskDetailToggleFocus").click();
   await page.waitForTimeout(250);
   const editResources = await page.evaluate(() => {
     const host = document.querySelector("#inspectorEntityHost");
-    const section = host.querySelector('.detail-edit-section[data-detail-section="resources"]');
+    const section = host.querySelector('.document-resources');
     return {
       registers: host.querySelectorAll("[data-resource]").length,
       files: section?.querySelectorAll(".file-assets-section").length ?? 0,
       links: section?.querySelectorAll(".task-detail-links-section").length ?? 0,
-      controls: section?.querySelectorAll(".file-assets-section .panel-header .btn").length ?? 0,
+      controls: section.querySelectorAll('#taskDetailLinkAdd, [aria-label="Edit ATTACHMENTS: empty"]').length,
     };
   });
-  assert.equal(editResources.registers, 0, "the edit form carries no collapsed registers");
+  assert.equal(editResources.registers, 4, "the edit form keeps all four resource registers");
   assert.equal(editResources.files, 1, "the edit form keeps the files ledger");
   assert.equal(editResources.links, 1, "the edit form keeps the links section");
-  assert.ok(editResources.controls > 0, "the edit form keeps its upload and link controls");
+  assert.equal(editResources.controls, 2, "the edit form keeps its upload and link controls");
   await openTask();
   assert.deepEqual((await resourceState()).map((register) => register.open), ["false", "false"],
     "a fresh selection returns with its registers closed");
@@ -263,12 +270,7 @@ try {
   assert.equal(await page.locator("#inspectorEntityHost .record-message[data-asset-id='1811'].highlighted").count(), 1,
     "the deep link marks its message");
 
-  // A wide panel is a document surface: the messages become a column beside
-  // the document, always open, with a draggable divider.
-  await page.evaluate(() => {
-    const area = document.querySelector("#inspectorEntityHost [data-messages-area]");
-    if (area.dataset.messagesOpen === "true") area.querySelector("[data-messages-toggle]").click();
-  });
+  // An open block becomes a resizable column beside the document.
   await page.evaluate(() => { document.querySelector(".agenda-panel").style.width = "900px"; });
   await page.waitForTimeout(300);
   const surface = await page.evaluate(() => {
@@ -287,8 +289,7 @@ try {
       documentHeight: Math.round(documentColumn.getBoundingClientRect().height),
       bodyVisible: host.querySelector("[data-messages-body]").offsetParent !== null,
       messagesOpenAttribute: host.querySelector("[data-messages-area]").dataset.messagesOpen,
-      stripHint: getComputedStyle(strip.querySelector("i")).display,
-      stripInert: getComputedStyle(strip).pointerEvents,
+      stripCursor: getComputedStyle(strip).cursor,
       handleDisplay: getComputedStyle(handle).display,
       handleRole: handle.getAttribute("role"),
       handleMin: handle.getAttribute("aria-valuemin"),
@@ -297,10 +298,9 @@ try {
   assert.equal(surface.panelDisplay, "grid", "a wide panel lays document and messages out as columns");
   assert.ok(surface.documentRight <= surface.blockLeft + 1, "the messages column sits beside the document");
   assert.equal(surface.blockHeight, surface.documentHeight, "both columns fill the panel height");
-  assert.equal(surface.bodyVisible, true, "the messages column is always open");
-  assert.equal(surface.messagesOpenAttribute, "false", "the column ignores the narrow composition's closed state");
-  assert.equal(surface.stripHint, "none", "the column header drops the key hint");
-  assert.equal(surface.stripInert, "none", "the column header is not a toggle");
+  assert.equal(surface.bodyVisible, true, "the messages column is visible");
+  assert.equal(surface.messagesOpenAttribute, "true", "resizing preserves the open block");
+  assert.equal(surface.stripCursor, "pointer", "the column header remains a toggle");
   assert.equal(surface.handleDisplay, "block", "the divider is available");
   assert.equal(surface.handleRole, "separator");
   assert.equal(surface.handleMin, "320");
@@ -321,18 +321,21 @@ try {
   assert.equal(dragged.stored, String(dragged.blockWidth), "the dragged width persists");
   assert.equal(dragged.ariaNow, String(dragged.blockWidth), "the divider reports its width");
 
-  // ESC belongs to the panel in this composition; nothing collapses silently.
+  // Escape collapses messages before leaving edit mode, even in a wide panel.
   await page.locator("#taskDetailToggleFocus").click();
   await page.waitForTimeout(250);
   assert.equal(await page.locator("#inspectorEntityHost [data-messages-body]").isVisible(), true,
     "the column stays open next to the edit form");
   await page.evaluate(() => { document.activeElement?.blur?.(); });
   await page.keyboard.press("Escape");
+  assert.equal((await messageState()).open, "false");
+  assert.ok(await page.locator("#taskDetailDesc").isVisible());
+  await page.keyboard.press("Escape");
   await page.waitForTimeout(300);
   assert.equal(await page.evaluate(() => Boolean(NRCInspector.current())), true, "ESC leaves edit mode, not the panel");
   assert.equal(await page.locator("#taskDetailDesc").count(), 0, "the edit form is closed");
-  assert.equal(await page.locator("#inspectorEntityHost [data-messages-body]").isVisible(), true,
-    "the messages column is untouched by ESC");
+  assert.equal(await page.locator("#inspectorEntityHost [data-messages-body]").isVisible(), false,
+    "the messages column stays closed");
 
   // Narrowing the panel returns to the stacked composition.
   await openTask();
@@ -346,7 +349,7 @@ try {
       panelDisplay: getComputedStyle(host.querySelector(".task-detail-panel")).display,
     };
   });
-  assert.equal(stacked.bodyVisible, false, "the narrow composition closes the block again");
+  assert.equal(stacked.bodyVisible, true, "a fresh selection with comments stays open when narrowed");
   assert.equal(stacked.handle, "none", "the divider only exists in the column composition");
   await page.evaluate(() => { localStorage.removeItem("nrc.record.messagesWidth"); });
   await page.evaluate(() => { document.querySelector(".agenda-panel").style.removeProperty("width"); });
@@ -357,14 +360,13 @@ try {
       await NRCInspector.close();
       await NRCInspector.openEntity({ roomId: 0n, type: "task", id: 412n });
     });
-    await page.locator("#inspectorEntityHost [data-messages-toggle]").click();
     assert.equal((await messageState()).open, "true", `${theme}: the block opens`);
     await page.locator("#inspectorEntityHost [data-messages-toggle]").click();
     assert.equal((await messageState()).open, "false", `${theme}: the block closes`);
   }
 
   assert.deepEqual(errors, [], "no page errors");
-  console.log("PASS: record panel keeps the document surface, renders markdown messages and keeps ENTER for newlines");
+  console.log("PASS: record panel keeps the document surface, renders markdown messages and keeps SHIFT+ENTER for newlines");
 } finally {
   await browser.close();
 }

@@ -1,11 +1,6 @@
 package main
 
-import "core:fmt"
-import "core:mem"
-import "core:os"
-import "core:strings"
 import "core:testing"
-import "core:time"
 import pr "protocol"
 import db "workspace_db"
 
@@ -140,47 +135,8 @@ when NRC_SIMULATION {
 		defer simulation_test_end(&ctx)
 		workspace :: "dm-pool-full-contract"
 
-		dir, dir_err := os.make_directory_temp("", "nrc-dm-pool-", context.allocator)
-		if !testing.expect_value(t, dir_err, nil) do return
-		defer {
-			_ = os.remove_all(dir)
-			delete(dir)
-		}
-		path_str := fmt.aprintf("%s/shard.db", dir); defer delete(path_str)
-		path := strings.clone_to_cstring(path_str); defer delete(path)
-		paths: [LOGICAL_SHARD_COUNT]cstring
-		paths[shard_for_workspace(transmute([]byte)string(workspace))] = path
-		executor, start_err := db.start_executor(
-			paths[:],
-			1,
-			8,
-			mem.Megabyte,
-			4096,
-			ctx.backing,
-			create_databases = true,
-			command_handler = sqlite_execute_command,
-		)
-		if !testing.expect_value(t, start_err, .None) do return
-		defer db.destroy_executor(executor)
-		worker_db_attach(&executor.ports[0])
-		defer {
-			worker_db_begin_shutdown()
-			for len(td.database.pending) > 0 do _ = worker_db_drain()
-			db.join_executor(executor)
-			worker_db_detach()
-		}
-
-		drain_db :: proc(t: ^testing.T, sim: ^Sim_Runtime) {
-			deadline := time.time_add(time.now(), 5 * time.Second)
-			for len(td.database.pending) > 0 {
-				begin_input_turn()
-				begin_presence_batch_wave()
-				_, ok := worker_finish_callback_wave(); testing.expect(t, ok)
-				if len(td.database.pending) > 0 do time.sleep(time.Millisecond)
-				if time.diff(time.now(), deadline) <= 0 do testing.fail_now(t, "timed out waiting for SQLite completion")
-			}
-			testing.expect(t, simulation_test_publish_output(sim))
-		}
+		database := simulation_test_start_db(workspace)
+		defer simulation_test_stop_db(database)
 
 		alice := dm_sim_install(&ctx, 1, workspace, "alice")
 		bob := dm_sim_install(&ctx, 2, workspace, "bob")
@@ -216,7 +172,7 @@ when NRC_SIMULATION {
 		begin_presence_batch_wave()
 		receive_websocket_input(alice, start_ws)
 		td.collect_presence_updates = false
-		drain_db(t, &ctx.sim)
+		simulation_test_drain_db(t, &ctx.sim)
 		nrc_sim_run_all_shutdown_sends(&ctx.sim)
 
 		testing.expect(t, alice.state >= .Will_Close && bob.state >= .Will_Close)
@@ -252,7 +208,7 @@ when NRC_SIMULATION {
 		begin_presence_batch_wave()
 		receive_websocket_input(alice_list, list_ws)
 		td.collect_presence_updates = false
-		drain_db(t, &ctx.sim)
+		simulation_test_drain_db(t, &ctx.sim)
 		nrc_sim_run_all_shutdown_sends(&ctx.sim)
 		testing.expect(t, alice_list.state >= .Will_Close && bystander.state == .Idle)
 		testing.expect(t, nrc_sim_client_has_close_frame(&ctx.sim, alice_list.sock, 1013, "Server too busy"))
@@ -269,7 +225,7 @@ when NRC_SIMULATION {
 		begin_presence_batch_wave()
 		receive_websocket_input(alice_sub, sub_ws)
 		td.collect_presence_updates = false
-		drain_db(t, &ctx.sim)
+		simulation_test_drain_db(t, &ctx.sim)
 		nrc_sim_run_all_shutdown_sends(&ctx.sim)
 		testing.expect(t, alice_sub.state >= .Will_Close && bystander.state == .Idle)
 		testing.expect(t, nrc_sim_client_has_close_frame(&ctx.sim, alice_sub.sock, 1013, "Server too busy"))
@@ -295,7 +251,7 @@ when NRC_SIMULATION {
 		begin_presence_batch_wave()
 		receive_websocket_input(alice2, list2_ws)
 		td.collect_presence_updates = false
-		drain_db(t, &ctx.sim)
+		simulation_test_drain_db(t, &ctx.sim)
 
 		list_payload, has_list := dm_sim_find_payload(&ctx, alice2, .S_DMList)
 		if !testing.expect(t, has_list, "reconnected alice2 must receive S_DMList after pool release") do return
@@ -318,7 +274,7 @@ when NRC_SIMULATION {
 		begin_presence_batch_wave()
 		receive_websocket_input(bob2, sub2_ws)
 		td.collect_presence_updates = false
-		drain_db(t, &ctx.sim)
+		simulation_test_drain_db(t, &ctx.sim)
 		testing.expect(t, sqlite_dm_subscribed(ws, bob2, dm_id))
 		nrc_sim_clear_inboxes(&ctx.sim)
 
@@ -339,12 +295,7 @@ when NRC_SIMULATION {
 		testing.expect(t, bystander.state == .Idle, "bystander must remain healthy throughout")
 	}
 } else {
-	_ :: fmt.aprintf
-	_ :: mem.Megabyte
-	_ :: os.make_directory_temp
-	_ :: strings.clone_to_cstring
 	_ :: testing.expect
-	_ :: time.Second
 	_ :: pr.Opcode
 	_ :: db.Completion
 }

@@ -12,7 +12,11 @@ import run_mutation_audit as audit
 
 
 def failure_log(mutation):
-    return (mutation["failure"] + "\nFinished 1 test in 0.1s. The test failed.\n"
+    finish = ""
+    if mutation["test"].startswith("test_hegel_"):
+        finish = (f"[hegel diag] finish pid=7 caller={mutation['test']} elapsed=0.1s "
+                  "executed=2 interesting=1 passed=false err=Property_Failed\n")
+    return (mutation["failure"] + "\n" + finish + "Finished 1 test in 0.1s. The test failed.\n"
             f" - main.{mutation['test']} \tassertion failed\n")
 
 
@@ -29,6 +33,15 @@ class MutationAuditTests(unittest.TestCase):
                             log.replace("main." + mutation["test"], "main.other_test"),
                             log.replace("Finished 1 test", "Finished 2 tests")]:
                 self.assertNotEqual(audit.classify(1, altered, mutation), "detected")
+
+    def test_hegel_origin_without_completed_property_failure_is_insufficient(self):
+        for mutation in audit.MUTATIONS:
+            if not mutation["test"].startswith("test_hegel_"):
+                continue
+            log = failure_log(mutation)
+            for field, replacement in [("Property_Failed", "Native_Error"), ("interesting=1", "interesting=0"),
+                                       ("caller=", "other="), ("executed=2", "executed=0")]:
+                self.assertEqual(audit.classify(1, log.replace(field, replacement), mutation), "unexpected-failure")
 
     def test_baseline_and_survivor_require_completed_test_counts(self):
         total = len({m["test"] for m in audit.MUTATIONS})
@@ -51,8 +64,13 @@ class MutationAuditTests(unittest.TestCase):
             output = Path(directory) / "output"
             work.mkdir()
             output.mkdir()
+            sources = {}
             for mutation in audit.MUTATIONS:
-                (work / mutation["file"]).write_text(mutation["old"] + "\n")
+                path = work / mutation["file"]
+                sources[path] = sources.get(path, "") + mutation["old"] + "\n"
+            for path, source in sources.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
             results, builds, runs = [], [], []
 
             def execute(command, cwd, log, env, timeout):
@@ -65,12 +83,14 @@ class MutationAuditTests(unittest.TestCase):
                         self.assertEqual(len(selected), len(set(selected)))
                         self.assertEqual(set(selected), {"main." + m["test"] for m in audit.MUTATIONS})
                     else:
-                        target = next(m["test"] for m in audit.MUTATIONS if m["name"] == name)
-                        self.assertEqual(selected, ["main." + target])
+                        target_mutation = next(m for m in audit.MUTATIONS if m["name"] == name)
+                        self.assertEqual(selected, ["main." + target_mutation["test"]])
                     # Exactly one mutation at a time, never contamination from a prior run.
-                    for mutation in audit.MUTATIONS:
-                        expected = mutation["new"] if name == mutation["name"] else mutation["old"]
-                        self.assertEqual((work / mutation["file"]).read_text(), expected + "\n")
+                    for path, source in sources.items():
+                        expected = source
+                        if name != "baseline" and path == work / target_mutation["file"]:
+                            expected = source.replace(target_mutation["old"], target_mutation["new"])
+                        self.assertEqual(path.read_text(), expected)
                     log.write_text("compiler output")
                     return 1 if fault == "build" and name != "baseline" else 0
                 runs.append(cwd)
@@ -98,8 +118,8 @@ class MutationAuditTests(unittest.TestCase):
                         audit.audit(work, output, "odin", {"HEGEL_LIBHEGEL_PATH": "/tmp/pinned-libhegel.so"}, 1, results)
                 else:
                     self.assertEqual(audit.audit(work, output, "odin", {"HEGEL_LIBHEGEL_PATH": "/tmp/pinned-libhegel.so"}, 1, results), fault is None)
-            for mutation in audit.MUTATIONS:
-                self.assertEqual((work / mutation["file"]).read_text(), mutation["old"] + "\n")
+            for path, source in sources.items():
+                self.assertEqual(path.read_text(), source)
             self.assertTrue(all(not run.exists() for run in runs))
             self.assertEqual(len(builds), len(audit.MUTATIONS) + 1 if fault is None else 1 if fault == "baseline" else 2)
             if fault not in ["baseline", "build"]:

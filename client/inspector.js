@@ -737,7 +737,7 @@
       }
       // Leave edit mode before closing, using the editor's guarded VIEW action.
       const leaveEdit = document.querySelector('#inspectorHeader #taskDetailToggleFocus[data-inspector-command="v"], #inspectorHeader #noteDetailToggleView, #inspectorHeader #reminderDetailView') ||
-        (current()?.id !== 0n && entityHost()?.querySelector("#customerCancel, #appointmentCancel"));
+        (current()?.id !== 0n && document.querySelector("#inspectorHeader :is(#customerCancel, #appointmentCancel)"));
       if (leaveEdit) {
         leaveEdit.click();
         return;

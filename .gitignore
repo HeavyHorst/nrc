@@ -41,6 +41,7 @@ benchmark/uwebsockets/uwebsockets-bench-server
 benchmark/uwebsockets/uwebsockets-bench-server.manifest.txt
 /.amp/
 .hegel/
+/test/__pycache__/
 
 # Metrics bot binary
 nrc-metrics/nrc-metrics

@@ -2971,6 +2971,15 @@ function initNotes() {
     window.NRCAssets.setOnNoteChanged(handleNoteChanged);
   }
 
+  // A page reset evicts cached notes before the reply arrives. Without the
+  // cached type, the asset handler only sends the generic deletion event.
+  document.addEventListener("nrc:asset-deleted", ({ detail: { asset, convId, assetId } }) => {
+    if (!asset && (isSelectedNote(convId, assetId) ||
+        (sharedNoteRoute?.convId === convId && sharedNoteRoute.assetId === assetId))) {
+      handleNoteChanged({ convId, assetId }, "deleted");
+    }
+  });
+
   if (window.NRCAssets && window.NRCAssets.addCommentChangeListener) {
     window.NRCAssets.addCommentChangeListener(handleNoteCommentChanged);
   }

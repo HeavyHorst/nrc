@@ -96,33 +96,39 @@ try {
   await page.locator("#noteLinksList").evaluate(el => el.previousElementSibling?.scrollIntoView());
   await page.screenshot({ path: ".amp/in/artifacts/nrc-file-assets-note.png" });
   const previousDetail = await page.locator("#inspectorEntityHost").innerHTML();
-  const readsBeforeReplacement = sent.filter(b => b.readUInt16BE(0) === 33 && b.readBigUInt64BE(10) === BigInt(file)).length;
+  const fileReads = () => sent.filter(b => b.readUInt16BE(0) === 61 && b.readUInt16BE(15) === 1 && b.readBigUInt64BE(17) === BigInt(file)).length;
+  const readsBeforeReplacement = fileReads();
   await page.evaluate(id => {
     NRCAssets.roomAssets.get(0n).delete(BigInt(id));
-    const original = NRCAssets.requestAsset;
-    NRCAssets.requestAsset = (room, id, options) => {
-      NRCAssets.requestAsset = original;
-      window.releaseFileRead = () => original(room, id, options);
-      return 999;
+    const original = NRCAssets.requestAssetsByIds;
+    NRCAssets.requestAssetsByIds = async (room, ids, options) => {
+      if (ids.includes(BigInt(id))) {
+        NRCAssets.requestAssetsByIds = original;
+        await new Promise(resolve => { window.releaseFileRead = resolve; });
+      }
+      return original(room, ids, options);
     };
   }, file);
-  await page.evaluate(({ ids }) => NRCInspector.openEntity({ roomId: BigInt(ids.room), type: "task", id: BigInt(ids.task) }), { ids });
+  await page.evaluate(({ ids }) => { NRCInspector.openEntity({ roomId: BigInt(ids.room), type: "task", id: BigInt(ids.task) }); }, { ids });
   await page.waitForFunction(() => window.releaseFileRead && NRCInspector.isLoading());
   assert.equal(await page.locator("#inspectorEntityHost").innerHTML(), previousDetail, "unknown File does not publish a temporary generic link");
   await page.evaluate(() => { window.releaseFileRead(); delete window.releaseFileRead; });
   await page.waitForFunction(() => document.querySelector(".task-detail-panel .file-assets-row") && !document.querySelector(".task-detail-panel .task-detail-link-item"));
-  assert.equal(sent.filter(b => b.readUInt16BE(0) === 33 && b.readBigUInt64BE(10) === BigInt(file)).length - readsBeforeReplacement, 1, "one GET prepares the File before DOM replacement");
+  assert.equal(fileReads() - readsBeforeReplacement, 1, "one batch prepares the File before DOM replacement");
   await page.evaluate(({ ids }) => NRCInspector.openEntity({ roomId: BigInt(ids.room), type: "note", id: BigInt(ids.note) }), { ids });
   await page.waitForFunction(() => !NRCInspector.isLoading());
   await page.evaluate(id => {
     NRCAssets.roomAssets.get(0n).delete(BigInt(id));
-    window.restoreFileRead = NRCAssets.requestAsset;
-    NRCAssets.requestAsset = (room, id, options) => { queueMicrotask(() => options.onError({ message: "Injected GET failure" })); return 999; };
+    window.restoreFileRead = NRCAssets.requestAssetsByIds;
+    NRCAssets.requestAssetsByIds = async (room, ids, options) => {
+      if (ids.includes(BigInt(id))) throw new Error("Injected GET failure");
+      return window.restoreFileRead(room, ids, options);
+    };
   }, file);
   await page.evaluate(({ ids }) => NRCInspector.openEntity({ roomId: BigInt(ids.room), type: "task", id: BigInt(ids.task) }), { ids });
   await page.waitForFunction(() => document.getElementById("inspectorEntityHost").textContent.includes("Injected GET failure"));
   assert.equal(await page.locator(".task-detail-panel .task-detail-link-delete").count(), 0, "uncached File has no unlink mutation in read-only task");
-  await page.evaluate(() => { NRCAssets.requestAsset = window.restoreFileRead; delete window.restoreFileRead; });
+  await page.evaluate(() => { NRCAssets.requestAssetsByIds = window.restoreFileRead; delete window.restoreFileRead; });
   await page.locator("#inspectorEntityHost").getByRole("button", { name: "RETRY", exact: true }).click();
   await page.waitForFunction(() => document.querySelector(".task-detail-panel .file-assets-row"));
   // The read panel keeps its file ledger behind the FILES register line.

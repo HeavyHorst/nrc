@@ -24,6 +24,41 @@ expiry and the retained-only storage-owner benchmark remain available.
 7. Disk, network, and concurrent workloads use explicit stopwatches because their multi-phase boundaries do not fit a single microbenchmark callback. Their output must state warm/cold cache and durability semantics.
 8. Allocation counts are separate runs with explicit tracking allocators. Do not compare allocator-instrumented timing with normal timing.
 
+## Compare a revision with local changes
+
+On an idle Linux machine, run one of the following commands. The default compares
+HEAD with the [Git-visible working tree](TEST_MATRIX.md#campaign-reports-and-source-replay).
+Use `--base <revision>` to compare with an earlier commit instead.
+
+```bash
+python3 -B test/run_perf_comparison.py --max-rows 1000
+python3 -B test/run_perf_comparison.py --base HEAD~1 --output /tmp/nrc-perf-results
+```
+
+The runner copies the candidate's `benchmark/sqlite` package into both disposable
+trees so they run the same requests and validations. Both revisions must support
+the same benchmark APIs. It builds both binaries sequentially with `-o:speed`, one
+test thread and no memory tracking. Ten pairs of fresh processes alternate which
+revision runs first. Each process creates and warms its own fixtures. No other
+builds or test suites should run during measurement.
+
+By default each process measures 1k, 10k and 100k rows. `--max-rows` includes
+all tiers up to the selected size. The task query reads the newest 32 tasks and
+the batch fetches eight full tasks. Other reads cover the first page of notes
+with tag `hot` (not full-text search), the slice register, two-hop BFS, the first
+stored monitor history snapshot page and the workspace overview. The write case
+reports single-task replacements per second including WAL/FULL commit, excluding
+validation and fixture reset. Fanout has a fixed audience of 1,000 busy subscribers:
+it times enqueueing one shared frame, excluding socket I/O and queue cleanup.
+
+`comparison.csv` and `summary.json` show median and min–max per side. Each sample
+uses elapsed time per operation, or operations per second for writes. Percentages
+compare the two medians. A latency increase or throughput drop of at least 15%
+prints a warning and still exits successfully. Inspect the spread and rerun on a
+quiet host before attributing a difference to code. Failed builds, incorrect
+responses or missing, duplicate or incompatible measurements fail the run.
+The output directory also retains both build logs, raw samples and `source.patch`.
+
 ## SQLite path register
 
 Track production workspace database paths by command and query shape, not by

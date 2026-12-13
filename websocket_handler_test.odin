@@ -13,10 +13,8 @@ import "core:encoding/endian"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
-import "core:mem"
 import "core:mem/virtual"
 import "core:net"
-import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:sys/linux"
@@ -35,11 +33,9 @@ when !NRC_SIMULATION {
 	_ :: bytes.equal
 	_ :: endian.put_u16
 	_ :: json.unmarshal
-	_ :: mem.Megabyte
 	_ :: virtual.arena_init_growing
-	_ :: os.make_directory_temp
 	_ :: sql.OK
-	_ :: db.start_executor
+	_ :: db.open
 }
 
 @(test)
@@ -190,6 +186,7 @@ when NRC_SIMULATION {
 			return msg.correlation_id, err
 		case .S_AssetList:
 			msg, err := pr.parseAssetListMessage(payload)
+			defer delete(msg.assets)
 			return msg.correlation_id, err
 		case .S_AllEdgeList:
 			edges: [1]pr.Edge
@@ -531,15 +528,10 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 		simulation_test_begin(&ctx, 120)
 		defer simulation_test_end(&ctx)
 
-		directory, dir_err := os.make_directory_temp("", "nrc-dispatch-sqlite-", context.allocator)
-		if !testing.expect(t, dir_err == nil) do return
-		defer {os.remove_all(directory); delete(directory)}
-		name := fmt.aprintf("%s/shard.db", directory); defer delete(name)
-		path := strings.clone_to_cstring(name); defer delete(path)
-		paths: [LOGICAL_SHARD_COUNT]cstring
-		paths[shard_for_workspace(transmute([]byte)string("websocket_dispatch"))] = path
+		database := simulation_test_start_db("websocket_dispatch")
+		defer simulation_test_stop_db(database)
 		{
-			store, rc := db.open(path, true)
+			store, rc := db.open(database.path, true)
 			if !testing.expect_value(t, rc, sql.OK) do return
 			defer db.close(&store)
 			testing.expect_value(t, db.begin(&store), sql.OK)
@@ -566,25 +558,6 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 				testing.expect_value(t, sqlite_put_asset(&store, i == 3 ? "foreign" : "websocket_dispatch", &asset, true), sql.OK)
 			}
 			testing.expect_value(t, db.commit(&store), sql.OK)
-		}
-		executor, start_err := db.start_executor(
-			paths[:],
-			1,
-			8,
-			mem.Megabyte,
-			4096,
-			context.allocator,
-			create_databases = true,
-			command_handler = sqlite_execute_command,
-		)
-		if !testing.expect_value(t, start_err, .None) do return
-		defer db.destroy_executor(executor)
-		worker_db_attach(&executor.ports[0])
-		defer {
-			worker_db_begin_shutdown()
-			for len(td.database.pending) > 0 do _ = worker_db_drain()
-			db.join_executor(executor)
-			worker_db_detach()
 		}
 
 		conn := simulation_test_install_client(&ctx.sim, 0, "websocket_dispatch", "dispatcher")
@@ -620,12 +593,7 @@ test_valid_websocket_protocol_dispatch :: proc(t: ^testing.T) {
 			testing.expectf(t, !closed, "case %d (%s) should keep connection open", case_index, test_case.name)
 			testing.expectf(t, processed == len(frame), "case %d (%s) should consume its frame", case_index, test_case.name)
 			delete(frame)
-			for attempt := 0; len(td.database.pending) > 0 && attempt < 5000; attempt += 1 {
-				_ = worker_db_drain()
-				if len(td.database.pending) > 0 do time.sleep(time.Millisecond)
-			}
-			testing.expect_value(t, len(td.database.pending), 0)
-			nrc_sim_run_all_send_completions(&ctx.sim)
+			simulation_test_drain_db(t, &ctx.sim)
 
 			testing.expectf(
 				t,

@@ -57,13 +57,19 @@ try {
   const sliceResult = await page.evaluate(() => ({
     tasks: document.querySelectorAll("#sliceRecord [data-member-task]").length,
     notes: NRCSlices.getState().notes.assets.length,
-    requests: batchWire.filter(view => [26, 33, 60, 61].includes(view.getUint16(0))).map(view => view.getUint16(0)).sort(),
+    requests: batchWire.filter(view => [26, 33, 60, 61].includes(view.getUint16(0))).map(view => {
+      const code = view.getUint16(0);
+      if (code !== 61) return [code];
+      const full = view.getUint8(14);
+      return [code, full, view.getUint16(15), view.getBigUint64(17) === batchExpected.sliceId];
+    }).sort(),
     previewsOnly: NRCSlices.getState().notes.assets.every(asset => asset.payload == null),
   }));
   assert.equal(sliceResult.tasks, 35);
   assert.equal(sliceResult.notes, 10);
   assert.equal(sliceResult.previewsOnly, true);
-  assert.deepEqual(sliceResult.requests, [33, 60, 61]);
+  // The slice itself uses a full ID batch; member notes need previews only.
+  assert.deepEqual(sliceResult.requests, [[60], [61, 0, 10, false], [61, 1, 1, true]]);
   // Opening a note still loads its full body after preview-only hydration.
   const payload = await page.evaluate(async () => {
     const [note] = await NRCAssets.requestAssetsByIds(0n, [batchExpected.noteId], { fullContent: true });

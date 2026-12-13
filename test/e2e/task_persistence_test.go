@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -93,6 +94,78 @@ with sqlite3.connect(path) as db:
 				t.Fatalf("recovered rows: %v\n%s", err, out)
 			}
 		})
+	}
+}
+
+func TestShutdownDrainsPendingTaskCommit(t *testing.T) {
+	const workspace = "task-shutdown"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data", "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", xxhash.Sum64String(workspace)%256), "workspace.sqlite3")
+	arm, reached := filepath.Join(dir, "arm"), filepath.Join(dir, "reached")
+	server := startServerInWorkDirWithEnv(t, dir, map[string]string{
+		"NRC_THREAD_COUNT": "2", "LD_PRELOAD": buildCommitFault(t), "NRC_TEST_COMMIT_KIND": "task",
+		"NRC_TEST_COMMIT_DB": path, "NRC_TEST_COMMIT_ARM": arm, "NRC_TEST_COMMIT_REACHED": reached,
+	})
+	t.Cleanup(func() { server.killAndWait(t) })
+	connect := func(name string) *websocket.Conn {
+		t.Helper()
+		c, err := dialNamedFaultCampaignClient(serverPort, workspace, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	writer := connect("writer")
+	control, err := createFaultCampaignTask(writer, "acknowledged", "", 1, "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := connect("reader")
+	if err := os.WriteFile(arm, []byte("drain"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sendProtocolMessage(writer, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(protocol.WorkspaceDataConvID, "commit candidate", "", 1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	waitForCommitBoundary(t, reached, "drain")
+	for i := uint32(1); i <= 8; i++ {
+		if err := sendProtocolMessage(reader, protocol.C_GetTasks, protocol.EncodeGetTasksWithCorrelation(protocol.WorkspaceDataConvID, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := server.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	// Observe shutdown on the network before allowing the outstanding write to finish.
+	for _, c := range []*websocket.Conn{writer, reader} {
+		if err := awaitFaultCampaignDisconnect(c, "shutdown"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(reached); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.waitForShutdown(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := startServerInWorkDir(t, dir)
+	t.Cleanup(func() { restarted.stop(t) })
+	tasks, err := listFaultCampaignTasks(connect("writer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acknowledged, pending int
+	for _, task := range tasks {
+		if task.ID == control.ID && task.Title == "acknowledged" {
+			acknowledged++
+		}
+		if task.ID != control.ID && task.Title == "commit candidate" {
+			pending++
+		}
+	}
+	if len(tasks) != 2 || acknowledged != 1 || pending != 1 {
+		t.Fatalf("expected acknowledged and pending tasks after shutdown: %+v", tasks)
 	}
 }
 

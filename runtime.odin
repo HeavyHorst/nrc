@@ -17,8 +17,16 @@ import nbio_raw "nbio"
 import nbio "nbio/poly"
 import "persistence"
 import "storage_io"
+import db "workspace_db"
 
 NRC_SIMULATION :: #config(NRC_SIMULATION, false)
+
+nrc_db_receive :: #force_inline proc(port: ^db.Worker_Port) -> (^db.Completion, bool) {
+	when NRC_SIMULATION {
+		if nrc_sim_runtime != nil do return nrc_sim_db_receive(nrc_sim_runtime, port)
+	}
+	return db.receive(port)
+}
 
 nrc_time_now :: #force_inline proc() -> time.Time {
 	when NRC_SIMULATION {

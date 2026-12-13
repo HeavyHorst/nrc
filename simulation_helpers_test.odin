@@ -9,7 +9,10 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
+import "core:os"
+import "core:strings"
 import "core:sys/linux"
 import "core:testing"
 import "core:time"
@@ -20,11 +23,16 @@ import nbio "nbio/poly"
 import pr "protocol"
 import "storage_io"
 import tlsf "vendor/tlsf"
+import db "workspace_db"
 
 when !NRC_SIMULATION {
 	_ :: bytes.equal
 	_ :: fmt.eprintf
 	_ :: log.nil_logger
+	_ :: mem.Megabyte
+	_ :: os.make_directory_temp
+	_ :: strings.clone_to_cstring
+	_ :: db.start_executor
 	_ :: net.TCP_Socket
 	_ :: runtime.Allocator{}
 	_ :: linux.Errno
@@ -120,6 +128,7 @@ when NRC_SIMULATION {
 	}
 
 	sim_worker_transport_quiescence_reason :: proc(handles: []Connection_Handle, baseline: Sim_Quiescence_Baseline) -> string {
+		if len(td.database.pending) != 0 do return "worker SQLite work remains"
 		if presence_gate_closed() || td.presence_parked.count != 0 {
 			return "worker fanout or presence work remains"
 		}
@@ -322,6 +331,166 @@ when NRC_SIMULATION {
 		td.spool = byte_pool.init_buffer_pool(worker_heap_allocator(&ctx.heap))
 		assert(td.spool != nil)
 		nrc_sim_runtime_init(&ctx.sim)
+	}
+
+	Sim_Test_DB :: struct {
+		dir: string,
+		path: cstring,
+		shard: int,
+	}
+
+	simulation_test_start_db :: proc(workspace: string, handler: db.Command_Handler = sqlite_execute_command) -> Sim_Test_DB {
+		dir, err := os.make_directory_temp("", "nrc-sim-db-", context.allocator)
+		assert(err == nil)
+		name := fmt.aprintf("%s/shard.db", dir); defer delete(name)
+		path := strings.clone_to_cstring(name); defer delete(path)
+		shard := int(shard_for_workspace(transmute([]byte)workspace))
+		paths: [LOGICAL_SHARD_COUNT]cstring
+		paths[shard] = path
+		executor, start_err := db.start_executor(
+			paths[:], 1, 8, mem.Megabyte, 4096, worker_backing_allocator(), create_databases = true, command_handler = handler,
+		)
+		assert(start_err == .None)
+		worker_db_attach(&executor.ports[0])
+		append(&nrc_sim_runtime.world.db_workers, td.thread_index)
+		return {dir, executor.paths[shard], shard}
+	}
+
+	simulation_test_stop_db :: proc(database: Sim_Test_DB) {
+		executor := td.database.port.executor
+		worker_db_begin_shutdown()
+		for len(td.database.pending) > 0 do _ = worker_db_drain()
+		db.join_executor(executor)
+		worker_db_detach()
+		for worker, i in nrc_sim_runtime.world.db_workers {
+			if worker == td.thread_index {
+				ordered_remove(&nrc_sim_runtime.world.db_workers, i)
+				break
+			}
+		}
+		db.destroy_executor(executor)
+		os.remove_all(database.dir)
+		delete(database.dir)
+	}
+
+	// Wait only for the real executor. No virtual time passes and no worker
+	// callbacks run until the driver selects the captured event.
+	simulation_test_capture_db :: proc(t: ^testing.T, sim: ^Sim_Runtime) -> u64 {
+		assert(len(td.database.pending) > 0 && nrc_sim_db_event_index(&sim.world) < 0)
+		for {
+			if id := nrc_sim_capture_db_completion(sim); id != 0 do return id
+			fds := [1]linux.Poll_Fd{{fd = worker_db_wake_fd(), events = {.IN}}}
+			ready, err := linux.poll(fds[:], 5000)
+			if err == .EINTR do continue
+			if err != .NONE || ready != 1 do testing.fail_now(t, "SQLite completion did not reach the worker")
+		}
+	}
+
+	simulation_test_drain_db :: proc(t: ^testing.T, sim: ^Sim_Runtime) {
+		for len(td.database.pending) > 0 {
+			_ = simulation_test_capture_db(t, sim)
+			if !sim_world_dispatch_event(&sim.world, nrc_sim_db_event_index(&sim.world)) do testing.fail_now(t, "SQLite dispatch failed")
+		}
+		testing.expect(t, simulation_test_publish_output(sim))
+	}
+
+	@(test)
+	test_simulation_db_completion_reports_failed_wave :: proc(t: ^testing.T) {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		database := simulation_test_start_db("sim-wave")
+		defer simulation_test_stop_db(database)
+		c := simulation_test_install_client(&ctx.sim, 0, "sim-wave", "alice", true)
+		ctx.conns[0] = c
+		worker_db_test_count = 0
+		get := db.Request{operation = .Get_Task, shard = database.shard, task_id = 7}
+		if !testing.expect(t, worker_db_submit(c, get, 73, worker_db_test_callback)) do return
+		_ = simulation_test_capture_db(t, &ctx.sim)
+		// A disabled store cannot publish a ready seal at the end of the wave.
+		store := Message_Store{seal_phase = .Ready}
+		retained_message_schedule_store_flush(&store)
+		previous_logger := context.logger
+		context.logger = log.nil_logger()
+		ok := sim_world_run_next_event(&ctx.sim.world)
+		context.logger = previous_logger
+		testing.expect(t, !ok, "SQLite dispatch hid a failed retained write wave")
+		testing.expect(t, store.poisoned && !store.write_batch_pending)
+		testing.expect_value(t, worker_db_test_count, 1)
+		testing.expect_value(t, td.database.port.in_flight, 0)
+	}
+
+	@(test)
+	test_simulation_db_completion_order_and_discard :: proc(t: ^testing.T) {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		database := simulation_test_start_db("sim-order", worker_db_test_spool_command)
+		defer simulation_test_stop_db(database)
+		c := simulation_test_install_client(&ctx.sim, 0, "sim-order", "alice", true)
+		ctx.conns[0] = c
+		world := &ctx.sim.world
+		port := td.database.port
+		worker_db_test_count = 0
+		get := db.Request{operation = .Get_Task, shard = database.shard, task_id = 7}
+		for correlation in ([2]u32{73, 19}) do testing.expect(t, worker_db_submit(c, get, correlation, worker_db_test_callback))
+		before := world.now
+		id := simulation_test_capture_db(t, &ctx.sim)
+		testing.expect_value(t, port.in_flight, 2)
+		testing.expect_value(t, world.now, before)
+		testing.expect_value(t, nrc_sim_capture_db_completion(&ctx.sim), u64(0))
+		testing.expect(t, !sim_world_dispatch_callback_wave(world, []u64{id}))
+		testing.expect(t, !worker_db_drain())
+		testing.expect_value(t, sim_worker_quiescence_reason(nil, {}), "worker SQLite work remains")
+		testing.expect_value(t, worker_db_test_count, 0)
+		testing.expect(t, sim_world_run_next_event(world))
+		testing.expect_value(t, worker_db_test_count, 1)
+		testing.expect_value(t, worker_db_test_results[0].correlation, u32(73))
+		testing.expect(t, port.in_flight == 1 && port.charged_bytes > 0)
+		simulation_test_drain_db(t, &ctx.sim)
+		testing.expect_value(t, worker_db_test_count, 2)
+		testing.expect_value(t, worker_db_test_results[1].correlation, u32(19))
+
+		// Cancelling the first spool chunk must return it to the executor and
+		// consume the suffix without invoking the callback on a partial result.
+		stream := db.Request{operation = .Command, shard = database.shard, opcode = .C_QueryTasks}
+		testing.expect(t, worker_db_submit(c, stream, 41, worker_db_test_callback))
+		chunk := simulation_test_capture_db(t, &ctx.sim)
+		testing.expect(t, sim_world_cancel_event(world, chunk))
+		testing.expect(t, port.in_flight == 1 && len(td.database.pending) == 1)
+		simulation_test_drain_db(t, &ctx.sim)
+		testing.expect_value(t, worker_db_test_count, 2)
+
+		testing.expect(t, worker_db_submit(c, get, 42, worker_db_test_callback))
+		testing.expect(t, worker_db_submit(c, get, 43, worker_db_test_callback))
+		_ = simulation_test_capture_db(t, &ctx.sim)
+		sim_world_crash(world)
+		testing.expect(t, sim_world_run_next_event(world))
+		testing.expect_value(t, port.in_flight, 1)
+		simulation_test_drain_db(t, &ctx.sim)
+		testing.expect_value(t, worker_db_test_count, 2)
+		testing.expect(t, port.in_flight == 0 && port.charged_bytes == 0 && len(td.database.pending) == 0)
+	}
+
+	@(test)
+	test_simulation_db_shutdown_with_held_result :: proc(t: ^testing.T) {
+		ctx: Sim_Test_Context
+		simulation_test_begin(&ctx)
+		defer simulation_test_end(&ctx)
+		database := simulation_test_start_db("sim-shutdown")
+		defer simulation_test_stop_db(database)
+		c := simulation_test_install_client(&ctx.sim, 0, "sim-shutdown", "alice", true)
+		ctx.conns[0] = c
+		worker_db_test_count = 0
+		get := db.Request{operation = .Get_Task, shard = database.shard, task_id = 1}
+		testing.expect(t, worker_db_submit(c, get, 51, worker_db_test_callback))
+		_ = simulation_test_capture_db(t, &ctx.sim)
+		worker_db_begin_shutdown()
+		testing.expect(t, worker_db_drain())
+		testing.expect_value(t, worker_db_test_count, 1)
+		testing.expect(t, worker_db_test_results[0].handle == {} && worker_db_test_results[0].correlation == 51)
+		testing.expect_value(t, sim_world_event_count(&ctx.sim.world, .DB_Completion), 0)
+		testing.expect(t, len(td.database.pending) == 0 && td.database.port.in_flight == 0 && td.database.port.charged_bytes == 0)
 	}
 
 	// Handler equivalence tests explicitly cross the durability boundary before

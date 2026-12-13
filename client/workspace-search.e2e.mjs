@@ -13,7 +13,7 @@ let response = { results: [] }, fail = false, release;
 const hit = (type, id, title, assetType) => ({
   entity: { workspace: "search-demo", type, id, conv_id: "0" },
   preview: title, payload: "Prepare the customer onboarding package and first meeting.",
-  metadata: type === "task" ? { task: { status: 1, project: "Launch", assignee: "Rene" } }
+  metadata: type === "task" ? { task: { status: 1, project: "Launch", assignee: "Alex" } }
     : { asset_type: assetType, attachments: [{ filename: "onboarding.pdf", status: "indexed" }] },
 });
 const mixed = { results: [hit("task", "184", "Prepare onboarding pack"), hit("asset", "184", "Onboarding guide", 3), hit("asset", "29", "Kickoff notes", 5), hit("asset", "31", "Meeting document", 2)] };
@@ -89,19 +89,27 @@ try {
   assert.match(await page.locator("#workspaceSearchStatus").textContent(), /Chat and DMs are not indexed/);
   await page.evaluate(() => {
     window.exactReads = [];
-    NRCTasks.requestTask = (room, id, options) => options.onSuccess({ task: {
-      id, convId: room, title: "Exact onboarding task", description: "Authoritative task body",
-      status: 1, priority: 128, color: 0, assignee: "Rene", project: "Launch", createdBy: "Rene",
-      createdAt: 1791374400000000000n, updatedAt: 1791374400000000000n,
-      dueAt: 0n, blockedBy: 0n, completedAt: 0n, completedBy: "", externalRef: "", attachments: [],
-    } });
+    NRCTasks.requestTask = (room, id, options) => {
+      const task = {
+        id, convId: room, title: "Exact onboarding task", description: "Authoritative task body",
+        status: 1, priority: 128, color: 0, assignee: "Alex", project: "Launch", createdBy: "Alex",
+        createdAt: 1791374400000000000n, updatedAt: 1791374400000000000n,
+        dueAt: 0n, blockedBy: 0n, completedAt: 0n, completedBy: "", externalRef: "", attachments: [],
+      };
+      if (!NRCTasks.roomTasks.has(room)) NRCTasks.roomTasks.set(room, new Map());
+      NRCTasks.roomTasks.get(room).set(id, task);
+      options.onSuccess({ task });
+    };
     NRCAssets.requestAsset = (room, id, options) => {
       window.exactReads.push(`${room}:${id}`);
-      options.onSuccess({ asset: { assetId: id, convId: room, assetType: id === 29n ? 5 : id === 31n ? 2 : 3,
-        createdBy: "Rene", createdAt: 1791374400000000000n, updatedAt: 1791374400000000000n,
+      const asset = { assetId: id, convId: room, assetType: id === 29n ? 5 : id === 31n ? 2 : 3,
+        createdBy: "Alex", createdAt: 1791374400000000000n, updatedAt: 1791374400000000000n,
         preview: id === 29n ? JSON.stringify({ version: 1, title: "Exact kickoff notes" }) : "Onboarding guide",
         payload: id === 29n ? "Authoritative note body" : JSON.stringify({ version: 1, type: "file", title: "Onboarding guide", description: "Exact record read, not search payload", category: "Operations", tags: [] }),
-        attachments: [{ fileId: "att_0123456789abcdef0123456789abcdef", filename: window.downloadOnly ? "source.zip" : "onboarding.pdf", mimeType: window.downloadOnly ? "application/zip" : "application/pdf", size: 4096 }] } });
+        attachments: [{ fileId: "att_0123456789abcdef0123456789abcdef", filename: window.downloadOnly ? "source.zip" : "onboarding.pdf", mimeType: window.downloadOnly ? "application/zip" : "application/pdf", size: 4096 }] };
+      if (!NRCAssets.roomAssets.has(room)) NRCAssets.roomAssets.set(room, new Map());
+      NRCAssets.roomAssets.get(room).set(id, asset);
+      options.onSuccess({ asset });
     };
     NRCWorkspaceSearch.onReconnect(); // Exact-read transport fixture is ready.
   });

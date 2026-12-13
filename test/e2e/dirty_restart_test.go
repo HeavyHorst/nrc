@@ -1,8 +1,12 @@
 package e2e
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -11,6 +15,324 @@ import (
 	"github.com/gorilla/websocket"
 	protocol "github.com/heavyhorst/nrc/protocol-go"
 )
+
+// Keep one model across process lifetimes. A deleted task leaves the live set
+// but its ID and history must survive every subsequent recovery.
+type recoveryModel struct {
+	tasks              []protocol.Task
+	used               map[uint64]bool
+	history            [][3]string
+	assets             []protocol.Asset
+	edges              []protocol.Edge
+	slice, company, dm uint64
+	monitor            protocol.MonitorState
+	value              float64
+}
+
+func (m *recoveryModel) record(t *testing.T, task protocol.Task, action string) {
+	t.Helper()
+	if action == "created" {
+		if m.used[task.ID] {
+			t.Fatalf("reused task ID %d", task.ID)
+		}
+		m.used[task.ID] = true
+	}
+	m.history = append(m.history, [3]string{fmt.Sprint(task.ID), action, task.Title})
+}
+
+func (m *recoveryModel) addAsset(t *testing.T, c *websocket.Conn, kind uint16, preview, payload string) protocol.Asset {
+	t.Helper()
+	if err := sendProtocolMessage(c, protocol.C_CreateAsset, protocol.EncodeCreateAsset(faultCampaignRoomID, kind, protocol.ParentTypeNone, 0, preview, payload)); err != nil {
+		t.Fatal(err)
+	}
+	created, err := protocol.DecodeAssetCreated(mustReadUntilOpcode(t, c, protocol.S_AssetCreated, 12))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateFaultCampaignAssetCreation(created.Asset, kind, protocol.ParentTypeNone, 0, preview, payload); err != nil {
+		t.Fatal(err)
+	}
+	m.assets = append(m.assets, created.Asset)
+	return created.Asset
+}
+
+func (m *recoveryModel) seedRecords(t *testing.T, c *websocket.Conn, workspace string) {
+	t.Helper()
+	m.slice = m.addAsset(t, c, protocol.AssetTypeSlice, `{"version":1,"name":"Recovery","closed":false}`, "").AssetID
+	m.company = m.addAsset(t, c, protocol.AssetTypeCustomerCompany, `{"version":1,"title":"Acme"}`, "").AssetID
+	contact := m.addAsset(t, c, protocol.AssetTypeCustomerContact, `{"version":1,"title":"Ada"}`, "")
+	m.addMember(t, c, contact.AssetID, m.company)
+	monitor := m.addAsset(t, c, protocol.AssetTypeMonitor, `{"version":1,"name":"Disk","evaluator":"outside-in-client","enabled":true,"interval_ns":60000000000,"timeout_ns":10000000000,"failures":2,"recoveries":2,"missing":3}`, `{"kind":"tcp"}`)
+	m.monitor = protocol.MonitorState{MonitorID: monitor.AssetID, Revision: monitor.UpdatedAt, CorrelationID: 81}
+	peer, err := dialNamedFaultCampaignClient(serverPort, workspace, "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := sendProtocolMessage(c, protocol.C_StartDM, protocol.EncodeStartDMWithCorrelation("bob", 82)); err != nil {
+		t.Fatal(err)
+	}
+	dm, err := protocol.DecodeDMStarted(mustReadUntilOpcode(t, c, protocol.S_DMStarted, 12))
+	if err != nil || dm.ConvID == 0 || dm.Username != "bob" || dm.CorrelationID != 82 {
+		t.Fatalf("start DM: %+v %v", dm, err)
+	}
+	m.dm = dm.ConvID
+}
+
+func (m *recoveryModel) addMember(t *testing.T, c *websocket.Conn, source, target uint64) {
+	t.Helper()
+	edge := createSliceMemberEdge(t, c, protocol.TargetTypeAsset, source, target)
+	if err := validateFaultCampaignEdgeCreation(edge, source, target, protocol.RelationMemberOf); err != nil {
+		t.Fatal(err)
+	}
+	m.edges = append(m.edges, edge)
+}
+
+func (m *recoveryModel) writeRound(t *testing.T, c *websocket.Conn, seed int64, rng *rand.Rand, first, count int) {
+	t.Helper()
+	for step := first; step < first+count; step++ {
+		next, op, err := applyConfirmedFaultCampaignMutation(c, m.tasks, rng, seed, step, faultCampaignKillRace)
+		if err != nil {
+			t.Fatalf("step %d %s: %v", step, op, err)
+		}
+		switch op {
+		case "create":
+			m.record(t, next[len(next)-1], "created")
+		case "update":
+			for i, task := range next {
+				if task.Title != m.tasks[i].Title {
+					m.record(t, task, "updated")
+				}
+			}
+		case "delete":
+			for i, task := range m.tasks {
+				if i == len(next) || next[i].ID != task.ID {
+					m.record(t, task, "deleted")
+					break
+				}
+			}
+		}
+		m.tasks = next
+	}
+	title := fmt.Sprintf("recovery-note-%d", first)
+	note := m.addAsset(t, c, protocol.AssetTypeNote, title, title+"-payload")
+	m.addMember(t, c, note.AssetID, m.slice)
+	// A rejected reverse duplicate must leave neither a second edge nor history.
+	if err := sendProtocolMessage(c, protocol.C_CreateEdge, protocol.EncodeCreateEdgeWithCorrelation(faultCampaignRoomID, protocol.TargetTypeAsset, m.slice, protocol.TargetTypeAsset, note.AssetID, protocol.RelationMemberOf, 83)); err != nil {
+		t.Fatal(err)
+	}
+	mustReadErrorResponse(t, c, protocol.C_CreateEdge, 83)
+	m.applyObservation(t, c, float64(first)+0.75)
+}
+
+func (m *recoveryModel) applyObservation(t *testing.T, c *websocket.Conn, value float64) {
+	t.Helper()
+	run := protocol.ApplyMonitorRun{
+		CorrelationID: 84, MonitorID: m.monitor.MonitorID, Revision: m.monitor.Revision, Sequence: m.monitor.Sequence + 1,
+		Observations: []protocol.MonitorObservation{{Identity: "disk", Value: value}},
+	}
+	wire, err := protocol.EncodeApplyMonitorRun(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteMessage(websocket.BinaryMessage, wire); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := protocol.DecodeMonitorRunApplied(mustReadUntilOpcode(t, c, protocol.S_MonitorRunApplied, 12))
+	if err != nil || receipt.Replayed || receipt.Sequence != run.Sequence || receipt.MonitorID != run.MonitorID || receipt.CorrelationID != run.CorrelationID {
+		t.Fatalf("monitor receipt: %+v %v", receipt, err)
+	}
+	m.monitor.Sequence = run.Sequence
+	m.value = run.Observations[0].Value
+}
+
+func (m *recoveryModel) checkTasks(t *testing.T, c *websocket.Conn, phase string) {
+	t.Helper()
+	tasks, err := listFaultCampaignTasks(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if phase == "before" || phase == "after" {
+		// The client never saw a receipt. The observed COMMIT boundary, not
+		// the recovered database, decides whether the candidate must exist.
+		candidate, found, err := resolveFaultCampaignCreate(tasks, faultCampaignCreate{title: "commit candidate", priority: 1})
+		if err != nil || found != (phase == "after") {
+			t.Fatalf("%s COMMIT: found=%v err=%v", phase, found, err)
+		}
+		if found {
+			m.record(t, candidate, "created")
+			m.tasks = append(m.tasks, candidate)
+		}
+	}
+	if err := checkFaultCampaignModel(tasks, m.tasks); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (m *recoveryModel) checkProjections(t *testing.T, c *websocket.Conn) {
+	t.Helper()
+	assets, err := listFaultCampaignAssets(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFaultCampaignAssets(assets, m.assets); err != nil {
+		t.Fatal(err)
+	}
+	edges, err := listFaultCampaignEdges(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFaultCampaignEdges(edges, m.edges); err != nil {
+		t.Fatal(err)
+	}
+	slices := listSlices(t, c, protocol.SliceQuery{IncludeClosed: true, Limit: 10}, 85)
+	slice := sliceByID(t, slices, m.slice)
+	if slices.TotalCount != 1 || int(slice.Notes) != len(m.edges)-1 || slice.MemberCount() != uint32(slice.Notes) {
+		t.Fatalf("slice projection: %+v", slices)
+	}
+	query, err := protocol.EncodeSearchCustomers(faultCampaignRoomID, 1, 0, false, "Ada", 86)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sendProtocolMessage(c, protocol.C_SearchCustomers, query); err != nil {
+		t.Fatal(err)
+	}
+	page, err := protocol.DecodeCustomerSearchPage(mustReadUntilOpcode(t, c, protocol.S_CustomerSearchPage, 12))
+	if err != nil || page.TotalCount != 1 || len(page.Assets) != 1 || page.Assets[0].AssetID != m.company {
+		t.Fatalf("contact search: %+v %v", page, err)
+	}
+	if err := sendProtocolMessage(c, protocol.C_ListDMs, protocol.EncodeListDMsWithCorrelation(87)); err != nil {
+		t.Fatal(err)
+	}
+	dms, err := protocol.DecodeDMList(mustReadUntilOpcode(t, c, protocol.S_DMList, 12))
+	if err != nil || len(dms.Entries) != 1 || dms.Entries[0].ConvID != m.dm || dms.Entries[0].Username != "bob" {
+		t.Fatalf("DM list: %+v %v", dms, err)
+	}
+	wire, err := protocol.EncodeGetMonitorState(m.monitor.MonitorID, m.monitor.CorrelationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteMessage(websocket.BinaryMessage, wire); err != nil {
+		t.Fatal(err)
+	}
+	state, err := protocol.DecodeMonitorState(mustReadUntilOpcode(t, c, protocol.S_MonitorState, 12))
+	if err != nil || state != m.monitor {
+		t.Fatalf("monitor state: got %+v want %+v err=%v", state, m.monitor, err)
+	}
+}
+
+func (m *recoveryModel) checkStorage(t *testing.T, path, workspace string) {
+	t.Helper()
+	var memberships [][4]string
+	for _, e := range m.edges {
+		memberships = append(memberships, [4]string{fmt.Sprint(e.EdgeID), "created", fmt.Sprint(e.SourceID), fmt.Sprint(e.TargetID)})
+	}
+	history, err := json.Marshal([]any{m.history, memberships})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := exec.Command("python3", "-I", "-c", `
+import json, sqlite3, struct, sys
+path, workspace, monitor, sequence, value = sys.argv[1:]
+with sqlite3.connect('file:' + path + '?mode=ro', uri=True) as db:
+    integrity = db.execute('PRAGMA integrity_check').fetchall()
+    assert integrity == [('ok',)], integrity
+    assert not db.execute('PRAGMA foreign_key_check').fetchall()
+    rows = db.execute('SELECT monitor_id, identity, sequence, value_bits FROM monitor_instances WHERE workspace=?', (workspace.encode(),)).fetchall()
+    assert rows == [(int(monitor).to_bytes(8, 'big'), b'disk', int(sequence).to_bytes(8, 'big'), struct.pack('>d', float(value)))], rows
+    actual, memberships = [], []
+    for row, in db.execute('SELECT body FROM history WHERE workspace=? ORDER BY id', (workspace.encode(),)):
+        event = json.loads(row)
+        if event['entityType'] == 'task':
+            actual.append([event['entityId'], event['action'], event['entityLabel']])
+        if event['entityType'] == 'edge':
+            memberships.append([event['entityId'], event['action'], event['sourceId'], event['targetId']])
+    expected, edges = json.load(sys.stdin)
+    assert actual == expected, (actual, expected)
+    assert memberships == edges, (memberships, edges)
+`, path, workspace, fmt.Sprint(m.monitor.MonitorID), fmt.Sprint(m.monitor.Sequence), fmt.Sprint(m.value))
+	check.Stdin = bytes.NewReader(history)
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("recovered storage: %v\n%s", err, out)
+	}
+}
+
+func TestRepeatedCrashRecovery(t *testing.T) {
+	const workspace = "recovery-campaign"
+	seed := faultCampaignSeed(t)
+	t.Logf("NRC_FAULT_CAMPAIGN_SEED=%d shard=%d", seed, xxhash.Sum64String(workspace)%256)
+	rng := rand.New(rand.NewSource(seed))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data", "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", xxhash.Sum64String(workspace)%256), "workspace.sqlite3")
+	arm, reached := filepath.Join(dir, "arm"), filepath.Join(dir, "reached")
+	lib := buildCommitFault(t)
+	model := recoveryModel{used: make(map[uint64]bool)}
+	var server *serverProcess
+	t.Cleanup(func() { server.killAndWait(t) })
+	previous, step := "", 0
+	for _, round := range []struct {
+		workers, phase string
+		writes         int
+	}{
+		// Shard 82 moves through owners 0, 1, 2 and back to 0.
+		{"1", "before", 92}, {"3", "after", 4}, {"4", "acknowledged", 8}, {"1", "", 4},
+	} {
+		t.Logf("workers=%s recovered=%s next=%s step=%d", round.workers, previous, round.phase, step)
+		server = startServerInWorkDirWithEnv(t, dir, map[string]string{
+			"NRC_THREAD_COUNT": round.workers, "LD_PRELOAD": lib, "NRC_TEST_COMMIT_KIND": "task",
+			"NRC_TEST_COMMIT_DB": path, "NRC_TEST_COMMIT_ARM": arm, "NRC_TEST_COMMIT_REACHED": reached,
+		})
+		c, err := dialFaultCampaignClient(serverPort, workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		if previous == "" {
+			model.seedRecords(t, c, workspace)
+		} else {
+			model.checkTasks(t, c, previous)
+			model.checkStorage(t, path, workspace)
+			// On the first restart, resume writes before loading the other views.
+			if previous != "before" {
+				model.checkProjections(t, c)
+			}
+		}
+		model.writeRound(t, c, seed, rng, step, round.writes)
+		step += round.writes
+		if round.phase == "" {
+			model.checkTasks(t, c, "final")
+			model.checkProjections(t, c)
+			model.checkStorage(t, path, workspace)
+			c.Close()
+			server.stop(t)
+			return
+		}
+		if round.phase != "acknowledged" {
+			if err := os.WriteFile(arm, []byte(round.phase), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := sendProtocolMessage(c, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(faultCampaignRoomID, "commit candidate", "", 1, 88)); err != nil {
+				t.Fatal(err)
+			}
+			waitForCommitBoundary(t, reached, round.phase)
+		}
+		server.killAndWait(t)
+		for {
+			msg, err := readFaultCampaignMessage(c)
+			if websocket.IsCloseError(err, websocket.CloseAbnormalClosure) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if msg.Opcode == protocol.S_TaskCreated || msg.Opcode == protocol.S_TaskListResponse || msg.Opcode == protocol.S_ErrorResponse {
+				t.Fatalf("unexpected reply at %s: %+v", round.phase, msg)
+			}
+		}
+		c.Close()
+		previous = round.phase
+	}
+}
 
 func TestDirtyRestartRecoversKernelAcceptedTaskAssetEdgeState(t *testing.T) {
 	serverWorkDir := t.TempDir()

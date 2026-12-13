@@ -21,12 +21,14 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(len(campaign.TESTS), len(set(campaign.TESTS)))
         self.assertEqual(set(campaign.TESTS) - declared, set(), "stale Hegel campaign selection")
 
-    def exercise(self, output, codes, wrong_seed=False, seconds=900, finish_fault=None, untracked=b""):
+    def exercise(self, output, codes, wrong_seed=False, seconds=900, finish_fault=None):
         builds, seeds, workdirs = [], [], []
         processes = []
 
         def run(command, **kwargs):
             if command[1] == "build":
+                self.assertNotEqual(kwargs["cwd"], campaign.ROOT)
+                self.assertEqual(command[2], str(kwargs["cwd"]))
                 builds.append(command)
                 return subprocess.CompletedProcess(command, 0)
             work = kwargs["cwd"]
@@ -62,10 +64,10 @@ class CampaignTests(unittest.TestCase):
         args = ["campaign", "--runs", str(len(codes)), "--seed", "91", "--output", str(output),
                 "--seconds", str(seconds)]
         with patch.object(sys, "argv", args), \
+                patch("campaign_report.snapshot", return_value=("commit", "tree")), \
                 patch.object(campaign.subprocess, "check_output", side_effect=lambda command, **kw:
                              "/tmp/pinned-libhegel.so\n" if command[0].endswith("fetch_libhegel.sh")
-                             else untracked if command[:2] == ["git", "ls-files"]
-                             else "version" if kw.get("text") else b"diff"), \
+                             else "version"), \
                 patch.object(campaign.subprocess, "run", side_effect=run), \
                 patch.object(campaign.subprocess, "Popen", side_effect=run), \
                 patch.object(campaign.os, "killpg") as killpg, \
@@ -106,18 +108,6 @@ class CampaignTests(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertEqual(summary["completed_seeds"], 0)
                 self.assertFalse(json.loads((output / "results.json").read_text())[0]["coverage_ok"])
-
-    def test_untracked_sources_mark_reproduction_incomplete(self):
-        for untracked in (b"", b"sqlite_model_test.odin\0workspace_db/new file.odin\0"):
-            with self.subTest(untracked=untracked), tempfile.TemporaryDirectory() as directory:
-                output = Path(directory) / "output"
-                self.exercise(output, [1], untracked=untracked)
-                snapshot = json.loads((output / "metadata.json").read_text())["source_snapshot"]
-                self.assertEqual(snapshot["complete_for_git_visible_files"], not untracked)
-                self.assertEqual(snapshot["untracked_paths_not_archived"],
-                                 [p.decode() for p in untracked.split(b"\0") if p])
-                for filename in ("SOURCE_SNAPSHOT.txt", "REPRODUCE.txt"):
-                    self.assertEqual("INCOMPLETE SOURCE SNAPSHOT" in (output / filename).read_text(), bool(untracked))
 
     def test_success_exit_with_wrong_generation_seed_is_failure(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -44,7 +44,8 @@ int sqlite3_exec(sqlite3 *db, const char *sql,
             if (n <= 0 || unlink(arm) != 0) phase[0] = 0;
         }
     }
-    int before = strcmp(phase, "before") == 0;
+    int drain = strcmp(phase, "drain") == 0;
+    int before = drain || strcmp(phase, "before") == 0;
     int after = strcmp(phase, "after") == 0;
     int rc = before ? SQLITE_OK : real_exec(db, sql, callback, arg, error);
     if (before || after) {
@@ -52,7 +53,12 @@ int sqlite3_exec(sqlite3 *db, const char *sql,
         if (!f) _exit(91);
         fprintf(f, "%s:%d", phase, rc);
         fclose(f);
-        raise(SIGSTOP);
+        if (drain) {
+            // Hold just the writer while the workers handle SIGINT and close clients.
+            while (access(reached, F_OK) == 0) usleep(1000);
+        } else {
+            raise(SIGSTOP);
+        }
     }
     return before ? real_exec(db, sql, callback, arg, error) : rc;
 }

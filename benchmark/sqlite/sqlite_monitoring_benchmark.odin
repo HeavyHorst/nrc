@@ -56,6 +56,7 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 	defer delete(base)
 	fmt.println("suite,case,instances,rounds,elapsed_ns")
 	for n in ([3]int{1000, 10000, 100000}) {
+		if COMPARE && n > COMPARE_MAX do break
 		dir, err := os.make_directory_temp(base, "nrc-monitor-bench-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -75,6 +76,7 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 		defer db.close(&reader)
 
 		for kind in Monitor_Bench_Read {
+			if COMPARE && kind != .history_first do continue
 			if kind == .status_instance_byte_limit {
 				// The wire accepts 4 KiB UTF-8 identities. JSON-escaped quotes
 				// make the byte limit bind before the 16-row limit.
@@ -120,6 +122,7 @@ benchmark_sqlite_monitoring :: proc(t: ^testing.T) {
 			if !testing.expectf(t, checksum == expected * u64(rounds), "%v changed response at N=%d", kind, n) do return
 			fmt.printf("SQLITE_MONITORING,%v,%d,%d,%d\n", kind, n, rounds, elapsed)
 		}
+		if COMPARE do continue
 		if !sqlite_monitor_bench_assign(t, &writer, &reader, n, run_epoch) do return
 		if !sqlite_monitor_bench_apply(t, &writer, &reader, n, run_epoch) do return
 	}

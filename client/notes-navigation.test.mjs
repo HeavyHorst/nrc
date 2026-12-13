@@ -160,6 +160,26 @@ test("clearing a note patches only the selected row", () => {
   assert.equal(row.marker.textContent, "");
 });
 
+test("a deletion during a page reset clears only the matching note selection", () => {
+  const { context, window } = loadNotes();
+  const events = new EventTarget();
+  context.document.addEventListener = events.addEventListener.bind(events);
+  context.initNotesSearch = () => {};
+  window.NRCNotes.initNotes();
+  context.notesNavigationTest.setSelection(0n, 10n, makeRow(0n, 10n));
+  window.NRCAssets.roomAssets.set(0n, new Map([[10n, { assetType: 5 }]]));
+  context.resetNotesPagination(0n, { clearAssets: true });
+  assert.equal(window.NRCAssets.roomAssets.get(0n).size, 0);
+
+  const deleted = assetId => events.dispatchEvent(new CustomEvent("nrc:asset-deleted", {
+    detail: { convId: 0n, assetId, asset: null },
+  }));
+  deleted(11n);
+  assert.equal(window.NRCNotes.selectedNoteId(), 10n);
+  deleted(10n);
+  assert.equal(window.NRCNotes.selectedNoteId(), null);
+});
+
 test("selecting a note patches its row marker without rebuilding the list", () => {
   const { context } = loadNotes();
   const row = makeRow(1n, 10n);

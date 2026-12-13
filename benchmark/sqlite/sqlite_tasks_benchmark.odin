@@ -37,6 +37,7 @@ sqlite_tasks_bench_sizes :: proc(t: ^testing.T, flag: string, run: proc(_: ^test
 	if enabled != "1" do return
 	base := os.get_env("BENCH_SQLITE_DIR", context.allocator); defer delete(base)
 	for n in ([3]int{1000, 10000, 100000}) {
+		if COMPARE && n > COMPARE_MAX do break
 		dir, err := os.make_directory_temp(base, "nrc-sqlite-tasks-bench-*", context.allocator)
 		if !testing.expect(t, err == nil) do return
 		defer {os.remove_all(dir); delete(dir)}
@@ -128,6 +129,7 @@ sqlite_tasks_bench_read_once :: proc(store: ^db.Store, request: ^db.Request) -> 
 }
 
 sqlite_tasks_bench_read_sample :: proc(t: ^testing.T, store: ^db.Store, request: ^db.Request, n: int, label: string, cold_work_order := false) {
+	if COMPARE && label != "query_CreatedAt_desc_first" && label != "tasks_by_ids_8_full" do return
 	expected := sqlite_tasks_bench_read_once(store, request)
 	if !testing.expect(t, expected != 0, label) do return
 	checksum: u64
@@ -181,6 +183,10 @@ sqlite_tasks_bench_query_page :: proc(t: ^testing.T, store: ^db.Store, req: ^pr.
 	for i in 0 ..< int(count) {
 		task, next, _, err := pr.parse_task_from_payload(payload, offset, nil)
 		if !testing.expect(t, err == nil && task.id > 0 && task.id <= u64(n) && len(task.title) != 0, label) do return false
+		if req.sort == .CreatedAt && req.descending && !req.has_cursor && total == n {
+			if !testing.expect_value(t, task.id, u64(n - i)) do return false
+			if !testing.expect_value(t, task.created_at, i64(n - i) * 10) do return false
+		}
 		if req.blocked == 1 && !testing.expect(t, task.blocked_by != 0, label) do return false
 		if req.overdue_before != 0 && !testing.expect(t, task.due_at > 0 && task.due_at < req.overdue_before && task.status != .Done, label) do return false
 		if req.color != 255 && !testing.expect(t, u8(task.color) == req.color, label) do return false
@@ -213,6 +219,7 @@ sqlite_tasks_bench_queries :: proc(t: ^testing.T, store: ^db.Store, n: int) {
 	for raw in int(min(pr.TaskQuerySort)) ..= int(max(pr.TaskQuerySort)) {
 		sort := pr.TaskQuerySort(raw)
 		for descending in ([2]bool{false, true}) {
+			if COMPARE && (sort != .CreatedAt || !descending) do continue
 			if sort == .WorkOrder && descending do continue
 			req := pr.TaskQueryRequest {
 				sort           = sort,
@@ -226,6 +233,7 @@ sqlite_tasks_bench_queries :: proc(t: ^testing.T, store: ^db.Store, n: int) {
 			for continuation in ([2]bool{false, true}) {
 				label := fmt.aprintf("query_%v_%s_%s", sort, descending ? "desc" : "asc", continuation ? "next" : "first"); defer delete(label)
 				if !sqlite_tasks_bench_query_page(t, store, &req, n, n, label, sort == .WorkOrder && !continuation) do return
+				if COMPARE do return
 			}
 		}
 	}
@@ -317,6 +325,7 @@ sqlite_tasks_bench_reads :: proc(t: ^testing.T, _: ^db.Store, path: cstring, n: 
 			sqlite_tasks_bench_read_sample(t, &store, &request, n, label)
 		}
 	}
+	if COMPARE do return
 	for blocker in 1 ..= 2 {
 		first := blocker == 1 ? 3 : 131
 		for continuation in ([2]bool{false, true}) {
@@ -439,6 +448,7 @@ sqlite_tasks_bench_writes :: proc(t: ^testing.T, store: ^db.Store, _: cstring, n
 	correlation := u32(SQLITE_TASKS_BENCH_CORRELATION)
 	for raw in int(min(SQLite_Tasks_Bench_Write)) ..= int(max(SQLite_Tasks_Bench_Write)) {
 		kind := SQLite_Tasks_Bench_Write(raw)
+		if COMPARE && kind != .put_replace do continue
 		id := kind == .put_insert ? n + 1 : kind == .complete_unblock8 ? 3 : kind == .complete_unblock128 ? 1 : n - 9
 		child_first := kind == .complete_unblock8 ? n - 7 : 3
 		children := kind == .complete_unblock8 ? 8 : kind == .complete_unblock128 ? 128 : 0
@@ -489,6 +499,10 @@ sqlite_tasks_bench_writes :: proc(t: ^testing.T, store: ^db.Store, _: cstring, n
 			request = sqlite_tasks_bench_command(.C_DeleteTask, buf[:], size)
 		}
 		if kind == .delete_task_edge && !testing.expect_value(t, sqlite_tasks_bench_reset(store, n, &seed, false, 0, 0, edge_id), sql.OK) do return
+		if COMPARE {
+			if !testing.expect_value(t, sqlite_tasks_bench_primitive(store, kind, &task), sql.OK) do return
+			if !testing.expect_value(t, sqlite_tasks_bench_primitive(store, kind, &seed), sql.OK) do return
+		}
 		elapsed: i64
 		rounds := 0
 		for elapsed < SQLITE_TASKS_BENCH_SAMPLE_NS {

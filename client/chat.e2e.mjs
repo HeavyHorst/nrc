@@ -562,6 +562,8 @@ try {
     assert.equal(await sent.locator(".col-message").innerText(), text.replaceAll("**", ""));
     assert.equal(await sent.evaluate(node => node.classList.contains("ledger-ai-query")), false);
   }
+  await page.route("**/ask/memory", route => route.fulfill({ json:
+    ["inspect", "changes"].includes(route.request().postDataJSON().operation) ? { enabled: true, epoch: 0, revision: 0 } : [] }));
   await page.route("**/ask/ready", route => route.fulfill({ json: { ai_username: "sullivan-test" } }));
   const askRequests = [];
   await page.route("**/ask", async route => {

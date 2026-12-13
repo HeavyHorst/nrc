@@ -15,6 +15,8 @@ try {
   page.on("websocket", socket => socket.on("framesent", ({ payload }) => {
     if (Buffer.isBuffer(payload)) packets.push(payload);
   }));
+  await page.route("**/ask/memory", route => route.fulfill({ json:
+    ["inspect", "changes"].includes(route.request().postDataJSON().operation) ? { enabled: true, epoch: 0, revision: 0 } : [] }));
   await page.route("**/ai/ask", route => {
     asks.push(route.request().postDataJSON());
     return route.fulfill({ json: { answer: "Workspace answer", sources: [] } });
@@ -152,7 +154,9 @@ try {
     })), { view: "sullivan", display: aiDisplay, scope: "0", draft: "Workspace follow-up draft", answer: true, humanTranscript: false, images: 0 });
   }
   await page.evaluate(() => switchToRoom(4n));
+  const followUp = page.waitForRequest("**/ai/ask");
   await page.click("#sullivanSend");
+  await followUp;
   await page.waitForFunction(() => !NRCAI.isWorkbenchBusy());
   assert.equal(asks.at(-1).question, "Workspace follow-up draft");
   assert.equal(asks.at(-1).display_conv_id, aiDisplay);

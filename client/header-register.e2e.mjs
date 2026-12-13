@@ -66,15 +66,19 @@ try {
   })));
   // While a register fits, its parameter cells keep one compact width. A cell
   // whose value is wider than that width — OWNER reading MY SLICES — takes its
-  // content width instead, which is why the check is per register.
+  // content width instead. Measure that floor with the same controls at min-content.
   await page.setViewportSize({ width: 1440, height: 900 });
-  const widthsByRegister = new Map();
-  for (const cell of await cellMetrics()) {
-    if (!widthsByRegister.has(cell.register)) widthsByRegister.set(cell.register, new Set());
-    widthsByRegister.get(cell.register).add(cell.width);
-  }
-  for (const [register, widths] of widthsByRegister) {
-    assert.equal(widths.size, 1, `${register}: parameter cells share one compact width while the register fits`);
+  const compact = await cellMetrics();
+  const expected = await parameterCells.evaluateAll(cells => cells.map(cell => {
+    const base = 7 * parseFloat(getComputedStyle(document.documentElement).fontSize);
+    cell.style.flex = "0 0 min-content";
+    const floor = cell.getBoundingClientRect().width;
+    cell.style.removeProperty("flex");
+    return Math.max(base, floor);
+  }));
+  for (const [i, cell] of compact.entries()) {
+    assert.ok(Math.abs(cell.width - expected[i]) <= 1,
+      `${cell.register} ${cell.label}: expected ${expected[i]}px, got ${cell.width}px`);
   }
   // A narrowed register compresses them only to their own content; a cell never
   // shrinks below its label and value, and the register scrolls instead.
@@ -95,8 +99,8 @@ try {
   assert.equal(await stack.locator(".graph-header").count(), 0, "catalogue does not document the removed Graph view");
   const bands = stack.locator(".header-register:is(.filter-register, .instrument-register, .metadata-header-register) > .header-register-identity-row");
   assert.equal(await bands.count(), 9, "the catalogue documents the slice filter register beside the ATTENTION register");
-  const inspectorBands = page.locator(".inspector-matrix-header > .inspector-identity-row");
-  assert.equal(await inspectorBands.count(), 3);
+  const inspectorBands = page.locator(".inspector .inspector-matrix-header > .inspector-identity-row");
+  assert.ok(await inspectorBands.count() >= 3, "catalogue includes the shared inspector layouts");
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 900 });
     for (const theme of ["light", "dark"]) {
@@ -148,7 +152,7 @@ try {
       for (const band of [...await bands.all(), ...await inspectorBands.all()]) {
         assert.equal((await band.boundingBox()).height, 20, `${width}/${theme}: metadata height`);
         const dividers = await band.evaluate(row => [...row.querySelectorAll("*")].filter(el => {
-          if (el.matches(".btn")) return false; // Action borders are not metadata dividers.
+          if (el.matches(".btn") || el.closest(".inspector-info")) return false; // Actions and the INFO dialog have their own borders.
           const css = getComputedStyle(el);
           return parseFloat(css.borderLeftWidth) > 0 || parseFloat(css.borderRightWidth) > 0;
         }).map(el => el.className));
@@ -364,15 +368,16 @@ try {
           }), "none", `${width}/${theme}: no divider is drawn between register cells`);
         }
       }
-      for (const action of await page.locator(".catalog-header-register-stack .btn:not(.nav-tab), .inspector-matrix-header .btn:not(.nav-tab)").all()) {
+      const actions = page.locator(":is(.catalog-header-register-stack, .inspector-matrix-header) .btn:not(.nav-tab, .inspector-info *)");
+      for (const action of await actions.all()) {
         const appearance = await action.evaluate(el => {
           const css = getComputedStyle(el);
           return { radius: css.borderRadius, shadow: css.boxShadow };
         });
         assert.equal(appearance.radius, "0px", `${width}/${theme}: square header action`);
-        assert.equal(appearance.shadow, "none", `${width}/${theme}: flat header action`);
+        assert.equal(appearance.shadow, "none", `${width}/${theme}: flat header action ${await action.textContent()}`);
       }
-      assert.equal(await page.locator(".header-register button.btn:not(.nav-tab):not(.header-operation), .inspector-matrix-header button.btn:not(.nav-tab):not(.header-operation)").count(), 0,
+      assert.deepEqual(await page.locator(":is(.header-register, .inspector-matrix-header) button.btn:not(.nav-tab, .header-operation, .inspector-info *)").allTextContents(), [],
         `${width}/${theme}: every non-tab header action uses the shared semantic operation contract`);
       const pressAction = stack.locator(".task-filter-bar .btn").last();
       await pressAction.hover();
@@ -458,8 +463,10 @@ try {
       true, `${view}: production metadata mode`);
     assert.equal(await page.locator(".users-bar").isVisible(), view === "chat",
       `${view}: presence occupies a header band only in Messages`);
-    // System Log hides the inspector entirely.
-    if (view === "systemLog") continue;
+    if (view !== "sullivan") {
+      assert.ok(await page.locator("#inspector").isHidden(), `${view}: no empty inspector`);
+      continue;
+    }
     const scope = page.locator("#inspectorHeader > .inspector-mode-row");
     assert.equal(await scope.evaluate(el => el.getBoundingClientRect().height),
       await page.evaluate(() => {
@@ -626,7 +633,7 @@ try {
   for (const [view, button, title] of [["kanban", "#createTaskHeaderBtn", "NEW TASK"], ["notes", "#createNoteHeaderBtn", "NEW NOTE"]]) {
     await page.evaluate(view => NRCViewManager.setActiveView(view), view);
     await page.locator(button).click();
-    assert.equal(await page.locator("#nrcDialogTitle").textContent(), title, `${view}: header creation opens its existing prompt flow`);
+    assert.equal(await page.locator("dialog[open] .nrc-dialog-title").textContent(), title, `${view}: header creation opens its existing prompt flow`);
     await page.keyboard.press("Escape");
   }
   for (const [view, register] of [["kanban", "#taskFilters"], ["notes", "#noteFilters"]]) {
@@ -645,7 +652,10 @@ try {
   // A populated production workbench has a more specific mobile cascade than
   // the catalogue. Exercise both action sets with fixed workspace context.
   await page.route("**/ask/ready", route => route.fulfill({ json: { ai_username: "sullivan-headers" } }));
+  await page.route("**/ask/memory", route => route.fulfill({ json:
+    ["inspect", "changes"].includes(route.request().postDataJSON().operation) ? { enabled: true, epoch: 0, revision: 0 } : [] }));
   await page.evaluate(() => {
+    NRCLinksUI.loadLinks = async () => {};
     myNickname = "header-test";
     currentRoomId = 7n;
     activeDMs.set(DM_CONV_FLAG | 42n, { username: "sullivan-headers", online: true, unread: 0 });
@@ -682,15 +692,13 @@ try {
       }
       await page.evaluate(async () => {
         NRCViewManager.setActiveView("reminders");
-        await NRCInspector.openEntity({ roomId: 7n, type: "reminder", id: 710n });
+        await NRCInspector.openEntity({ roomId: 0n, type: "reminder", id: 710n });
       });
-      const view = page.locator("#inspectorHeader .inspector-view-cell");
-      assert.equal(await view.locator(".filter-label").count(), 0, "the mode group names itself; no VIEW cell label");
-      assert.equal(await view.locator("button").count(), 1, "reminder retains only DETAIL");
-      assert.equal(await view.locator("button").innerText(), "DETAIL", "no inline MODE prefix");
-      const viewBand = (await view.boundingBox()).height;
-      assert.equal((await view.locator("button").boundingBox()).height, viewBand,
-        "the single mode segment fills the inspector band");
+      const view = page.locator("#inspectorHeader .inspector-mode-row");
+      assert.equal(await view.locator(".inspector-view-cell").count(), 0, "no redundant mode selector");
+      assert.equal(await view.locator("#reminderDetailEdit").innerText(), "EDIT");
+      assert.equal((await view.locator("#reminderDetailEdit").boundingBox()).height,
+        (await view.locator("#reminderDetailDelete").boundingBox()).height, "reminder actions share a height");
       await capture(`headers-${width}-${theme}-reminder`, page.locator("#inspectorHeader"));
       await page.evaluate(() => NRCInspector.close());
     }
@@ -744,7 +752,7 @@ try {
     for (const width of [440, 600, 900]) {
       await page.evaluate(async () => {
         await NRCInspector.close();
-        await NRCInspector.openEntity({ roomId: 7n, type: "note", id: 1n });
+        await NRCInspector.openEntity({ roomId: 0n, type: "note", id: 1n });
       });
       const panel = page.locator(".agenda-panel");
       const handle = await page.locator(".agenda-resize-handle").boundingBox();
@@ -762,7 +770,8 @@ try {
       assert.ok(modeRowBox.x + modeRowBox.width - lastOperation.x - lastOperation.width < 10,
         "without a mode group the record's operations stay on the row's right edge");
       await capture(`inspector-${width}-${theme}-no-history`, header);
-      await page.evaluate(() => NRCInspector.openEntity({ roomId: 7n, type: "note", id: 2n }));
+      await page.evaluate(() => NRCInspector.openEntity({ roomId: 0n, type: "note", id: 2n }));
+      await page.waitForFunction(() => !NRCInspector.isLoading());
       const back = await row.locator("#inspectorBack").boundingBox();
       const createNote = await page.locator("#createNoteHeaderBtn").boundingBox();
       assert.ok(Math.abs(back.y - createNote.y) <= 1,
@@ -834,22 +843,17 @@ try {
       assert.ok(Math.abs(trailingInset - rightInset) <= 1,
         `${width}/${theme}: the action rail keeps its shared inset at the right edge (${trailingInset}px)`);
       await capture(`inspector-${width}-${theme}-history`, header);
-      // A narrow panel closes the block to one register line; a wide panel
-      // shows the messages as a column, where that line is inert.
+      // Empty notes start collapsed at every width.
       const messagesArea = page.locator("#inspectorEntityHost [data-messages-area]");
       const messagesBody = page.locator("#inspectorEntityHost [data-messages-body]");
-      if (await messagesBody.isVisible()) {
-        assert.equal(await messagesArea.getAttribute("data-messages-open"), "false",
-          "the wide panel shows the messages column while the narrow state stays closed");
-      } else {
-        const messagesToggle = page.locator("#inspectorEntityHost [data-messages-toggle]");
-        await messagesToggle.click();
-        assert.equal(await messagesArea.getAttribute("data-messages-open"), "true",
-          "the message block opens after resizing");
-        await messagesToggle.click();
-        assert.equal(await messagesArea.getAttribute("data-messages-open"), "false",
-          "the message block closes again");
-      }
+      const messagesToggle = page.locator("#inspectorEntityHost [data-messages-toggle]");
+      assert.ok(await messagesBody.isHidden());
+      await messagesToggle.click();
+      assert.equal(await messagesArea.getAttribute("data-messages-open"), "true");
+      assert.ok(await messagesBody.isVisible());
+      await messagesToggle.click();
+      assert.equal(await messagesArea.getAttribute("data-messages-open"), "false");
+      assert.ok(await messagesBody.isHidden());
       await capture(`inspector-${width}-${theme}-messages`, header);
       await row.locator(".task-detail-close").focus();
       const closeBounds = await row.locator(".task-detail-close").evaluate(el => {
@@ -866,7 +870,7 @@ try {
     }
   }
   console.log("PASS: compact controls at 1280/2560px; real inspector navigation, message block and pointer resizing at 440/600/900px in both themes");
-  console.log("PASS: catalogue/production operation and mode labels, responsive Sullivan context/title/actions, and the reminder's single mode segment at 1280/390/320px in both themes");
+  console.log("PASS: catalogue/production operation and mode labels, responsive Sullivan context/title/actions, and reminder actions at 1280/390/320px in both themes");
   console.log("PASS: aligned headers, uniform control heights, content-width inspector tabs, three identical tab families in five states, groups filling their band on one baseline with counts in a fixed slot, two themes, desktop/narrow layouts and production view transitions");
 } finally {
   await browser.close();
