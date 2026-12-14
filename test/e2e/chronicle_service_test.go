@@ -253,6 +253,60 @@ func TestChronicleServiceAuthorizationAndResultLifecycle(t *testing.T) {
 	if len(page.Entries) != 0 {
 		t.Fatalf("deleted history visible: %+v", page)
 	}
+	checkParkedSource := func(t *testing.T) {
+		claim := protocol.ChronicleRequest{Op: "claim", Consumer: protocol.ChronicleConsumerVersion, Limit: 32}
+		for _, title := range []string{"blocked", "staged", "fresh"} {
+			createNoteAssetAndRead(t, human, 0, mustNotePreviewJSON(t, title, ""))
+		}
+		reserve := func() protocol.ChronicleRequest {
+			t.Helper()
+			c := mustChronicle(t, worker, claim, "claimed")
+			q := protocol.ChronicleRequest{Op: "reserve", Consumer: claim.Consumer, Epoch: c.Epoch, Generation: c.Generation, Sources: c.Sources, InputTokens: 200, OutputTokens: 1000}
+			mustChronicle(t, worker, q, "reserved")
+			return q
+		}
+		finish := func(q protocol.ChronicleRequest, want string) {
+			t.Helper()
+			q.Op, q.Outcome, q.Summary = "commit", "result", "Source "+q.Sources[0]
+			q.Model, q.PromptVersion, q.SchemaVersion = "fake", "p1", "s1"
+			mustChronicle(t, worker, q, want)
+		}
+		first, second := reserve(), reserve()
+		finish(second, "staged")
+		first.Op, first.Reason = "retry", "permanent"
+		mustChronicle(t, worker, first, "parked")
+		history := protocol.ChronicleRequest{Op: "history", Limit: 16}
+		visible := mustChronicle(t, reader, history, "ok")
+		if len(visible.Entries) != 1 || visible.Entries[0].Sources[0] != second.Sources[0] {
+			t.Fatalf("staged result still blocked: %+v", visible)
+		}
+		list := mustChronicle(t, worker, protocol.ChronicleRequest{Op: "list", Consumer: claim.Consumer, Limit: 32}, "ok")
+		if len(list.Inputs) != 1 || list.Inputs[0].SourceID == first.Sources[0] {
+			t.Fatalf("unexpected worker queue: %+v", list)
+		}
+		claim.Cursor, claim.NoteID = list.Inputs[0].SourceID, list.Inputs[0].NoteID
+		finish(reserve(), "committed")
+		status := mustChronicle(t, human, protocol.ChronicleRequest{Op: "status"}, "ok")
+		if status.Pending != 1 || status.Failed != 1 || len(status.Sources) != 1 || status.Sources[0] != first.Sources[0] {
+			t.Fatalf("wrong retry targets: %+v", status)
+		}
+		retry := protocol.ChronicleRequest{Op: "requeue", Sources: status.Sources}
+		mustChronicle(t, reader, retry, "forbidden")
+		mustChronicle(t, worker, retry, "forbidden")
+		mustChronicle(t, human, retry, "requeued")
+		mustChronicle(t, human, retry, "not_parked")
+		claim.Cursor, claim.NoteID = first.Sources[0], ""
+		finish(reserve(), "committed")
+		history.Cursor = visible.Cursor
+		next := mustChronicle(t, reader, history, "ok")
+		if len(next.Entries) != 2 || next.Entries[0].Sources[0] != list.Inputs[0].SourceID || next.Entries[1].Sources[0] != first.Sources[0] {
+			t.Fatalf("retry broke history cursor: %+v", next)
+		}
+		final := mustChronicle(t, human, protocol.ChronicleRequest{Op: "status"}, "ok")
+		if final.Pending != 0 || final.Failed != 0 || final.RawBytes != 0 || final.Calls != status.Calls+1 {
+			t.Fatalf("retry accounting: %+v", final)
+		}
+	}
 	// Even an allowlisted worker cannot obtain service authority with a legacy
 	// bot secret, a foreign workspace token, or an ordinary bot JWT.
 	legacy := connect(http.Header{"X-NRC-User-Type": {"bot"}, "X-NRC-Bot-Secret": {metricsBotSecret}, "X-NRC-Bot-Nickname": {"worker"}})
@@ -325,4 +379,5 @@ func TestChronicleServiceAuthorizationAndResultLifecycle(t *testing.T) {
 			t.Fatalf("reader received source data: %+v", gaps)
 		}
 	}
+	t.Run("parked source does not block staged or fresh work", checkParkedSource)
 }

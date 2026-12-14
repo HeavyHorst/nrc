@@ -58,6 +58,8 @@ func exchangeChronicle(s *conn.Session, request protocol.ChronicleRequest) (*pro
 	want := "ok"
 	if request.Op == "delete" {
 		want = "deleted"
+	} else if request.Op == "requeue" {
+		want = "requeued"
 	}
 	if r.Error != "" || r.Status != want {
 		code := r.Error
@@ -152,7 +154,7 @@ var chronicleCmd = &cobra.Command{Use: "chronicle", Short: "Read AI note summari
 func newChronicleRead(op string) *cobra.Command {
 	c := &cobra.Command{
 		Use: op, Args: cobra.NoArgs,
-		Short: map[string]string{"history": "Read result-only AI summaries, newest generation first", "gaps": "Read input gaps, newest first_source first", "status": "Read processing counts, workspace budgets and server deletion permission"}[op],
+		Short: map[string]string{"history": "Read result-only AI summaries, newest generation first", "gaps": "Read input gaps, newest first_source first", "status": "Read processing counts and budgets; for admins, sources lists up to 32 parked IDs for retry"}[op],
 		Run: func(cmd *cobra.Command, args []string) {
 			note, _ := cmd.Flags().GetString("note")
 			if note != "" {
@@ -222,7 +224,7 @@ func newChronicleRead(op string) *cobra.Command {
 						More   bool                    `json:"more"`
 					}{r.Gaps, r.Cursor, r.More})
 				default:
-					output.OutputJSON(r)
+					output.OutputTopLevelJSON(r)
 				}
 				return
 			}
@@ -252,6 +254,9 @@ func printChronicleHuman(op string, r *protocol.ChronicleResponse) {
 		fmt.Printf("Gaps: %d  cursor=%s  more=%t\n", len(r.Gaps), r.Cursor, r.More)
 	default:
 		fmt.Printf("AI Chronicle: enabled=%t  note=%s  can_delete=%t\nPending=%d  processing=%d  failed=%d  acknowledged=%d  gaps=%d  expired=%d\nWorkspace totals: raw_bytes=%d  day calls=%d  input_tokens=%d  output_tokens=%d\n", r.Enabled, r.NoteID, r.CanDelete, r.Pending, r.Processing, r.Failed, r.Acknowledged, r.GapCount, r.Expired, r.RawBytes, r.Calls, r.InputTokens, r.OutputTokens)
+		if len(r.Sources) > 0 {
+			fmt.Printf("Parked source IDs (first 32): %v\n", r.Sources)
+		}
 	}
 }
 
@@ -259,6 +264,33 @@ func init() {
 	for _, op := range []string{"history", "status", "gaps"} {
 		chronicleCmd.AddCommand(newChronicleRead(op))
 	}
+	chronicleCmd.AddCommand(&cobra.Command{
+		Use: "retry <source-id>", Args: cobra.ExactArgs(1),
+		Short:       "Requeue one parked change from status.sources for provider processing (requires can_delete)",
+		Annotations: map[string]string{"mutation": "true"},
+		Run: func(cmd *cobra.Command, args []string) {
+			if _, err := historyDecimal(args[0], true); err != nil {
+				conn.Fail(err)
+				return
+			}
+			s, err := conn.Dial("")
+			if err != nil {
+				conn.Fail(err)
+				return
+			}
+			defer s.Close()
+			r, err := exchangeChronicle(s, protocol.ChronicleRequest{Op: "requeue", Sources: args})
+			if err != nil {
+				failChronicle(err)
+				return
+			}
+			if useJSONOutput(cmd) {
+				output.OutputJSON(r)
+				return
+			}
+			fmt.Printf("Requeued Chronicle source %s for note %s. Check chronicle status for progress.\n", args[0], r.NoteID)
+		},
+	})
 	del := &cobra.Command{
 		Use: "delete <note-id>", Args: cobra.ExactArgs(1), Short: "Delete AI results and suppress pending inputs through a watermark (requires server permission and --yes)",
 		Long:        "Delete AI results for one note and remove/suppress pending inputs through the server watermark. The canonical note and technical history are unchanged. Future note changes can generate new AI entries. Requires server-authenticated human can_delete permission and --yes. Never automatically retries deletion.",

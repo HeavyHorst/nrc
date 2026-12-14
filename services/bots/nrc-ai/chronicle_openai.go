@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -105,6 +104,14 @@ func (p *chronicleOpenAIProvider) Bound(ctx context.Context, payload []byte) (in
 	return count.Input, nil
 }
 
+func chronicleHTTPCategory(code string) string {
+	switch code {
+	case "insufficient_quota", "billing_hard_limit_reached", "rate_limit_exceeded", "invalid_api_key", "model_not_found", "context_length_exceeded":
+		return code
+	}
+	return "other"
+}
+
 func (p *chronicleOpenAIProvider) post(ctx context.Context, path string, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.openai.com/v1"+path, bytes.NewReader(body))
 	if err != nil {
@@ -141,14 +148,9 @@ func (p *chronicleOpenAIProvider) post(ctx context.Context, path string, body []
 		// Only a bounded error code is inspected; bodies/transport errors never
 		// escape into worker logs, which may otherwise expose notes or keys.
 		_ = json.Unmarshal(data, &failure)
-		category := "other"
-		switch failure.Error.Code {
-		case "insufficient_quota", "billing_hard_limit_reached", "rate_limit_exceeded", "invalid_api_key", "model_not_found", "context_length_exceeded":
-			category = failure.Error.Code
-		}
 		// Only allowlisted codes and the numeric status leave this boundary.
 		// An arbitrary provider message/code may contain source text or secrets.
-		slog.Warn("chronicle provider failure", "reason", "http", "http_status", resp.StatusCode, "category", category)
+		logChronicleFailure(ctx, "http", "http_status", resp.StatusCode, "category", chronicleHTTPCategory(failure.Error.Code))
 		if resp.StatusCode == 429 && (failure.Error.Code == "insufficient_quota" || failure.Error.Code == "billing_hard_limit_reached") {
 			return nil, errors.New("chronicle provider quota unavailable")
 		}
@@ -168,7 +170,7 @@ func (p *chronicleOpenAIProvider) Complete(ctx context.Context, payload []byte) 
 	}
 	invalid := chronicleCompletion{Truncated: true}
 	if len(data) > 64<<10 || !utf8.Valid(data) {
-		slog.Warn("chronicle provider failure", "reason", "response_encoding", "response_bytes", len(data))
+		logChronicleFailure(ctx, "response_encoding", "response_bytes", len(data))
 		return invalid, nil
 	}
 	var result struct {
@@ -190,17 +192,17 @@ func (p *chronicleOpenAIProvider) Complete(ctx context.Context, payload []byte) 
 		} `json:"output"`
 	}
 	if json.Unmarshal(data, &result) != nil || (result.Status != "completed" && result.Status != "incomplete") || (len(result.Error) != 0 && string(result.Error) != "null") {
-		slog.Warn("chronicle provider failure", "reason", "response_envelope")
+		logChronicleFailure(ctx, "response_envelope")
 		return invalid, nil
 	}
 	if result.Usage == nil {
-		slog.Warn("chronicle provider failure", "reason", "missing_usage")
+		logChronicleFailure(ctx, "missing_usage")
 		return chronicleCompletion{}, errors.New("chronicle provider usage violates profile")
 	}
 	if result.Usage.Input <= 0 || result.Usage.Output <= 0 || result.Usage.Input > len(body)+256 || result.Usage.Output > 1000 {
 		// Never publish a response that contradicts the configured accounting
 		// profile. Its reservation remains spent; deterministic failure parks it.
-		slog.Warn("chronicle provider failure", "reason", "usage_profile", "input_tokens", result.Usage.Input, "output_tokens", result.Usage.Output, "input_bound", len(body)+256)
+		logChronicleFailure(ctx, "usage_profile", "input_tokens", result.Usage.Input, "output_tokens", result.Usage.Output, "input_bound", len(body)+256)
 		return chronicleCompletion{}, errors.New("chronicle provider usage violates profile")
 	}
 	completion := chronicleCompletion{
@@ -208,7 +210,7 @@ func (p *chronicleOpenAIProvider) Complete(ctx context.Context, payload []byte) 
 		InputTokens: uint32(result.Usage.Input), OutputTokens: uint32(result.Usage.Output),
 	}
 	if result.Status != "completed" {
-		slog.Warn("chronicle provider failure", "reason", "response_incomplete")
+		logChronicleFailure(ctx, "response_incomplete")
 		return completion, nil
 	}
 	// Responses may include commentary alongside the final answer. Never
@@ -217,15 +219,15 @@ func (p *chronicleOpenAIProvider) Complete(ctx context.Context, payload []byte) 
 	for i, message := range result.Output {
 		if message.Type != "message" || message.Status != "completed" || message.Role != "assistant" || len(message.Content) != 1 ||
 			(message.Phase != "" && message.Phase != "commentary" && message.Phase != "final_answer") {
-			slog.Warn("chronicle provider failure", "reason", "response_message", "content_count", len(message.Content))
+			logChronicleFailure(ctx, "response_message", "content_count", len(message.Content))
 			return completion, nil
 		}
 		if message.Content[0].Type == "refusal" {
-			slog.Warn("chronicle provider failure", "reason", "refusal")
+			logChronicleFailure(ctx, "refusal")
 			return completion, errors.New("chronicle provider refused request")
 		}
 		if message.Content[0].Type != "output_text" {
-			slog.Warn("chronicle provider failure", "reason", "response_content")
+			logChronicleFailure(ctx, "response_content")
 			return completion, nil
 		}
 		if message.Phase != "commentary" {
@@ -233,7 +235,7 @@ func (p *chronicleOpenAIProvider) Complete(ctx context.Context, payload []byte) 
 		}
 	}
 	if answers != 1 {
-		slog.Warn("chronicle provider failure", "reason", "response_items", "item_count", len(result.Output), "answer_count", answers)
+		logChronicleFailure(ctx, "response_items", "item_count", len(result.Output), "answer_count", answers)
 		return completion, nil
 	}
 	completion.JSON, completion.Truncated = []byte(result.Output[answerIndex].Content[0].Text), false

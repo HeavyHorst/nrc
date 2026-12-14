@@ -304,7 +304,8 @@ decode :: proc(frame: []byte) {
 		context.allocator = virtual.arena_allocator(&arena)
 		#partial switch pr.get_opcode(frame) {
 		case .C_Chronicle:
-			r, c, e := pr.parseChronicleRequest(d); row({r.op, c}, e)
+			r, c, e := pr.parseChronicleRequest(d)
+			if r.op == "requeue" && len(r.sources) == 1 {row({r.op, r.sources[0], c}, e)} else {row({r.op, c}, e)}
 		case .C_Review:
 			r, c, e := pr.parseReviewRequest(d); row({r.op, r.form_id, c}, e)
 		case .C_PortalAccount:

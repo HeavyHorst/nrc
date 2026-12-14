@@ -860,6 +860,12 @@ processing and failed subsets; do not add these counters together. Optional
 `input_tokens`, and `output_tokens` always remain workspace totals.
 `gap_count` counts affected inputs, not gap rows.
 
+For humans with `can_delete`, `status.sources` lists the first 32 parked source
+IDs in the selected scope. Use `nrc chronicle retry <source-id>` to release one
+change for another provider call. Use the source ID, not the note ID. `requeued`
+confirms admission. The original expiry, attempt count and token charges remain.
+Temporary failures retry automatically and do not appear in `sources`.
+
 All reads default to JSON and support `--fields` and `--human`. Collection
 projection selects item fields and preserves paging metadata, including on
 empty pages. Status projection selects response fields. Unknown fields fail;

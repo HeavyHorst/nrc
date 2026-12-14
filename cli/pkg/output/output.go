@@ -280,12 +280,12 @@ func OutputTopLevelJSON(v interface{}) {
 	if err != nil {
 		Error("unexpected_response", err.Error(), false)
 	}
-	var decoded map[string]any
+	var decoded map[string]json.RawMessage
 	if err := json.Unmarshal(b, &decoded); err != nil {
 		Error("unexpected_response", err.Error(), false)
 	}
 	if len(fields) != 0 {
-		projected := make(map[string]any, len(fields))
+		projected := make(map[string]json.RawMessage, len(fields))
 		valid := jsonFields(reflect.TypeOf(v))
 		for _, field := range fields {
 			value, exists := decoded[field]

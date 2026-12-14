@@ -303,7 +303,7 @@ func TestChronicleOpenAIHTTPWorker(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			var logs bytes.Buffer
 			previousLogger := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{ReplaceAttr: metadataLogAttr})))
 			t.Cleanup(func() { slog.SetDefault(previousLogger) })
 			now := time.Now()
 			f := &chronicleFixture{budget: scenario == "budget" || scenario == "count-budget"}
@@ -492,13 +492,15 @@ func TestChronicleOpenAIHTTPWorker(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}}
-			status, err := (chronicleWorker{call: f.call, provider: provider, now: func() time.Time { return now }}).step(context.Background())
-			for _, forbidden := range []string{"private", "Nicht freigegeben", "Betriebsprüfung", "Erkläre ausschließlich"} {
+			ctx := context.WithValue(t.Context(), workspaceContextKey{}, "team")
+			status, err := (chronicleWorker{call: f.call, provider: provider, now: func() time.Time { return now }}).step(ctx)
+			for _, forbidden := range []string{"private", "Nicht freigegeben", "Betriebsprüfung", "Erkläre ausschließlich", "Die Zahl wurde"} {
 				if strings.Contains(logs.String(), forbidden) {
 					t.Fatal("provider diagnostic leaked credentials, source data or response text")
 				}
 			}
 			var diagnostic struct {
+				Workspace  string `json:"workspace"`
 				Reason     string `json:"reason"`
 				HTTPStatus int    `json:"http_status"`
 				Category   string `json:"category"`
@@ -534,8 +536,24 @@ func TestChronicleOpenAIHTTPWorker(t *testing.T) {
 				if logs.Len() != 0 {
 					t.Fatalf("unexpected provider diagnostic: %s", logs.String())
 				}
-			} else if json.Unmarshal(logs.Bytes(), &diagnostic) != nil || diagnostic.Reason != wantReason {
+			} else if json.Unmarshal(logs.Bytes(), &diagnostic) != nil || diagnostic.Reason != wantReason || diagnostic.Workspace != "team" {
 				t.Fatalf("missing safe failure classification %s: %s", wantReason, logs.String())
+			}
+			for _, key := range map[string][]string{
+				"usage_profile":     {"input_tokens", "output_tokens", "input_bound"},
+				"usage_reservation": {"input_tokens", "output_tokens", "reserved_input_tokens"},
+				"response_encoding": {"response_bytes"},
+				"response_message":  {"content_count"},
+				"response_items":    {"item_count", "answer_count"},
+				"invalid_output":    {"output_bytes"},
+			}[wantReason] {
+				var fields map[string]any
+				if json.Unmarshal(logs.Bytes(), &fields) != nil {
+					t.Fatal("invalid diagnostic")
+				}
+				if _, ok := fields[key].(float64); !ok {
+					t.Fatalf("missing numeric %s: %s", key, logs.String())
+				}
 			}
 			if wantReason == "http" {
 				wantHTTP := map[string]int{"rate-limit": 429, "billing": 429, "quota": 429, "server": 503, "timeout-http": 408, "unauthorized": 401, "bad-request": 400, "unsafe-error-code": 400, "redirect": 307, "count-error": 503}[scenario]

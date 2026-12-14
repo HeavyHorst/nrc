@@ -81,9 +81,9 @@ The worker admits at most ten steps globally; the server independently limits
 each workspace to ten running jobs plus completed, unpublished receipts.
 Responses can finish out of order. `staged` confirms that the result and budget
 settlement are durable; it must not trigger another provider call. Publication
-waits for earlier sources to finish, expire or be explicitly deleted. A parked
-head can therefore leave nine completed results waiting, but cannot grow an
-unbounded queue behind it. Polling resumes immediately after progress and waits
+waits for earlier sources to finish, expire, be parked or be explicitly deleted.
+Parking releases staged results and lets the worker claim later changes. A
+successful retry gets a new publication ID. Polling resumes after progress and waits
 five seconds after idle, full-window, budget or failure outcomes.
 
 Completed receipts survive worker/server restarts and raw-input expiry. Accepted
@@ -171,10 +171,16 @@ Check every minute in the pilot (scheduling/notification is not installed here):
 | Container absent, restarting, or stopped | Inspect Compose state and bounded logs; never infer provider readiness from a running PID. |
 | Status command fails | Check CLI auth, server version and workspace; preserve the nonzero exit code. |
 | Failed/parked inputs | Inspect sanitized `chronicle step` status. `backoff` after five reservations retries automatically after 15 minutes plus jitter; `parked` requires investigation of a permanent provider failure. Check JWT expiry and provider quota. Do not reset attempts in SQL. |
-| Pending with no observed progress for 10 minutes | Check process, service auth, budget and parked global head. This is an investigation threshold, not proof of a dead worker. |
+| Pending with no observed progress for 10 minutes | Check process, service auth, budget and whether all remaining inputs are parked. This is an investigation threshold, not proof of a dead worker. |
 | New lost-input count | Read paginated `nrc chronicle gaps` privately; distinguish `token_limit`, TTL, disabled capture and quota causes. |
 | Expired inputs | They are already unreadable by the worker; investigate cleaner health if they persist over a full shard sweep plus batch backlog. |
 | 90% daily token budget | Notify the operator; do not silently raise limits. |
+
+After correcting a permanent failure, run `nrc chronicle status --human` as a
+human with `can_delete`. Use `nrc chronicle retry <source-id>` for one listed
+source before its original 72-hour expiry. This permits another provider call.
+Check status again: `requeued` confirms admission only. A repeated permanent
+failure parks the input again. Never loop this command.
 
 `processing` and `failed` are subsets of `pending`; do not add them together.
 Gap count counts lost inputs, not compacted gap rows. A single snapshot cannot

@@ -34,6 +34,7 @@ func TestChronicleRequestBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := []ChronicleRequest{
+		{Op: "requeue"}, {Op: "requeue", Sources: []string{"1", "2"}},
 		{Op: "unknown"}, {Op: "list", Summary: strings.Repeat("x", 4097)},
 		{Op: "list", Model: strings.Repeat("é", 65)}, {Op: "list", Summary: "\xff"},
 		{Op: "list", Consumer: "\xff"}, {Op: "list", Reason: strings.Repeat("x", 129)},

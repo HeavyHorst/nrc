@@ -102,7 +102,7 @@ Schema 10 bounds running jobs plus completed, unpublished results to ten per
 workspace, including across worker processes. A completed result is stored and
 its budget settled atomically before `staged` is returned. Its inputs become
 terminal and release raw storage immediately. Publication waits until all earlier
-sources are terminal. Completed results survive lease expiry, raw TTL and server
+sources are terminal or parked. Completed results survive lease expiry, raw TTL and server
 restarts without another inference; explicit Chronicle deletion also removes
 staged prose. History IDs are allocated at publication, independently of immutable
 claim IDs, so retried heads cannot reorder history or pagination. Deploying this
@@ -112,7 +112,7 @@ The head note becomes eligible after 30 seconds without another captured change
 or five minutes since its oldest pending change. The check includes later pages
 and interleaved notes. Claims take the earliest unassigned prefix and never cross
 another job's source range. A stale claim cursor returns `changed` without
-reserving budget. Publication preserves the global source order. All
+reserving budget. Publication preserves source order among unparked changes. All
 intermediate images, including deletion, recreation and reversals, stay in source
 order; they are not reduced to first/last images. Provider timeout is at most 60
 seconds and never exceeds the claim lease; a whole workspace step is bounded to
@@ -147,9 +147,10 @@ truncation, malformed/duplicate/unknown fields, wrong/reordered source IDs and
 invalid result/Ack shapes. Only exact Result/Ack/Gap and reservation requests may
 be replayed once after a lost transport response; claims are never blindly retried.
 Temporary provider failures use server backoff; deterministic failures use
-`retry/permanent`, which parks the pending input until TTL or authorized deletion,
-without resetting or fabricating attempt counts. Later in-flight results remain
-staged behind it; an unassigned failing head prevents further lookahead.
+`retry/permanent`, which parks the input without blocking later work. An
+authorized human can run `nrc chronicle retry <source-id>` before expiry.
+The server preserves attempts and budget charges. A successful retry appears
+at a new history cursor.
 The Terra adapter never retries HTTP calls itself. Transport errors, HTTP 408,
 429 rate limits and 5xx responses use server-paced retries within the input's
 72-hour TTL and daily token budgets. After five reservations, the attempt counter

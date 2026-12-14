@@ -335,6 +335,13 @@ func TestRequestRoleParity(t *testing.T) {
 					checkRank("zero second "+group+" ID", as[:2], cs[:2], false)
 				}
 			}
+			if op == 74 {
+				retry := must(p.EncodeChronicleRequest(p.ChronicleRequest{Op: "requeue", Sources: []string{id}}, c))
+				queue(op, "retry one parked source", retry, []any{"requeue", id, c})
+				for _, sources := range []string{`[]`, `["1","2"]`} {
+					queue(op, "wrong retry scope", wire(op, []byte(`{"op":"requeue","sources":`+sources+`}`), c), nil)
+				}
+			}
 			if op == 56 {
 				// The browser requests both; the Go encoder can select reviews alone.
 				reviews := p.EncodeListTaskSlices(0, p.SliceQuery{Limit: n, HasOwner: true, Owner: s, Project: "project", IncludeReviews: true}, c)

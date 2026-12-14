@@ -136,6 +136,10 @@ func chronicleDecimal(s string) (uint64, bool) {
 
 func EncodeChronicleRequest(request ChronicleRequest, correlationID uint32) ([]byte, error) {
 	switch request.Op {
+	case "requeue":
+		if len(request.Sources) != 1 {
+			return nil, fmt.Errorf("chronicle: requeue requires one source")
+		}
 	case "list", "claim", "chunk", "reserve", "commit", "retry", "status", "history", "gaps", "delete":
 	default:
 		return nil, fmt.Errorf("chronicle: unknown operation %q", request.Op)

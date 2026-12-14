@@ -173,7 +173,7 @@ func runChronicle(ctx context.Context, server, tokenFile string, provider chroni
 		s := chronicleSession{server: server, workspace: workspace.name, token: workspace.token}
 		defer s.close()
 		worker := chronicleWorker{call: s.call, provider: provider, now: time.Now}
-		return worker.step(ctx)
+		return worker.step(context.WithValue(ctx, workspaceContextKey{}, workspace.name))
 	})
 	return nil
 }

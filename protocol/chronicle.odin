@@ -47,6 +47,8 @@ chronicle_decimal :: proc(s: string) -> (value: u64, ok: bool) {
 
 validateChronicleRequest :: proc(r: Chronicle_Request) -> bool {
 	switch r.op {
+	case "requeue":
+		if len(r.sources) != 1 do return false
 	case "list", "claim", "chunk", "reserve", "commit", "retry", "status", "history", "gaps", "delete":
 	case:
 		return false

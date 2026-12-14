@@ -63,7 +63,13 @@ publish_chronicle :: proc(store: ^Store, workspace: string) -> c.int {
 	if rc != sql.OK do return rc
 	defer sql.finalize(ready)
 	if rc = sql.bind_bytes(ready, 1, transmute([]byte)workspace); rc != sql.OK do return rc
-	head, head_rc := prepare(store, "SELECT 1 FROM chronicle_inputs WHERE workspace=?1 AND state=0 AND source_id<?2 LIMIT 1")
+	// Parked sources leave the publication queue until explicitly requeued.
+	// A later successful retry gets a new cursor, never a retroactive insertion.
+	head, head_rc := prepare(
+		store,
+		`SELECT 1 FROM chronicle_inputs INDEXED BY chronicle_pending_order
+ WHERE workspace=?1 AND state=0 AND source_id<?2 AND retry_at!=expires_at LIMIT 1`,
+	)
 	if head_rc != sql.OK do return head_rc
 	defer sql.finalize(head)
 	result, result_rc := prepare(store, "UPDATE chronicle_jobs SET publication_generation=?3 WHERE workspace=?1 AND generation=?2")

@@ -342,7 +342,22 @@ test_chronicle_service_fencing_ttl_retry_and_watermark :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.status, "parked")
 	sqlite_projection_test_assert(t, &store, "SELECT attempts=2 AND retry_at=expires_at AND state=0 FROM chronicle_inputs")
 	sqlite_projection_test_assert(t, &store, "SELECT calls=2 FROM chronicle_budgets")
-	sql.exec(store.db, "UPDATE chronicle_inputs SET retry_at=0", nil, nil, nil)
+	admin := pr.CHRONICLE_ACCESS_READ | pr.CHRONICLE_ACCESS_DELETE
+	status, _ := sqlite_chronicle_service_call(t, &store, pr.Chronicle_Request{op = "status"}, admin)
+	if !testing.expect_value(t, len(status.sources), 1) do return
+	testing.expect_value(t, status.sources[0], "1")
+	requeue := pr.Chronicle_Request {
+		op      = "requeue",
+		sources = status.sources,
+	}
+	denied, _ := sqlite_chronicle_service_call(t, &store, requeue)
+	testing.expect_value(t, denied.status, "forbidden")
+	queued, _ := sqlite_chronicle_service_call(t, &store, requeue, admin)
+	testing.expect_value(t, queued.status, "requeued")
+	duplicate, _ := sqlite_chronicle_service_call(t, &store, requeue, admin)
+	testing.expect_value(t, duplicate.status, "not_parked")
+	sqlite_projection_test_assert(t, &store, "SELECT attempts=2 AND retry_at=0 AND state=0 FROM chronicle_inputs")
+	sqlite_projection_test_assert(t, &store, "SELECT calls=2 FROM chronicle_budgets")
 	r, _ = sqlite_chronicle_service_call(t, &store, claim)
 	job.epoch = r.epoch; job.generation = r.generation; job.sources = r.sources
 	// Expiry must be enforced before the periodic cleaner has run.
@@ -781,7 +796,7 @@ test_chronicle_service_status_live_failure_and_scope :: proc(t: ^testing.T) {
 			store.db,
 			`UPDATE chronicle_inputs SET attempts=5 WHERE note_id IN (x'0000000000000001',x'0000000000000003');
  UPDATE chronicle_inputs SET retry_at=expires_at WHERE note_id=x'0000000000000002';
- UPDATE chronicle_inputs SET captured_at=1,expires_at=2 WHERE note_id=x'0000000000000004';
+ UPDATE chronicle_inputs SET captured_at=1,expires_at=2,retry_at=2 WHERE note_id=x'0000000000000004';
  INSERT INTO chronicle_jobs(workspace,generation,note_id,epoch,owner,consumer,lease_until,state,source_key,created_at,first_at,last_at)
  SELECT workspace,x'fffffffffffffffe',note_id,epoch,owner,consumer,lease_until,0,zeroblob(32),created_at,first_at,last_at
  FROM chronicle_jobs WHERE state=0;
@@ -801,6 +816,17 @@ test_chronicle_service_status_live_failure_and_scope :: proc(t: ^testing.T) {
 		i64(3),
 	); testing.expect_value(t, r.processing, i64(1)); testing.expect_value(t, r.failed, i64(2)); testing.expect_value(t, r.expired, i64(1))
 	testing.expect_value(t, r.raw_bytes, raw_bytes)
+	testing.expect_value(t, len(r.sources), 0)
+	admin := pr.CHRONICLE_ACCESS_READ | pr.CHRONICLE_ACCESS_DELETE
+	r, _ = sqlite_chronicle_service_call(t, &store, q, access = admin)
+	if testing.expect_value(t, len(r.sources), 1) do testing.expect_value(t, r.sources[0], "2")
+	q.note_id = "3"
+	r, _ = sqlite_chronicle_service_call(t, &store, q, access = admin)
+	testing.expect_value(t, len(r.sources), 0)
+	for source in ([?]string{"1", "3", "4"}) {
+		retry, _ := sqlite_chronicle_service_call(t, &store, {op = "requeue", sources = []string{source}}, access = admin)
+		testing.expect_value(t, retry.status, "not_parked")
+	}
 	q.note_id = claim.note_id
 	r, _ = sqlite_chronicle_service_call(t, &store, q, access = pr.CHRONICLE_ACCESS_READ | pr.CHRONICLE_ACCESS_DELETE, subject = "human")
 	testing.expect(t, r.can_delete)

@@ -122,6 +122,11 @@ type chronicleWorker struct {
 	now      func() time.Time
 }
 
+func logChronicleFailure(ctx context.Context, reason string, fields ...any) {
+	slog.With("workspace", contextString(ctx, workspaceContextKey{}), "reason", reason).
+		WarnContext(ctx, "chronicle provider failure", fields...)
+}
+
 func chronicleRequest(op string) protocol.ChronicleRequest {
 	return protocol.ChronicleRequest{Op: op, Consumer: protocol.ChronicleConsumerVersion}
 }
@@ -405,7 +410,7 @@ func (w chronicleWorker) step(ctx context.Context) (string, error) {
 		cancel()
 		if completion.InputTokens > uint32(tokens) || completion.OutputTokens > 1000 {
 			// A count/profile mismatch must not publish an under-reserved result.
-			slog.Warn("chronicle provider failure", "reason", "usage_reservation", "input_tokens", completion.InputTokens, "output_tokens", completion.OutputTokens, "reserved_input_tokens", tokens)
+			logChronicleFailure(ctx, "usage_reservation", "input_tokens", completion.InputTokens, "output_tokens", completion.OutputTokens, "reserved_input_tokens", tokens)
 			completion = chronicleCompletion{}
 			providerErr = errors.New("chronicle provider usage exceeds reservation")
 		}
@@ -419,7 +424,7 @@ func (w chronicleWorker) step(ctx context.Context) (string, error) {
 		answer, validationErr := validateChronicleAnswer(completion, job.Sources)
 		if validationErr != nil && providerErr == nil && contextErr == nil && !completion.Truncated {
 			// The validator returns fixed local messages, never provider text.
-			slog.Warn("chronicle provider failure", "reason", "invalid_output", "category", validationErr.Error(), "output_bytes", len(completion.JSON))
+			logChronicleFailure(ctx, "invalid_output", "category", validationErr.Error(), "output_bytes", len(completion.JSON))
 		}
 		if providerErr != nil || contextErr != nil || validationErr != nil {
 			job.Op, job.Reason = "retry", "invalid_output"

@@ -78,3 +78,15 @@ func TestPersonalContentDoesNotEnterLogs(t *testing.T) {
 		t.Fatal("logging boundary", output.String())
 	}
 }
+
+func TestChronicleMetadataTextSink(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{ReplaceAttr: metadataLogAttr}))
+	logger.Warn("chronicle provider failure", "reason", "http", "http_status", 429, "category", "insufficient_quota")
+	logger.Warn("chronicle provider failure", "reason", "SECRET", "category", "invalid output SECRET",
+		"http_status", "SECRET", "output_bytes", "SECRET", "input_tokens", "SECRET", "body", "SECRET",
+		slog.Group("SECRET", slog.String("category", "other")))
+	if strings.Contains(output.String(), "SECRET") || !strings.Contains(output.String(), "reason=http http_status=429 category=insufficient_quota") {
+		t.Fatal("unsafe or missing Chronicle diagnostic", output.String())
+	}
+}

@@ -3,6 +3,9 @@ package sqlite_bench
 import nrc "../.."
 
 import "../../clock"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 import "core:c"
 import "core:encoding/json"
 import "core:fmt"
@@ -12,9 +15,6 @@ import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "../../protocol"
-import sql "../../sqlite"
-import db "../../workspace_db"
 
 Chronicle_Processing_Case :: enum {
 	list_first,
@@ -28,6 +28,8 @@ Chronicle_Processing_Case :: enum {
 	reserve,
 	commit_publish,
 	retry_reserved,
+	status_parked,
+	requeue_parked,
 	delete_fixed,
 	delete_note_fanout,
 	cleanup_ttl_publish,
@@ -261,6 +263,12 @@ sqlite_chronicle_processing_prepare :: proc(t: ^testing.T, store: ^db.Store, kin
 	reserved, reserve_rc := nrc.sqlite_chronicle_service_call(t, store, q)
 	if !testing.expect(t, reserve_rc == sql.OK && reserved.status == "reserved") do return
 	#partial switch kind {
+	case .status_parked, .requeue_parked:
+		q.op = "retry"; q.reason = "permanent"
+		parked, park_rc := nrc.sqlite_chronicle_service_call(t, store, q)
+		if !testing.expect(t, park_rc == sql.OK && parked.status == "parked") do return
+		if kind == .status_parked do return {op = "status"}, true
+		return {op = "requeue", sources = q.sources[:1]}, true
 	case .retry_reserved:
 		q.op = "retry"; q.reason = "timeout"
 		q.input_tokens = 64; q.output_tokens = 30
@@ -302,7 +310,13 @@ sqlite_chronicle_processing_sample :: proc(t: ^testing.T, store: ^db.Store, kind
 	// Reuse stable read fixtures. For writes, restore/prepare one operation
 	// outside each timed interval. One excluded warmup per case; accumulate
 	// intervals to ~600 ms without timing fixture or validation work.
-	stable := kind == .list_first || kind == .list_continuation || kind == .list_active_claim || kind == .chunk || kind == .chunk_expired_source
+	stable :=
+		kind == .list_first ||
+		kind == .list_continuation ||
+		kind == .list_active_claim ||
+		kind == .chunk ||
+		kind == .chunk_expired_source ||
+		kind == .status_parked
 	delete_count := kind == .delete_fixed ? 1 : (kind == .delete_note_fanout ? n - 1 : 0)
 	arena: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return false
@@ -383,7 +397,7 @@ sqlite_chronicle_processing_once :: proc(
 		)
 	} else {
 		request.opcode = .C_Chronicle
-		request.chronicle_access = pr.CHRONICLE_ACCESS_SERVICE | pr.CHRONICLE_ACCESS_DELETE
+		request.chronicle_access = pr.CHRONICLE_ACCESS_SERVICE | pr.CHRONICLE_ACCESS_DELETE | pr.CHRONICLE_ACCESS_READ
 		length = pr.serializeChronicleRequest(q, 73, wire[:])
 	}
 	if !testing.expect(t, length > 2) do return
@@ -422,6 +436,21 @@ sqlite_chronicle_processing_validate :: proc(
 	delete_count: int,
 ) -> bool {
 	#partial switch kind {
+	case .status_parked:
+		r, ok := sqlite_chronicle_processing_result(t, output, "ok")
+		return ok && testing.expect(t, r.failed == 4 && sqlite_chronicle_processing_sources(r.sources, 0))
+	case .requeue_parked:
+		r, ok := sqlite_chronicle_processing_result(t, output, "requeued")
+		return(
+			ok &&
+			testing.expect(t, len(r.sources) == 1 && r.sources[0] == "1048576") &&
+			sqlite_chronicle_processing_check(
+				t,
+				store,
+				`SELECT count(*)=4 AND sum(retry_at=expires_at)=3 AND sum(attempts)=4
+ FROM chronicle_inputs WHERE workspace=?1 AND state=0 AND source_id BETWEEN x'0000000000100000' AND x'0000000000100003'`,
+			) \
+		)
 	case .list_first, .list_continuation, .list_active_claim:
 		r, ok := sqlite_chronicle_processing_result(t, output, "ok")
 		if !ok || !testing.expect(t, len(r.inputs) == CHRONICLE_PROCESSING_PAGE && r.more) do return false

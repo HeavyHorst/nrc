@@ -77,7 +77,7 @@ func TestHistoryChronicleCLIEndToEnd(t *testing.T) {
 				correlation = binary.BigEndian.Uint32(message.Data[len(message.Data)-4:])
 				op, note = q.Op, q.NoteID
 				if q.Op == "status" {
-					body = `{"status":"ok","note_id":"` + note + `","enabled":true,"can_delete":true,"pending":1,"processing":2,"failed":3,"acknowledged":4,"gap_count":5,"expired":6,"raw_bytes":18446744073709551615,"calls":7,"input_tokens":8,"output_tokens":9}`
+					body = `{"status":"ok","note_id":"` + note + `","enabled":true,"can_delete":true,"pending":1,"processing":2,"failed":3,"acknowledged":4,"gap_count":5,"expired":6,"raw_bytes":18446744073709551615,"calls":7,"input_tokens":8,"output_tokens":9,"entries":[],"gaps":[],"sources":["9007199254740993"]}`
 					if note == "1" {
 						body = `{"status":"ok","can_delete":false}`
 					}
@@ -143,6 +143,11 @@ func TestHistoryChronicleCLIEndToEnd(t *testing.T) {
 					if q.Cursor != "0" {
 						body = `{"status":"ok","gaps":[],"cursor":"","more":false}`
 					}
+				} else if q.Op == "requeue" {
+					if len(q.Sources) != 1 || q.Sources[0] != huge {
+						t.Error("wrong retry source")
+					}
+					body = `{"status":"requeued","sources":["9007199254740993"],"note_id":"12"}`
 				} else if q.Op == "delete" {
 					body = `{"status":"deleted","deleted_through":"18446744073709551615"}`
 				} else {
@@ -278,7 +283,10 @@ func TestHistoryChronicleCLIEndToEnd(t *testing.T) {
 	}
 	assertContains(run(true, "chronicle", "status", "--note", huge, "--fields", "can_delete,pending,processing,failed,acknowledged,gap_count,expired,raw_bytes"), `"can_delete":true`, `"processing":2`, `"gap_count":5`, `"expired":6`, `"raw_bytes":18446744073709551615`)
 	assertContains(run(true, "chronicle", "status", "--note", huge, "--human"), "Workspace totals", "can_delete=true", "processing=2")
+	assertContains(run(true, "chronicle", "status", "--fields", "sources,failed"), `"sources":["9007199254740993"]`, `"failed":3`)
 	assertContains(run(true, "chronicle", "status", "--note", "5"), `"status":"ok"`)
+	assertContains(run(true, "chronicle", "retry", huge), `"status":"requeued"`, `"note_id":"12"`)
+	assertContains(run(false, "chronicle", "retry", "0"), `"code":"invalid_argument"`)
 	assertContains(run(true, "chronicle", "delete", huge, "--yes"), `"status":"deleted"`, `"deleted_through":"18446744073709551615"`)
 	for _, note := range []string{"1", "6"} {
 		assertContains(run(false, "chronicle", "delete", note, "--yes"), `"code":"forbidden"`, `"retryable":false`)

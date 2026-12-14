@@ -160,12 +160,13 @@ sqlite_execute_chronicle :: proc(store: ^db.Store, request: ^db.Request, output:
 	}
 	if err != nil do return sqlite_chronicle_reply(output, correlation, r, output_allocator)
 	read := q.op == "history" || q.op == "status" || q.op == "gaps"
-	needed := read ? pr.CHRONICLE_ACCESS_READ : (q.op == "delete" ? pr.CHRONICLE_ACCESS_DELETE : pr.CHRONICLE_ACCESS_SERVICE)
+	admin := q.op == "delete" || q.op == "requeue"
+	needed := read ? pr.CHRONICLE_ACCESS_READ : (admin ? pr.CHRONICLE_ACCESS_DELETE : pr.CHRONICLE_ACCESS_SERVICE)
 	if request.chronicle_access & needed == 0 || request.subject == "" {
 		r.status = "forbidden"
 		return sqlite_chronicle_reply(output, correlation, r, output_allocator)
 	}
-	if !read && q.op != "delete" && q.consumer != pr.CHRONICLE_CONSUMER_VERSION do return sqlite_chronicle_reply(output, correlation, r, output_allocator)
+	if !read && !admin && q.consumer != pr.CHRONICLE_CONSUMER_VERSION do return sqlite_chronicle_reply(output, correlation, r, output_allocator)
 	// Use trusted execution time, never the worker admission timestamp or JSON.
 	now := nrc_time_unix_nanos()
 	w: SQLite_Chronicle_Workspace
@@ -208,6 +209,26 @@ sqlite_execute_chronicle :: proc(store: ^db.Store, request: ^db.Request, output:
 		rc = sqlite_chronicle_history(store, request.workspace, q, &r)
 	case "gaps":
 		rc = sqlite_chronicle_gaps(store, request.workspace, q, &r)
+	case "requeue":
+		if !w.enabled {r.status = "disabled"; break}
+		source, _ := strconv.parse_u64(q.sources[0])
+		// Release only the permanent pause. Attempts, TTL and budget survive.
+		update, update_rc := sqlite_chronicle_statement(
+			store,
+			`UPDATE chronicle_inputs SET retry_at=0 WHERE workspace=?1 AND source_id=?2
+ AND state=0 AND retry_at=expires_at AND expires_at>?3 AND epoch>?4 RETURNING note_id`,
+			request.workspace,
+			{source, now, w.disabled},
+		)
+		if update_rc != sql.OK do return update_rc
+		defer sql.finalize(update)
+		rc = sql.step(update)
+		if rc == sql.DONE {r.status = "not_parked"; rc = sql.OK; break}
+		if rc != sql.ROW do return rc
+		note, note_rc := sql.column_id(update, 0); if note_rc != sql.OK do return note_rc
+		if rc = sql.step(update); rc != sql.DONE do return rc
+		rc = sql.OK
+		r.status = "requeued"; r.sources = q.sources; r.note_id = fmt.aprintf("%d", note)
 	case "delete":
 		if q.note_id == "" || q.note_id == "0" do break
 		if w.epoch == 0 {r.status = "deleted"; r.deleted_through = "0"; break}
@@ -240,9 +261,9 @@ sqlite_chronicle_list :: proc(
 		`SELECT i.source_id,i.note_id,i.captured_at,i.expires_at,i.before_version,i.after_version,
  i.actor_id,i.actor_name,i.before_hash,i.after_hash,i.operation,i.attempts,i.before_present,i.after_present,
  length(r.before_title),length(r.before_format),length(r.before_body),length(r.after_title),length(r.after_format),length(r.after_body)
- FROM chronicle_inputs i JOIN chronicle_raw r USING(workspace,source_id)
- WHERE i.workspace=?1 AND i.state=0 AND i.source_id>?2 AND i.expires_at>?3 AND i.epoch>?4
- AND NOT EXISTS(SELECT 1 FROM chronicle_job_inputs ji JOIN chronicle_jobs j USING(workspace,generation)
+ FROM chronicle_inputs i INDEXED BY chronicle_pending_order JOIN chronicle_raw r USING(workspace,source_id)
+ WHERE i.workspace=?1 AND i.state=0 AND i.source_id>?2 AND i.expires_at>?3 AND i.epoch>?4 AND i.retry_at!=i.expires_at
+ AND NOT EXISTS(SELECT 1 FROM chronicle_job_inputs ji INDEXED BY chronicle_job_input_source CROSS JOIN chronicle_jobs j USING(workspace,generation)
  WHERE ji.workspace=i.workspace AND ji.source_id=i.source_id AND j.state=0 AND j.epoch=?6 AND j.lease_until>?3)
  ORDER BY i.source_id LIMIT ?5`,
 		workspace,
@@ -308,18 +329,24 @@ sqlite_chronicle_claim :: proc(
 	if rc = sql.reset(active); rc != sql.OK do return rc
 	head, head_rc := sqlite_chronicle_statement(
 		store,
-		`SELECT i.note_id,i.source_id FROM chronicle_inputs i WHERE i.workspace=?1 AND i.state=0
+		`SELECT i.note_id,i.source_id,i.retry_at=i.expires_at FROM chronicle_inputs i INDEXED BY chronicle_pending_order WHERE i.workspace=?1 AND i.state=0
  AND NOT EXISTS(SELECT 1 FROM chronicle_job_inputs ji JOIN chronicle_jobs j USING(workspace,generation)
  WHERE ji.workspace=i.workspace AND ji.source_id=i.source_id AND j.state=0)
- ORDER BY i.source_id LIMIT 1`,
+ ORDER BY i.source_id`,
 		request.workspace,
 		nil,
 	)
 	if head_rc != sql.OK do return head_rc
 	defer sql.finalize(head)
-	rc = sql.step(head)
-	if rc == sql.DONE {r.status = occupied > 0 ? "busy" : "empty"; return sql.OK}
-	if rc != sql.ROW do return rc
+	r.status = occupied > 0 ? "busy" : "empty"
+	for {
+		rc = sql.step(head)
+		if rc == sql.DONE do return sql.OK
+		if rc != sql.ROW do return rc
+		if sql.column_int64(head, 2) == 0 do break
+		r.status = "parked"
+	}
+	r.status = "invalid"
 	note, note_rc := sql.column_id(head, 0); if note_rc != sql.OK do return note_rc
 	first_source, first_rc := sql.column_id(head, 1); if first_rc != sql.OK do return first_rc
 	if q.cursor != "" && q.cursor != fmt.aprintf("%d", first_source) {r.status = "changed"; return sql.OK}
@@ -328,10 +355,9 @@ sqlite_chronicle_claim :: proc(
 	s, select_rc := sqlite_chronicle_statement(
 		store,
 		`SELECT i.source_id,i.before_hash,i.after_hash,i.captured_at,i.expires_at,i.epoch,i.retry_at,i.note_id,
- EXISTS(SELECT 1 FROM chronicle_job_inputs ji JOIN chronicle_jobs j USING(workspace,generation)
- WHERE ji.workspace=i.workspace AND ji.source_id>=?3 AND ji.source_id<=i.source_id
- AND (j.state=0 OR (j.state IN(1,2,4) AND j.publication_generation IS NULL)))
- FROM chronicle_inputs i WHERE i.workspace=?1 AND i.state=0 AND i.source_id>=?3 ORDER BY i.source_id LIMIT ?2`,
+ EXISTS(SELECT 1 FROM chronicle_job_inputs ji
+ WHERE ji.workspace=i.workspace AND ji.source_id>=?3 AND ji.source_id<=i.source_id)
+ FROM chronicle_inputs i INDEXED BY chronicle_pending_order WHERE i.workspace=?1 AND i.state=0 AND i.source_id>=?3 ORDER BY i.source_id LIMIT ?2`,
 		request.workspace,
 		{i64(q.limit), first_source},
 	)
@@ -349,8 +375,8 @@ sqlite_chronicle_claim :: proc(
 		if rc != sql.ROW do return rc
 		input_note, input_note_rc := sql.column_id(s, 7)
 		if input_note_rc != sql.OK do return input_note_rc
-		// Never merge a retried head across a later live claim: source ranges
-		// must stay disjoint and noninterleaving, even for the same note.
+		// A requeued source can precede even a published receipt. Never
+		// merge across it or a live claim, even for the same note.
 		if input_note != note || sql.column_int64(s, 8) != 0 do break
 		if sql.column_int64(s, 4) <= now || sql.column_int64(s, 5) <= w.disabled {r.status = "expired"; break}
 		id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
@@ -578,6 +604,7 @@ sqlite_chronicle_job_command :: proc(
 		}
 		if rc = sqlite_chronicle_execute(store, "DELETE FROM chronicle_jobs WHERE workspace=?1 AND generation=?2", request.workspace, {generation}); rc != sql.OK do return rc
 		r.status = q.reason == "permanent" ? "parked" : "released"
+		if q.reason == "permanent" do return db.publish_chronicle(store, request.workspace)
 	case "commit":
 		if (q.outcome == "gap") != (job.reserved == 0) do return sql.OK
 		state :=
@@ -659,6 +686,25 @@ sqlite_chronicle_status :: proc(
 		if rc = sql.step(s); rc != sql.ROW do return rc
 		r.processing = sql.column_int64(s, 0)
 		r.failed -= sql.column_int64(s, 1)
+	}
+	if r.can_delete && r.failed > 0 {
+		// Only permanently parked sources are manually retryable. Do not
+		// advertise transient failures that will resume on their own.
+		parked :: `SELECT source_id FROM chronicle_inputs INDEXED BY chronicle_pending_order WHERE workspace=?1 AND state=0
+ AND retry_at=expires_at AND expires_at>?2 AND epoch>?3`
+		query: cstring = note == 0 ? parked + " ORDER BY source_id LIMIT 32" : parked + " AND note_id=?4 ORDER BY source_id LIMIT 32"
+		values := [3]SQLite_Projection_Value{now, w.disabled, note}
+		s, rc := sqlite_chronicle_statement(store, query, workspace, values[:note == 0 ? 2 : 3])
+		if rc != sql.OK do return rc
+		defer sql.finalize(s)
+		ids := make([dynamic]string, 0, 32)
+		for {
+			rc = sql.step(s); if rc == sql.DONE do break
+			if rc != sql.ROW do return rc
+			id, id_rc := sql.column_id(s, 0); if id_rc != sql.OK do return id_rc
+			append(&ids, fmt.aprintf("%d", id))
+		}
+		r.sources = ids[:]
 	}
 	{
 		ack_query :: `SELECT count(*) FROM chronicle_inputs INDEXED BY chronicle_ack_note WHERE workspace=?1 AND state=2`
