@@ -855,13 +855,22 @@ func TestAskStartsWithRetrieveAndLoadsOnlyRequestedTask(t *testing.T) {
 						client.handleGraphRankResult(b.Bytes())
 						continue
 					}
-					if scenario == "graph" && msg.Opcode == protocol.C_GetAsset {
+					if scenario == "graph" && msg.Opcode == protocol.C_GetAssetsByIDs {
 						assetReads++
-						if binary.BigEndian.Uint64(msg.Data[8:]) != 71 {
+						id := binary.BigEndian.Uint32(msg.Data[8:])
+						want, _ := protocol.EncodeGetRecordsByIDs([]uint64{71}, true, id)
+						if id == 0 || !bytes.Equal(msg.Data, want) {
 							t.Errorf("unexpected asset request: %x", msg.Data)
 						}
 						var b bytes.Buffer
 						write := func(v any) { _ = binary.Write(&b, binary.BigEndian, v) }
+						write(uint64(0))   // workspace
+						write(uint8(1))    // full content
+						write(uint8(0))    // last page
+						write([2]uint64{}) // unused cursor
+						write(uint32(1))   // total
+						write(uint16(1))   // page size
+						write(id)
 						write(uint16(protocol.AssetTypeNote))
 						write(uint64(71))
 						write(uint16(0))
@@ -877,7 +886,7 @@ func TestAskStartsWithRetrieveAndLoadsOnlyRequestedTask(t *testing.T) {
 							b.WriteString(text)
 						}
 						write(uint16(0))
-						client.handleAssetFull(b.Bytes())
+						client.handleAssetListPage(b.Bytes())
 						continue
 					}
 					if scenario == "list_tasks" && msg.Opcode == protocol.C_ListTasksPaged {

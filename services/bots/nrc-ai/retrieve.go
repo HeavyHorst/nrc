@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	protocol "github.com/heavyhorst/nrc/protocol-go"
@@ -30,7 +29,7 @@ type retrievalSearch interface {
 
 type retrievalClient interface {
 	GetGraphRank(context.Context, uint64, []protocol.GraphRankEntity, []protocol.GraphRankEntity, uint8, uint16, uint8, uint8) (protocol.GraphRankResult, error)
-	GetAsset(context.Context, uint64, uint64) (protocol.Asset, error)
+	GetAssetsByIDs(context.Context, uint64, []uint64) ([]protocol.Asset, error)
 }
 
 type retrieveEntityKey struct {
@@ -373,7 +372,8 @@ func selectRetrieveCandidates(candidates map[retrieveEntityKey]*retrieveCandidat
 
 func hydrateRetrieveCandidates(ctx context.Context, client retrievalClient, search retrievalSearch, request protocol.RetrieveRequest, candidates []*retrieveCandidate, response *protocol.RetrieveResponse) {
 	missingTaskIDs := make(protocol.SearchIDs, 0)
-	assetCandidates := make([]*retrieveCandidate, 0)
+	assetIDs := make([]uint64, 0)
+	missingAssets := make(map[uint64]*retrieveCandidate)
 	for _, candidate := range candidates {
 		if candidate.preview != "" || candidate.result.Payload != "" {
 			continue
@@ -382,7 +382,8 @@ func hydrateRetrieveCandidates(ctx context.Context, client retrievalClient, sear
 		case protocol.SearchEntityTask:
 			missingTaskIDs = append(missingTaskIDs, candidate.entity.EntityID)
 		case protocol.SearchEntityAsset:
-			assetCandidates = append(assetCandidates, candidate)
+			assetIDs = append(assetIDs, candidate.entity.EntityID)
+			missingAssets[candidate.entity.EntityID] = candidate
 		}
 	}
 
@@ -425,30 +426,23 @@ func hydrateRetrieveCandidates(ctx context.Context, client retrievalClient, sear
 		}
 	}
 
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	var failedMu sync.Mutex
-	failed := 0
-	for _, candidate := range assetCandidates {
-		wg.Add(1)
-		go func(candidate *retrieveCandidate) {
-			defer wg.Done()
-			sem <- struct{}{}
-			asset, err := client.GetAsset(ctx, request.ConvID, candidate.entity.EntityID)
-			<-sem
-			if err != nil {
-				failedMu.Lock()
-				failed++
-				failedMu.Unlock()
-				return
+	if len(assetIDs) == 0 {
+		return
+	}
+	assets, err := client.GetAssetsByIDs(ctx, request.ConvID, assetIDs)
+	if err == nil {
+		for _, asset := range assets {
+			candidate := missingAssets[asset.AssetID]
+			if candidate == nil {
+				continue
 			}
 			candidate.result.Metadata = &protocol.SearchMetadata{AssetType: asset.AssetType}
 			candidate.preview = asset.Preview
 			candidate.result.Payload = asset.Payload
-		}(candidate)
+			delete(missingAssets, asset.AssetID)
+		}
 	}
-	wg.Wait()
-	if failed > 0 {
+	if failed := len(missingAssets); failed > 0 {
 		response.Warnings = append(response.Warnings, fmt.Sprintf("%d graph-linked assets could not be hydrated", failed))
 	}
 }

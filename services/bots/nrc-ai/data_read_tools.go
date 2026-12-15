@@ -20,6 +20,7 @@ type dataReadResult struct {
 type pendingDataRead struct {
 	opcode uint16
 	ch     chan dataReadResult
+	assets []protocol.Asset
 }
 
 func (c *NRCClient) settleDataRead(id uint32, opcode uint16, value any, err error) {
@@ -159,7 +160,7 @@ func (c *NRCClient) correlatedDataRead(ctx context.Context, convID uint64, opcod
 	if c.dataReads == nil {
 		c.dataReads = make(map[uint32]pendingDataRead)
 	}
-	c.dataReads[id] = pendingDataRead{opcode, ch}
+	c.dataReads[id] = pendingDataRead{opcode: opcode, ch: ch}
 	c.dataReadsMu.Unlock()
 	defer func() { c.dataReadsMu.Lock(); delete(c.dataReads, id); c.dataReadsMu.Unlock() }()
 	writeErr := func(err error) error {
@@ -190,6 +191,41 @@ func (c *NRCClient) correlatedDataRead(ctx context.Context, convID uint64, opcod
 	case <-timer.C:
 		return nil, writeErr(fmt.Errorf("timeout waiting for data read opcode %d", opcode))
 	}
+}
+
+func (c *NRCClient) GetAssetsByIDs(ctx context.Context, convID uint64, ids []uint64) ([]protocol.Asset, error) {
+	v, err := c.correlatedDataRead(ctx, convID, protocol.C_GetAssetsByIDs, func(id uint32) ([]byte, error) {
+		return protocol.EncodeGetRecordsByIDs(ids, true, id)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]protocol.Asset), nil
+}
+
+// Batch reads push all pages under one correlation ID. Ordinary listings use
+// the same response opcode but require a new cursor request for each page.
+func (c *NRCClient) acceptAssetBatchPage(page *protocol.AssetListPageResponse) bool {
+	c.dataReadsMu.Lock()
+	defer c.dataReadsMu.Unlock()
+	id := page.CorrelationID
+	p, ok := c.dataReads[id]
+	if !ok || p.opcode != protocol.C_GetAssetsByIDs {
+		return false
+	}
+	if page.ConvID != protocol.WorkspaceDataConvID || !page.FullContent || len(p.assets)+len(page.Assets) > protocol.MaxIDBatchSize {
+		delete(c.dataReads, id)
+		p.ch <- dataReadResult{err: fmt.Errorf("invalid asset batch page")}
+		return true
+	}
+	p.assets = append(p.assets, page.Assets...)
+	if page.HasMore {
+		c.dataReads[id] = p
+	} else {
+		delete(c.dataReads, id)
+		p.ch <- dataReadResult{value: p.assets}
+	}
+	return true
 }
 
 // GetTask always reads the authoritative record, never the snapshot cache.

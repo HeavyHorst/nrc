@@ -51,7 +51,7 @@ func dataTaskPayload(id uint32, taskID uint64) []byte {
 func TestDataReadOutOfOrderAndOpcodeIsolation(t *testing.T) {
 	c := NewNRCClient(Config{}, "ws")
 	a, b := make(chan dataReadResult, 1), make(chan dataReadResult, 1)
-	c.dataReads = map[uint32]pendingDataRead{11: {protocol.C_GetTask, a}, 22: {protocol.C_GetTask, b}}
+	c.dataReads = map[uint32]pendingDataRead{11: {opcode: protocol.C_GetTask, ch: a}, 22: {opcode: protocol.C_GetTask, ch: b}}
 	c.taskCache[0] = map[uint64]*protocol.Task{7: {ID: 7, Title: "stale"}}
 	c.handleDataRead(protocol.S_TaskFull, []byte{1})
 	c.handleDataRead(protocol.S_TaskFull, dataTaskPayload(0, 7))
@@ -320,7 +320,7 @@ func TestDataReadPageProtocolResponses(t *testing.T) {
 			binary.BigEndian.PutUint32(p[len(p)-4:], 13)
 		}
 		ch := make(chan dataReadResult, 1)
-		c.dataReads = map[uint32]pendingDataRead{13: {tc.origin, ch}}
+		c.dataReads = map[uint32]pendingDataRead{13: {opcode: tc.origin, ch: ch}}
 		c.handleDataRead(tc.opcode, p)
 		select {
 		case r := <-ch:
@@ -388,10 +388,10 @@ func TestDataReadToolsConstructAndPrecision(t *testing.T) {
 }
 
 func TestDataReadErrorOpcodeAndDisconnectCleanup(t *testing.T) {
-	for _, origin := range []uint16{protocol.C_GetTask, protocol.C_QueryCalendar, protocol.C_ListTaskSlices, protocol.C_ListEdgesPaged} {
+	for _, origin := range []uint16{protocol.C_GetTask, protocol.C_GetAssetsByIDs, protocol.C_QueryCalendar, protocol.C_ListTaskSlices, protocol.C_ListEdgesPaged} {
 		c := NewNRCClient(Config{}, "ws")
 		ch := make(chan dataReadResult, 1)
-		c.dataReads = map[uint32]pendingDataRead{99: {origin, ch}}
+		c.dataReads = map[uint32]pendingDataRead{99: {opcode: origin, ch: ch}}
 		payload := make([]byte, 12)
 		binary.BigEndian.PutUint16(payload, origin)
 		binary.BigEndian.PutUint16(payload[2:], 4)
@@ -401,7 +401,7 @@ func TestDataReadErrorOpcodeAndDisconnectCleanup(t *testing.T) {
 		if r := <-ch; r.err == nil || r.err.Error() != "nope" {
 			t.Fatalf("origin %d: %+v", origin, r)
 		}
-		c.dataReads = map[uint32]pendingDataRead{100: {origin, ch}}
+		c.dataReads = map[uint32]pendingDataRead{100: {opcode: origin, ch: ch}}
 		c.failDataReads(errNotConnected)
 		if r := <-ch; !errors.Is(r.err, errNotConnected) {
 			t.Fatal(r.err)

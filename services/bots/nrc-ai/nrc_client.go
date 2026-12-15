@@ -617,7 +617,9 @@ func (c *NRCClient) handleAssetListPage(payload []byte) {
 		slog.Warn("failed to decode asset list page", "error", err)
 		return
 	}
-	c.settleAssetPage(page.CorrelationID, page, nil)
+	if !c.acceptAssetBatchPage(page) {
+		c.settleAssetPage(page.CorrelationID, page, nil)
+	}
 	slog.Debug("asset list page received", "conv_id", page.ConvID, "assets", len(page.Assets), "has_more", page.HasMore)
 }
 

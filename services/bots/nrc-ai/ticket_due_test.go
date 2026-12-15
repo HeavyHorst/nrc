@@ -51,7 +51,7 @@ func TestReadTicketsServerDuePreservesCursor(t *testing.T) {
 func TestTicketQueryResponseCorrelationAndErrors(t *testing.T) {
 	c := NewNRCClient(Config{}, "ws")
 	ch := make(chan dataReadResult, 1)
-	c.dataReads = map[uint32]pendingDataRead{42: {protocol.C_QueryTickets, ch}}
+	c.dataReads = map[uint32]pendingDataRead{42: {opcode: protocol.C_QueryTickets, ch: ch}}
 	b := make([]byte, 13)
 	binary.BigEndian.PutUint32(b, 41)
 	binary.BigEndian.PutUint32(b[4:], 2)
@@ -69,7 +69,7 @@ func TestTicketQueryResponseCorrelationAndErrors(t *testing.T) {
 	if r := <-ch; r.err != nil || r.value.(*protocol.TicketPage).CorrelationID != 42 {
 		t.Fatal(r)
 	}
-	c.dataReads[42] = pendingDataRead{protocol.C_QueryTickets, ch}
+	c.dataReads[42] = pendingDataRead{opcode: protocol.C_QueryTickets, ch: ch}
 	b = make([]byte, 12)
 	binary.BigEndian.PutUint16(b, protocol.C_QueryTickets)
 	binary.BigEndian.PutUint16(b[2:], 4)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,7 +38,8 @@ func (s *retrieveSearchStub) SearchEntities(_ context.Context, request protocol.
 type retrieveClientStub struct {
 	graphResult     protocol.GraphRankResult
 	graphErr        error
-	assets          map[uint64]protocol.Asset
+	assets          []protocol.Asset
+	assetBatches    [][]uint64
 	graphCalls      int
 	graphAnchors    []protocol.GraphRankEntity
 	graphCandidates []protocol.GraphRankEntity
@@ -60,12 +62,9 @@ func (c *retrieveClientStub) GetGraphRank(_ context.Context, _ uint64, anchors, 
 	c.graphCandidates = append([]protocol.GraphRankEntity(nil), candidates...)
 	return c.graphResult, c.graphErr
 }
-func (c *retrieveClientStub) GetAsset(_ context.Context, _ uint64, assetID uint64) (protocol.Asset, error) {
-	asset, ok := c.assets[assetID]
-	if !ok {
-		return protocol.Asset{}, errors.New("missing asset fixture")
-	}
-	return asset, nil
+func (c *retrieveClientStub) GetAssetsByIDs(_ context.Context, _ uint64, ids []uint64) ([]protocol.Asset, error) {
+	c.assetBatches = append(c.assetBatches, ids)
+	return c.assets, nil
 }
 
 func TestRetrieveRoomAlwaysExpandsAndHydratesGraphEvidence(t *testing.T) {
@@ -79,7 +78,7 @@ func TestRetrieveRoomAlwaysExpandsAndHydratesGraphEvidence(t *testing.T) {
 			Entries: []protocol.GraphRankEntry{{Entity: protocol.GraphRankEntity{Type: entityTypeAsset, ID: 1}, Score: 1}, {Entity: protocol.GraphRankEntity{Type: entityTypeAsset, ID: 3}, Score: 0.5, Paths: []protocol.GraphRankPath{{AnchorIndex: 0, Depth: 1, EdgeIDs: []uint64{70}}}}},
 			Edges:   []protocol.Edge{edge},
 		},
-		assets: map[uint64]protocol.Asset{3: {AssetID: 3, AssetType: 5, Preview: "linked", Payload: "hydrated linked evidence"}},
+		assets: []protocol.Asset{{AssetID: 3, AssetType: 5, Preview: "linked", Payload: "hydrated linked evidence"}},
 	}
 
 	response, err := retrieveRoom(context.Background(), client, search, protocol.RetrieveRequest{
@@ -110,6 +109,35 @@ func TestRetrieveRoomAlwaysExpandsAndHydratesGraphEvidence(t *testing.T) {
 	}
 	if linked == nil || linked.Payload != "hydrated linked evidence" || linked.Title != "linked" || linked.Evidence[0].Depth != 1 {
 		t.Fatalf("linked result was not hydrated: %#v", linked)
+	}
+}
+
+func TestRetrieveRoomMatchesBatchByIDAndWarnsOnlyForMissingAssets(t *testing.T) {
+	search := &retrieveSearchStub{response: protocol.SearchResponse{Results: []protocol.SearchResult{{
+		Entity: protocol.SearchEntityIdentity{EntityType: protocol.SearchEntityAsset, EntityID: 1}, Preview: "anchor",
+	}}}}
+	client := &retrieveClientStub{assets: []protocol.Asset{
+		{AssetID: 380, Preview: "last"}, {AssetID: 513, Preview: "first"},
+		{AssetID: 513, Preview: "duplicate"}, {AssetID: 99, Preview: "unrequested"},
+	}}
+	ids := []uint64{513, 659, 6383, 376, 380}
+	for i, id := range ids {
+		client.graphResult.Entries = append(client.graphResult.Entries, protocol.GraphRankEntry{
+			Entity: protocol.GraphRankEntity{Type: entityTypeAsset, ID: id}, Score: 1 / float64(i+1),
+		})
+	}
+	r, err := retrieveRoom(t.Context(), client, search, protocol.RetrieveRequest{Workspace: "ws", Query: "anchor", PayloadMode: protocol.RetrievePayloadNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(client.assetBatches) != 1 || !slices.Equal(client.assetBatches[0], ids) {
+		t.Fatalf("unexpected batches: %v", client.assetBatches)
+	}
+	if len(r.Results) != 6 || r.Results[1].Title != "first" || r.Results[5].Title != "last" || r.Results[2].Metadata != nil {
+		t.Fatalf("wrong batch mapping: %+v", r.Results)
+	}
+	if !slices.Equal(r.Warnings, []string{"3 graph-linked assets could not be hydrated"}) {
+		t.Fatalf("unexpected warnings: %v", r.Warnings)
 	}
 }
 

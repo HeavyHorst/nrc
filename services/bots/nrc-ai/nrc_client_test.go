@@ -275,6 +275,42 @@ func connectedListingTestClient(t *testing.T) (*NRCClient, <-chan *protocol.Mess
 	return c, requests
 }
 
+func TestGetAssetsByIDsCollectsCorrelatedPages(t *testing.T) {
+	c, requests := connectedListingTestClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var assets []protocol.Asset
+	var err error
+	go func() {
+		defer close(done)
+		assets, err = c.GetAssetsByIDs(ctx, 0, []uint64{659, 376, 256})
+	}()
+	var msg *protocol.Message
+	select {
+	case msg = <-requests:
+	case <-ctx.Done():
+		t.Fatal("missing asset batch request")
+	}
+	id := binary.BigEndian.Uint32(msg.Data[8:])
+	want, _ := protocol.EncodeGetRecordsByIDs([]uint64{659, 376, 256}, true, id)
+	if msg.Opcode != protocol.C_GetAssetsByIDs || id == 0 || !bytes.Equal(msg.Data, want) {
+		t.Fatalf("unexpected request: %+v", msg)
+	}
+	sendPage := func(correlation uint32, assetID uint64, more bool) {
+		page := assetListingPagePayload(protocol.AssetTypeNote, assetID, more, correlation)
+		page[8] = 1 // Full record with an empty payload before the attachment count.
+		c.handleAssetListPage(append(page, 0, 0))
+	}
+	sendPage(id, 256, true)
+	sendPage(id+1, 376, false)
+	sendPage(id, 659, false)
+	<-done
+	if err != nil || len(assets) != 2 || assets[0].AssetID != 256 || assets[1].AssetID != 659 || len(c.dataReads) != 0 {
+		t.Fatalf("batch response: %+v, err: %v", assets, err)
+	}
+}
+
 func TestListAssetsPageSendsCursorAndType(t *testing.T) {
 	for _, filter := range []noteListFilter{{}, {Project: "repo"}, {Tag: "incident"}} {
 		t.Run(filter.Project+filter.Tag, func(t *testing.T) {
