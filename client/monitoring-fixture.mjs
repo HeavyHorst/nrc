@@ -22,6 +22,21 @@ export function installMonitoringFixture() {
     return { assetId: BigInt(id), assetType: 16, updatedAt: incidentRevision, preview: JSON.stringify({ ...incident, ...lifecycle, title, ...f.incidentOverrides?.[id] }), payload };
   };
   NRCAssets.sendGetAsset = (_room, id, callbacks) => { queueMicrotask(() => callbacks.onSuccess({ asset: asset(String(id)) })); return 1; };
+  const assets = new Map([[12n, { ...asset('12'), convId: 0n }]]);
+  for (const [assetId, title] of [[81n, 'Storage architecture'], [82n, 'Troubleshooting disk usage']]) {
+    assets.set(assetId, { convId: 0n, assetId, assetType: 5, preview: JSON.stringify({ title }), payload: 'Check the affected mountpoint and compare it with the last backup.', createdBy: 'rene', createdAt: now, updatedAt: now, attachments: [] });
+  }
+  NRCAssets.roomAssets.set(0n, assets);
+  NRCAssets.sendListAssetsPaged = (_room, type, _full, _limit, _time, _cursor, callbacks) => {
+    queueMicrotask(() => callbacks.onSuccess({ hasMore: false, totalCount: 2 })); return 1;
+  };
+  f.edges = [{ id: 91n, source: 81n, target: 12n, relation: 2 }];
+  function writeEdge(view, offset, edge) {
+    view.setBigUint64(offset, edge.id);
+    view.setUint16(offset + 16, 1); view.setBigUint64(offset + 18, edge.source);
+    view.setUint16(offset + 26, 1); view.setBigUint64(offset + 28, edge.target);
+    view.setUint16(offset + 36, edge.relation);
+  }
   NRCAssets.requestAllAssets = async (_room, _type, { fullContent } = {}) => ({ assets: f.empty ? [] : ['51', '52'].map(id => {
     const record = asset(id);
     return fullContent ? record : { ...record, payload: null };
@@ -29,6 +44,26 @@ export function installMonitoringFixture() {
   serverReady = true; currentWorkspaceId = 'fixture';
   ws = { readyState: WebSocket.OPEN, send(buffer) {
     const v = new DataView(buffer), op = v.getUint16(0);
+    if (op === 54 || op === 40 || op === 41) {
+      const correlation = v.getUint32(v.byteLength - 4);
+      let response;
+      if (op === 54) {
+        const id = v.getBigUint64(12), edges = f.edges.filter(e => e.source === id || e.target === id);
+        response = new DataView(new ArrayBuffer(39 + 48 * edges.length));
+        response.setUint16(0, 162); response.setUint16(10, 1); response.setBigUint64(12, id);
+        response.setUint32(29, edges.length); response.setUint16(33, edges.length); response.setUint32(35, correlation);
+        edges.forEach((edge, i) => writeEdge(response, 39 + i * 48, edge));
+      } else if (op === 40) {
+        const edge = { id: 92n, source: v.getBigUint64(12), target: v.getBigUint64(22), relation: v.getUint16(30) };
+        f.edges.push(edge);
+        response = new DataView(new ArrayBuffer(54));
+        response.setUint16(0, 150); writeEdge(response, 2, edge); response.setUint32(50, correlation);
+      } else {
+        f.edges = f.edges.filter(e => e.id !== v.getBigUint64(10));
+        response = new DataView(buffer.slice(0)); response.setUint16(0, 151);
+      }
+      queueMicrotask(() => handleBinaryMessage(response.buffer)); return;
+    }
     if (op === 79) {
       const opened = v.getBigInt64(6), cursor = v.getBigUint64(14), limit = v.getUint8(22);
       const priority = v.getUint8(23);

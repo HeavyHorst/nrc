@@ -632,6 +632,81 @@ window.NRCMonitoring = (() => {
     }).join('');
     return `<p class="customer-meta">${current ? 'MATCHES CURRENT EVALUATION' : 'HISTORICAL / NOT CURRENT'}${run.acceptance !== 'confirmed' ? ' · NOT CONFIRMED' : ''}</p>${run.diagnostics.error ? `<p>${esc(run.diagnostics.error)}</p>` : ''}<div class="monitor-conditions">${table(['CONDITION', 'OBSERVED', 'RESULT'], rows)}</div>`;
   }
+  function showMonitorNotes(monitorId, editable, valid) {
+    const host = el('monitorNotes');
+    const { TargetType: { Asset }, RelationType, getEdgesForEntity } = window.NRCEdges;
+    const links = window.NRCLinksUI;
+    const linked = new Set();
+    let revision = 0;
+    host.innerHTML = `<header class="panel-header"><div><span>LINKED NOTES</span>${editable ? '<button class="btn" type="button" disabled>+ LINK NOTE</button>' : `<span class="customer-meta">MONITOR #${monitorId}</span>`}</div></header><div role="status"></div>`;
+    const add = host.querySelector('button'), list = host.lastElementChild;
+    if (add) add.onclick = () => links.openEntityPicker({
+      anchor: add, sourceEntity: { convId: 0n, assetId: monitorId }, kinds: ['note'], excludedIds: linked,
+      relation: { value: RelationType.References, label: 'references' },
+      onSelect: (item, relation) => new Promise((resolve, reject) => {
+        if (linked.has(item.id)) return reject(new Error('Note already linked.'));
+        const sent = window.NRCEdges.sendCreateEdge(0n, Asset, monitorId, Asset, item.id, relation, {
+          onSuccess: resolve, onError: error => reject(new Error(error.message || 'Link failed.')),
+        });
+        if (!sent) reject(new Error('Offline. Reconnect to link notes.'));
+      }),
+    });
+    async function refreshNotes() {
+      const current = ++revision;
+      const cancelled = () => current !== revision || !valid() || !host.isConnected;
+      if (add) add.disabled = true;
+      list.innerHTML = '<p class="customer-meta">Loading notes…</p>';
+      try {
+        await links.loadLinks(0n, Asset, monitorId, cancelled, { assetsOnly: true });
+      } catch (error) {
+        if (cancelled()) return;
+        list.innerHTML = `<p class="customer-meta">Could not load notes. ${esc(error.message)} <button class="btn">RETRY</button></p>`;
+        list.querySelector('button').onclick = refreshNotes;
+        return;
+      }
+      if (cancelled()) return;
+      linked.clear();
+      list.replaceChildren();
+      for (const edge of getEdgesForEntity(0n, Asset, monitorId)) {
+        if (edge.sourceType !== Asset || edge.targetType !== Asset) continue;
+        const outgoing = edge.sourceId === monitorId;
+        const id = outgoing ? edge.targetId : edge.sourceId;
+        const asset = window.NRCAssets.roomAssets.get(0n)?.get(id);
+        if (asset?.assetType !== window.NRCAssets.AssetType.Note) continue;
+        linked.add(id);
+        const title = links.resolveTargetName(0n, Asset, id);
+        const row = document.createElement('div');
+        row.className = 'note-link-item';
+        row.innerHTML = `<span class="note-link-direction">${outgoing ? '→' : '←'}</span><span class="note-link-relation" data-relation="${edge.relation}">${window.NRCEdges.RelationTypeNames[edge.relation]}</span><button type="button" class="note-link-target" title="${esc(title)}">#${id} ${esc(title)}</button>`;
+        row.querySelector('button').onclick = () => links.navigateToTarget(0n, Asset, id);
+        if (editable) {
+          const remove = document.createElement('button');
+          remove.className = 'btn btn--row btn--danger';
+          remove.textContent = '×';
+          remove.title = `Remove link to note #${id}`;
+          remove.setAttribute('aria-label', remove.title);
+          remove.onclick = () => {
+            remove.disabled = true;
+            const failed = error => {
+              remove.disabled = false;
+              remove.textContent = 'RETRY';
+              remove.title = error.message || 'Could not remove link.';
+            };
+            if (!window.NRCEdges.sendDeleteEdge(0n, edge.edgeId, { onError: failed })) failed(new Error('Offline.'));
+          };
+          row.append(remove);
+        }
+        list.append(row);
+      }
+      if (!linked.size) list.innerHTML = '<p class="customer-meta">No notes linked to this monitor.</p>';
+      host.querySelector('header span').textContent = `LINKED NOTES (${linked.size})`;
+      if (add) add.disabled = false;
+    }
+    host.onEdgeChange = edge => {
+      if ((edge.sourceType === Asset && edge.sourceId === monitorId) || (edge.targetType === Asset && edge.targetId === monitorId)) refreshNotes();
+    };
+    refreshNotes();
+  }
   async function showInspector(ref, stillCurrent, { retryConfigChange = true, retired = false } = {}) {
     const token = ++detailGeneration, scope = currentWorkspaceId;
     historyController = new AbortController();
@@ -659,9 +734,11 @@ window.NRCMonitoring = (() => {
         const { title, labels } = incidentIdentity(config.title, asset.payload);
         record.innerHTML = `<h2>${esc(title)}</h2>${badge(config.status)}${facts([['MONITOR', `#${config.monitor_id}`], ['INSTANCE', `#${config.instance_id}`], ['OPENED', stamp(config.opened_at)], ['CLOSED', stamp(config.closed_at)], ['ACKNOWLEDGED BY', config.acknowledged_by || '—'], ['ACKNOWLEDGED AT', stamp(config.acknowledged_at)], ['ASSIGNED TO', config.assigned_to || 'UNASSIGNED']])}
           ${labels.length ? section('INSTANCE LABELS', facts(labels.map(([key, value]) => [incidentLabelName(key).toUpperCase(), value]))) : ''}
+          <section class="customer-section" id="monitorNotes"></section>
           <p>Acknowledging confirms ownership, not recovery. The monitor lifecycle determines when this incident closes.</p>
           <div class="customer-actions"><button class="btn" id="incidentAck" ${config.acknowledged_by ? 'disabled' : ''}>ACKNOWLEDGE</button><button class="btn" id="incidentMonitor">OPEN MONITOR</button></div>
           <form id="incidentAssignment" class="customer-fields"><label class="detail-edit-field">ASSIGNEE<input class="task-detail-input" name="assignee" value="${esc(config.assigned_to)}" placeholder="Exact identity; empty clears assignment"></label><button class="btn" type="submit">ASSIGN</button></form><p id="incidentResult" role="status"></p>`;
+        showMonitorNotes(BigInt(config.monitor_id), false, valid);
         el('incidentMonitor').onclick = () => open('monitor', config.monitor_id);
         const act = async (action, assignee = '') => {
           if (new TextEncoder().encode(assignee).length > 32) { el('incidentResult').textContent = 'Assignee exceeds 32 UTF-8 bytes.'; return; }
@@ -685,9 +762,11 @@ window.NRCMonitoring = (() => {
         <div class="monitor-evidence"><h2>${esc(config.name)}</h2><p class="customer-meta">${esc(definition.kind.toUpperCase())} · EVERY ${esc(config.interval_ns / 1e9)}s${config.timeout_ns ? ` · TIMEOUT ${esc(config.timeout_ns / 1e9)}s` : ''} · ${config.enabled ? 'ENABLED' : 'DISABLED'}</p>${victoria ? `<details class="monitor-query"><summary>QUERY</summary><pre class="monitor-rule">${esc(definition.query)}</pre></details>` : `<pre class="monitor-rule">${esc(definition.url || definition.address)}</pre>`}
         ${victoria ? `<form id="monitorDisplay" class="customer-fields"><label class="detail-edit-field">DISPLAY UNIT<select id="monitorUnit" class="task-detail-input">${Object.entries(displayUnits).map(([value, label]) => `<option value="${value}"${(config.unit || 'number') === value ? ' selected' : ''}>${label}</option>`).join('')}</select></label><button class="btn" type="submit">SAVE UNIT</button></form><p id="monitorUnitStatus" role="status"></p>` : ''}
         ${section('INSTANCES · CURRENT NRC STATE', '<div class="monitor-instance-toolbar"><span id="monitorInstanceStatus" role="status"></span><label><input id="monitorRetired" type="checkbox"> INCLUDE RETIRED</label></div><div id="monitorInstances"></div><button class="btn" id="monitorInstanceMore" hidden>MORE INSTANCES</button>')}
+        <section class="customer-section" id="monitorNotes"></section>
         ${victoria ? historyPanel : ''}
         ${section(victoria ? 'VALUE & THRESHOLDS' : definition.conditions?.length ? 'CONDITIONS · ALL MUST PASS' : 'EVALUATION RESULT', `${conditionDisplay}<div id="monitorHistory"><p class="customer-empty">Select an instance.</p></div><h3 class="monitor-subheading">ALARM THRESHOLDS</h3><dl class="monitor-thresholds"><div><dt>TRIGGER</dt><dd>${config.failures} failures</dd></div><div><dt>RESOLVE</dt><dd>${config.recoveries} successes</dd></div><div><dt>MISSING</dt><dd>${config.missing} absent evaluations</dd></div></dl>`)}
         </div></div>${victoria ? '' : historyPanel}`;
+      showMonitorNotes(BigInt(ref.id), true, valid);
       el('monitorRetired').checked = retired;
       if (victoria || numericConditions.length) el(victoria ? 'monitorDisplay' : 'monitorConditionDisplay').onsubmit = async event => {
         event.preventDefault();
@@ -864,6 +943,9 @@ window.NRCMonitoring = (() => {
     if (['monitor', 'incident'].includes(window.NRCInspector?.current()?.type)) el('inspectorEntityHost').textContent = 'Offline. Reopen this record after reconnecting.';
   }
   function init() {
+    window.NRCEdges.addEdgeChangeListener((edge, action) => {
+      if (action === 'created' || action === 'deleted') el('monitorNotes')?.onEdgeChange(edge);
+    });
     clearInterval(refreshTimer);
     refreshTimer = setInterval(() => {
       if (tab === 'status') { void refresh(false, true); return; }

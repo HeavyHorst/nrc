@@ -19,6 +19,7 @@ const AssetType = {
   Appointment: 12,
   Ticket: 13,
   TicketEntry: 14,
+  Monitor: 15,
   ReviewForm: 18,
   ReviewAnswer: 19,
   SliceGroup: 20,
@@ -242,6 +243,8 @@ function getAssetTypeLabel(assetType) {
       return "TICKET";
     case AssetType.TicketEntry:
       return "TICKET ENTRY";
+    case AssetType.Monitor:
+      return "MONITOR";
     case AssetType.ReviewForm:
       return "REVIEW FORM";
     case AssetType.ReviewAnswer:

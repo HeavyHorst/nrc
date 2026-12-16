@@ -96,6 +96,28 @@ try {
   const labels = page.locator('.monitor-record .customer-section');
   assert.deepEqual(await labels.locator('dt').allTextContents(), ['INSTANCE ENDPOINT', 'MOUNTPOINT']);
   assert.deepEqual(await labels.locator('dd').allTextContents(), ['cluster01c:9100', '/']);
+  const notes = page.locator('#monitorNotes .note-link-target');
+  await notes.first().waitFor();
+  assert.deepEqual(await notes.allTextContents(), ['#81 Storage architecture']);
+  assert.equal(await page.locator('#monitorNotes button:not(.note-link-target)').count(), 0);
+  await page.click('#incidentMonitor');
+  await page.getByRole('button', { name: '+ LINK NOTE' }).click();
+  const choices = page.locator('.note-link-picker-item:visible');
+  assert.equal(await choices.count(), 1, 'Reverse links are excluded from the picker');
+  await choices.getByText('Troubleshooting disk usage').click();
+  await notes.nth(1).waitFor();
+  assert.deepEqual(await page.evaluate(() => monitorFixture.edges.at(-1)), { id: 92n, source: 12n, target: 82n, relation: 1 });
+  await page.click('#inspectorBack');
+  await page.waitForSelector('#incidentAck');
+  await notes.filter({ hasText: 'Troubleshooting disk usage' }).click();
+  await page.click('[data-resource="links"] [data-resource-toggle]');
+  assert.equal(await page.locator('#noteLinksList .note-link-kind').textContent(), 'MONITOR');
+  assert.equal(await page.locator('#noteLinksList .note-link-target').textContent(), 'Marketplace / API');
+  await page.click('#noteLinksList .note-link-target');
+  await page.getByRole('button', { name: 'Remove link to note #82' }).click();
+  await page.waitForFunction(() => document.querySelectorAll('#monitorNotes .note-link-target').length === 1);
+  assert.deepEqual(await notes.allTextContents(), ['#81 Storage architecture']);
+  assert.ok(await page.evaluate(() => NRCAssets.roomAssets.get(0n).has(82n)));
   await page.click('#monitorClose');
 
   // The stored suffix stops before a multibyte character that would cross byte 256.

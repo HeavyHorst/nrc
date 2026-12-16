@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261212escape1";
+const CACHE_NAME = "nrc-terminal-20261216monnotes1";
 
 const APP_SHELL = [
   "./",
@@ -11,7 +11,7 @@ const APP_SHELL = [
   "./icons/apple-touch-icon.png",
   "./icons/apple-touch-icon.png?v=20261013fold1",
   "./manifest.webmanifest",
-  "./css/main.css?v=20261210projectdialog1",
+  "./css/main.css?v=20261216monnotes1",
   "./css/foundation.css?v=20261124ticketstatus2",
   "./css/workspace.css?v=20261209projecticon1",
   "./css/entities.css?v=20261209projectstatus1",
@@ -37,11 +37,11 @@ const APP_SHELL = [
   "./protocol-js/workspace-requests.js?v=20261211codec2",
   "./protocol-js/frames.js?v=20261211codec3",
   "./db-retry.js?v=20261211codec1",
-  "./assets.js?v=20261211codec1",
+  "./assets.js?v=20261216monnotes1",
   "./transactions.js?v=20261211codec1",
   "./edges.js?v=20261211codec1",
   "./files.js?v=20261207noteshare1",
-  "./links-ui.js?v=20261209projectrows1",
+  "./links-ui.js?v=20261216monnotes1",
   "./inspector.js?v=20261212escape1",
   "./view-manager.js?v=20261208projects1",
   "./list-navigation.js?v=20260805b",
@@ -74,7 +74,7 @@ const APP_SHELL = [
   "./voice.js?v=20261130approval1",
   "./chat.js?v=20261020composer1",
   "./app.js?v=20261211codec1",
-  "./monitoring.js?v=20261211codec1",
+  "./monitoring.js?v=20261216monnotes1",
   "./calls.js?v=20261124personlabels1",
   "./newsletter.js?v=20261022cancel1",
   "./customers.js?v=20261124personlabels1",

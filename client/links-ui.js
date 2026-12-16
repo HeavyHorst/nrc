@@ -599,7 +599,7 @@ function createPickedLink(sourceEntity, sourceType, item, relation) {
 // LINKS RENDERING
 // =============================================================================
 
-async function loadLinks(convId, sourceType, entityId, isCancelled, { prefetch = false } = {}) {
+async function loadLinks(convId, sourceType, entityId, isCancelled, { prefetch = false, assetsOnly = false } = {}) {
   // Offline inspection continues to use the last cached detail.
   if (typeof serverReady !== "undefined" && !serverReady) return;
   let page;
@@ -615,6 +615,7 @@ async function loadLinks(convId, sourceType, entityId, isCancelled, { prefetch =
   for (const edge of window.NRCEdges.getEdgesForEntity(convId, sourceType, entityId)) {
     const outgoing = edge.sourceType === sourceType && edge.sourceId === entityId;
     const type = outgoing ? edge.targetType : edge.sourceType;
+    if (assetsOnly && type === 2) continue;
     const id = outgoing ? edge.targetId : edge.sourceId;
     (type === 2 ? tasks : assets).add(id);
   }
@@ -879,6 +880,9 @@ function navigateToTarget(convId, targetType, targetId, sourceType = 1) {
     if (asset && asset.assetType === window.NRCAssets?.AssetType?.Ticket) {
       window.NRCInspector?.openEntity({ roomId: convId, type: "ticket", id: targetId });
       return;
+    }
+    if (asset && asset.assetType === window.NRCAssets.AssetType.Monitor) {
+      return window.NRCInspector?.openEntity({ roomId: convId, type: "monitor", id: targetId });
     }
     if (asset && asset.assetType === window.NRCAssets?.AssetType?.ReviewForm) {
       return window.NRCInspector?.openEntity({ roomId: convId, type: "review", id: targetId, runId: null, answerId: null });

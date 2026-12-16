@@ -163,6 +163,9 @@ button.monitor-history-bar:is(:hover, :focus-visible, [aria-pressed="true"]) { o
 .monitor-rule { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--font-xs); }
 .monitor-record .task-detail-input { width: 100%; }
 .monitor-record p { line-height: 1.5; overflow-wrap: anywhere; }
+#monitorNotes .note-link-item { font-size: inherit; min-height: 2rem; }
+#monitorNotes .note-link-target { white-space: normal; overflow-wrap: anywhere; padding-block: 0.375rem; }
+#monitorNotes .note-link-relation { font-size: var(--font-xs); }
 .monitor-inspector .customer-section { margin-top: 1.25rem; }
 .monitor-inspector .customer-section > .panel-header { background: transparent; border: 0; min-height: 0; padding: 0.375rem 0; font: 600 var(--font-base)/1.4 var(--font-mono); }
 .monitor-inspector #monitorHistoryDetails .panel-header { font-size: var(--font-xs); }
@@ -311,6 +314,7 @@ button.monitor-history-bar:is(:hover, :focus-visible, [aria-pressed="true"]) { o
     #monitoringPanel > .header-register > .header-register-control-row { display: flex; flex-wrap: wrap; }
     #monitoringPanel, .monitor-record { font-size: var(--mobile-font-base); }
     #monitoringPanel .btn, .monitor-record .btn, .monitor-table .task-row-open { min-height: 44px; }
+    #monitorNotes .note-link-target { min-height: 44px; }
     .monitor-state, .monitor-rule { font-size: var(--mobile-font-sm); }
     .monitor-record input, .monitor-filters input, .monitor-filters select { font-size: 16px; }
 }
