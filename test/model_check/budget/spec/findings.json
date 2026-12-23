@@ -1,0 +1,7 @@
+{
+  "schema_version": "2",
+  "system": "NRC SQLite saturated port and worker completion budget",
+  "generated_by": "validation-workflow",
+  "workflow_complete": false,
+  "findings": []
+}

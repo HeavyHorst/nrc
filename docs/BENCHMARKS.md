@@ -102,7 +102,7 @@ separate SQL workload.
 
 | Dispatcher keys | Workloads to separate |
 |---|---|
-| `Get_Task`, `Put_Task`, `Remove_Task`, `Create_Task` | Primary-key hit/miss; insert vs replace; delete; create with and without dependency, under WAL/FULL |
+| `Get_Task`, `Put_Task`, `Remove_Task`, `Create_Task` | Primary-key hit/miss; insert vs replace; delete; create with and without dependency; first keyed create vs same-ID replay under WAL/FULL |
 | `C_GetTasks`, `C_ListTasksPaged`, `C_GetTasksByIDs`, `C_ListTaskDependents` | Full export vs first/continuation page; fixed and growing batch; dependents with fixed and growing fan-out |
 | `C_QueryTasks` | Each order (`WorkOrder`, `Priority`, `Status`, `Assignee`, `DueAt`, `CreatedAt`, `Title`, `Color`, `Project`); first/continuation and both directions where supported; narrow vs broad status, text and facet filters; scoped vs workspace; WorkOrder cache miss vs hit |
 | `C_ListTaskProjects`, `C_ListTaskAssignees`, `C_ListSliceOwners`, `C_ListTicketAssignees`, `C_ListCalendarPeople`, `C_ListNoteProjects`, `C_ListNoteTags` | Each facet; independently grow record count and distinct names |
@@ -158,6 +158,19 @@ flag below to measure one domain.
 | `benchmark_sqlite_projections` | `BENCH_SQLITE_PROJECTIONS=1` | Existing shard opens (fresh SQLite handle, warm OS cache), rebuild of missing note project and tag projections |
 | `benchmark_sqlite_mixed_projection_rebuild` | `BENCH_SQLITE_PROJECTIONS=1` | Rebuild projections from mixed canonical asset rows |
 | `benchmark_sqlite_chronicle_startup`, `benchmark_sqlite_shard_access` | `BENCH_SQLITE_LIFECYCLE=1` | Chronicle configuration across 256 shards; hot, reused and first-touch reader handles |
+
+### Keyed task writes
+
+`BENCH_SQLITE_TASK_WRITES=1` runs these cases with 1k, 10k and 100k tasks and
+as many unrelated operation receipts. `create_task_keyed` times the first
+submission through commit. Between rounds it checks the committed task and
+removes the task and receipt. `create_task_replay` commits one task before
+timing retries with the same operation ID and a later timestamp. Each retry
+must report a replay and return the original task ID, order and creation time.
+`delete_task_replay` commits a keyed delete once, then times retries through
+`sqlite_execute_command` and commit while the task is absent. Each retry must
+return only the requester’s replay frame with the original task ID and the
+request correlation ID. All three cases exclude setup, validation and cleanup.
 
 ### Customer project inspector
 

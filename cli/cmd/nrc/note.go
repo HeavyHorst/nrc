@@ -1359,24 +1359,20 @@ var noteCreateCmd = &cobra.Command{
 			conn.Fatal("Invalid attachments: %v", err)
 		}
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_CreateAsset,
 			Data:   payload,
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
-		if resp.Opcode != protocol.S_AssetCreated {
-			output.PrintError("Unexpected response: %d", resp.Opcode)
-		}
-
-		created, err := protocol.DecodeAssetCreated(resp.Data)
+		id, err := assetCreateAckID(resp, protocol.AssetTypeNote, uint64(s.RoomID), 0)
 		if err != nil {
 			conn.Fatal("Error parsing created note: %v", err)
 		}
 
-		output.PrintCreatedID("Note", created.Asset.AssetID)
+		output.PrintCreatedID("Note", id)
 	},
 }
 
@@ -1612,12 +1608,12 @@ var noteUpdateCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid attachments: %v", err)
 		}
-		resp, err = s.SendAndRecv(&protocol.Message{
+		resp = sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   payload,
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_AssetUpdated {
@@ -1660,9 +1656,9 @@ var noteAttachCmd = &cobra.Command{
 			conn.Fatal("Invalid attachments: %v", err)
 		}
 
-		resp, err := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload})
+		if resp == nil {
+			return
 		}
 		if resp.Opcode != protocol.S_AssetUpdated {
 			output.PrintError("Unexpected response: %d", resp.Opcode)
@@ -1703,8 +1699,8 @@ var noteReplaceAttachmentCmd = &cobra.Command{
 		attachments := append([]protocol.Attachment{}, existing.Attachments...)
 		oldAttachment := attachments[index]
 		attachments[index] = newAttachments[0]
-		if err := updateNoteAttachments(s, noteID, existing, attachments); err != nil {
-			conn.Fatal("Error: %v", err)
+		if !updateNoteAttachments(cmd, s, noteID, existing, attachments) {
+			return
 		}
 
 		output.Mutation("replaced_attachment", "note", noteID, fmt.Sprintf("Replaced attachment [%d] %s with %s on note #%d", index, attachmentDisplayName(oldAttachment), attachmentDisplayName(newAttachments[0]), noteID), nil, map[string]any{"index": index, "old": attachmentDisplayName(oldAttachment), "new": attachmentDisplayName(newAttachments[0])})
@@ -1780,8 +1776,8 @@ var noteRemoveAttachmentCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid attachment selector: %v", err)
 		}
-		if err := updateNoteAttachments(s, noteID, existing, attachments); err != nil {
-			conn.Fatal("Error: %v", err)
+		if !updateNoteAttachments(cmd, s, noteID, existing, attachments) {
+			return
 		}
 
 		output.Mutation("removed_attachment", "note", noteID, fmt.Sprintf("Removed %d attachment(s) from note #%d", len(args)-1, noteID), nil, map[string]any{"attachment_count": len(args) - 1})
@@ -1832,19 +1828,19 @@ func removeNoteAttachments(attachments []protocol.Attachment, selectors []string
 	return result, nil
 }
 
-func updateNoteAttachments(s *conn.Session, noteID uint64, existing protocol.Asset, attachments []protocol.Attachment) error {
+func updateNoteAttachments(cmd *cobra.Command, s *conn.Session, noteID uint64, existing protocol.Asset, attachments []protocol.Attachment) bool {
 	payload, err := protocol.EncodeUpdateAssetWithAttachments(s.RoomID, noteID, existing.Preview, existing.Payload, attachments)
 	if err != nil {
-		return fmt.Errorf("invalid attachments: %w", err)
+		conn.FatalInvalid("invalid attachments: %v", err)
 	}
-	resp, err := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload})
-	if err != nil {
-		return err
+	resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload})
+	if resp == nil {
+		return false
 	}
 	if resp.Opcode != protocol.S_AssetUpdated {
-		return fmt.Errorf("unexpected response: %d", resp.Opcode)
+		conn.FatalUnexpected("unexpected response: %d", resp.Opcode)
 	}
-	return nil
+	return true
 }
 
 func uploadNoteAttachmentsFromFlag(s *conn.Session, attach string) []protocol.Attachment {
@@ -1972,12 +1968,12 @@ var notePatchCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid attachments: %v", err)
 		}
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   payload,
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 		if resp.Opcode != protocol.S_AssetUpdated {
 			output.PrintError("Unexpected response: %d", resp.Opcode)
@@ -2098,12 +2094,12 @@ var noteRevertCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid attachments: %v", err)
 		}
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   payload,
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 		if resp.Opcode != protocol.S_AssetUpdated {
 			output.PrintError("Unexpected response: %d", resp.Opcode)
@@ -2128,12 +2124,12 @@ var noteDeleteCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_DeleteAsset,
 			Data:   protocol.EncodeDeleteAsset(s.RoomID, noteID),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_AssetDeleted {

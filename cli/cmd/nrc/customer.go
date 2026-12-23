@@ -96,18 +96,12 @@ func customerTransaction(s *conn.Session, ops []protocol.TransactionOperation) (
 	if resp.Opcode != protocol.S_TransactionResult {
 		return nil, fmt.Errorf("unexpected transaction response: %d", resp.Opcode)
 	}
-	result, err := protocol.DecodeTransactionResult(resp.Data)
+	result, err := decodeTransactionResult(resp.Data, 1, ops)
 	if err != nil {
 		return nil, err
 	}
-	if result.CorrelationID != 1 {
-		return nil, fmt.Errorf("transaction correlation mismatch")
-	}
 	if result.Status != protocol.TransactionStatusCommitted {
 		return nil, &conn.ServerError{Message: fmt.Sprintf("transaction rejected at operation %d; no changes committed (record may have changed)", result.FailedOperation)}
-	}
-	if len(result.Results) != len(ops) {
-		return nil, fmt.Errorf("transaction result count mismatch")
 	}
 	return result, nil
 }

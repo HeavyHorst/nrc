@@ -78,9 +78,11 @@ func TestFilePostWriteFailuresAreNotRetryable(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				expected := protocol.C_CreateAsset
+				expected := protocol.C_Operation
 				if readback {
 					expected = protocol.C_GetAsset
+				} else if inner, err := protocol.ReadMessage(msg.Data[16:]); err != nil || inner.Opcode != protocol.C_CreateAsset {
+					t.Error("expected wrapped asset creation")
 				}
 				if msg.Opcode != expected {
 					t.Errorf("unexpected opcode: %d", msg.Opcode)

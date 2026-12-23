@@ -248,7 +248,7 @@ Server_Thread :: struct {
 	maintenance_completion:    ^nbio.Completion,
 }
 
-BUILD_VERSION :: "dev-2026-12:07c4f57"
+BUILD_VERSION :: "dev-2026-12:8f0e557"
 PROTOCOL_VERSION :: 10 // Calendar kind 3 carries a stable series occurrence identity.
 
 jwt_auth_secret: string
@@ -287,7 +287,8 @@ main :: proc() {
 	   (os.args[1] == "migrate-slice-name-search" ||
 			   os.args[1] == "migrate-ticket-search-rank" ||
 			   os.args[1] == "migrate-customer-projects" ||
-			   os.args[1] == "migrate-project-inspector") {
+			   os.args[1] == "migrate-project-inspector" ||
+			   os.args[1] == "migrate-operation-receipts") {
 		if len(os.args) != 3 {
 			fmt.eprintf("Usage: server %s <data-directory>\n", os.args[1])
 			os.exit(2)
@@ -295,6 +296,7 @@ main :: proc() {
 		target: i64 = 41 if os.args[1] == "migrate-ticket-search-rank" else 40
 		if os.args[1] == "migrate-customer-projects" do target = 42
 		if os.args[1] == "migrate-project-inspector" do target = 43
+		if os.args[1] == "migrate-operation-receipts" do target = 44
 		if !sqlite_migrate_slice_name_search(os.args[2], target) do os.exit(1)
 		return
 	}

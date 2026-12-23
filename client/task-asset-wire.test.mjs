@@ -5,6 +5,19 @@ import asset from "./protocol-js/asset-requests.js";
 
 const hex = frame => Buffer.from(frame).toString("hex");
 
+test("CreateTask appends exactly 16 opaque bytes after the mandatory project field only when requested", () => {
+  const args = [0n, "A", "", 128, 0, "", 0n, [], 1, 0xfedcba98];
+  const prefix = ["0014", "0000000000000000", "000141", "0000", "8000", "0000", "0000000000000000", "0000", "01", "fedcba98"].join("");
+  const id = Uint8Array.from({ length: 16 }, (_, i) => i * 17);
+  for (const [project, field] of [["", "0000"], ["é", "0002c3a9"]]) {
+    assert.equal(hex(task.encodeCreateTask(...args, project)), prefix + field);
+    assert.equal(hex(task.encodeCreateTask(...args, project, id)), prefix + field + "00112233445566778899aabbccddeeff");
+  }
+  for (const invalid of [id.slice(1), new Uint8Array(17).fill(1), new Uint8Array(16), [...id]]) {
+    assert.throws(() => task.encodeCreateTask(...args, "", invalid), /operationId/);
+  }
+});
+
 test("assignee list is a whole workspace-scoped frame with an unsigned big-endian correlation", () => {
   const request = task.encodeListTaskAssignees(0xfedcba98);
   assert.ok(request instanceof ArrayBuffer);

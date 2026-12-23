@@ -1,0 +1,7 @@
+{
+  "schema_version": "2",
+  "system": "NRC nbio duplex callback scheduling and provided-buffer recycling",
+  "generated_by": "validation-workflow",
+  "workflow_complete": false,
+  "findings": []
+}

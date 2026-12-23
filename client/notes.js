@@ -21,7 +21,6 @@ let notePreviewMode = false;
 let noteMessagesOpen = null; // Until toggled, phones start collapsed even with comments.
 let noteSectionsOpen = false;
 let noteComposerOpen = false;
-let noteComposerDraft = "";
 let noteMessagesController = null;
 // Resource registers (attachments, links) collapse to one line each so the
 // note body keeps the panel.
@@ -944,12 +943,13 @@ function renderNoteMessagesHtml(note) {
 function noteMessagesAreaHtml(note) {
   const comments = getNoteComments(note);
   const compact = window.matchMedia("(max-width: 768px)").matches;
+  const noteComposerDraft = window.NRCDetailUI.commentDraft("noteCommentInput", note.assetId);
   return window.NRCDetailUI.renderMessagesArea({
     messagesHtml: renderNoteMessagesHtml(note),
     count: comments.length,
     preview: window.NRCDetailUI.messagePreview(comments),
     persistent: !compact,
-    open: noteMessagesOpen ?? (compact ? Boolean(noteComposerDraft) : comments.length > 0),
+    open: noteMessagesOpen ?? (Boolean(noteComposerDraft) || (!compact && comments.length > 0)),
     composerOpen: noteComposerOpen || Boolean(noteComposerDraft),
     draft: noteComposerDraft,
     inputId: "noteCommentInput",
@@ -973,12 +973,12 @@ function initNoteCommentEventHandlers(note) {
     root: document.querySelector(".agenda-panel .agenda-content"),
     inputId: "noteCommentInput",
     sendId: "noteCommentSend",
-    onSubmit: (text) => window.NRCAssets.sendCreateAssetComment(note.convId, note.assetId, text),
+    parentId: note.assetId,
+    onSubmit: (text, options) => window.NRCAssets.sendCreateAssetComment(note.convId, note.assetId, text, options),
     onDelete: (assetId) => window.NRCAssets.sendDeleteComment(note.convId, BigInt(assetId)),
-    onToggle: ({ messagesOpen, composerOpen, draft }) => {
+    onToggle: ({ messagesOpen, composerOpen }) => {
       noteMessagesOpen = messagesOpen;
       noteComposerOpen = composerOpen;
-      noteComposerDraft = draft ?? "";
     },
     focusPending: pendingNoteCommentFocusAssetId != null,
   });
@@ -1767,7 +1767,6 @@ function selectNote(note, { deferDetail = false, replaceCurrent = false, fromIns
     noteMessagesOpen = null;
     noteSectionsOpen = false;
     noteComposerOpen = false;
-    noteComposerDraft = "";
     noteResourceOpen = {};
     pendingNoteCommentFocusAssetId = null;
     currentDetailNote = null;
@@ -1873,7 +1872,6 @@ function clearNoteSelection({ fromInspector = false, preserveDetail = false } = 
   notePreviewMode = false;
   noteMessagesOpen = false;
   noteComposerOpen = false;
-  noteComposerDraft = "";
   noteResourceOpen = {};
   pendingNoteCommentFocusAssetId = null;
   noteDetailDirty = false;
@@ -2259,10 +2257,6 @@ function showNotePreviewPanel(note) {
 
   agendaActions.style.display = "none";
 
-  // Stash the live draft so a re-render cannot discard a message the operator
-  // is still writing.
-  const liveComposer = document.getElementById("noteCommentInput");
-  if (liveComposer) noteComposerDraft = liveComposer.value;
   noteResourceOpen = window.NRCDetailUI.readResourceState(agendaContent);
 
   agendaHeader.innerHTML = `<div class="inspector-identity-row">
@@ -2446,10 +2440,6 @@ function showNoteEditPanel(note) {
 
   agendaActions.style.display = "none";
 
-  // Stash the live draft so a re-render cannot discard a message the operator
-  // is still writing.
-  const liveComposer = document.getElementById("noteCommentInput");
-  if (liveComposer) noteComposerDraft = liveComposer.value;
   noteResourceOpen = window.NRCDetailUI.readResourceState(agendaContent);
 
   const MAX_PAYLOAD = window.NRCAssets.MAX_PAYLOAD_LENGTH;

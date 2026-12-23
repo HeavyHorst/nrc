@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,39 +16,61 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// A missing key requests a fresh ID. An explicit null must never do so.
+type batchOperationID string
+
+func (id *batchOperationID) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil || value == "" {
+		return fmt.Errorf("operation_id must be a nonempty string")
+	}
+	*id = batchOperationID(value)
+	return nil
+}
+
+func (id batchOperationID) resolve() ([16]byte, error) {
+	if id == "" {
+		return conn.OperationID(nil)
+	}
+	value := string(id)
+	return conn.OperationID(&value)
+}
+
 type batchDocument struct {
-	Room       string           `json:"room,omitempty"`
-	Operations []batchOperation `json:"operations"`
+	OperationID batchOperationID `json:"operation_id,omitempty"`
+	Room        string           `json:"room,omitempty"`
+	Operations  []batchOperation `json:"operations"`
 }
 type batchOperation struct {
-	Op           string          `json:"op"`
-	Ref          string          `json:"ref,omitempty"`
-	Room         string          `json:"room,omitempty"`
-	ID           json.Number     `json:"id,omitempty"`
-	SourceID     json.Number     `json:"source_id,omitempty"`
-	TargetID     json.Number     `json:"target_id,omitempty"`
-	SourceRef    string          `json:"source_ref,omitempty"`
-	TargetRef    string          `json:"target_ref,omitempty"`
-	ParentID     json.Number     `json:"parent_id,omitempty"`
-	ParentRef    string          `json:"parent_ref,omitempty"`
-	ParentType   string          `json:"parent_type,omitempty"`
-	BlockedByID  json.Number     `json:"blocked_by_id,omitempty"`
-	BlockedByRef string          `json:"blocked_by_ref,omitempty"`
-	IfUpdatedAt  *int64          `json:"if_updated_at,omitempty"`
-	Title        *string         `json:"title,omitempty"`
-	Description  *string         `json:"description,omitempty"`
-	Project      *string         `json:"project,omitempty"`
-	Status       string          `json:"status,omitempty"`
-	Priority     *int            `json:"priority,omitempty"`
-	SourceType   string          `json:"source_type,omitempty"`
-	TargetType   string          `json:"target_type,omitempty"`
-	Relation     string          `json:"relation,omitempty"`
-	AssetType    *int            `json:"asset_type,omitempty"`
-	Preview      *string         `json:"preview,omitempty"`
-	Content      *string         `json:"content,omitempty"`
-	Tags         []string        `json:"tags,omitempty"`
-	Format       *string         `json:"format,omitempty"`
-	Attachments  json.RawMessage `json:"attachments,omitempty"`
+	Op           string           `json:"op"`
+	OperationID  batchOperationID `json:"operation_id,omitempty"`
+	Ref          string           `json:"ref,omitempty"`
+	Room         string           `json:"room,omitempty"`
+	ID           json.Number      `json:"id,omitempty"`
+	SourceID     json.Number      `json:"source_id,omitempty"`
+	TargetID     json.Number      `json:"target_id,omitempty"`
+	SourceRef    string           `json:"source_ref,omitempty"`
+	TargetRef    string           `json:"target_ref,omitempty"`
+	ParentID     json.Number      `json:"parent_id,omitempty"`
+	ParentRef    string           `json:"parent_ref,omitempty"`
+	ParentType   string           `json:"parent_type,omitempty"`
+	BlockedByID  json.Number      `json:"blocked_by_id,omitempty"`
+	BlockedByRef string           `json:"blocked_by_ref,omitempty"`
+	IfUpdatedAt  *int64           `json:"if_updated_at,omitempty"`
+	Title        *string          `json:"title,omitempty"`
+	Description  *string          `json:"description,omitempty"`
+	Project      *string          `json:"project,omitempty"`
+	Status       string           `json:"status,omitempty"`
+	Priority     *int             `json:"priority,omitempty"`
+	SourceType   string           `json:"source_type,omitempty"`
+	TargetType   string           `json:"target_type,omitempty"`
+	Relation     string           `json:"relation,omitempty"`
+	AssetType    *int             `json:"asset_type,omitempty"`
+	Preview      *string          `json:"preview,omitempty"`
+	Content      *string          `json:"content,omitempty"`
+	Tags         []string         `json:"tags,omitempty"`
+	Format       *string          `json:"format,omitempty"`
+	Attachments  json.RawMessage  `json:"attachments,omitempty"`
 }
 type batchResult struct {
 	Index    int         `json:"index"`
@@ -106,6 +129,23 @@ func validateBatch(d batchDocument) error {
 	return nil
 }
 
+func resolveBatchRefs(o *batchOperation, refs map[string]batchResult) error {
+	for _, field := range []struct {
+		ref, kind string
+		id        *json.Number
+	}{{o.SourceRef, o.SourceType, &o.SourceID}, {o.TargetRef, o.TargetType, &o.TargetID}, {o.ParentRef, o.ParentType, &o.ParentID}} {
+		if field.ref == "" {
+			continue
+		}
+		r, ok := refs[field.ref]
+		if *field.id != "" || !ok || r.Op != field.kind+".create" || r.ID == 0 {
+			return fmt.Errorf("invalid or unresolved %s ref %q", field.kind, field.ref)
+		}
+		*field.id = json.Number(strconv.FormatUint(r.ID, 10))
+	}
+	return nil
+}
+
 func validateBatchOperation(o batchOperation) error {
 	if o.IfUpdatedAt != nil {
 		switch o.Op {
@@ -126,12 +166,36 @@ func validateBatchOperation(o batchOperation) error {
 			return fmt.Errorf("title is required")
 		}
 		return validPriority()
-	case "task.update", "task.delete", "edge.delete":
+	case "asset.create":
+		if o.AssetType == nil || *o.AssetType <= 0 || *o.AssetType > 65535 || len(o.Attachments) != 0 {
+			return fmt.Errorf("asset.create requires asset_type and does not accept attachments")
+		}
+		if o.ParentType != "" && o.ParentType != "none" {
+			if _, err := parseParentTypeName(o.ParentType); err != nil {
+				return err
+			}
+			if id, err := numberID(o.ParentID); err != nil || id == 0 {
+				return fmt.Errorf("parent_id is required")
+			}
+		} else if o.ParentID != "" {
+			return fmt.Errorf("parent_type is required")
+		}
+	case "task.update", "task.move", "task.delete", "edge.delete", "asset.update", "asset.delete":
 		if o.ID == "" {
 			return fmt.Errorf("id is required")
 		}
 		if _, err := numberID(o.ID); err != nil {
 			return fmt.Errorf("invalid id: %w", err)
+		}
+		if o.Op == "task.move" {
+			_, err := parseTaskStatusFlag(o.Status)
+			return err
+		}
+		if o.Op == "asset.update" && (o.Content == nil && o.Preview == nil || len(o.Attachments) != 0) {
+			return fmt.Errorf("asset.update requires preview and/or content and does not accept attachments")
+		}
+		if o.Op == "asset.delete" && o.IfUpdatedAt != nil {
+			return fmt.Errorf("if_updated_at requires --atomic")
 		}
 		if o.Op == "task.update" {
 			if err := validPriority(); err != nil {
@@ -234,12 +298,63 @@ func hydrateAtomicNoteMetadata(s *conn.Session, d *batchDocument, room func(stri
 	return nil
 }
 
+func encodeBatchAssetPatch(conv, id uint64, o batchOperation) ([]byte, error) {
+	v := protocol.TransactionAssetPatch{ConvID: conv, Asset: protocol.Existing(protocol.TransactionEntityAsset, id)}
+	if o.IfUpdatedAt != nil {
+		v.IfUpdatedAt = *o.IfUpdatedAt
+	}
+	if o.Preview != nil {
+		v.Present |= protocol.TransactionAssetPatchPreview
+		v.Preview = []byte(*o.Preview)
+	}
+	if o.Content != nil {
+		v.Present |= protocol.TransactionAssetPatchPayload
+		v.Payload = []byte(*o.Content)
+		v.PayloadRawLen = uint32(len(v.Payload))
+	}
+	return protocol.EncodeTransactionAssetPatch(v)
+}
+
+func decodeTransactionResult(data []byte, correlation uint32, ops []protocol.TransactionOperation) (*protocol.TransactionResult, error) {
+	result, err := protocol.DecodeTransactionResult(data)
+	if err != nil {
+		return nil, err
+	}
+	if result.CorrelationID != correlation {
+		return nil, fmt.Errorf("transaction correlation mismatch")
+	}
+	if result.Status != protocol.TransactionStatusCommitted {
+		return result, nil
+	}
+	if len(result.Results) != len(ops) {
+		return nil, fmt.Errorf("transaction result count mismatch")
+	}
+	for i, op := range ops {
+		r := result.Results[i]
+		if r.Type != op.Type || r.EntityID == 0 {
+			return nil, fmt.Errorf("transaction result mismatch at operation %d", i)
+		}
+		switch op.Type {
+		case protocol.TransactionOpTaskPatch, protocol.TransactionOpAssetPatch, protocol.TransactionOpTaskDelete, protocol.TransactionOpAssetDelete, protocol.TransactionOpEdgeDelete:
+			// Patches and deletes all start with conv_id and an existing-entity
+			// reference. Creates allocate IDs independently per entity domain.
+			if len(op.Body) < 20 || op.Body[8] != protocol.TransactionRefExisting || binary.BigEndian.Uint64(op.Body[12:]) != r.EntityID {
+				return nil, fmt.Errorf("transaction entity mismatch at operation %d", i)
+			}
+		}
+	}
+	return result, nil
+}
+
 func compileAtomicBatch(d batchDocument, room func(string) (int64, error)) ([]protocol.TransactionOperation, map[string]atomicRefDefinition, error) {
 	if len(d.Operations) > protocol.MaxTransactionOperations {
 		return nil, nil, fmt.Errorf("operations exceeds maximum %d", protocol.MaxTransactionOperations)
 	}
 	defs := map[string]atomicRefDefinition{}
 	for i, o := range d.Operations {
+		if o.OperationID != "" {
+			return nil, nil, fmt.Errorf("operation %d: operation_id is not supported in atomic batches", i)
+		}
 		if o.IfUpdatedAt != nil {
 			switch o.Op {
 			case "task.update", "note.update", "asset.update", "task.delete", "note.delete", "asset.delete":
@@ -481,20 +596,7 @@ func compileAtomicBatch(d batchDocument, room func(string) (int64, error)) ([]pr
 				e = fmt.Errorf("id is required")
 				break
 			}
-			v := protocol.TransactionAssetPatch{ConvID: conv, Asset: protocol.Existing(protocol.TransactionEntityAsset, id)}
-			if o.IfUpdatedAt != nil {
-				v.IfUpdatedAt = *o.IfUpdatedAt
-			}
-			if o.Preview != nil {
-				v.Present |= protocol.TransactionAssetPatchPreview
-				v.Preview = []byte(*o.Preview)
-			}
-			if o.Content != nil {
-				v.Present |= protocol.TransactionAssetPatchPayload
-				v.Payload = []byte(*o.Content)
-				v.PayloadRawLen = uint32(len(v.Payload))
-			}
-			body, e = protocol.EncodeTransactionAssetPatch(v)
+			body, e = encodeBatchAssetPatch(conv, id, o)
 			typ = protocol.TransactionOpAssetPatch
 		case "edge.create":
 			se := protocol.TransactionEntityTask
@@ -565,12 +667,30 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 	if err := validateBatch(doc); err != nil {
 		conn.FatalInvalid("Invalid batch input: %v", err)
 	}
+	atomic, _ := cmd.Flags().GetBool("atomic")
+	var transactionID [16]byte
+	if cmd.Flags().Changed("operation-id") {
+		if doc.OperationID != "" {
+			conn.FatalInvalid("Specify either --operation-id or the document operation_id, not both")
+		}
+		value, _ := cmd.Flags().GetString("operation-id")
+		doc.OperationID = batchOperationID(value)
+	}
+	if doc.OperationID != "" {
+		if !atomic {
+			conn.FatalInvalid("Sequential batches require operation_id on individual operations")
+		}
+		id, err := doc.OperationID.resolve()
+		if err != nil {
+			conn.FatalInvalid("operation_id: %v", err)
+		}
+		transactionID = id
+	}
 	s, err := conn.Dial(doc.Room)
 	if err != nil {
 		conn.Fail(err)
 	}
 	defer s.Close()
-	atomic, _ := cmd.Flags().GetBool("atomic")
 	if atomic {
 		resolveRoom := func(name string) (int64, error) {
 			if name != "" {
@@ -590,7 +710,7 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 		if encodeErr != nil {
 			conn.FatalInvalid("Invalid atomic batch input: %v", encodeErr)
 		}
-		resp, sendErr := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_ApplyTransaction, Data: payload})
+		resp, sendErr := s.SendWithOperationID(&protocol.Message{Opcode: protocol.C_ApplyTransaction, Data: payload}, transactionID)
 		if sendErr != nil {
 			var transportErr *conn.ConnectionError
 			if errors.As(sendErr, &transportErr) {
@@ -607,15 +727,9 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 		if resp.Opcode != protocol.S_TransactionResult {
 			conn.Fail(fmt.Errorf("unexpected response: %d", resp.Opcode))
 		}
-		tr, decodeErr := protocol.DecodeTransactionResult(resp.Data)
-		if decodeErr != nil || tr.CorrelationID != correlationID {
-			if decodeErr == nil {
-				decodeErr = fmt.Errorf("transaction correlation mismatch")
-			}
+		tr, decodeErr := decodeTransactionResult(resp.Data, correlationID, ops)
+		if decodeErr != nil {
 			conn.Fail(decodeErr)
-		}
-		if tr.Status == protocol.TransactionStatusCommitted && len(tr.Results) != len(ops) {
-			conn.Fail(fmt.Errorf("transaction result count mismatch"))
 		}
 		committed := tr.Status == protocol.TransactionStatusCommitted
 		env := batchEnvelope{Atomic: true, Committed: &committed, Results: make([]batchResult, len(doc.Operations))}
@@ -658,6 +772,7 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 		return
 	}
 	results := make([]batchResult, 0, len(doc.Operations))
+	refs := map[string]batchResult{}
 	failed := false
 	connectionBroken := false
 	for i, o := range doc.Operations {
@@ -668,7 +783,14 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 			results = append(results, res)
 			continue
 		}
-		if validationErr := validateBatchOperation(o); validationErr != nil {
+		operationID, validationErr := o.OperationID.resolve()
+		if validationErr == nil {
+			validationErr = resolveBatchRefs(&o, refs)
+		}
+		if validationErr == nil {
+			validationErr = validateBatchOperation(o)
+		}
+		if validationErr != nil {
 			failed = true
 			res.Error = &batchError{Code: "invalid_argument", Message: validationErr.Error()}
 			results = append(results, res)
@@ -687,9 +809,50 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 		}
 		if err == nil {
 			var msg *protocol.Message
+			var patch [1]protocol.TransactionOperation
 			var expected uint16
 			var expectedSourceID, expectedTargetID uint64
 			switch o.Op {
+			case "asset.create":
+				var parentType uint16
+				var parentID uint64
+				if o.ParentID != "" {
+					parentType, _ = parseParentTypeName(o.ParentType)
+					parentID, _ = numberID(o.ParentID)
+				}
+				var preview, content string
+				if o.Preview != nil {
+					preview = *o.Preview
+				}
+				if o.Content != nil {
+					content = *o.Content
+				} else if o.Description != nil {
+					content = *o.Description
+				}
+				msg = &protocol.Message{Opcode: protocol.C_CreateAsset}
+				msg.Data, err = protocol.EncodeCreateAssetWithAttachmentsAndCorrelation(roomID, uint16(*o.AssetType), parentType, parentID, preview, content, nil, uint32(i+1))
+			case "asset.update":
+				res.ID, _ = numberID(o.ID)
+				// C_UpdateAsset replaces attachments, even when the list is nil.
+				patch[0].Type = protocol.TransactionOpAssetPatch
+				patch[0].Body, err = encodeBatchAssetPatch(uint64(roomID), res.ID, o)
+				if err == nil {
+					msg = &protocol.Message{Opcode: protocol.C_ApplyTransaction}
+					msg.Data, err = protocol.EncodeApplyTransaction(uint32(i+1), patch[:])
+				}
+				if err != nil {
+					err = &conn.InvalidArgumentError{Err: err}
+				}
+				expected = protocol.S_TransactionResult
+			case "asset.delete":
+				res.ID, _ = numberID(o.ID)
+				msg = &protocol.Message{Opcode: protocol.C_DeleteAsset, Data: protocol.EncodeDeleteAssetWithCorrelation(roomID, res.ID, uint32(i+1))}
+				expected = protocol.S_AssetDeleted
+			case "task.move":
+				res.ID, _ = numberID(o.ID)
+				status, _ := parseTaskStatusFlag(o.Status)
+				msg = &protocol.Message{Opcode: protocol.C_MoveTask, Data: protocol.EncodeTaskMoveAppendWithCorrelation(roomID, int64(res.ID), uint8(status), uint32(i+1))}
+				expected = protocol.S_TaskMoved
 			case "task.create":
 				p := 0
 				if o.Priority != nil {
@@ -702,7 +865,8 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 				if o.Project != nil {
 					project = *o.Project
 				}
-				msg = &protocol.Message{Opcode: protocol.C_CreateTask, Data: protocol.EncodeTaskCreateFullWithCorrelation(roomID, *o.Title, description, int32(p), project, nil, uint32(i+1))}
+				msg = &protocol.Message{Opcode: protocol.C_CreateTask}
+				msg.Data, err = protocol.EncodeTaskCreateWithOperationID(roomID, *o.Title, description, int32(p), project, nil, uint32(i+1), operationID)
 				expected = protocol.S_TaskCreated
 			case "task.update":
 				var id uint64
@@ -751,54 +915,69 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 			}
 			if err == nil {
 				var resp *protocol.Message
-				resp, err = s.SendAndRecv(msg)
-				if err == nil && resp.Opcode != expected {
+				resp, err = s.SendWithOperationID(msg, operationID)
+				if err == nil && resp.Opcode == protocol.S_OperationReplay {
+					r, _ := protocol.DecodeOperationReplay(resp.Data)
+					res.ID = r.EntityID
+				} else if err == nil && o.Op == "asset.create" {
+					res.ID, err = assetCreateAckID(resp, uint16(*o.AssetType), uint64(roomID), uint32(i+1))
+				} else if err == nil && resp.Opcode != expected {
 					err = fmt.Errorf("unexpected response: %d", resp.Opcode)
-				}
-				if err == nil && o.Op == "task.create" {
-					var c *protocol.TaskCreatedResponse
-					c, err = protocol.DecodeTaskCreated(resp.Data)
-					if err == nil {
-						if c.CorrelationID != uint32(i+1) || c.Task.ConvID != roomID {
-							err = fmt.Errorf("task create response mismatch")
+				} else if err == nil {
+					switch o.Op {
+					case "asset.update":
+						var tr *protocol.TransactionResult
+						tr, err = decodeTransactionResult(resp.Data, uint32(i+1), patch[:])
+						if err == nil && tr.Status != protocol.TransactionStatusCommitted {
+							err = &conn.ServerError{Message: "asset update rejected; no changes committed"}
 						}
-						res.ID = c.Task.ID
-						res.Resource = taskResource(c.Task, s.Config.GetProxyURL())
-					}
-				}
-				if err == nil && o.Op == "task.update" {
-					var updated *protocol.TaskUpdatedResponse
-					updated, err = protocol.DecodeTaskUpdated(resp.Data)
-					if err == nil {
-						if updated.CorrelationID != uint32(i+1) || updated.Task.ID != res.ID || updated.Task.ConvID != roomID {
-							err = fmt.Errorf("task update response mismatch")
+					case "task.move":
+						c, e := protocol.DecodeTaskMoved(resp.Data)
+						err = e
+						if err == nil && (c.CorrelationID != uint32(i+1) || c.ConvID != uint64(roomID) || c.TaskID != res.ID) {
+							err = fmt.Errorf("task move response mismatch")
 						}
-						res.Resource = taskResource(updated.Task, s.Config.GetProxyURL())
-					}
-				}
-				if err == nil && o.Op == "edge.create" {
-					var c *protocol.EdgeCreatedResponse
-					c, err = protocol.DecodeEdgeCreated(resp.Data)
-					if err == nil {
-						if c.CorrelationID != uint32(i+1) || c.Edge.ConvID != uint64(roomID) || c.Edge.SourceID != expectedSourceID || c.Edge.TargetID != expectedTargetID || c.Edge.SourceType != targetTypeCodes[o.SourceType] || c.Edge.TargetType != targetTypeCodes[o.TargetType] || c.Edge.Relation != relationCodes[o.Relation] {
-							err = fmt.Errorf("edge create correlation mismatch")
+					case "task.create":
+						var c *protocol.TaskCreatedResponse
+						c, err = protocol.DecodeTaskCreated(resp.Data)
+						if err == nil {
+							if c.CorrelationID != uint32(i+1) || c.Task.ConvID != roomID {
+								err = fmt.Errorf("task create response mismatch")
+							}
+							res.ID = c.Task.ID
+							res.Resource = taskResource(c.Task, s.Config.GetProxyURL())
 						}
-						res.ID = c.Edge.EdgeID
-						res.Resource = edgeResource(c.Edge)
-					}
-				}
-				if err == nil && o.Op == "task.delete" {
-					d, decodeErr := protocol.DecodeTaskDeleted(resp.Data)
-					err = decodeErr
-					if err == nil && (d.TaskID != res.ID || d.ConvID != uint64(roomID) || d.CorrelationID != uint32(i+1)) {
-						err = fmt.Errorf("task delete response mismatch")
-					}
-				}
-				if err == nil && o.Op == "edge.delete" {
-					d, decodeErr := protocol.DecodeEdgeDeleted(resp.Data)
-					err = decodeErr
-					if err == nil && (d.EdgeID != res.ID || d.ConvID != uint64(roomID) || d.CorrelationID != uint32(i+1)) {
-						err = fmt.Errorf("edge delete response mismatch")
+					case "task.update":
+						var updated *protocol.TaskUpdatedResponse
+						updated, err = protocol.DecodeTaskUpdated(resp.Data)
+						if err == nil {
+							if updated.CorrelationID != uint32(i+1) || updated.Task.ID != res.ID || updated.Task.ConvID != roomID {
+								err = fmt.Errorf("task update response mismatch")
+							}
+							res.Resource = taskResource(updated.Task, s.Config.GetProxyURL())
+						}
+					case "edge.create":
+						var c *protocol.EdgeCreatedResponse
+						c, err = protocol.DecodeEdgeCreated(resp.Data)
+						if err == nil {
+							if c.CorrelationID != uint32(i+1) || c.Edge.ConvID != uint64(roomID) || c.Edge.SourceID != expectedSourceID || c.Edge.TargetID != expectedTargetID || c.Edge.SourceType != targetTypeCodes[o.SourceType] || c.Edge.TargetType != targetTypeCodes[o.TargetType] || c.Edge.Relation != relationCodes[o.Relation] {
+								err = fmt.Errorf("edge create correlation mismatch")
+							}
+							res.ID = c.Edge.EdgeID
+							res.Resource = edgeResource(c.Edge)
+						}
+					case "task.delete":
+						d, decodeErr := protocol.DecodeTaskDeleted(resp.Data)
+						err = decodeErr
+						if err == nil && (d.TaskID != res.ID || d.ConvID != uint64(roomID) || d.CorrelationID != uint32(i+1)) {
+							err = fmt.Errorf("task delete response mismatch")
+						}
+					case "edge.delete":
+						d, decodeErr := protocol.DecodeEdgeDeleted(resp.Data)
+						err = decodeErr
+						if err == nil && (d.EdgeID != res.ID || d.ConvID != uint64(roomID) || d.CorrelationID != uint32(i+1)) {
+							err = fmt.Errorf("edge delete response mismatch")
+						}
 					}
 				}
 			}
@@ -817,6 +996,9 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 			res.Error = &batchError{Code: code, Message: err.Error(), Retryable: classification.Retryable}
 		} else {
 			res.OK = true
+			if o.Ref != "" {
+				refs[o.Ref] = res
+			}
 		}
 		results = append(results, res)
 		err = nil

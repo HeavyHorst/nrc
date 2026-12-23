@@ -1,0 +1,22 @@
+# Can a busy port starve its peer?
+
+Check service after admission, measured in visits rather than milliseconds.
+With two worker ports, can a continuously ready queue see two dispatches on
+the other port of its lane before it gets a turn? Does each ready batch make
+progress even if new batches keep arriving? A writer group counts as one
+dispatch, with up to 32 commands. A reader dispatch handles one command.
+
+Use Category B intervals from both Linux executor threads and one driver that
+owns the two worker ports. Start with all queues populated. Put 33 groupable
+writes on one port and three single writes on the other, then swap positions.
+In two more runs, hold a two-chunk writer stream instead of the large group.
+Require the peer and both independent reader queues to drain before returning
+the first chunk. Refill the peer with three more writes while holding the last
+chunk. Observe the turn that consumes the terminal return.
+
+For cyclic exploration, let each ordinary queue refill after draining. Assume
+that a runnable lane keeps taking steps and each database call finishes. Do
+not assume service for any particular port or that the worker returns a chunk.
+Check progress of returned chunks separately. The blocked writer has no
+unconditional progress guarantee. Exclude admission retries, OS scheduling,
+wakeup correctness, dependencies across lanes, maintenance and multiple shards.

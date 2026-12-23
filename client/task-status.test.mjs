@@ -107,7 +107,7 @@ function makeHarness({ realPicker = false } = {}) {
     };
   }
   const sandbox = {
-    window, document, console, BigInt, Map, Set, Date, JSON, Promise, AbortController,
+    window, document, console, BigInt, Map, Set, Date, JSON, Promise, AbortController, crypto,
     ArrayBuffer, DataView, Uint8Array, TextDecoder, TextEncoder,
     setTimeout, clearTimeout, setInterval, clearInterval,
     requestAnimationFrame: (callback) => callback(),
@@ -123,7 +123,7 @@ function makeHarness({ realPicker = false } = {}) {
     var ws = { readyState: 1, send: (buffer) => __sent.push(buffer) };
     function sendPacket(buffer) { ws.send(buffer); localPacketsOut++; }
     var serverReady = true, localPacketsOut = 0, clientRequestIdCounter = 0;
-    var Opcode = { C_GetTask: 26, C_MoveTask: 23 }, WebSocket = { OPEN: 1 };
+    var Opcode = { C_GetTask: 26, C_MoveTask: 23, C_DeleteTask: 22, C_UpdateTask: 21 }, WebSocket = { OPEN: 1 };
     function getRpcCorrelationId() { return ++clientRequestIdCounter; }
     function getSearchUrl() { return "/search"; }
     function isTaskOverdue() { return false; }
@@ -144,6 +144,7 @@ function makeHarness({ realPicker = false } = {}) {
   vm.runInContext(read("loading-indicator.js"), sandbox);
   vm.runInContext(read("protocol-js/protocol.js"), sandbox);
   vm.runInContext(read("protocol-js/frames.js"), sandbox);
+  vm.runInContext(read("db-retry.js"), sandbox);
   vm.runInContext(`${read("tasks.js")}\nwindow.__renderTaskList = renderTaskList; window.__closeStatusMenuFor = closeStatusMenuFor;`, sandbox);
   return { sandbox, window, elements, document, sent, pickers };
 }
@@ -159,7 +160,8 @@ function task(id, status, orderIndex = 0) {
 // One C_MoveTask frame: opcode(2) + conv_id(8) + task_id(8) + status(1) +
 // flags(1) + order_index(2) + correlation_id(4), mirroring protocol/tasks.odin.
 function readMove(buffer) {
-  const view = new DataView(buffer);
+  assert.equal(new DataView(buffer).getUint16(0), 81);
+  const view = new DataView(buffer, 18);
   return {
     opcode: view.getUint16(0, false),
     convId: view.getBigUint64(2, false),
@@ -169,6 +171,68 @@ function readMove(buffer) {
     orderIndex: view.getUint16(20, false),
   };
 }
+
+test("public keyed CreateTask retry after disconnect never publishes the historical body", () => {
+  for (const deleted of [false, true]) {
+    const { window, sent, document } = makeHarness();
+    const api = window.NRCTasks, events = [], replies = [];
+    document.dispatchEvent = event => events.push(event);
+    const operationId = new Uint8Array(16).fill(4);
+    const create = () => api.sendCreateTask(0n, "Original", "", 128, 0, "", 0n, [], 0, 0, "",
+      { operationId, onSuccess: result => replies.push(result.task.id) });
+    create();
+    api.clearPendingTaskRpcs();
+    const correlationId = create();
+    window.NRCFrames.decodeServerFrame = frame => frame;
+    api.handleTaskCreated({ task: { ...task(7n, 0), title: "Original" }, correlationId });
+    assert.deepEqual(replies, [7n]);
+    assert.equal(api.roomTasks.size, 0);
+    const read = new DataView(sent[2]);
+    assert.equal(read.getUint16(0), 26);
+    const current = { ...task(7n, 1), title: "Edited" };
+    api.handleTaskFull({ convId: 0n, correlationId: read.getUint32(18), success: true,
+      hasTask: !deleted, task: deleted ? null : current });
+    assert.equal(api.roomTasks.get(0n)?.get(7n), deleted ? undefined : current);
+    assert.deepEqual(events, []);
+  }
+});
+
+test("replayed move reads today's status and does not recreate the original move", () => {
+  const { window, sent, document, sandbox } = makeHarness();
+  const api = window.NRCTasks, outcomes = [];
+  api.roomTasks.set(0n, new Map([[7n, task(7n, 1)]]));
+  const operationId = new Uint8Array(16).fill(7);
+  const correlationId = api.sendMoveTask(0n, 7n, 2, { operationId, onSuccess: result => outcomes.push(result) });
+  assert.deepEqual(new Uint8Array(sent[0], 2, 16), operationId);
+  const replay = { originOpcode: 23, entityId: 7n, correlationId };
+  api.handleTaskReplay({ ...replay, entityId: 8n });
+  api.handleTaskReplay({ ...replay, originOpcode: 22 });
+  assert.equal(sent.length, 1);
+  api.handleTaskReplay(replay);
+  api.handleTaskReplay(replay);
+  assert.equal(sent.length, 2);
+  assert.equal(api.roomTasks.get(0n).get(7n).status, 1);
+  const read = new DataView(sent[1]);
+  assert.equal(read.getUint16(0), 26);
+  assert.equal(read.getBigUint64(10), 7n);
+  window.NRCFrames.decodeServerFrame = () => ({ convId: 0n, success: true, hasTask: true,
+    task: task(7n, 3), correlationId: read.getUint32(18) });
+  api.handleTaskFull(read);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].correlationId, correlationId);
+  assert.equal(outcomes[0].status, 3);
+  assert.equal(api.roomTasks.get(0n).get(7n).status, 3);
+  const events = [];
+  sandbox.CustomEvent = CustomEvent;
+  document.dispatchEvent = event => events.push([event.type, event.detail.reason, event.detail.task.id]);
+  const deletion = api.sendDeleteTask(0n, 7n, { onSuccess: result => outcomes.push(result) });
+  assert.equal(new DataView(sent[2]).getUint16(18), 22);
+  api.handleTaskReplay({ originOpcode: 22, entityId: 7n, correlationId: deletion });
+  api.handleTaskReplay({ originOpcode: 22, entityId: 7n, correlationId: deletion });
+  assert.deepEqual(events, [["nrc:task-changed", "deleted", 7n]]);
+  assert.equal(outcomes[1].taskId, 7n);
+  assert.equal(api.roomTasks.get(0n).has(7n), false);
+});
 
 function renderRows({ window, elements, sandbox }, tasks) {
   window.NRCTasks.roomTasks.set(0n, new Map(tasks.map((entry) => [entry.id, entry])));

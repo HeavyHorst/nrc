@@ -1,0 +1,7 @@
+{
+  "schema_version": "2",
+  "system": "NRC SQLite single-shard group commit",
+  "generated_by": "validation-workflow",
+  "workflow_complete": false,
+  "findings": []
+}

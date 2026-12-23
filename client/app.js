@@ -1284,6 +1284,7 @@ async function connectWebSocket() {
       : "";
   logSystem(`CONNECTING TO WORKSPACE ${currentWorkspaceId}${attemptText}`, "websocket");
 
+  if (!await window.NRCRecovery.identify()) return;
   ws = new WebSocket(getWsUrl());
   ws.binaryType = "arraybuffer"; // Crucial for binary data
 
@@ -1872,6 +1873,26 @@ function handleBinaryMessage(arrayBuffer) {
       case Opcode.S_NoteTagList:
         window.NRCAssets.handleNoteTagList(dataView);
         break;
+      case Opcode.S_OperationReplay: {
+        const replay = window.NRCFrames.decodeServerFrame(dataView);
+        switch (replay.originOpcode) {
+          case Opcode.C_UpdateTask:
+          case Opcode.C_DeleteTask:
+          case Opcode.C_MoveTask:
+            window.NRCTasks.handleTaskReplay(replay);
+            break;
+          case Opcode.C_CreateAsset:
+          case Opcode.C_UpdateAsset:
+          case Opcode.C_DeleteAsset:
+            window.NRCAssets.handleAssetReplay(replay);
+            break;
+          case Opcode.C_CreateEdge:
+          case Opcode.C_DeleteEdge:
+            window.NRCEdges.handleEdgeReplay(replay);
+            break;
+        }
+        break;
+      }
       // Edge/Knowledge Graph messages
       case Opcode.S_TransactionResult:
         window.NRCTransactions.handleTransactionApplied(dataView);
@@ -7735,6 +7756,7 @@ async function promptNewTask() {
   if (document.querySelector(".new-task-dialog")) return;
   const current = window.NRCSlices?.isActive() ? window.NRCSlices.selectedSlice() : null;
   let slice = current ? { id: current.sliceId, title: current.name } : null;
+  let submission;
   let pending = false;
   let acknowledgementTimer;
   let requestVersion = 0;
@@ -7789,7 +7811,17 @@ async function promptNewTask() {
     message.hidden = false;
     message.textContent = detail?.message || "Request was not sent. Check your connection.";
   };
-  const waitForAcknowledgement = (callbacks, timeoutMessage) => {
+  const uncertainCreate = detail => {
+    submission.uncertain = true;
+    fail(detail);
+    input.disabled = choose.disabled = clear.disabled = true;
+    cancel.textContent = "Close";
+    submit.textContent = "Retry Create";
+    message.textContent += serverReady
+      ? " Retry this request without creating a duplicate."
+      : " Creation may have succeeded. Retry this request after reconnecting.";
+  };
+  const waitForAcknowledgement = (callbacks, onTimeout) => {
     const version = ++requestVersion;
     const settle = callback => detail => {
       if (version !== requestVersion) return;
@@ -7797,27 +7829,27 @@ async function promptNewTask() {
       requestVersion++;
       callback(detail);
     };
-    acknowledgementTimer = setTimeout(() => {
-      fail({ message: timeoutMessage });
-      input.disabled = choose.disabled = clear.disabled = submit.disabled = true;
-      cancel.textContent = "Close";
-    }, 30000);
+    acknowledgementTimer = setTimeout(settle(onTimeout), 30000);
     return { onSuccess: settle(callbacks.onSuccess), onError: settle(callbacks.onError) };
   };
   submit.onclick = () => {
     const title = input.value.trim();
     if (pending || !title) { input.focus(); return; }
+    if (submission?.uncertain && !serverReady) {
+      uncertainCreate({ message: "Not connected." });
+      return;
+    }
     fields.querySelector("nrc-link-picker")?.close();
     setPending(true);
     message.hidden = true;
-    const sent = sendCreateTask(0n, title, "", 128, 0, "", 0n, [], TaskStatus.Backlog, 0, "", waitForAcknowledgement({
+    // Only an unchanged retry in this dialog belongs to the same submission.
+    if (!submission || submission.title !== title || submission.sliceId !== slice?.id) {
+      submission = { title, sliceId: slice?.id, operationId: crypto.getRandomValues(new Uint8Array(16)) };
+    }
+    const options = waitForAcknowledgement({
       onError: detail => {
-        fail(detail);
-        if (!serverReady) {
-          message.textContent += " Creation may have succeeded. Check the task list before retrying.";
-          submit.disabled = true;
-          cancel.textContent = "Close";
-        }
+        if (!serverReady || submission.uncertain) uncertainCreate(detail);
+        else fail(detail);
       },
       onSuccess: ({ task }) => {
         if (!slice) { view.close(); return; }
@@ -7825,17 +7857,24 @@ async function promptNewTask() {
           fail({ message: `Task #${task.id} was created, but slice assignment was not confirmed. Check its links before assigning it again. ${detail?.message || ""}` });
           // Do not offer another create after a partial success or uncertain edge outcome.
           input.disabled = choose.disabled = clear.disabled = submit.disabled = true;
+          submit.textContent = "Create Task";
           cancel.textContent = "Close";
         };
         const edge = window.NRCEdges.sendCreateEdge(0n,
           window.NRCEdges.TargetType.Task, task.id,
           window.NRCEdges.TargetType.Asset, slice.id, window.NRCEdges.RelationType.MemberOf,
           waitForAcknowledgement({ onSuccess: () => view.close(), onError: assignmentFailed },
-            `Task #${task.id} was created, but slice assignment timed out. Its outcome is unknown. Check its links before assigning it again.`));
+            () => assignmentFailed({ message: "Slice assignment timed out. Its outcome is unknown." })));
         if (edge == null) assignmentFailed();
       },
-    }, "Task creation timed out. Its outcome is unknown. Check the task list before retrying."));
-    if (sent == null && pending) fail();
+    }, () => uncertainCreate({ message: "Task creation timed out. Its outcome is unknown." }));
+    options.operationId = submission.operationId;
+    options.createSubmission = submission;
+    const sent = sendCreateTask(0n, title, "", 128, 0, "", 0n, [], TaskStatus.Backlog, 0, "", options);
+    if (sent == null && pending) {
+      if (submission.uncertain) uncertainCreate();
+      else fail();
+    }
   };
   input.addEventListener("keydown", event => {
     if (event.key === "Enter") { event.preventDefault(); submit.click(); }

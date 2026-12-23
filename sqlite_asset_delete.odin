@@ -383,6 +383,7 @@ sqlite_delete_record :: proc(
 			if pr.serializeTaskDeleted(msg, buf) != len(buf) do return sql.CONSTRAINT
 		}
 	}
+	if !transaction_batch && review_draft_id == 0 do output.entity_id = root_id
 	return sql.OK
 }
 

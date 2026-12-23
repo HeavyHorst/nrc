@@ -1,0 +1,7 @@
+{
+  "schema_version": "2",
+  "system": "NRC SQLite worker stream return and graceful shutdown",
+  "generated_by": "validation-workflow",
+  "workflow_complete": false,
+  "findings": []
+}

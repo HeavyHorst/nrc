@@ -58,7 +58,7 @@ func loadResponses(t *testing.T) map[uint16]responseFixture {
 			load(filepath.Join(dir, fmt.Sprintf("%d.bin", op)), false, op)
 		}
 	}
-	if len(corpus) != 41 || len(fixtures) != 68 || js != 60 {
+	if len(corpus) != 41 || len(fixtures) != 69 || js != 61 {
 		t.Fatalf("unexpected role inventory: Odin=%d Go=%d JS=%d", len(corpus), len(fixtures), js)
 	}
 	return fixtures
@@ -233,6 +233,12 @@ func TestResponseOpcodeParity(t *testing.T) {
 			// would be a valid representation for the document responses.
 			cases := [][]byte{frame, frame[:start+int(cut%uint32(end-start))], append(bytes.Clone(frame), 0xa5)}
 			switch op {
+			case 186:
+				for _, origin := range []uint16{20, 27, 81} {
+					bad := bytes.Clone(frame)
+					binary.BigEndian.PutUint16(bad[2:], origin)
+					cases = append(cases, bad)
+				}
 			case 182:
 				for _, field := range []string{"title", "build", "environment", "question", "instruction", "expected", "section"} {
 					var page map[string]any

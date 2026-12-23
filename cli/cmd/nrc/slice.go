@@ -802,21 +802,18 @@ var sliceCreateCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_CreateAsset,
 			Data:   protocol.EncodeCreateAssetWithCorrelation(protocol.WorkspaceDataConvID, protocol.AssetTypeSlice, protocol.ParentTypeNone, 0, preview, outcome, 0),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
-		if resp.Opcode != protocol.S_AssetCreated {
-			conn.Fatal("Unexpected response: %d", resp.Opcode)
-		}
-		created, err := protocol.DecodeAssetCreated(resp.Data)
+		id, err := assetCreateAckID(resp, protocol.AssetTypeSlice, uint64(s.RoomID), 0)
 		if err != nil {
 			conn.Fatal("Error parsing created slice: %v", err)
 		}
-		output.Mutation("created", "slice", created.Asset.AssetID, fmt.Sprintf("Slice created: %s (%d)", name, created.Asset.AssetID), nil, map[string]any{"name": name})
+		output.Mutation("created", "slice", id, fmt.Sprintf("Slice created: %s (%d)", name, id), nil, map[string]any{"name": name})
 	},
 }
 
@@ -875,7 +872,7 @@ var sliceAssignCmd = &cobra.Command{
 				if resp.Opcode == protocol.S_ErrorResponse {
 					conn.Fatal("%v", conn.DecodeServerError(resp.Data))
 				}
-				if resp.Opcode != protocol.S_EdgeCreated {
+				if resp.Opcode != protocol.S_EdgeCreated && resp.Opcode != protocol.S_OperationReplay {
 					conn.Fatal("Unexpected response: %d", resp.Opcode)
 				}
 				assigned = append(assigned, fmt.Sprintf("%s %d", kind.name, memberID))
@@ -938,7 +935,7 @@ var sliceUnassignCmd = &cobra.Command{
 				if resp.Opcode == protocol.S_ErrorResponse {
 					conn.Fatal("%v", conn.DecodeServerError(resp.Data))
 				}
-				if resp.Opcode != protocol.S_EdgeDeleted {
+				if resp.Opcode != protocol.S_EdgeDeleted && resp.Opcode != protocol.S_OperationReplay {
 					conn.Fatal("Unexpected response: %d", resp.Opcode)
 				}
 				removed = append(removed, fmt.Sprintf("%s %d", kind.name, memberID))
@@ -1005,12 +1002,12 @@ var sliceUpdateCmd = &cobra.Command{
 			conn.FatalInvalid("%v", err)
 		}
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   protocol.EncodeUpdateAssetWithCorrelation(protocol.WorkspaceDataConvID, slice.SliceID, preview, record.Outcome, 0),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 		if resp.Opcode != protocol.S_AssetUpdated {
 			conn.Fatal("Unexpected response: %d", resp.Opcode)
@@ -1114,12 +1111,12 @@ var sliceDeleteCmd = &cobra.Command{
 			}
 		}
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_DeleteAsset,
 			Data:   protocol.EncodeDeleteAsset(protocol.WorkspaceDataConvID, slice.SliceID),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 		if resp.Opcode == protocol.S_ErrorResponse {
 			conn.Fatal("%v", conn.DecodeServerError(resp.Data))
@@ -1175,12 +1172,12 @@ func setSliceClosed(cmd *cobra.Command, args []string, closed bool) {
 		conn.FatalInvalid("%v", err)
 	}
 
-	resp, err := s.SendAndRecv(&protocol.Message{
+	resp := sendMutation(cmd, s, &protocol.Message{
 		Opcode: protocol.C_UpdateAsset,
 		Data:   protocol.EncodeUpdateAssetWithCorrelation(protocol.WorkspaceDataConvID, slice.SliceID, preview, record.Outcome, 0),
 	})
-	if err != nil {
-		conn.Fatal("Error: %v", err)
+	if resp == nil {
+		return
 	}
 	if resp.Opcode != protocol.S_AssetUpdated {
 		conn.Fatal("Unexpected response: %d", resp.Opcode)

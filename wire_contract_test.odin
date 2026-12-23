@@ -30,6 +30,9 @@ test_client_wire_contracts :: proc(t: ^testing.T) {
 		)
 		if testing.expect(t, n > 0) do wire_save(t, dir, buf[:n])
 	}
+	replay: [16]byte
+	n := pr.serializeOperationReplay(.C_DeleteEdge, 0xf123456789abcdef, 0x89abcdef, replay[:])
+	if testing.expect(t, n == len(replay)) do wire_save(t, dir, replay[:])
 	wire_pages(t, dir)
 	wire_monitoring(t, dir)
 	wire_documents(t, dir)

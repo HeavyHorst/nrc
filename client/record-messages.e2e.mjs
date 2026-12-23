@@ -94,7 +94,12 @@ try {
     window.__sends = [];
     ws.send = packet => {
       // Opening the stream also acknowledges activity. Only count comment writes.
-      if (new DataView(packet).getUint16(0) === Opcode.C_CreateAsset) window.__sends.push(1);
+      const view = new DataView(packet);
+      if (view.getUint16(0) === Opcode.C_Operation && view.getUint16(18) === Opcode.C_CreateAsset) {
+        window.__sends.push({ key: [...new Uint8Array(packet, 2, 16)], id: view.getUint32(packet.byteLength - 4),
+          parentType: view.getUint16(30), parentId: String(view.getBigUint64(32)) });
+      }
+      if (view.getUint16(0) === Opcode.C_GetAsset) window.__read = view.getUint32(18);
     };
     NRCViewManager.setActiveView("tasks");
   });
@@ -144,10 +149,36 @@ try {
   assert.equal(await page.evaluate(() => window.__sends.length), 0, "SHIFT+ENTER writes a newline instead of sending");
   assert.equal(await page.locator("#taskCommentInput").inputValue(), "erste Zeile\nzweite Zeile", "the draft keeps its line break");
 
+  await page.evaluate(() => { serverReady = false; });
   await page.keyboard.press("Enter");
-  await page.waitForTimeout(100);
+  assert.equal(await page.evaluate(() => __sends.length), 0);
+  assert.equal(await page.locator("#taskCommentInput").inputValue(), "erste Zeile\nzweite Zeile");
+  assert.equal(await page.locator("#taskCommentSend").textContent(), "RETRY");
+  await page.evaluate(() => { serverReady = true; });
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
   assert.equal(await page.evaluate(() => window.__sends.length), 1, "ENTER sends once");
-  assert.equal(await page.locator("#taskCommentInput").inputValue(), "", "sending clears the draft");
+  assert.equal(await page.locator("#taskCommentSend").textContent(), "WAIT");
+  await page.evaluate(() => { serverReady = false; NRCAssets.clearPendingAssetRpc(); });
+  await page.evaluate(() => { serverReady = true; });
+  await openTask(512);
+  assert.equal(await page.locator("#taskCommentInput").inputValue(), "");
+  await openTask();
+  assert.equal(await page.locator("#taskCommentInput").inputValue(), "erste Zeile\nzweite Zeile");
+  assert.equal(await page.evaluate(() => __sends.length), 1, "reconnect never sends the draft");
+  await page.locator("#taskCommentSend").click();
+  const [original, retry] = await page.evaluate(() => __sends);
+  assert.equal(retry.parentId, "412");
+  assert.equal(retry.parentType, 1);
+  assert.deepEqual(retry.key, original.key);
+  assert.notEqual(retry.id, original.id);
+  await page.evaluate(() => {
+    const replay = new DataView(new ArrayBuffer(16));
+    replay.setUint16(0, 186); replay.setUint16(2, 30); replay.setBigUint64(4, 1818n); replay.setUint32(12, __sends[1].id);
+    handleBinaryMessage(replay.buffer);
+    settlePendingAssetRpc(__read, true, { asset: { assetId: 1818n } });
+  });
+  assert.equal(await page.locator("#taskCommentInput").inputValue(), "", "confirmation clears the draft");
   assert.equal((await messageState()).composerOpen, "true", "the composer stays open while the caret is in it");
 
   // A re-render (an arriving message) must not discard the draft.
@@ -168,10 +199,11 @@ try {
   await page.locator("#taskCommentInput").fill("");
 
   // Tasks keep a persistent composer after sending.
-  await page.locator("#taskCommentInput").fill("kurz");
+  await page.locator("#taskCommentInput").fill("erste Zeile\nzweite Zeile");
   await page.locator("#taskCommentSend").click();
-  await page.waitForTimeout(100);
-  assert.equal(await page.evaluate(() => window.__sends.length), 2, "SEND sends once");
+  assert.equal(await page.evaluate(() => window.__sends.length), 3, "SEND sends once");
+  assert.notDeepEqual(await page.evaluate(() => __sends[2].key), original.key);
+  await page.evaluate(() => settlePendingAssetRpc(__sends[2].id, true, { asset: { assetId: 1819n } }));
   assert.equal((await messageState()).composerOpen, "true", "SEND leaves the composer open");
   assert.equal(await page.locator("#taskCommentInput").inputValue(), "");
 

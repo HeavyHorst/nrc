@@ -572,14 +572,14 @@ test_get_opcode_rejects_out_of_range :: proc(t: ^testing.T) {
 
 	// The highest allocated client and server opcodes are the boundary; one
 	// above each must still be rejected.
-	endian.put_u16(buf[:], .Big, u16(Opcode.C_CustomerProject))
-	testing.expect_value(t, get_opcode(buf[:]), Opcode.C_CustomerProject)
-	endian.put_u16(buf[:], .Big, u16(Opcode.C_CustomerProject) + 1)
+	endian.put_u16(buf[:], .Big, u16(Opcode.C_Operation))
+	testing.expect_value(t, get_opcode(buf[:]), Opcode.C_Operation)
+	endian.put_u16(buf[:], .Big, u16(Opcode.C_Operation) + 1)
 	testing.expect_value(t, get_opcode(buf[:]), Opcode(0xFFFF))
 
-	endian.put_u16(buf[:], .Big, u16(Opcode.S_CustomerProject))
-	testing.expect_value(t, get_opcode(buf[:]), Opcode.S_CustomerProject)
-	endian.put_u16(buf[:], .Big, u16(Opcode.S_CustomerProject) + 1)
+	endian.put_u16(buf[:], .Big, u16(Opcode.S_OperationReplay))
+	testing.expect_value(t, get_opcode(buf[:]), Opcode.S_OperationReplay)
+	endian.put_u16(buf[:], .Big, u16(Opcode.S_OperationReplay) + 1)
 	testing.expect_value(t, get_opcode(buf[:]), Opcode(0xFFFF))
 }
 

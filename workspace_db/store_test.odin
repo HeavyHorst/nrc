@@ -1016,6 +1016,19 @@ PRAGMA foreign_keys=ON;`,
 	if !testing.expect_value(t, execute(&store, #load("customer_projects.sql", string)), sql.OK) do return
 	if !testing.expect_value(t, execute(&store, #load("project_inspector.sql", string)), sql.OK) do return
 	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	create_receipts :: #load("operation_receipts.sql", string)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, create_receipts), sql.OK) do return
+	if !testing.expect_value(t, rollback(&store), sql.OK) do return
+	version, version_rc = scalar(&store, "PRAGMA user_version")
+	testing.expect(t, version_rc == sql.OK && version == 43)
+	rejected, old_schema_rc = open(path, create = true)
+	testing.expect(t, old_schema_rc == sql.NOTADB && rejected.db == nil)
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	if !testing.expect_value(t, execute(&store, create_receipts), sql.OK) do return
+	if !testing.expect_value(t, commit(&store), sql.OK) do return
+	operations, operations_rc := scalar(&store, "SELECT count(*) FROM operation_receipts")
+	testing.expect(t, operations_rc == sql.OK && operations == 0)
 	version, version_rc = scalar(&store, "PRAGMA user_version")
 	testing.expect(t, version_rc == sql.OK && version == SCHEMA_VERSION)
 	indexed, indexed_rc = scalar(&store, `SELECT count(*) FROM ticket_metadata INDEXED BY ticket_title_order
@@ -1026,6 +1039,25 @@ PRAGMA foreign_keys=ON;`,
 	testing.expect_value(t, close(&store), sql.OK)
 	store, rc = open(path)
 	if !testing.expect_value(t, rc, sql.OK) do return
+	if !testing.expect_value(t, begin(&store), sql.OK) do return
+	insert_operation :: `INSERT INTO operation_receipts SELECT workspace,x'01',zeroblob(16),zeroblob(32),21,id
+ FROM tasks WHERE workspace=x'75706772616465' AND id=x'ffffffffffffffff'`
+	if !testing.expect_value(t, execute(&store, insert_operation), sql.OK) do return
+	testing.expect_value(t, execute(&store, insert_operation), sql.CONSTRAINT)
+	for invalid in ([?]string{
+		"UPDATE operation_receipts SET operation_id=zeroblob(15)",
+		"UPDATE operation_receipts SET fingerprint=zeroblob(33)",
+		"UPDATE operation_receipts SET opcode=NULL",
+		"UPDATE operation_receipts SET result=zeroblob(7)",
+		"UPDATE operation_receipts SET result=zeroblob(2573)",
+	}) {
+		testing.expect_value(t, execute(&store, invalid), sql.CONSTRAINT)
+	}
+	testing.expect_value(t, execute(&store, "DELETE FROM tasks WHERE workspace=x'75706772616465' AND id=x'ffffffffffffffff'"), sql.OK)
+	operations, operations_rc = scalar(&store, "SELECT count(*) FROM operation_receipts WHERE opcode=21 AND result=x'ffffffffffffffff'")
+	testing.expect(t, operations_rc == sql.OK && operations == 1)
+	testing.expect_value(t, execute(&store, "UPDATE operation_receipts SET result=zeroblob(2572)"), sql.OK)
+	if !testing.expect_value(t, rollback(&store), sql.OK) do return
 	// Exercise the projection across both sides of the join, including FK
 	// cascade deletion, then verify rollback restores the backfilled counts.
 	overview_matches :: `SELECT NOT EXISTS(SELECT * FROM overview_counts EXCEPT SELECT * FROM overview_backfill)

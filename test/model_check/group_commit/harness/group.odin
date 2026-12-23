@@ -1,0 +1,142 @@
+package workspace_db
+
+import sql "../sqlite"
+import "core:c"
+import "core:os"
+import "core:sync/chan"
+import "core:testing"
+
+// Only the writer calls commit with a positive group size in this fixture.
+@(thread_local)
+probe_first: u64
+
+@(thread_local)
+probe_stage_start: i64
+
+group_frame :: proc(output: ^Command_Output, size: int, id: u64) -> c.int {
+	body, rc := command_frame(output, size, .Subscribers, id)
+	if rc == sql.OK {
+		for &b in body do b = byte(160 + id)
+	}
+	return rc
+}
+
+// Copy observations before ownership passes to the next thread. A nonuniform
+// payload is never a valid sentinel, even if the first byte survived a spill.
+group_sample :: proc(event: ^Probe_Event, output: ^Command_Output) {
+	if output.count != 1 do return
+	frame := output.frames[0]
+	event.scope = frame.scope
+	event.audience = int(frame.audience)
+	event.size = len(frame.payload)
+	if len(frame.payload) == 0 do return
+	for b in frame.payload {
+		if b != frame.payload[0] do return
+	}
+	event.payload = int(frame.payload[0])
+}
+
+group_stage :: proc(store: ^Store, output: ^Command_Output, id: u64) {
+	event := Probe_Event {
+		op         = "stage",
+		job        = id,
+		start      = probe_stage_start,
+		frames     = output.count,
+		counter    = probe_mask(store),
+		autocommit = sql.get_autocommit(store.db) != 0,
+	}
+	group_sample(&event, output)
+	probe_end(0, event)
+}
+
+probe_mask :: proc(store: ^Store) -> (mask: u64) {
+	for id in 1 ..= 4 {
+		task, found, rc := get_task(store, "w", 0, u64(id))
+		assert(rc == sql.OK)
+		if found do mask |= u64(1) << uint(id - 1)
+		destroy_task(&task)
+	}
+	return
+}
+
+probe_rows :: proc(store: ^Store, p: ^Worker_Port, op: string, job: u64) {
+	event := Probe_Event {
+		op    = op,
+		job   = job,
+		start = probe_now(),
+	}
+	event.counter = probe_mask(store)
+	probe_end(2, event, p.in_flight)
+}
+
+@(test)
+test_group_timeboxes :: proc(t: ^testing.T) {
+	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
+	defer delete(out)
+	for mode in 0 ..= 6 {
+		probe_logs = {}
+		dir, path := test_database_path(t)
+		defer test_remove_database(dir, path)
+		store, rc := open(path, true)
+		if !testing.expect_value(t, rc, sql.OK) do return
+		defer close(&store)
+		assert(
+			execute(
+				&store,
+				`CREATE TABLE fault_parent(id INTEGER PRIMARY KEY);
+CREATE TABLE fault_child(id INTEGER REFERENCES fault_parent(id) DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE fault_rollback(id INTEGER);
+CREATE TRIGGER force_rollback BEFORE INSERT ON fault_rollback BEGIN SELECT RAISE(ROLLBACK,'fixture'); END;`,
+			) ==
+			sql.OK,
+		)
+		gate := Group_Commit_Test_Gate {
+			mode = mode,
+		}
+		gate.entered, _ = chan.create_buffered(chan.Chan(bool), 1, context.allocator)
+		gate.resume, _ = chan.create_buffered(chan.Chan(bool), 1, context.allocator)
+		defer chan.destroy(gate.entered)
+		defer chan.destroy(gate.resume)
+		pointer := rawptr(&gate)
+		paths := [1]cstring{path}
+		e, err := start_executor(paths[:], 1, 8, 128 * 1024, 1024, context.allocator, command_handler = group_commit_test_command)
+		if !testing.expect_value(t, err, .None) do return
+		defer destroy_executor(e)
+		p := &e.ports[0]
+		for id in 1 ..= 4 {
+			r := Request {
+				request_id = u64(id),
+				operation  = .Command,
+				opcode     = .C_ApplyTransaction,
+				workspace  = "w",
+				body       = ([^]byte)(&pointer)[:size_of(pointer)],
+			}
+			if id == 4 do r = {
+				request_id = 4,
+				operation  = .Get_Task,
+				workspace  = "w",
+				task_id    = 1,
+			}
+			start := probe_now()
+			assert(submit(p, r))
+			probe_end(2, {op = "submit", job = r.request_id, sequence = p.orders[0].submitted, start = start}, p.in_flight)
+			if id == 1 do _, _ = chan.recv(gate.entered)
+		}
+		finish_submissions(p)
+		chan.send(gate.resume, true)
+		_, _ = chan.recv(gate.entered)
+		probe_rows(&store, p, "observe", 2)
+		_, early := receive(p)
+		assert(!early)
+		chan.send(gate.resume, true)
+		for _ in 0 ..< 4 {
+			job := await_completion(p)
+			event := probe_begin("release", job)
+			release_completion(p, job)
+			probe_end(2, event, p.in_flight)
+		}
+		join_executor(e)
+		probe_rows(&store, p, "check", 4)
+		probe_flush(t, out, mode)
+	}
+}

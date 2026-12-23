@@ -863,7 +863,26 @@ const SUPPORTED_OPCODES = Object.freeze([
   176, 179, 180, 181, 182, // incident receipt, monitor status, chronicle, open incidents, review
   184, // incident history page
   185, // customer project
+  186, // operation replay
 ]);
+
+const replayOpcodes = new Set([21, 22, 23, 30, 31, 32, 40, 41]);
+
+function encodeOperation(packet, operationId) {
+  if (!(packet instanceof ArrayBuffer) || packet.byteLength < 2 || packet.byteLength > 131072 - 18) {
+    throw new ProtocolError('Invalid operation packet length');
+  }
+  if (!(operationId instanceof Uint8Array) || operationId.length !== 16 || !operationId.some(Boolean)) {
+    throw new ProtocolError('Expected a nonzero 16-byte operation ID');
+  }
+  const op = u16(new DataView(packet), 0);
+  if (op !== 27 && !replayOpcodes.has(op)) throw new ProtocolError('Invalid operation opcode');
+  const out = new Uint8Array(18 + packet.byteLength);
+  new DataView(out.buffer).setUint16(0, 81);
+  out.set(operationId, 2);
+  out.set(new Uint8Array(packet), 18);
+  return out.buffer;
+}
 
 function jsonBody(view) {
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes(view, 6, view.byteLength - 6))); }
@@ -1375,6 +1394,12 @@ function decodeServerFrame(view) {
       return { opcode, kind: "ack_unsubscribe", ...decodeAckUnsubscribeConvs(view) };
     case 137: // S_TransactionResult
       return { opcode, kind: "transaction_result", ...decodeTransactionResult(view) };
+    case 186: { // S_OperationReplay
+      expectEnd(view, 16);
+      const originOpcode = u16(view, 2);
+      if (!replayOpcodes.has(originOpcode)) throw new ProtocolError('Invalid replay opcode');
+      return { opcode, kind: 'operation_replay', originOpcode, entityId: u64(view, 4), correlationId: u32(view, 12) };
+    }
     case 138: // S_TaskQueryPage
       return { opcode, kind: "task_query_page", ...decodeTaskQueryPage(view) };
     case 139: // S_TaskProjects
@@ -1450,6 +1475,9 @@ function decodeServerFrame(view) {
   const mutationRequests = {121:16, 122:17, 124:18, 130:20, 131:21, 132:22, 133:23, 140:30, 141:31, 142:32, 150:40, 151:41, 137:27};
   function retryReceipt(view) {
     const op = u16(view, 0);
+    if (op === 186 && view.byteLength === 16 && replayOpcodes.has(u16(view, 2))) {
+      return { request: u16(view, 2), id: u32(view, 12) };
+    }
     if (op === 181 && view.byteLength >= 6) return { request: 76, id: u32(view, 2) };
     if (mutationRequests[op] && view.byteLength >= 8) {
       return { request: mutationRequests[op], id: u32(view, op === 137 || op === 122 ? 4 : view.byteLength - 4) };
@@ -1468,6 +1496,7 @@ function decodeServerFrame(view) {
     trailingCorrelation: view => u32(view, view.byteLength - 4),
     retryReceipt,
     canCarryRefusal,
+    encodeOperation,
     decodeServerFrame,
     decodeServerReady,
     decodeNewMessage,

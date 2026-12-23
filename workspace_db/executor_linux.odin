@@ -27,6 +27,7 @@ Operation :: enum {
 }
 Request :: struct {
 	request_id:                               u64,
+	operation_id:                             [16]byte, // Client identity for one logical write across attempts.
 	ordering_key:                             u64, // Generational connection identity; zero is the internal default stream.
 	shard:                                    int, // Index into the executor's explicit path list.
 	operation:                                Operation,
@@ -51,6 +52,7 @@ Result :: struct {
 	status:          c.int,
 	delivery_failed: bool, // Read failure after commit; must resync, never claim rollback.
 	create_error:    Create_Task_Error,
+	replayed:        bool,
 	found:           bool,
 	task:            pr.Task,
 	command:         Command_Output,
@@ -324,6 +326,9 @@ submit :: proc(port: ^Worker_Port, request: Request, rejection: ^Admission_Rejec
 	remaining -= len(request.ticket_reads) * size_of(Ticket_Read_Cursor)
 	if (request.operation == .Get_Task || request.operation == .Command || request.operation == .Monitor_Maintenance) && !take_credit(&remaining, e.max_result_bytes) do return false
 	if request.operation == .Put_Task || request.operation == .Create_Task {
+		// A replay can restore a longer creator name from the original receipt.
+		if request.operation == .Create_Task && (request.operation_id != [16]byte{}) &&
+		   !take_credit(&remaining, pr.MAX_USERNAME_LENGTH) {return false}
 		for bytes in ([7][]byte{request.task.title, request.task.description, request.task.assignee, request.task.created_by, request.task.external_ref, request.task.completed_by, request.task.project}) {
 			if !take_credit(&remaining, len(bytes)) do return false
 		}
@@ -759,7 +764,7 @@ execute_job :: proc(store: ^Store, job: ^Completion, max_result_bytes: int, hand
 			rc = handler(store, &job.request, &job.result.command)
 			if rc == sql.OK do rc = seal_command_output(&job.result.command)
 		case .Create_Task:
-			rc, job.result.create_error = create_task(store, r.workspace, &job.request.task, r.subject)
+			rc, job.result.create_error = create_task(store, r.workspace, &job.request.task, r.subject, r.operation_id, &job.result.replayed)
 		case .Put_Task:
 			rc = put_task(store, r.workspace, &r.task)
 		case .Remove_Task:

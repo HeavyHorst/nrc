@@ -48,6 +48,7 @@ process_create_task :: proc(c: ^NRC_Connection, req: pr.CreateTaskRequest) {
 	now := nrc_time_unix_nanos()
 	request := db.Request {
 		operation = .Create_Task,
+		operation_id = req.operation_id,
 		shard = int(shard_for_workspace(transmute([]byte)c.workspace_id)),
 		task = pr.Task {
 			conv_id = req.conv_id,
@@ -80,6 +81,8 @@ complete_create_task :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Comp
 			error = "Invalid task data"
 		case .Column_Full:
 			error = "Status column is full"
+		case .Operation_Conflict:
+			error = "CreateTask operation ID already used with different data"
 		}
 		send_task_list_error(c, pr.WORKSPACE_DATA_ID, error, correlation)
 		return
@@ -88,7 +91,7 @@ complete_create_task :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Comp
 	// exclude a replacement connection that happens to reuse its socket.
 	excluded := net.TCP_Socket(-1)
 	if c != nil {excluded = c.sock; send_task_created(c, job.result.task, correlation)}
-	broadcast_task_created(job.result.task, excluded, job.request.workspace)
+	if !job.result.replayed do broadcast_task_created(job.result.task, excluded, job.request.workspace)
 }
 
 // ============================================================================

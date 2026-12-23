@@ -29,6 +29,7 @@ DM_State :: struct {
 }
 
 Command_Output :: struct {
+	entity_id:           u64, // Successful single mutation, independent of frame spilling.
 	frames:              []Command_Frame,
 	count, bytes, limit: int,
 	spool_directory:     string, // Borrowed executor path; empty for memory-only callers.

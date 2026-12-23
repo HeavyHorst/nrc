@@ -1,0 +1,12 @@
+---- MODULE Trace ----
+EXTENDS @MODEL@, Json, IOUtils, Sequences
+
+VARIABLE line
+Log == ndJsonDeserialize(IOEnv.JSON)
+Start == Init /\ line = 1
+\* A missing step, extra event or mismatched observation must deadlock, even at EOF.
+Advance == IF line <= Len(Log)
+           THEN /\ Step /\ line' = line + 1
+                /\ Log[line] = [tag |-> "trace", event |-> [name |-> last', state |-> Observed']]
+           ELSE Done /\ UNCHANGED <<vars, line>>
+====

@@ -125,7 +125,10 @@ function settlePendingAssetRpc(correlationId, ok, detail) {
   if (!pending) return null;
 
   pendingAssetRpcByCorrelation.delete(correlationId);
+  return finishAssetRpc(pending, correlationId, ok, detail);
+}
 
+function finishAssetRpc(pending, correlationId, ok, detail) {
   const callback = ok ? pending.onSuccess : pending.onError;
   if (typeof callback === "function") {
     try {
@@ -360,7 +363,8 @@ function sendCreateAsset(
     logNotePayloadCompression("CREATE", convId, payloadEncoding, payloadRawLen, payloadBytes.length);
   }
 
-  const buffer = window.NRCAssetWire.encodeCreateAsset(convId, assetType, parentType, parentId, preview, payloadEncoding, payloadRawLen, payloadBytes, attachments, correlationId, parentVersion);
+  const packet = window.NRCAssetWire.encodeCreateAsset(convId, assetType, parentType, parentId, preview, payloadEncoding, payloadRawLen, payloadBytes, attachments, correlationId, parentVersion);
+  const buffer = window.NRCDBRetry.operation(packet, requestOptions);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -417,7 +421,8 @@ function sendUpdateAsset(
     );
   }
 
-  const buffer = window.NRCAssetWire.encodeUpdateAsset(convId, assetId, preview, payloadEncoding, payloadRawLen, payloadBytes, attachments, correlationId);
+  const packet = window.NRCAssetWire.encodeUpdateAsset(convId, assetId, preview, payloadEncoding, payloadRawLen, payloadBytes, attachments, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, requestOptions);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -442,7 +447,8 @@ function sendDeleteAsset(convId, assetId, requestOptions = null) {
 
   const correlationId = generateCorrelationId();
 
-  const buffer = window.NRCAssetWire.encodeDeleteAsset(convId, assetId, correlationId);
+  const packet = window.NRCAssetWire.encodeDeleteAsset(convId, assetId, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, requestOptions);
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
@@ -1061,30 +1067,34 @@ function sendListNoteTags(convId, requestOptions = null) {
 // COMMENT HELPERS
 // =============================================================================
 
-function sendCreateComment(convId, taskId, text) {
-  sendCreateAsset(
+function sendCreateComment(convId, taskId, text, options = null) {
+  if (!serverReady) return;
+  return sendCreateAsset(
     convId,
     AssetType.Comment,
     ParentType.Task,
     BigInt(taskId),
     text.slice(0, 100), // Preview is first 100 chars
     text,
+    0, options,
   );
 }
 
-function sendCreateAssetComment(convId, assetId, text) {
-  sendCreateAsset(
+function sendCreateAssetComment(convId, assetId, text, options = null) {
+  if (!serverReady) return;
+  return sendCreateAsset(
     convId,
     AssetType.Comment,
     ParentType.Asset,
     BigInt(assetId),
     text.slice(0, 100),
     text,
+    0, options,
   );
 }
 
-function sendDeleteComment(convId, assetId) {
-  sendDeleteAsset(convId, assetId);
+function sendDeleteComment(convId, assetId, options = null) {
+  return sendDeleteAsset(convId, assetId, options);
 }
 
 function sendListComments(convId) {
@@ -1182,6 +1192,31 @@ function decodeFrameAssetPayload(asset) {
   return asset;
 }
 
+function handleAssetReplay({ originOpcode, entityId: assetId, correlationId }) {
+  const pending = pendingAssetRpcByCorrelation.get(correlationId);
+  if (!pending || pending.originOpcode !== originOpcode ||
+      (pending.assetId != null && pending.assetId !== assetId)) return;
+  const { kind, convId } = pending;
+  const detail = { kind, convId, assetId, correlationId, replayed: true };
+  if (kind === "delete") return applyAssetDeletion(detail);
+  pendingAssetRpcByCorrelation.delete(correlationId);
+  const finish = extra => finishAssetRpc(pending, correlationId, true, { ...detail, ...extra });
+  markAssetMutation(convId, assetId);
+  // A replay confirms a commit, not the revision currently on the server.
+  if (!serverReady || ws?.readyState !== WebSocket.OPEN) return finish({ refreshError: "Asset transport unavailable" });
+  const version = assetMutationSequence;
+  sendGetAsset(convId, assetId, {
+    onSuccess: ({ asset }) => finish({ asset }),
+    onError: ({ message }) => {
+      if (/asset not found/i.test(message) && assetMutationVersions.get(assetMutationKey(convId, assetId))?.version === version) {
+        markAssetMutation(convId, assetId, true);
+        roomAssets.get(convId)?.delete(assetId);
+      }
+      finish({ refreshError: message });
+    },
+  });
+}
+
 function handleAssetCreated(dataView) {
   const { asset, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
   decodeFrameAssetPayload(asset);
@@ -1256,15 +1291,15 @@ function handleAssetUpdated(dataView) {
 
 function handleAssetDeleted(dataView) {
   const { convId, assetId, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  applyAssetDeletion({ kind: "delete", convId, assetId, correlationId });
+}
+
+function applyAssetDeletion(detail) {
+  const { convId, assetId, correlationId } = detail;
   markAssetMutation(convId, assetId, true);
   const deletedAsset = roomAssets.get(convId)?.get(assetId) || null;
 
-  settlePendingAssetRpc(correlationId, true, {
-    kind: "delete",
-    convId,
-    assetId,
-    correlationId,
-  });
+  settlePendingAssetRpc(correlationId, true, detail);
 
   // A slice owns a register of its own, and it has to refresh whether or not the
   // deleted asset happened to be cached here: a slice removed by another client
@@ -1787,6 +1822,7 @@ window.NRCAssets = {
   requestPersonList,
   handlePersonList,
   // Handlers
+  handleAssetReplay,
   handleAssetCreated,
   handleAssetUpdated,
   handleAssetDeleted,

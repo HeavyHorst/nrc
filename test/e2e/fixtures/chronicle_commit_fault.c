@@ -31,12 +31,22 @@ int sqlite3_exec(sqlite3 *db, const char *sql,
             sqlite3_stmt *s = NULL;
             const char *check = kind && strcmp(kind, "capture") == 0
                 ? "SELECT count(*)=2 FROM assets"
+                : kind && strcmp(kind, "receipt") == 0
+                ? "SELECT count(*)=?1 FROM operation_receipts"
+                : kind && strcmp(kind, "operation") == 0
+                ? "SELECT EXISTS(SELECT 1 FROM assets WHERE payload=CAST('operation candidate' AS BLOB))"
                 : kind && strcmp(kind, "task") == 0
                 ? "SELECT EXISTS(SELECT 1 FROM tasks WHERE title=CAST('commit candidate' AS BLOB))"
                 : kind && strcmp(kind, "asset-delete") == 0
                 ? "SELECT NOT EXISTS(SELECT 1 FROM assets WHERE preview=CAST('cascade-root' AS BLOB))"
                 : "SELECT count(*)=1 FROM chronicle_jobs WHERE state=1";
-            int matches = sqlite3_prepare_v2(db, check, -1, &s, NULL) == SQLITE_OK &&
+            int prepared = sqlite3_prepare_v2(db, check, -1, &s, NULL) == SQLITE_OK;
+            if (prepared && sqlite3_bind_parameter_count(s) == 1) {
+                char expected;
+                prepared = pread(fd, &expected, 1, 0) == 1 && expected >= '1' && expected <= '9' &&
+                    sqlite3_bind_int(s, 1, expected - '0') == SQLITE_OK && lseek(fd, 1, SEEK_SET) == 1;
+            }
+            int matches = prepared &&
                 sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int(s, 0) == 1;
             sqlite3_finalize(s);
             ssize_t n = matches ? read(fd, phase, sizeof(phase) - 1) : 0;

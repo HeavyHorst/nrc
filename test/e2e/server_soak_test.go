@@ -248,6 +248,14 @@ func soakWave(t *testing.T, workers []soakWorker, round int, queries *soakLatenc
 	t.Helper()
 	var clients [soakWorkers][soakClients]*websocket.Conn
 	var slow [soakWorkers]*websocket.Conn
+	sendReads := func(c *websocket.Conn, taskID uint64) {
+		t.Helper()
+		for id := uint32(1); id <= soakReads; id++ {
+			if err := sendFaultCampaignMessage(c, protocol.C_GetTask, protocol.EncodeGetTask(protocol.WorkspaceDataConvID, taskID, id)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	status := uint8(protocol.TaskStatusInProgress)
 	if round%2 != 0 {
 		status = protocol.TaskStatusTodo
@@ -282,11 +290,11 @@ func soakWave(t *testing.T, workers []soakWorker, round int, queries *soakLatenc
 		if err != nil || moved.TaskID != w.task.ID || moved.Status != status || moved.CorrelationID != 0 {
 			t.Fatalf("round %d worker %d: unexpected broadcast %+v (%v)", round, i, moved, err)
 		}
-		for _, c := range clients[i] {
-			for id := uint32(1); id <= soakReads; id++ {
-				if err := sendFaultCampaignMessage(c, protocol.C_GetTask, protocol.EncodeGetTask(protocol.WorkspaceDataConvID, w.task.ID, id)); err != nil {
-					t.Fatal(err)
-				}
+		// A 16 MiB port admits 15 full reads. With four slow reads, leave
+		// room for maintenance and the mixed writer until earlier reads drain.
+		for j, c := range clients[i] {
+			if w.mixed == nil || j != soakClients-1 {
+				sendReads(c, w.task.ID)
 			}
 		}
 	}
@@ -294,7 +302,10 @@ func soakWave(t *testing.T, workers []soakWorker, round int, queries *soakLatenc
 		if w.mixed != nil {
 			w.mixed.exercise(t, round)
 		}
-		for _, c := range clients[i] {
+		for j, c := range clients[i] {
+			if w.mixed != nil && j == soakClients-1 {
+				sendReads(c, w.task.ID)
+			}
 			for id := uint32(1); id <= soakReads; id++ {
 				full, err := protocol.DecodeTaskFull(mustReadUntilOpcode(t, c, protocol.S_TaskFull, 1))
 				if err != nil || !full.Success || full.CorrelationID != id || full.Task == nil || full.Task.ID != w.task.ID || full.Task.Title != w.workspace || full.Task.Status != status {

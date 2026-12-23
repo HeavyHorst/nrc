@@ -135,7 +135,7 @@ function getAttachmentElementId(suffix) {
 
 // Upload a file to the proxy service
 // Returns Promise<Attachment> or rejects with error
-async function uploadFile(file, taskId = null, roomId = null) {
+async function uploadFile(file, taskId = null, roomId = null, signal = undefined) {
   if (!file) {
     throw new Error("No file provided");
   }
@@ -153,6 +153,7 @@ async function uploadFile(file, taskId = null, roomId = null) {
     const response = await fetch(`${PROXY_URL}/upload?workspace=${encodeURIComponent(currentWorkspaceId)}`, {
       method: "POST",
       body: formData,
+      signal,
     });
 
     if (!response.ok) {

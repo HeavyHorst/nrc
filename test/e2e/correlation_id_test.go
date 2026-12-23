@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -385,9 +386,18 @@ func TestCorrelationIDErrorPathAndBroadcastZero(t *testing.T) {
 		t.Fatalf("dm error correlation_id mismatch: got 0x%08X want 0xCAFEBABE", dmError.CorrelationID)
 	}
 
-	if err := sendProtocolMessage(connA, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(roomID, "broadcast-task", "broadcast description", 1, 0x55667788)); err != nil {
-		t.Fatalf("failed to send correlated CreateTask: %v", err)
+	sendCreate := func(correlation uint32) {
+		t.Helper()
+		payload, err := protocol.EncodeTaskCreateWithOperationID(roomID, "broadcast-task", "broadcast description", 1, "", nil, correlation, [16]byte{1, 15: 92})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sendProtocolMessage(connA, protocol.C_CreateTask, payload); err != nil {
+			t.Fatal(err)
+		}
 	}
+	sendCreate(0x55667788)
+	sendCreate(0x55667789)
 	taskCreatedA := mustReadUntilOpcode(t, connA, protocol.S_TaskCreated, 12)
 	taskCreatedRespA, err := protocol.DecodeTaskCreated(taskCreatedA)
 	if err != nil {
@@ -404,6 +414,20 @@ func TestCorrelationIDErrorPathAndBroadcastZero(t *testing.T) {
 	}
 	if taskCreatedRespB.CorrelationID != 0 {
 		t.Fatalf("broadcast task correlation_id mismatch: got 0x%08X want 0x00000000", taskCreatedRespB.CorrelationID)
+	}
+	replay := mustReadUntilOpcode(t, connA, protocol.S_TaskCreated, 12)
+	ack, err := protocol.DecodeTaskCreated(replay)
+	if err != nil || ack.CorrelationID != 0x55667789 || !bytes.Equal(taskCreatedA[:len(taskCreatedA)-4], replay[:len(replay)-4]) {
+		t.Fatalf("retry must preserve the entire task and echo the new correlation: %x, %v", replay, err)
+	}
+	// A later create bounds the check for a duplicate broadcast without a timeout.
+	if err := sendProtocolMessage(connA, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(roomID, "next", "", 1, 91)); err != nil {
+		t.Fatal(err)
+	}
+	next := mustReadUntilOpcode(t, connA, protocol.S_TaskCreated, 12)
+	broadcast := mustReadUntilOpcode(t, connB, protocol.S_TaskCreated, 12)
+	if len(next) < 4 || len(broadcast) < 4 || !bytes.Equal(next[:len(next)-4], broadcast[:len(broadcast)-4]) {
+		t.Fatalf("unexpected broadcast after replay: %x, want next task %x", broadcast, next)
 	}
 
 	malformed := []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0xff, 0xff}

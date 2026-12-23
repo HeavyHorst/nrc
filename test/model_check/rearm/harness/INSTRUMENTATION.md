@@ -1,0 +1,21 @@
+# One descriptor across all turns
+
+Run the [Linux campaign](../../../../docs/TEST_MATRIX.md#sqlite-executor-on-linux)
+with `--model rearm`. The runner installs the [eventfd probes](../../wakeup/harness/INSTRUMENTATION.md)
+in a disposable copy and adds a probe around each `spsc.try_pop` in `receive`.
+The fixture calls the real executor API directly with a one-result budget.
+The worker polls before receiving. A timeout fails the run.
+
+`job` identifies the lane (1 writer, 2 reader) or the worker (3) on signal
+operations. `counter` holds the request ID on publish, pop, deliver and refill.
+An empty pop has `found = FALSE` and ID zero. A poll can race a producer, so
+the Category B search uses the whole interval, not the order of start times.
+Each accepted trace must replay through `join` on the worker stream after
+both publishers finish, then the last rearm and a quiet poll at zero credits.
+The ordinary no-join exploration is not a third Linux trace.
+
+`refill` has no publisher gates. In `carry_write`, the first writer pauses
+after claiming the flag. The reader coalesces its signal and the worker
+rearms twice before the writer resumes. No gate holds later publications.
+Both traces use six requests per lane. The 32-turn guard catches repeated
+empty wakes; it does not limit TLC's cyclic exploration.

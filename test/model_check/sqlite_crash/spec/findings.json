@@ -1,0 +1,7 @@
+{
+  "schema_version": "2",
+  "system": "SQLite crash recovery and lost completions",
+  "generated_by": "validation-workflow",
+  "workflow_complete": false,
+  "findings": []
+}

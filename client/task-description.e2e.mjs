@@ -42,11 +42,14 @@ try {
     assert.equal(await page.locator("#taskDetailDescStats").textContent(), `${size.toLocaleString("en-US")} / 4,096 BYTES`);
     const before = await page.evaluate(() => __sends.length);
     await page.locator("#taskDetailSave").click();
-    assert.equal(await page.evaluate(() => __sends.length), before + (size <= 4096 ? 1 : 0));
+    const ops = await page.evaluate(before => __sends.slice(before).map(bytes => bytes[1]), before);
+    assert.deepEqual(ops, size <= 4096 ? [81] : []);
     if (size <= 4096) {
       const sent = await page.evaluate(() => __sends.at(-1));
       // C_UpdateTask: opcode, conv_id, task_id, empty title, description length.
-      const bytes = Uint8Array.from(sent);
+      assert.deepEqual(sent.slice(0, 2), [0, 81]);
+      const bytes = Uint8Array.from(sent.slice(18));
+      assert.equal(new DataView(bytes.buffer).getUint16(0), 21);
       assert.equal(new DataView(bytes.buffer).getUint16(20), size);
       assert.equal(new TextDecoder().decode(bytes.slice(22, 22 + size)), description);
       // The fake transport must acknowledge this save before the next byte-

@@ -220,6 +220,22 @@ var assetListCmd = &cobra.Command{
 	},
 }
 
+func assetCreateAckID(resp *protocol.Message, kind uint16, workspace uint64, correlation uint32) (uint64, error) {
+	// Creating an agenda can update the existing singleton. Both replies carry
+	// the same full asset and correlation; no other create is an upsert.
+	if resp.Opcode != protocol.S_AssetCreated && !(kind == protocol.AssetTypeAgenda && resp.Opcode == protocol.S_AssetUpdated) {
+		return 0, fmt.Errorf("unexpected asset create response: %d", resp.Opcode)
+	}
+	ack, err := protocol.DecodeAssetFullResponse(resp.Data)
+	if err != nil {
+		return 0, err
+	}
+	if ack.Asset.AssetID == 0 || ack.Asset.AssetType != kind || ack.Asset.ConvID != workspace || ack.CorrelationID != correlation {
+		return 0, fmt.Errorf("asset create response mismatch")
+	}
+	return ack.Asset.AssetID, nil
+}
+
 var assetCreateCmd = &cobra.Command{
 	Use:   "create <preview> [payload]",
 	Short: "Create new asset",
@@ -260,24 +276,23 @@ var assetCreateCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_CreateAsset,
 			Data:   protocol.EncodeCreateAsset(s.RoomID, assetType, parentType, parentID, preview, payload),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
-		if resp.Opcode != protocol.S_AssetCreated {
-			output.PrintError("Unexpected response: %d", resp.Opcode)
-		}
-
-		created, err := protocol.DecodeAssetCreated(resp.Data)
+		id, err := assetCreateAckID(resp, assetType, uint64(s.RoomID), 0)
 		if err != nil {
 			conn.Fatal("Error parsing created asset: %v", err)
 		}
-
-		output.PrintCreatedID("Asset", created.Asset.AssetID)
+		if resp.Opcode == protocol.S_AssetUpdated {
+			output.Mutation("updated", "asset", id, "Agenda updated", nil, nil)
+			return
+		}
+		output.PrintCreatedID("Asset", id)
 	},
 }
 
@@ -355,12 +370,12 @@ var assetUpdateCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   protocol.EncodeUpdateAsset(s.RoomID, assetID, preview, payload),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_AssetUpdated {
@@ -389,12 +404,12 @@ var assetDeleteCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_DeleteAsset,
 			Data:   protocol.EncodeDeleteAsset(s.RoomID, assetID),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_AssetDeleted {

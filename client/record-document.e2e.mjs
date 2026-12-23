@@ -349,7 +349,11 @@ try {
   assert.ok(await page.locator(".note-html-security-note").isVisible());
   await page.evaluate(() => {
     window.commentSends = [];
-    NRCAssets.sendCreateAssetComment = (_room, _id, text) => { commentSends.push(text); return true; };
+    NRCAssets.sendCreateAssetComment = (_room, id, text, options) => {
+      commentSends.push(text);
+      window.lastComment = { id: String(id), key: [...options.operationId], options };
+      return commentSends.length;
+    };
   });
   await page.locator('#noteCommentInput').fill('First line');
   await page.locator('#noteCommentInput').press('Shift+Enter');
@@ -357,9 +361,22 @@ try {
   assert.deepEqual(await page.evaluate(() => commentSends), [], "Shift+Enter never sends");
   await page.locator('#noteCommentInput').press('Enter');
   assert.deepEqual(await page.evaluate(() => commentSends), ['First line\nSecond line'], "Enter sends once");
+  const key = await page.evaluate(() => {
+    lastComment.options.onError({ message: 'Disconnected' });
+    return lastComment.key;
+  });
+  assert.equal(await page.locator('#noteCommentInput').inputValue(), 'First line\nSecond line');
+  assert.equal(await page.locator('#noteCommentSend').textContent(), 'RETRY');
+  await page.locator('#noteCommentSend').click();
+  assert.equal(await page.evaluate(() => lastComment.id), '4826');
+  assert.deepEqual(await page.evaluate(() => lastComment.key), key);
+  await page.evaluate(() => lastComment.options.onSuccess());
+  assert.equal(await page.locator('#noteCommentInput').inputValue(), '');
   await page.locator('#noteCommentInput').fill('Follow-up');
   await page.locator('#noteCommentSend').click();
-  assert.deepEqual(await page.evaluate(() => commentSends), ['First line\nSecond line', 'Follow-up']);
+  assert.deepEqual(await page.evaluate(() => commentSends), ['First line\nSecond line', 'First line\nSecond line', 'Follow-up']);
+  assert.notDeepEqual(await page.evaluate(() => lastComment.key), key);
+  await page.evaluate(() => lastComment.options.onSuccess());
   assert.equal(await page.locator('#noteCommentInput').inputValue(), '');
   assert.ok(await page.locator('#noteCommentInput').isVisible(), "sending and blur leave the composer visible");
   await page.evaluate(() => {

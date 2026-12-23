@@ -313,18 +313,15 @@ var appointmentCreateCmd = &cobra.Command{Use: "create <title>", Short: "Create 
 		conn.Fatal("Error: %v", e)
 	}
 	defer s.Close()
-	resp, e := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_CreateAsset, Data: protocol.EncodeCreateAsset(protocol.WorkspaceDataConvID, protocol.AssetTypeAppointment, protocol.ParentTypeNone, 0, preview, "")})
+	resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_CreateAsset, Data: protocol.EncodeCreateAsset(protocol.WorkspaceDataConvID, protocol.AssetTypeAppointment, protocol.ParentTypeNone, 0, preview, "")})
+	if resp == nil {
+		return
+	}
+	id, e := assetCreateAckID(resp, protocol.AssetTypeAppointment, uint64(s.RoomID), 0)
 	if e != nil {
 		conn.Fatal("Error: %v", e)
 	}
-	if resp.Opcode != protocol.S_AssetCreated {
-		conn.Fatal("Unexpected response: %d", resp.Opcode)
-	}
-	created, e := protocol.DecodeAssetCreated(resp.Data)
-	if e != nil {
-		conn.Fatal("Error: %v", e)
-	}
-	output.Mutation("created", "appointment", created.Asset.AssetID, "Appointment created", nil, nil)
+	output.Mutation("created", "appointment", id, "Appointment created", nil, nil)
 }}
 
 var appointmentUpdateCmd = &cobra.Command{Use: "update <id>", Short: "Update an appointment", Args: cobra.ExactArgs(1), Run: func(cmd *cobra.Command, args []string) {
@@ -370,9 +367,9 @@ var appointmentUpdateCmd = &cobra.Command{Use: "update <id>", Short: "Update an 
 	if e != nil {
 		conn.FatalInvalid("%v", e)
 	}
-	resp, e := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_UpdateAsset, Data: protocol.EncodeUpdateAsset(protocol.WorkspaceDataConvID, id, preview, "")})
-	if e != nil {
-		conn.Fatal("Error: %v", e)
+	resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_UpdateAsset, Data: protocol.EncodeUpdateAsset(protocol.WorkspaceDataConvID, id, preview, "")})
+	if resp == nil {
+		return
 	}
 	if resp.Opcode != protocol.S_AssetUpdated {
 		conn.Fatal("Unexpected response: %d", resp.Opcode)
@@ -397,9 +394,9 @@ var appointmentDeleteCmd = &cobra.Command{Use: "delete <id>", Short: "Delete an 
 	if a.AssetType != protocol.AssetTypeAppointment {
 		conn.FatalInvalid("Asset %d is not an appointment", id)
 	}
-	resp, e := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_DeleteAsset, Data: protocol.EncodeDeleteAsset(protocol.WorkspaceDataConvID, id)})
-	if e != nil {
-		conn.Fatal("Error: %v", e)
+	resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_DeleteAsset, Data: protocol.EncodeDeleteAsset(protocol.WorkspaceDataConvID, id)})
+	if resp == nil {
+		return
 	}
 	if resp.Opcode != protocol.S_AssetDeleted {
 		conn.Fatal("Unexpected response: %d", resp.Opcode)

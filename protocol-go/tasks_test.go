@@ -31,6 +31,18 @@ func buildTaskBinary(t Task) []byte {
 	return buf.Bytes()
 }
 
+func TestEncodeTaskCreateWithOperationID(t *testing.T) {
+	if data, err := EncodeTaskCreateWithOperationID(0, "title", "", 1, "", nil, 42, [16]byte{}); err == nil || data != nil {
+		t.Fatal("encoded all-zero operation ID")
+	}
+	id := [16]byte{15: 1}
+	data, err := EncodeTaskCreateWithOperationID(0, "title", "", 1, "", nil, 42, id)
+	legacy := EncodeTaskCreateWithCorrelation(0, "title", "", 1, 42)
+	if err != nil || !bytes.HasSuffix(legacy, []byte{0, 0, 0, 42, 0, 0}) || !bytes.Equal(data, append(legacy, id[:]...)) {
+		t.Fatalf("create with empty project: %x, %v", data, err)
+	}
+}
+
 func TestEncodeTaskCreateWireFormat(t *testing.T) {
 	data := EncodeTaskCreate(42, "title", "desc", 3)
 

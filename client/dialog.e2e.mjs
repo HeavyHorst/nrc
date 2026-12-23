@@ -278,11 +278,29 @@ try {
   await page.evaluate(() => taskCreates.at(-1).at(-1).onError({ message: "Permission denied" }));
   assert.equal(await dialog.getByLabel("Task title").inputValue(), "Retain rejected draft");
   assert.equal(await dialog.getByRole("button", { name: "Create Task", exact: true }).isEnabled(), true);
+  const lastOperation = () => page.evaluate(() => Array.from(taskCreates.at(-1).at(-1).operationId));
+  const rejectedOperation = await lastOperation();
   await dialog.getByRole("button", { name: "Create Task", exact: true }).click();
+  assert.deepEqual(await lastOperation(), rejectedOperation);
+  await page.evaluate(() => taskCreates.at(-1).at(-1).onError({ message: "Permission denied" }));
+  await dialog.getByLabel("Task title").fill("Changed draft");
+  await dialog.getByRole("button", { name: "Create Task", exact: true }).click();
+  assert.notDeepEqual(await lastOperation(), rejectedOperation);
+  const disconnectedOperation = await lastOperation();
+  const beforeDisconnect = await page.evaluate(() => taskCreates.length);
   await page.evaluate(() => { serverReady = false; taskCreates.at(-1).at(-1).onError({ message: "Connection closed" }); });
   assert.match(await dialog.getByRole("status").textContent(), /Creation may have succeeded/);
-  assert.equal(await dialog.getByRole("button", { name: "Create Task", exact: true }).isDisabled(), true);
-  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  const retry = dialog.getByRole("button", { name: "Retry Create", exact: true });
+  assert.equal(await dialog.getByLabel("Task title").isDisabled(), true);
+  await retry.click();
+  await page.evaluate(() => { serverReady = true; });
+  assert.equal(await page.evaluate(() => taskCreates.length), beforeDisconnect, "no offline send or automatic retry");
+  await retry.click();
+  assert.deepEqual(await lastOperation(), disconnectedOperation);
+  assert.equal(await page.evaluate(() => taskCreates.at(-1).at(-1).createSubmission.uncertain), true);
+  await page.evaluate(() => taskCreates.at(-1).at(-1).onSuccess({ task: { id: 97n } }));
+  await page.evaluate(() => taskEdges.at(-1).at(-1).onSuccess());
+  assert.equal(await dialog.count(), 0);
   await page.clock.install();
   for (const phase of ["create", "membership"]) {
     await page.evaluate(() => { serverReady = true; promptNewTask(); });
@@ -292,14 +310,34 @@ try {
     const counts = await page.evaluate(() => [taskCreates.length, taskEdges.length]);
     await page.clock.fastForward(30001);
     assert.match(await dialog.getByRole("status").textContent(), /outcome is unknown/);
-    if (phase === "membership") assert.match(await dialog.getByRole("status").textContent(), /Task #95 was created/);
+    assert.deepEqual(await page.evaluate(() => [taskCreates.length, taskEdges.length]), counts);
+    if (phase === "create") {
+      assert.equal(await dialog.getByLabel("Task title").isDisabled(), true);
+      assert.equal(await dialog.getByRole("button", { name: "Clear slice" }).isDisabled(), true);
+      for (const theme of ["light", "dark"]) {
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 800 });
+          await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
+          const panel = dialog.locator(".nrc-dialog");
+          assert.equal(await panel.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+          await panel.screenshot({ path: `.amp/in/artifacts/new-task-retry-${theme}-${width}.png` });
+        }
+      }
+      const timedOutOperation = await lastOperation();
+      await retry.click();
+      assert.deepEqual(await lastOperation(), timedOutOperation);
+      assert.equal(await retry.isDisabled(), true);
+      await page.evaluate(() => taskCreates.at(-2).at(-1).onSuccess({ task: { id: 96n } }));
+      assert.deepEqual(await page.evaluate(() => [taskCreates.length, taskEdges.length]), [counts[0]+1, counts[1]], "late original cannot assign the slice");
+      await page.evaluate(() => taskCreates.at(-1).at(-1).onSuccess({ task: { id: 96n } }));
+      assert.equal(await page.evaluate(() => taskEdges.length), counts[1]+1);
+      await page.clock.fastForward(30001);
+      assert.match(await dialog.getByRole("status").textContent(), /Task #96 was created/);
+    } else assert.match(await dialog.getByRole("status").textContent(), /Task #95 was created/);
+    assert.equal(await retry.count(), 0);
     assert.equal(await dialog.getByRole("button", { name: "Create Task", exact: true }).isDisabled(), true);
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
-    await page.evaluate(phase => {
-      if (phase === "create") taskCreates.at(-1).at(-1).onSuccess({ task: { id: 96n } });
-      else taskEdges.at(-1).at(-1).onSuccess();
-    }, phase);
-    assert.deepEqual(await page.evaluate(() => [taskCreates.length, taskEdges.length]), counts, "late acknowledgements cannot advance abandoned requests");
+    await page.evaluate(() => taskEdges.at(-1).at(-1).onSuccess());
     assert.equal(await dialog.count(), 0);
   }
   console.log("PASS: optional task slice, active-view default, clear/search/change, acknowledged membership, partial failure prevents duplicate creation");

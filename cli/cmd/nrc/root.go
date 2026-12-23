@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 
+	"github.com/heavyhorst/nrc/cli/pkg/conn"
 	"github.com/heavyhorst/nrc/cli/pkg/output"
+	protocol "github.com/heavyhorst/nrc/protocol-go"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -25,9 +27,48 @@ var rootCmd = &cobra.Command{
 		if f != "" && cmd.Annotations != nil && cmd.Annotations["mutation"] == "true" {
 			output.Error("invalid_argument", "--fields is not supported for mutation commands", false)
 		}
+		if cmd.Flags().Changed("operation-id") {
+			commandOperationID(cmd) // Validate before connecting or uploading.
+		}
 	},
 	SilenceUsage:  true,
 	SilenceErrors: true,
+}
+
+func commandOperationID(cmd *cobra.Command) [16]byte {
+	var supplied *string
+	if cmd.Flags().Changed("operation-id") {
+		value, _ := cmd.Flags().GetString("operation-id")
+		supplied = &value
+	}
+	id, err := conn.OperationID(supplied)
+	if err != nil {
+		conn.FatalInvalid("--operation-id: %v", err)
+	}
+	return id
+}
+
+const operationIDHelp = "32 hex digits (not all zero); reuse only for an identical write"
+
+// sendMutation returns nil when the command has already printed its receipt.
+func sendMutation(cmd *cobra.Command, s *conn.Session, msg *protocol.Message) *protocol.Message {
+	resp, err := s.SendWithOperationID(msg, commandOperationID(cmd))
+	if err != nil {
+		conn.Fatal("Error: %v", err)
+	}
+	if reportReplay(resp, cmd.Parent().Name()) {
+		return nil
+	}
+	return resp
+}
+
+func reportReplay(resp *protocol.Message, resource string) bool {
+	if resp.Opcode != protocol.S_OperationReplay {
+		return false
+	}
+	r, _ := protocol.DecodeOperationReplay(resp.Data) // Validated by Session.
+	output.Mutation("committed", resource, r.EntityID, fmt.Sprintf("Already committed: %d", r.EntityID), nil, map[string]bool{"replayed": true})
+	return true
 }
 
 func useJSONOutput(cmd *cobra.Command) bool {
@@ -85,14 +126,21 @@ func init() {
 	rootCmd.PersistentFlags().Bool("pretty", false, "Indent JSON output (not JSONL streams)")
 	rootCmd.PersistentFlags().String("fields", "", "Comma-separated resource fields to select")
 	rootCmd.AddCommand(versionCmd, capabilitiesCmd)
+	batchApplyCmd.Flags().String("operation-id", "", operationIDHelp+" (--atomic only)")
 	for _, command := range []*cobra.Command{
-		batchApplyCmd, taskCreateCmd, taskUpdateCmd, taskDeleteCmd, taskAttachCmd,
+		taskCreateCmd, taskUpdateCmd, taskMoveCmd, taskDeleteCmd, taskAttachCmd,
 		assetCreateCmd, assetUpdateCmd, assetDeleteCmd, edgeCreateCmd, edgeDeleteCmd,
+		noteCreateCmd, noteUpdateCmd, noteDeleteCmd, noteAttachCmd, notePatchCmd, noteRevertCmd,
+		noteReplaceAttachmentCmd, noteRemoveAttachmentCmd,
 		reminderCreateCmd, reminderUpdateCmd, reminderDeleteCmd, agendaSetCmd,
 		appointmentCreateCmd, appointmentUpdateCmd, appointmentDeleteCmd,
-		dmStartCmd, dmLeaveCmd, chatSendCmd, configSetCmd, noteCreateCmd, noteUpdateCmd, noteAttachCmd,
-		noteReplaceAttachmentCmd, noteRemoveAttachmentCmd, notePatchCmd, noteRevertCmd, noteDeleteCmd,
-		noteDownloadAttachmentCmd,
+		sliceCreateCmd, sliceUpdateCmd, sliceDeleteCmd, sliceCloseCmd, sliceReopenCmd,
+	} {
+		command.Flags().String("operation-id", "", operationIDHelp)
+		command.Annotations = map[string]string{"mutation": "true"}
+	}
+	for _, command := range []*cobra.Command{
+		batchApplyCmd, dmStartCmd, dmLeaveCmd, chatSendCmd, configSetCmd, noteDownloadAttachmentCmd,
 	} {
 		command.Annotations = map[string]string{"mutation": "true"}
 	}

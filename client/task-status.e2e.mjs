@@ -162,9 +162,12 @@ try {
     window.__sliceListings = () => window.__frames
       .filter((buffer) => new DataView(buffer).getUint16(0, false) === 56).length;
     window.__move = () => {
-      const frame = window.__frames.filter((buffer) => new DataView(buffer).getUint16(0, false) === 23).pop();
+      const frame = window.__frames.findLast(buffer => {
+        const view = new DataView(buffer);
+        return view.getUint16(0) === 81 && view.getUint16(18) === 23;
+      });
       if (!frame) return null;
-      const view = new DataView(frame);
+      const view = new DataView(frame, 18);
       return {
         taskId: view.getBigUint64(10, false).toString(),
         status: view.getUint8(18),

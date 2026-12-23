@@ -61,6 +61,8 @@ const NRC_OPCODES = Object.freeze({
   S_IncidentPage: 184,
   C_CustomerProject: 80,
   S_CustomerProject: 185,
+  C_Operation: 81,
+  S_OperationReplay: 186,
   C_Review: 77,
   S_Review: 182,
   C_ActOnIncident: 70,

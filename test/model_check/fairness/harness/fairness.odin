@@ -1,0 +1,171 @@
+package workspace_db
+
+import pr "../protocol"
+import sql "../sqlite"
+import "core:c"
+import "core:os"
+import "core:sync/chan"
+import "core:testing"
+
+fair_gate: chan.Chan(bool)
+fair_remaining: [2]int
+
+@(thread_local)
+fair_event: Probe_Event
+
+fair_begin :: proc(port: ^Worker_Lane, lane: int) {
+	index := port.owner == &port.owner.executor.ports[0] ? 1 : 2
+	fair_event = {
+		op    = "visit",
+		job   = u64(2 * lane + index),
+		start = probe_now(),
+	}
+}
+
+fair_end :: proc(port: ^Worker_Lane, lane: int) {
+	if fair_remaining[lane] == 0 do return
+	fair_remaining[lane] -= int(fair_event.counter)
+	fair_event.more = port.streaming != 0
+	assert(len(probe_logs[lane]) < cap(probe_logs[lane]))
+	probe_end(lane, fair_event)
+	// The model treats the peer refill as one batch, not three racing submits.
+	if fair_event.frames == 2 do _, _ = chan.recv(fair_gate)
+}
+
+fair_command :: proc(store: ^Store, request: ^Request, output: ^Command_Output) -> c.int {
+	id := request.request_id
+	assert(id / 100 == fair_event.job)
+	if fair_event.counter == 0 do fair_event.sequence = id
+	assert(id == fair_event.sequence + fair_event.counter)
+	fair_event.counter += 1
+	if request.opcode == .C_GetTasks {
+		_, rc := scalar(store, "SELECT count(*) FROM tasks")
+		return rc
+	}
+	task := pr.Task {
+		id     = id,
+		status = .Todo,
+	}
+	if rc := put_task(store, request.workspace, &task); rc != sql.OK do return rc
+	if len(request.body) > 0 {
+		for _ in 0 ..< 2 {
+			if _, rc := command_frame(output, 700, .Subscribers, id); rc != sql.OK do return rc
+		}
+	}
+	return sql.OK
+}
+
+fair_return :: proc(port: ^Worker_Port, job: ^Completion) {
+	e := probe_begin("return", job)
+	release_completion(port, job)
+	probe_end(2, e, port.in_flight)
+}
+
+// Exercise a second full batch while the other port holds its terminal chunk.
+fair_refill :: proc(peer: ^Worker_Port, queue: int) {
+	base := u64(100 * queue)
+	start := probe_now()
+	for i in 4 ..= 6 {
+		assert(submit(peer, {workspace = "w", operation = .Command, opcode = .C_ListDMs, request_id = base + u64(i)}))
+	}
+	probe_end(2, {op = "refill", job = u64(queue), start = start}, peer.in_flight)
+	chan.send(fair_gate, true)
+	for i in 4 ..= 6 {
+		job := await_completion(peer)
+		assert(job.request.request_id == base + u64(i) && job.result.status == sql.OK)
+		release_completion(peer, job)
+	}
+}
+
+@(test)
+test_fairness_timeboxes :: proc(t: ^testing.T) {
+	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
+	defer delete(out)
+	for mode in 0 ..< 4 {
+		probe_logs = {}
+		fair_gate, _ = chan.create_buffered(chan.Chan(bool), 2, context.allocator)
+		defer chan.destroy(fair_gate)
+		dir, path := test_database_path(t)
+		defer test_remove_database(dir, path)
+		store, rc := open(path, true)
+		if !testing.expect_value(t, rc, sql.OK) do return
+		defer close(&store)
+		paths := [1]cstring{path}
+		hot := mode % 2
+		stream := mode >= 2
+		counts := [4]int{3, 3, 2, 2}
+		counts[hot] = stream ? 2 : 33
+		counts[hot + 2] = 4
+		fair_remaining = {counts[0] + counts[1], counts[2] + counts[3]}
+		if stream do fair_remaining[0] += 3
+		e, err := start_executor(paths[:], 2, 40, 1024 * 1024, 1024, context.allocator, command_handler = fair_command)
+		if !testing.expect_value(t, err, .None) do return
+		defer destroy_executor(e)
+		body := [1]byte{1}
+		for count, q in counts {
+			for i in 1 ..= count {
+				r := Request {
+					workspace    = "w",
+					request_id   = u64(100 * (q + 1) + i),
+					operation    = .Command,
+					ordering_key = q >= 2 ? 1 : 0,
+					opcode       = q >= 2 ? .C_GetTasks : .C_ListDMs,
+				}
+				if q == hot && !stream do r.opcode = .C_ApplyTransaction
+				if q == hot && stream && i == 1 do r.body = body[:]
+				// Only the port-wide spool hold can stall this independent writer.
+				if q == hot && stream && i == 2 do r.ordering_key = 2
+				assert(submit(&e.ports[q % 2], r))
+			}
+		}
+		start := probe_now()
+		for _ in 0 ..< 2 do chan.send(fair_gate, true)
+		probe_end(2, {op = "start", start = start})
+		seen: [4]int
+		for index in ([2]int{1 - hot, hot}) {
+			p := &e.ports[index]
+			first: ^Completion
+			for p.in_flight > 0 {
+				job := await_completion(p)
+				assert(job.result.status == sql.OK && !job.result.delivery_failed)
+				q := 2 * job.lane + index
+				assert(job.request.request_id == u64(100 * (q + 1) + seen[q] + 1))
+				if job.result.command.more {
+					assert(first == nil && stream && q == hot)
+					first = job
+				} else {
+					seen[q] += 1
+					if job.result.command.spool.open {
+						fair_refill(&e.ports[1 - hot], 2 - hot)
+						seen[1 - hot] += 3
+						counts[1 - hot] += 3
+						fair_return(p, job)
+					} else {
+						release_completion(p, job)
+					}
+				}
+				if first != nil && seen[hot + 2] == counts[hot + 2] {
+					fair_return(p, first)
+					first = nil
+				}
+			}
+		}
+		for &port in e.ports do finish_submissions(&port)
+		join_executor(e)
+		assert(seen == counts)
+		check := Probe_Event {
+			op    = "check",
+			start = probe_now(),
+		}
+		for q in 0 ..< 2 {
+			for i in 1 ..= counts[q] {
+				task, found, status := get_task(&store, "w", 0, u64(100 * (q + 1) + i))
+				assert(status == sql.OK && found)
+				destroy_task(&task)
+				check.counter += 1
+			}
+		}
+		probe_end(2, check, e.ports[0].in_flight + e.ports[1].in_flight)
+		probe_flush(t, out, mode)
+	}
+}

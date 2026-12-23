@@ -1,6 +1,12 @@
 // Retry only explicit pre-admission refusals. Never retry a lost response or
 // carry a mutation across WebSocket sessions: its outcome may be unknown.
 window.NRCDBRetry = {
+  // Encode before registering the RPC. An invalid explicit ID must not leave a
+  // pending callback, and retries must copy the whole envelope unchanged.
+  operation(packet, options) {
+    const id = options?.operationId ?? crypto.getRandomValues(new Uint8Array(16));
+    return window.NRCFrames.encodeOperation(packet, id);
+  },
   create({ getSocket, send, dispatch, decode }) {
     const pending = new Map();
     let bytes = 0;
@@ -23,7 +29,10 @@ window.NRCDBRetry = {
       // A short, bounded retry window. If tracking is full, the normal error
       // path still works; no request is dropped or delayed here.
       if (pending.size >= 128 || packet.byteLength > 8 * 1024 * 1024 - bytes) return;
-      const entry = { packet: packet.slice(0), socket: getSocket(), attempts: 0,
+      const wire = window.NRCFrames;
+      const outer = wire.opcode(new DataView(packet));
+      const requestOpcode = outer === 81 ? wire.opcode(new DataView(packet, 18)) : outer;
+      const entry = { packet: packet.slice(0), requestOpcode, socket: getSocket(), attempts: 0,
         deadline: performance.now() + 2000, retry: null, expiry: null, refusal: null };
       pending.set(id, entry);
       bytes += entry.packet.byteLength;
@@ -39,7 +48,7 @@ window.NRCDBRetry = {
       const receipt = wire.retryReceipt(view);
       if (receipt) {
         const entry = pending.get(receipt.id);
-        if (entry && wire.opcode(new DataView(entry.packet)) === receipt.request) remove(receipt.id);
+        if (entry && entry.requestOpcode === receipt.request) remove(receipt.id);
         return false;
       }
       if (!wire.canCarryRefusal(view)) return false;
@@ -50,7 +59,7 @@ window.NRCDBRetry = {
       const id = response.correlationId >>> 0;
       const entry = pending.get(id);
       if (!entry) return false;
-      const requestOpcode = wire.opcode(new DataView(entry.packet));
+      const { requestOpcode } = entry;
       if (opcode === 104) {
         if (response.originOpcode !== requestOpcode) return false;
       } else {
@@ -80,3 +89,57 @@ window.NRCDBRetry = {
     return { track, receive, clear };
   },
 };
+
+// Unlike admission retries, this journal never sends anything. A user must
+// reopen the same record and explicitly resume the outstanding operation.
+window.NRCRecovery = (() => {
+  let scope = "";
+  let generation = 0;
+  async function identify() {
+    const request = ++generation;
+    let identity = null;
+    try {
+      const response = await fetch("/api/features", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+      const value = response.headers.get("X-NRC-Recovery-Scope");
+      if (response.ok && /^[a-f0-9]{64}$/.test(value)) identity = value;
+      // Only a legacy deployment with no outstanding retries can safely use
+      // page-local keys. A transient failure must not hide a prior submission.
+      else if ((response.ok || response.status === 404) && !value &&
+               !Object.keys(localStorage).some(k => k.startsWith("nrc:pending:v1:"))) identity = "";
+    } catch { /* Keep reading available while recovery identity is unknown. */ }
+    if (request !== generation) return false;
+    scope = identity;
+    return true;
+  }
+  function key(...parts) {
+    if (!scope || !myNickname || !currentWorkspaceId) return null;
+    return "nrc:pending:v1:" + JSON.stringify([scope, currentWorkspaceId, myNickname, ...parts]);
+  }
+  function read(name) {
+    if (!name) return null;
+    try { return JSON.parse(localStorage.getItem(name)); }
+    catch { return null; }
+  }
+  function save(name, record, replaces) {
+    if (!name) return;
+    const value = JSON.stringify(record);
+    try {
+      const prior = localStorage.getItem(name);
+      if (prior && prior !== value && prior !== JSON.stringify(replaces)) throw new Error();
+      localStorage.setItem(name, value);
+    } catch {
+      throw new Error("Cannot save retry. Check browser storage or reopen the pending operation.");
+    }
+  }
+  function clear(name, record) {
+    if (!name) return;
+    try {
+      if (localStorage.getItem(name) === JSON.stringify(record)) localStorage.removeItem(name);
+    } catch { /* A retained receipt is safe to replay. */ }
+  }
+  function validId(id) {
+    return Array.isArray(id) && id.length === 16 && id.some(Boolean) &&
+      id.every(n => Number.isInteger(n) && n >= 0 && n <= 255);
+  }
+  return { identify, key, read, save, clear, validId, unavailable: () => scope === null };
+})();

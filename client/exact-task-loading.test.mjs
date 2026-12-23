@@ -27,6 +27,7 @@ function loadRequestTask() {
     const pendingTaskRpcs = new Map();
     const taskMutationVersions = new Map();
     const pendingTaskUpdateCorrelations = new Set();
+    const pendingTaskDeletes = new Set();
     const taskPageState = new Map();
     let taskDependencyQuery = null;
     let ready = true;
@@ -43,6 +44,63 @@ function loadRequestTask() {
   `, sandbox);
   return { ...sandbox.api, sends };
 }
+
+test("replayed creates acknowledge the caller without overwriting an edit or restoring a removed task", () => {
+  const task = { convId: 0n, id: 42n, title: "Original" };
+  const current = { ...task, title: "Edited" };
+  const tasks = new Map([[task.id, current]]);
+  const replies = [], events = [];
+  const sandbox = {
+    window: { NRCFrames: { decodeServerFrame: () => ({ task, correlationId: 7 }) } },
+    pendingTaskRpcs: new Map([[7, { onSuccess: reply => replies.push(reply.task) }]]),
+    roomTasks: new Map([[0n, tasks]]), taskMutationVersions: new Map(), taskMutationSequence: 2,
+    document: { dispatchEvent: event => events.push(event.detail.task) }, CustomEvent,
+  };
+  vm.runInNewContext(extractFunction("handleTaskCreated"), sandbox);
+  sandbox.handleTaskCreated();
+  sandbox.handleTaskCreated();
+  assert.equal(tasks.get(task.id), current);
+  assert.deepEqual(replies, [current]);
+  assert.deepEqual(events, [current]);
+  tasks.clear();
+  sandbox.taskMutationVersions.set(task.id, { version: 2, deleted: true });
+  sandbox.handleTaskCreated();
+  assert.equal(tasks.size, 0);
+  assert.equal(sandbox.taskMutationSequence, 2);
+});
+
+test("uncertain retry and late original ACKs revalidate rather than cache or announce a historical create", () => {
+  for (const order of [[7, 8], [8, 7], [8]]) {
+    const task = { convId: 0n, id: 42n, title: "Original" };
+    const current = { ...task, title: "Edited" };
+    const reads = [], replies = [];
+    const createSubmission = {};
+    const sandbox = {
+      window: { NRCFrames: { decodeServerFrame: frame => frame } },
+      roomTasks: new Map(), taskMutationVersions: new Map(), taskMutationSequence: 0,
+      pendingTaskRpcs: new Map(), pendingExactTaskRequests: new Map(), pendingTaskBatchReads: new Map(),
+      sendGetTask(convId, taskId, callbacks) {
+        reads.push([convId, taskId]);
+        sandbox.pendingTaskRpcs.set(9, callbacks);
+        return 9;
+      },
+      refreshTaskSearchAfterMutation() {}, invalidateTaskList() {}, kanbanVisible: false,
+    };
+    vm.runInNewContext(["handleTaskCreated", "requestTask", "handleTaskFull", "mergeTaskRead"].map(extractFunction).join("\n"), sandbox);
+    const register = id => sandbox.pendingTaskRpcs.set(id, { createSubmission, onSuccess: reply => replies.push(reply.correlationId) });
+    register(7);
+    createSubmission.uncertain = true;
+    if (order.length === 1) sandbox.pendingTaskRpcs.clear(); // reconnect
+    register(8);
+    for (const correlationId of order) sandbox.handleTaskCreated({ task, correlationId });
+    assert.deepEqual(replies, order);
+    assert.deepEqual(reads, [[0n, 42n]]);
+    assert.equal(sandbox.roomTasks.size, 0);
+    assert.equal(sandbox.taskMutationSequence, 0);
+    sandbox.handleTaskFull({ convId: 0n, correlationId: 9, success: true, hasTask: true, task: current });
+    assert.equal(sandbox.roomTasks.get(0n).get(42n), current);
+  }
+});
 
 test("exact task reads hit cache and preserve 64-bit IDs", () => {
   const { roomTasks, requestTask, sends } = loadRequestTask();

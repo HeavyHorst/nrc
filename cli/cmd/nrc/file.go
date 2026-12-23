@@ -159,10 +159,11 @@ func newFileCommand() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("binary uploaded as %s but asset not created: %w", att.FileId, err)
 				}
-				a, err = createUploadedFile(s, data, att.FileId)
-				if err != nil {
+				created, err := createUploadedFile(s, data, att.FileId)
+				if err != nil || created == nil {
 					return err
 				}
+				a = *created
 			} else {
 				data, err := protocol.EncodeTransactionAssetPatch(protocol.TransactionAssetPatch{ConvID: uint64(s.RoomID), Asset: protocol.Existing(protocol.TransactionEntityAsset, a.AssetID), IfUpdatedAt: a.UpdatedAt, Present: protocol.TransactionAssetPatchPreview | protocol.TransactionAssetPatchPayload, Preview: []byte(preview), Payload: []byte(payload), PayloadRawLen: uint32(len(payload))})
 				if err != nil {
@@ -188,17 +189,20 @@ func newFileCommand() *cobra.Command {
 	return group
 }
 
-func createUploadedFile(s *conn.Session, data []byte, binaryID string) (protocol.Asset, error) {
-	unknown := func(err error) (protocol.Asset, error) {
-		return protocol.Asset{}, &conn.CommandError{Err: fmt.Errorf("File creation unconfirmed (binary %s); inspect file list before retrying upload: %w", binaryID, err)}
+func createUploadedFile(s *conn.Session, data []byte, binaryID string) (*protocol.Asset, error) {
+	unknown := func(err error) (*protocol.Asset, error) {
+		return nil, &conn.CommandError{Err: fmt.Errorf("File creation unconfirmed (binary %s); inspect file list before retrying upload: %w", binaryID, err)}
 	}
 	resp, err := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_CreateAsset, Data: data})
 	if err != nil {
 		var rejected *conn.ServerError
 		if errors.As(err, &rejected) {
-			return protocol.Asset{}, fmt.Errorf("File creation rejected; binary %s was uploaded: %w", binaryID, err)
+			return nil, fmt.Errorf("File creation rejected; binary %s was uploaded: %w", binaryID, err)
 		}
 		return unknown(err)
+	}
+	if reportReplay(resp, "file") {
+		return nil, nil
 	}
 	if resp.Opcode != protocol.S_AssetCreated {
 		return unknown(fmt.Errorf("unexpected response %d", resp.Opcode))
@@ -207,10 +211,10 @@ func createUploadedFile(s *conn.Session, data []byte, binaryID string) (protocol
 	if err != nil {
 		return unknown(err)
 	}
-	if created.CorrelationID != 1 {
-		return unknown(fmt.Errorf("correlation mismatch"))
+	if created.CorrelationID != 1 || created.Asset.ConvID != uint64(s.RoomID) || created.Asset.AssetType != protocol.AssetTypeFile || created.Asset.AssetID == 0 {
+		return unknown(fmt.Errorf("file creation response mismatch"))
 	}
-	return created.Asset, nil
+	return &created.Asset, nil
 }
 
 func readCommittedFile(s *conn.Session, id uint64) (protocol.Asset, error) {

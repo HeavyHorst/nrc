@@ -97,6 +97,89 @@ func TestTaskFiltersCompose(t *testing.T) {
 	}
 }
 
+func TestOperationID(t *testing.T) {
+	a, err := conn.OperationID(nil)
+	b, err2 := conn.OperationID(nil)
+	if err != nil || err2 != nil || a == [16]byte{} || b == [16]byte{} || a == b {
+		t.Fatalf("expected distinct generated IDs: %x %x, %v %v", a, b, err, err2)
+	}
+	for _, value := range []string{"", "01", strings.Repeat("0", 32), strings.Repeat("z", 32), strings.Repeat("1", 33)} {
+		if _, err := conn.OperationID(&value); err == nil {
+			t.Fatalf("accepted %q", value)
+		}
+	}
+	var op batchOperation
+	if err := json.Unmarshal([]byte(`{"op":"task.create","title":"x","operation_id":"AB00000000000000000000000000000f"}`), &op); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := op.OperationID.resolve(); err != nil || id != [16]byte{0xab, 15: 15} {
+		t.Fatalf("batch operation ID: %x %v", id, err)
+	}
+	if _, _, err := compileAtomicBatch(batchDocument{Operations: []batchOperation{op}}, nil); err == nil {
+		t.Fatal("atomic batch ignored operation_id")
+	}
+	op.Op, op.ID = "task.delete", "5"
+	if err := validateBatchOperation(op); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommittedTransactionIdentities(t *testing.T) {
+	title := "title"
+	doc := batchDocument{Operations: []batchOperation{
+		{Op: "task.create", Title: &title, Ref: "t"}, {Op: "note.create", Title: &title, Ref: "a"},
+		{Op: "edge.create", SourceType: "task", SourceRef: "t", TargetType: "asset", TargetRef: "a", Relation: "references"},
+		{Op: "task.update", ID: "91", Title: &title}, {Op: "asset.update", ID: "92", Preview: &title},
+		{Op: "task.delete", ID: "93"}, {Op: "asset.delete", ID: "94"}, {Op: "edge.delete", ID: "95"},
+	}}
+	ops, _, err := compileAtomicBatch(doc, func(string) (int64, error) { return 0, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Task, asset and edge sequences are independent. Deletes return the
+	// deleted ID, not zero, and entries are in request order.
+	data := []byte{1, 0, 0, 0, 0, 9, 255, 255, 0, 8}
+	for i, typ := range []byte{1, 3, 5, 2, 4, 6, 7, 8} {
+		data = binary.BigEndian.AppendUint64(append(data, typ, 0), []uint64{1, 1, 1, 91, 92, 93, 94, 95}[i])
+	}
+	if _, err := decodeTransactionResult(data, 9, ops); err != nil {
+		t.Fatal(err)
+	}
+	for i := range ops {
+		for _, offset := range []int{10 + 10*i, 19 + 10*i} {
+			bad := bytes.Clone(data)
+			if offset%10 == 0 {
+				bad[offset] = bad[offset]%8 + 1
+			} else {
+				bad[offset] ^= 1
+			}
+			if result, err := decodeTransactionResult(bad, 9, ops); err == nil || result != nil {
+				t.Errorf("accepted mismatched transaction entry %d at offset %d", i, offset)
+			}
+		}
+	}
+}
+
+func TestAssetCreateAckIdentity(t *testing.T) {
+	for _, opcode := range []uint16{protocol.S_AssetCreated, protocol.S_AssetUpdated} {
+		body := make([]byte, 61)
+		binary.BigEndian.PutUint16(body, protocol.AssetTypeAgenda)
+		binary.BigEndian.PutUint64(body[2:], 42)
+		binary.BigEndian.PutUint32(body[57:], 9)
+		ack := &protocol.Message{Opcode: opcode, Data: body}
+		if id, err := assetCreateAckID(ack, protocol.AssetTypeAgenda, 0, 9); err != nil || id != 42 {
+			t.Fatalf("valid ack: %d %v", id, err)
+		}
+		for _, offset := range []int{1, 9, 45, 60} { // type, ID, workspace, correlation
+			ack.Data = bytes.Clone(body)
+			ack.Data[offset] ^= 42
+			if id, err := assetCreateAckID(ack, protocol.AssetTypeAgenda, 0, 9); err == nil || id != 0 {
+				t.Errorf("accepted mismatch at %d", offset)
+			}
+		}
+	}
+}
+
 func TestBatchValidation(t *testing.T) {
 	var d batchDocument
 	dec := json.NewDecoder(strings.NewReader(`{"operations":[{"op":"task.create","title":"x"},{"op":"edge.delete","id":4}]}`))

@@ -43,6 +43,7 @@ export function installMonitoringFixture() {
   }) });
   serverReady = true; currentWorkspaceId = 'fixture';
   ws = { readyState: WebSocket.OPEN, send(buffer) {
+    if (new DataView(buffer).getUint16(0) === Opcode.C_Operation) buffer = buffer.slice(18);
     const v = new DataView(buffer), op = v.getUint16(0);
     if (op === 54 || op === 40 || op === 41) {
       const correlation = v.getUint32(v.byteLength - 4);

@@ -2,6 +2,232 @@
 
 NRC separates fast correctness checks, deterministic simulation, real-process behavior, scheduled fault campaigns, and performance monitoring. Use the narrowest tier that exercises the changed boundary.
 
+## Revalidate the bounded models
+
+Run from the repository root on Linux. Use an output directory outside the checkout so later snapshots cannot pick up earlier reports. This loop stops on the first failure and keeps root builds sequential.
+
+```bash
+set -e
+out=$(mktemp -d)
+python3 -B test/run_model_check.py --mutations --output "$out/simulation"
+for model in sqlite_executor group_commit concurrent_groups admission fairness stream_return \
+             wakeup rearm budget event_loop starvation duplex recovery close_reuse; do
+    python3 -B test/run_executor_model.py --model "$model" --output "$out/$model"
+done
+```
+
+The Linux runner searches for a complete order of the recorded intervals, then replays the witness with `TraceMatched`. During replay, `Audit.tla` changes each listed observation separately and checks that `Matches` rejects the change at that step. Search runs without those extra assertions. The selected replay must also reach the hunt trigger. Only accepted baseline traces contribute to `trace-coverage.md`.
+
+The [hunt definitions](../test/model_hunts.py) generate `Hunt.tla` and `MC_hunt_*.cfg` in the report directory. After ordinary exploration, TLC must disprove `Unreached` on the model independently of replay. The runner then checks safety and, where specified, progress under the model's fairness assumptions. An incomplete exploration fails the run. `summary.json` separates altered traces, changes to model transitions and rebuilt Odin mutants. The latter change frame scope in Group Commit, swap stream recipients or reverse queue order under sustained load. The runner must observe the intended effect before replay rejection counts.
+
+Read `bug-report.md` alongside `summary.json`. A passing run covers the selected bounds. `workflow_complete` in the Linux templates stays false: the automatic field checks cannot establish that every observable production write has a probe. Compare the [field inventory](../test/model_coverage.py) with each model's `spec/instrumentation-spec.md` and `harness/INSTRUMENTATION.md` when changing the implementation. Historical controls in the source notes are separate from the controls recorded for a run.
+
+The three files in duplex, recovery and close reuse come from **one dispatch thread**. Replay preserves the order of its observations. Other cases report overlapping interval pairs divided by all cross-thread pairs. The report flags ratios below Specular's 20% target. Gates enforce specific races and often serialize the rest of the trace. Repeating a gated order cannot establish fairness under arbitrary load.
+
+## SQLite executor on Linux
+
+Run `python3 -B test/run_executor_model.py --output /tmp/nrc-executor-check` with a
+new output directory on a host with synchronized cycle counters. This instruments
+a disposable checkout, runs real SQLite threads, then checks the recorded intervals
+and explores seven bounded workloads. The two ungated SQL workloads require overlapping
+reader and writer work inside transactions. A serial schedule fails this coverage check.
+The report lists the job pairs separately from Specular's full-trace overlap ratio.
+See the [modeling brief](../test/model_check/sqlite_executor/modeling-brief.md)
+for scope and the [harness notes](../test/model_check/sqlite_executor/harness/INSTRUMENTATION.md)
+for how to read the logs. This runs separately from the simulation pilot below.
+
+The [transaction model](../test/model_check/sqlite_transactions/modeling-brief.md)
+replays all four database calls from each long workload and a separate control
+where the first read starts after a commit. It also replays 256 rounds on warm
+lanes and 128 synchronized writer/reader pairs. The pair barrier precedes the
+timed COMMIT and first reader step. See `transactions.windows` and `transactions.pairs`
+for the ungated and synchronized results respectively. `transactions/`
+contains the focused logs. `summary.json` keeps the two sets of results separate.
+The focused replay checks task identities as well as counts. A rebuilt test handler
+swaps the two inserts: the detailed count check must still accept these runs and
+the transaction model must reject them. This control does not modify production code.
+
+For [single-writer rollback](../test/model_check/sqlite_rollback/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model sqlite_rollback --output /tmp/nrc-rollback`.
+A reader holds a snapshot across a failed write and a successful follow-up on
+the same ordering key. The [cases](../test/model_check/sqlite_rollback/harness/trace-coverage.md)
+include WAL write and sync errors and a denied rollback that forces a new
+writer connection. This campaign needs `cc`, SQLite headers and Python's `sqlite3`.
+
+For [crash recovery](../test/model_check/sqlite_crash/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model sqlite_crash --output /tmp/nrc-crash`.
+The Linux runner kills disposable test processes at six boundaries and tests
+both retry choices after worker receipt. All seven keyed cases must finish
+with one task, one receipt and one history entry. Only the legacy control
+without an operation ID must violate `AtMostOnce` after COMMIT.
+
+For [asset recovery](../test/model_check/asset_recovery/modeling-brief.md), run
+`python3 -B test/run_asset_recovery.py --output /tmp/nrc-asset-recovery`.
+One model replays three note histories and explores up to two process crashes
+before a reply. The other replays a mixed WebSocket workload with a process
+kill after each of the nine wrapped writes, then explores late retries.
+
+For [browser recovery](../test/model_check/browser_recovery/modeling-brief.md), run
+`python3 -B test/run_browser_recovery.py --output /tmp/nrc-browser-recovery`.
+This requires Playwright and Chromium. It checks the upload handler under
+Go's race detector and replays six browser restarts against a disposable
+NRC server before exploring up to two restarts per submission.
+
+For [group commit](../test/model_check/group_commit/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
+This records which rows the writer sees before and after each savepoint, then
+checks delivery against an independent connection. See the [seven scenarios](../test/model_check/group_commit/harness/trace-coverage.md).
+
+For [concurrent groups](../test/model_check/concurrent_groups/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model concurrent_groups --output /tmp/nrc-concurrent-check`.
+Four ordering keys share a worker port. The [trace checks](../test/model_check/concurrent_groups/harness/trace-coverage.md)
+cover a blocked writer, a mixed group, an independent read during streaming and
+a deferred constraint that rolls back a group with a prepared spool.
+
+For [admission and backpressure](../test/model_check/admission/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model admission --output /tmp/nrc-admission-check`.
+The [six traces](../test/model_check/admission/harness/trace-coverage.md) compare
+rejection reasons and outstanding charges with the model, then check which
+writes reached SQLite. The model varies when the worker returns held results.
+
+For [multi-worker fairness](../test/model_check/fairness/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model fairness --output /tmp/nrc-fairness-check`.
+The [four traces](../test/model_check/fairness/harness/trace-coverage.md) swap
+the busy port between the first and last positions. TLC checks progress under
+repeated refills. The bound counts competing dispatches, not elapsed time.
+
+For [stream returns](../test/model_check/stream_return/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model stream_return --output /tmp/nrc-stream-return`.
+This builds the root test package and requires Linux io_uring. Run it separately
+from other root builds. The [six traces](../test/model_check/stream_return/harness/trace-coverage.md)
+follow worker callbacks through disconnect, shutdown, spool cleanup and join.
+At disconnect the fixture checks the queued WebSocket frames byte for byte.
+Swapping the recipients can preserve both queue lengths but changes their payloads.
+
+For [eventfd rearming](../test/model_check/wakeup/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model wakeup --output /tmp/nrc-wakeup`.
+The [eight traces](../test/model_check/wakeup/harness/trace-coverage.md) distinguish
+a delayed write from a lost wake, check the merge list after a partial receive
+and follow the writer's final queue check before shutdown.
+
+For [repeated rearming under load](../test/model_check/rearm/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model rearm --output /tmp/nrc-rearm`.
+The [two Linux traces](../test/model_check/rearm/harness/trace-coverage.md) refill
+each lane after delivery. TLC checks progress with indefinite refills and
+checks the last drain separately after refills stop.
+
+For the [production worker budget](../test/model_check/budget/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model budget --output /tmp/nrc-budget`.
+Run this Linux io_uring fixture separately from other root builds. The
+[four traces](../test/model_check/budget/harness/trace-coverage.md) saturate
+admission, then cross the 64-callback boundary by submitting replacements.
+
+For the [worker event loop](../test/model_check/event_loop/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model event_loop --output /tmp/nrc-loop`.
+Run this Linux io_uring fixture separately from other root builds. The
+[five traces](../test/model_check/event_loop/harness/trace-coverage.md) cover
+both SQLite drains, simultaneous ring and eventfd readiness, and a full
+socket callback wave that returns without polling.
+
+For [sustained socket load](../test/model_check/starvation/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model starvation --output /tmp/nrc-starvation`.
+Run this Linux root fixture separately. It tracks individual sends through
+16 full ticks, then checks [recurring service](../test/model_check/starvation/spec/bug-report.md)
+in a cyclic model that never stops adding socket work.
+
+For [competing receives and sends](../test/model_check/duplex/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model duplex --output /tmp/nrc-duplex`.
+This Linux `nbio` fixture uses two provided buffers and callback limits of
+1, 3 and 1,024. The [traces](../test/model_check/duplex/harness/trace-coverage.md)
+follow each buffer from selection through callback return to republication.
+
+For [receive recovery and cancellation](../test/model_check/recovery/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model recovery --output /tmp/nrc-recovery`.
+The Linux fixture exhausts both buffers without injecting errors. Expect
+`ENOBUFS` warnings. Each [case](../test/model_check/recovery/harness/trace-coverage.md)
+ends with another successful receive on the same stream.
+
+For [connection close and FD reuse](../test/model_check/close_reuse/modeling-brief.md), run
+`python3 -B test/run_executor_model.py --model close_reuse --output /tmp/nrc-close-reuse`.
+Run this Linux root fixture separately. The [four traces](../test/model_check/close_reuse/harness/trace-coverage.md)
+distinguish kernel close from the NRC close callback and check traffic in
+both directions after the descriptor number changes hands.
+
+## Connection lifetime and SQLite model checks
+
+The regular simulation suite runs the Odin scenarios without Java. To check all three
+TLA+ models and replay the simulator's observations, run from the repository root:
+
+```bash
+python3 -B test/run_model_check.py
+python3 -B test/run_model_check.py --mutations
+```
+
+The second command includes the first. Add `--model lifecycle`, `--model sqlite_streams`
+or `--model sqlite_completion` to select one. Both use a disposable snapshot of Git-visible files.
+Pass `--output` with a new directory to keep the source patch, simulation logs, NDJSON traces,
+TLC logs and `summary.json` there. The default is under `.amp/in/artifacts/`.
+The first run needs network access, Python 3.10+, curl and sha256sum in addition to the Odin test tools.
+`test/fetch_specular_lite.sh` pins the [Specular Lite runner](https://github.com/specular-org/Specular/tree/8305ecac6dad3ca1ee6667de3d86057898b316d2/skills/specular-lite)
+and TLC by checksum. Lite uses Java 21+ or fetches a private JRE in its cache. Set
+`SPECULAR_LITE_CACHE` to an absolute directory to isolate the downloads. Each TLC process uses
+one worker and a 256 MiB heap. No agent account or global installation is required.
+
+### Close waits for pending sends and receives
+
+The [lifecycle model](../test/model_check/lifecycle/Lifecycle.tla) starts with a queued send
+and receive. `test_model_close_barrier` retires them in both orders after physical close begins.
+It repeats each order after partial progress, with success or an error on the final send.
+The socket mapping must disappear at close initiation. The handle stays live until the close
+callback retires its last pin. A replacement then reuses the socket. The `early` mutation
+submits close with one operation still outstanding. This model excludes graceful timers and
+the synchronous setup inside `connection_close`.
+
+### SQLite streams share the worker but preserve per-connection order
+
+The [stream model](../test/model_check/sqlite_streams/Streams.tla) starts with a query and
+an ordered read on A. After two chunks, B submits an independent query. Each query uses
+the test spool handler's 200 frames (six chunks of 32 and a tail of eight). TLC explores
+chunk orderings across clients and cancellation at any A chunk. `test_model_sqlite_streams`
+records actual executor order with no cancellation and with cancellation at the first or
+second chunk. A cancellation discards the suffix while preserving B's output. The ordered
+read waits for A's terminal chunk. The `suffix` mutation changes the simulator's discard
+path, not the SQLite executor. The clients receive disjoint ID ranges (1–200 and 1001–1200).
+The test checks overlapping admissions and delivery order, without imposing a fairness bound
+on how soon B must progress. The traces sample the modeled orders, not all of them.
+
+### SQLite completions follow the submitting generation
+
+The [completion model](../test/model_check/sqlite_completion/Completion.tla) follows one writer,
+its replacement on the same socket and a subscribed peer.
+The original request (703) creates a task or tries to delete a missing task. The replacement
+always creates one (901). Capture and delivery of the first result can each occur before EOF,
+during close or after reuse. Capture must precede delivery. This gives six orders per outcome.
+
+| Model action | Observable boundary in the simulation |
+| --- | --- |
+| `Create`, `DeleteMissing` | The protocol handler submits the original command. |
+| `Commit`, `Reject`, `CommitNew` | The simulator captures an executor result. The test reads tasks and history through a separate SQLite connection. |
+| `EOF` | The worker processes an empty receive in a callback wave. |
+| `ReuseAndCreate` | Close completes, the old handle no longer resolves and the replacement submits its request. |
+| `DeliverOld`, `DeliverNew` | The worker consumes one completion and the simulator drains outgoing frames. |
+
+`Trace.tla` compares each action, pending count, worker credits, outstanding byte charge
+(zero or nonzero), frame counts and callback entries per request. The Odin test checks the decoded correlations, task IDs
+and final quiescence. A trace must reach `Done` and consume every line. A deadlock in this
+check means the next observation or end of input did not match the model.
+
+`--mutations` replaces generation lookup with socket lookup, drops a disconnected writer's
+commit notification, duplicates a callback or skips a disconnected rejection, each in a separate build.
+The skipped callback changes neither frame counts nor credits. For each fault
+the run requires the named invariant to fail, the corresponding Odin assertion to fail,
+the recorded observations to match TLC's counterexample through the failing step, and the
+original model to reject that trace. A build failure or crash does not count as detection.
+
+The model orders worker observations, not physical SQLite commit times. It combines close
+completion, reuse and resubmission into one action and drains sends at each delivery. It does
+not cover streaming results, storage failures, process crashes or arbitrary client counts.
+
 ## Browser coverage
 
 `test/run_all_tests.sh` checks [the browser inventory](../test/browser-tests.txt) before

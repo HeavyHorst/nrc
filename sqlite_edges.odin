@@ -143,6 +143,7 @@ sqlite_execute_edges :: proc(store: ^db.Store, request: ^db.Request, output: ^db
 		if rc = sqlite_projection_write(store, "DELETE FROM edges WHERE workspace=?1 AND id=?2", request.workspace, &key, nil); rc != sql.OK do return rc
 	}
 	if rc = sqlite_edge_history(store, request, e, creating); rc != sql.OK do return rc
+	if !transaction_batch do output.entity_id = e.edge_id
 	context.allocator = backing
 	for audience in ([2]db.Command_Audience{.Requester, .Other_Subscribers}) {
 		if transaction_batch && audience == .Requester do continue

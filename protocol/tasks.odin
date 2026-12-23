@@ -73,6 +73,7 @@ CreateTaskRequest :: struct {
 	status:         TaskStatus, // Default Backlog, or Note for notes
 	project:        []byte,
 	correlation_id: u32, // Client-generated, echoed in S_TaskCreated for request/response correlation
+	operation_id:   [16]byte, // Zero means legacy request without an operation ID.
 }
 
 _CTR_OFFSET_CONV_ID :: 0
@@ -286,11 +287,15 @@ parseCreateTaskRequest :: proc(data: []byte, attachments: []Attachment = nil) ->
 		offset += project_len
 	}
 
+	operation_id: [16]byte
 	if len(data) != offset {
-		return result, .ContentLengthMismatch
+		if len(data) - offset != len(operation_id) do return result, .ContentLengthMismatch
+		copy(operation_id[:], data[offset:])
+		if operation_id == ([16]byte{}) do return result, .InvalidValue
 	}
 
 	result = CreateTaskRequest {
+		operation_id   = operation_id,
 		conv_id        = ConversationID(conv_id),
 		title          = title,
 		description    = description,

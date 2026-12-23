@@ -666,10 +666,31 @@
     return { width: () => width, reset };
   }
 
+  // The inspector rebuilds the composer on incoming messages and navigation.
+  // Only persist submitted comments. Unsent edits stay in this page.
+  const commentDrafts = new Map();
+  let activeComposer;
+  function commentKey(inputId, parentId) {
+    return window.NRCRecovery?.key("comment", inputId, String(parentId)) ??
+      JSON.stringify([currentWorkspaceId, myNickname, inputId, String(parentId)]);
+  }
+
+  function commentDraft(inputId, parentId) {
+    const key = commentKey(inputId, parentId);
+    if (!commentDrafts.has(key)) {
+      const saved = window.NRCRecovery?.read(window.NRCRecovery.key("comment", inputId, String(parentId)));
+      if (typeof saved?.draft === "string" && window.NRCRecovery.validId(saved.operationId)) {
+        commentDrafts.set(key, { draft: saved.draft, submitted: saved.draft.trim(), operationId: new Uint8Array(saved.operationId),
+          saved, message: "Not confirmed. Retry this message." });
+      }
+    }
+    return commentDrafts.get(key)?.draft ?? "";
+  }
+
   // Toggling the messages block or the composer mutates the rendered panel in
   // place. Re-rendering here would discard unsaved edits in the document form,
   // so the panel modules own the state and receive it back through onToggle.
-  function bindMessagesArea({ root, inputId, sendId, onSubmit, onDelete, onToggle, focusPending = false }) {
+  function bindMessagesArea({ root, inputId, sendId, parentId, onSubmit, onDelete, onToggle, focusPending = false }) {
     if (!root) return null;
     const area = root.querySelector("[data-messages-area]");
     if (!area) return null;
@@ -740,6 +761,10 @@
     }
 
     if (input && send) {
+      const key = commentKey(inputId, parentId);
+      const journal = window.NRCRecovery?.key("comment", inputId, String(parentId));
+      // Parsing textarea markup strips the first newline.
+      if (commentDrafts.has(key)) input.value = commentDrafts.get(key).draft;
       const byteCount = composer?.querySelector(".task-comment-byte-count");
       const updateByteCount = () => {
         const bytes = new TextEncoder().encode(input.value).length;
@@ -750,23 +775,88 @@
           byteCount.classList.toggle("composer-byte-count--invalid", invalid);
         }
         input.setAttribute("aria-invalid", String(invalid));
-        send.disabled = invalid;
+        const submission = commentDrafts.get(key);
+        send.disabled = invalid || Boolean(submission?.pending);
+        send.textContent = submission?.pending ? "WAIT" : submission?.submitted === input.value.trim() ? "RETRY" : "SEND";
+        send.title = submission?.message ?? "";
       };
-      const submit = () => {
-        const text = input.value.trim();
-        if (!text) return;
-        if (new TextEncoder().encode(text).length > MAX_COMMENT_BYTES) return;
-        const result = onSubmit(text);
-        if (result === false) return;
-        input.value = "";
+      activeComposer = { key, refresh(confirmed) {
+        if (input.isConnected === false) return;
+        if (confirmed) {
+          input.value = "";
+          if (input.ownerDocument?.activeElement !== input) setComposerOpen(false);
+          notify();
+        }
         updateByteCount();
-        // The composer stays open while the caret is in it: Ctrl+Enter keeps
-        // writing, a click on SEND returns the space to the document.
-        if (input.ownerDocument?.activeElement !== input) setComposerOpen(false);
-        notify();
+      } };
+      const saveDraft = () => {
+        const previous = commentDrafts.get(key);
+        if (previous?.operationId) {
+          previous.draft = input.value;
+        } else if (input.value !== previous?.draft) {
+          if (input.value) commentDrafts.set(key, { draft: input.value });
+          else commentDrafts.delete(key);
+        }
+        updateByteCount();
+      };
+      const submit = async () => {
+        const text = input.value.trim();
+        if (!text || key !== commentKey(inputId, parentId)) return;
+        if (window.NRCRecovery?.unavailable()) {
+          window.NRCDialog.notify("Cannot check pending comments. Reload to verify your account before sending.", { logType: "Error" });
+          return;
+        }
+        if (new TextEncoder().encode(text).length > MAX_COMMENT_BYTES) return;
+        saveDraft();
+        const previous = commentDrafts.get(key);
+        if (previous.pending) return;
+        if (previous.submitted && previous.submitted !== text) {
+          if (!await window.NRCDialog.confirm("The previous message may already exist. Forget its retry and send the edited message separately?")) return;
+          if (commentDrafts.get(key) !== previous || key !== commentKey(inputId, parentId) || input.value.trim() !== text || !input.isConnected) return;
+        }
+        const submission = previous.submitted === text ? previous : {
+          draft: input.value, submitted: text, operationId: crypto.getRandomValues(new Uint8Array(16)),
+        };
+        if (journal) {
+          submission.saved ??= { draft: submission.draft, operationId: [...submission.operationId] };
+          try { window.NRCRecovery.save(journal, submission.saved, previous.saved); }
+          catch (error) {
+            submission.message = error.message;
+            updateByteCount();
+            window.NRCDialog.notify(error.message, { logType: "Error" });
+            return;
+          }
+        }
+        commentDrafts.set(key, submission);
+        submission.message = "Waiting for confirmation";
+        const finish = (confirmed, message) => {
+          clearTimeout(timer);
+          // A late success still confirms an unchanged retry. A late error
+          // cannot unlock a newer attempt or overwrite an edited draft.
+          if (commentDrafts.get(key) !== submission || (!confirmed && submission.pending !== timer)) return;
+          if (confirmed) {
+            clearTimeout(submission.pending);
+            if (submission.saved) window.NRCRecovery.clear(journal, submission.saved);
+            if (submission.draft.trim() === text) commentDrafts.delete(key);
+            else commentDrafts.set(key, { draft: submission.draft });
+          } else {
+            submission.pending = null;
+            submission.message = message;
+          }
+          if (activeComposer.key === key) activeComposer.refresh(confirmed && !commentDrafts.has(key));
+        };
+        const timer = setTimeout(() => finish(false, "Not confirmed. Retry this message."), 30000);
+        submission.pending = timer;
+        updateByteCount();
+        const sent = onSubmit(text, {
+          operationId: submission.operationId,
+          onSuccess: () => finish(true),
+          onError: error => finish(false, error?.message || "Not confirmed. Retry this message."),
+        });
+        if (!sent) finish(false, "Not sent. Retry when connected.");
       };
       send.onclick = submit;
-      input.oninput = updateByteCount;
+      input.oninput = saveDraft;
       // Keep layout stable between pointer-down (which blurs the input) and
       // click. Collapse explicitly via Escape or the messages strip instead.
       input.onkeydown = (event) => {
@@ -817,6 +907,7 @@
     renderCloseControl,
     setHeaderAction,
     renderMessages,
+    commentDraft,
     renderMessagesArea,
     bindMessagesArea,
     renderResourceBlock,

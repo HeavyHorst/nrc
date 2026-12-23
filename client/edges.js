@@ -79,7 +79,10 @@ function settlePendingEdgeRpc(correlationId, ok, detail) {
   if (!pending) return null;
 
   pendingEdgeRpcByCorrelation.delete(correlationId);
+  return finishEdgeRpc(pending, correlationId, ok, detail);
+}
 
+function finishEdgeRpc(pending, correlationId, ok, detail) {
   const callback = ok ? pending.onSuccess : pending.onError;
   if (typeof callback === "function") {
     try {
@@ -195,12 +198,14 @@ function sendCreateEdge(convId, sourceType, sourceId, targetType, targetId, rela
 
   const correlationId = getRpcCorrelationId();
 
-  const buffer = window.NRCGraphRequests.createEdge(convId, sourceType, sourceId, targetType, targetId, relation, correlationId);
+  const packet = window.NRCGraphRequests.createEdge(convId, sourceType, sourceId, targetType, targetId, relation, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, requestOptions);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
     kind: "create",
     originOpcode: EdgeOriginOpcode.Create,
+    sourceType, sourceId: BigInt(sourceId),
     convId: BigInt(convId),
     onSuccess: opts?.onSuccess,
     onError: opts?.onError,
@@ -218,12 +223,14 @@ function sendDeleteEdge(convId, edgeId, requestOptions = null) {
 
   const correlationId = getRpcCorrelationId();
 
-  const buffer = window.NRCGraphRequests.deleteEdge(convId, edgeId, correlationId);
+  const packet = window.NRCGraphRequests.deleteEdge(convId, edgeId, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, requestOptions);
 
   const opts = normalizeEdgeRequestOptions(requestOptions);
   registerPendingEdgeRpc(correlationId, {
     kind: "delete",
     originOpcode: EdgeOriginOpcode.Delete,
+    edgeId: BigInt(edgeId),
     convId: BigInt(convId),
     onSuccess: opts?.onSuccess,
     onError: opts?.onError,
@@ -479,6 +486,22 @@ function sendCommonNeighbors(convId, aType, aId, bType, bId, relationMask, direc
 // WIRE PROTOCOL - RECEIVE
 // =============================================================================
 
+function handleEdgeReplay({ originOpcode, entityId: edgeId, correlationId }) {
+  const pending = pendingEdgeRpcByCorrelation.get(correlationId);
+  if (!pending || pending.originOpcode !== originOpcode ||
+      (pending.edgeId != null && pending.edgeId !== edgeId)) return;
+  const { kind, convId, sourceType, sourceId } = pending;
+  const detail = { kind, convId, edgeId, correlationId, replayed: true };
+  if (kind === "delete") return applyEdgeDeletion(detail);
+  pendingEdgeRpcByCorrelation.delete(correlationId);
+  const finish = extra => finishEdgeRpc(pending, correlationId, true, { ...detail, ...extra });
+  markEdgeMutation(convId, edgeId);
+  if (!sendListEdges(convId, sourceType, sourceId, {
+    onSuccess: ({ edges }) => finish({ edge: edges.find(edge => edge.edgeId === edgeId) }),
+    onError: error => finish({ refreshError: error.message }),
+  })) finish({ refreshError: "Edge transport unavailable" });
+}
+
 function handleEdgeCreated(dataView) {
   console.log("[NRCEdges] handleEdgeCreated received");
   const { edge, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
@@ -500,14 +523,14 @@ function handleEdgeCreated(dataView) {
 
 function handleEdgeDeleted(dataView) {
   const { convId, edgeId, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  applyEdgeDeletion({ kind: "delete", convId, edgeId, correlationId });
+}
+
+function applyEdgeDeletion(detail) {
+  const { convId, edgeId, correlationId } = detail;
   markEdgeMutation(convId, edgeId);
 
-  settlePendingEdgeRpc(correlationId, true, {
-    kind: "delete",
-    convId,
-    edgeId,
-    correlationId,
-  });
+  settlePendingEdgeRpc(correlationId, true, detail);
 
   const edge = getEdge(convId, edgeId);
   removeEdge(convId, edgeId);
@@ -882,6 +905,7 @@ function initEdges() {
 
 window.NRCEdges = {
   // Handlers
+  handleEdgeReplay,
   handleEdgeCreated,
   handleEdgeDeleted,
   handleEdgeList,

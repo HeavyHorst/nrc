@@ -94,4 +94,5 @@ var responseModels = map[uint16]responseModel{
 	183: model(p.DecodePortalAccountResponse, "", "Accounts.0.Name", "", doc("Alice")),
 	184: model(p.DecodeIncidentPage, "incident_page", "Rows.0.Payload", "page.rows.0.payload", doc("host=c")),
 	185: model(p.DecodeCustomerProjectResponse, "customer_project", "Projects.0.Title", "page.projects.0.title", doc("Cutover")),
+	186: model(p.DecodeOperationReplay, "operation_replay", "EntityID", "entityId", num(4, 8)),
 }

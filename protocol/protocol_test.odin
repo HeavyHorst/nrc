@@ -13,6 +13,37 @@ import "core:os"
 import "core:testing"
 import "core:time"
 
+@(test)
+test_operation_envelope :: proc(t: ^testing.T) {
+	buf := make([]byte, MAX_PROTOCOL_PAYLOAD_SIZE + 1)
+	defer delete(buf)
+	buf[1] = 81
+	testing.expect_value(t, get_opcode(buf), .C_Operation)
+	buf[19] = 22
+	_, _, zero := parseOperation(buf[2:20])
+	testing.expect_value(t, zero, .InvalidValue)
+	buf[17] = 1
+	_, _, short := parseOperation(buf[2:19])
+	testing.expect_value(t, short, .TooShort)
+	_, _, large := parseOperation(buf[2:])
+	testing.expect_value(t, large, .ContentLengthExceedsMax)
+	for op in 0 ..= 255 {
+		buf[19] = byte(op)
+		id, inner, err := parseOperation(buf[2:MAX_PROTOCOL_PAYLOAD_SIZE])
+		allowed := op >= 21 && op <= 23 || op == 27 || op >= 30 && op <= 32 || op == 40 || op == 41
+		testing.expect_value(t, err == nil, allowed)
+		if allowed {
+			testing.expect_value(t, id[15], 1)
+			testing.expect_value(t, len(inner), MAX_PROTOCOL_PAYLOAD_SIZE - 18)
+			testing.expect_value(t, raw_data(inner), &buf[18])
+		}
+	}
+	testing.expect(t, serializeOperationReplay(.C_DeleteTask, 1, 2, buf[:15]) < 0)
+	testing.expect(t, serializeOperationReplay(.C_ApplyTransaction, 1, 2, buf) < 0)
+	testing.expect_value(t, serializeOperationReplay(.C_DeleteTask, 1, 2, buf), 16)
+	testing.expect_value(t, get_opcode(buf), .S_OperationReplay)
+}
+
 // ============================================================================
 // Roundtrip Tests: Serialize -> Parse
 // ============================================================================
@@ -665,7 +696,7 @@ test_get_opcode_invalid :: proc(t: ^testing.T) {
 	buf: [2]byte
 
 	// Invalid opcode above the client range
-	endian.put_u16(buf[:], .Big, u16(Opcode.C_CustomerProject) + 1)
+	endian.put_u16(buf[:], .Big, u16(Opcode.C_Operation) + 1)
 	testing.expect_value(t, get_opcode(buf[:]), Opcode(0xFFFF))
 
 	// Reserved client opcode 0 (formerly C_SetNickname)

@@ -180,6 +180,7 @@ var taskCreateCmd = &cobra.Command{
 		priority, _ := cmd.Flags().GetInt("priority")
 		project, _ := cmd.Flags().GetString("project")
 		attach, _ := cmd.Flags().GetString("attach")
+		operationID := commandOperationID(cmd)
 
 		s, err := conn.Dial(roomFlag)
 		if err != nil {
@@ -204,7 +205,10 @@ var taskCreateCmd = &cobra.Command{
 			}
 		}
 
-		taskData := protocol.EncodeTaskCreateFullWithCorrelation(s.RoomID, title, desc, int32(priority), strings.TrimSpace(project), attachments, 0)
+		taskData, err := protocol.EncodeTaskCreateWithOperationID(s.RoomID, title, desc, int32(priority), strings.TrimSpace(project), attachments, 0, operationID)
+		if err != nil {
+			conn.FatalInvalid("Error: %v", err)
+		}
 
 		resp, err := s.SendAndRecv(&protocol.Message{
 			Opcode: protocol.C_CreateTask,
@@ -315,12 +319,12 @@ var taskUpdateCmd = &cobra.Command{
 
 		taskData := protocol.EncodeTaskUpdateFullWithProjectAndCorrelation(s.RoomID, int64(taskID), title, desc, uint8(statusCode), assigneeValue, uint8(priorityCode), protocol.TaskColorNone, "", 0, blockedBy, attachments, projectValue, 0)
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateTask,
 			Data:   taskData,
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_TaskUpdated {
@@ -328,6 +332,34 @@ var taskUpdateCmd = &cobra.Command{
 		}
 
 		output.Mutation("updated", "task", taskID, "Task updated", nil, nil)
+	},
+}
+
+var taskMoveCmd = &cobra.Command{
+	Use: "move <id> <status>", Short: "Move a task to the end of a status column", Args: cobra.ExactArgs(2),
+	Run: func(cmd *cobra.Command, args []string) {
+		id, err := strconv.ParseUint(args[0], 10, 64)
+		if err != nil || id == 0 {
+			conn.FatalInvalid("Invalid task ID")
+		}
+		status, err := parseTaskStatusFlag(args[1])
+		if err != nil {
+			conn.FatalInvalid("%v", err)
+		}
+		s, err := conn.Dial("")
+		if err != nil {
+			conn.Fail(err)
+		}
+		defer s.Close()
+		resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_MoveTask, Data: protocol.EncodeTaskMoveAppend(s.RoomID, int64(id), uint8(status))})
+		if resp == nil {
+			return
+		}
+		m, err := protocol.DecodeTaskMoved(resp.Data)
+		if resp.Opcode != protocol.S_TaskMoved || err != nil || m.TaskID != id || m.ConvID != uint64(s.RoomID) || m.CorrelationID != 0 || m.Status != uint8(status) {
+			conn.FatalUnexpected("Task move response mismatch")
+		}
+		output.Mutation("moved", "task", id, "Task moved", nil, map[string]any{"order_index": m.OrderIndex})
 	},
 }
 
@@ -349,12 +381,12 @@ var taskDeleteCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_DeleteTask,
 			Data:   protocol.EncodeTaskDelete(s.RoomID, int64(taskID)),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_TaskDeleted {
@@ -398,12 +430,12 @@ var taskAttachCmd = &cobra.Command{
 
 		// Update task with attachments (keep existing fields empty)
 		taskData := protocol.EncodeTaskUpdateWithAttachments(s.RoomID, int64(taskID), "", "", 255, 255, 0, attachments)
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateTask,
 			Data:   taskData,
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_TaskUpdated {
@@ -437,7 +469,7 @@ func init() {
 	taskUpdateCmd.Flags().String("blk", "", "Blocking task ID, or 'clear' to remove blocker")
 	taskUpdateCmd.Flags().String("attach", "", "Comma-separated file paths to attach")
 
-	taskCmd.AddCommand(taskListCmd, taskGetCmd, taskCreateCmd, taskUpdateCmd, taskDeleteCmd, taskAttachCmd)
+	taskCmd.AddCommand(taskListCmd, taskGetCmd, taskCreateCmd, taskUpdateCmd, taskMoveCmd, taskDeleteCmd, taskAttachCmd)
 	rootCmd.AddCommand(taskCmd)
 }
 

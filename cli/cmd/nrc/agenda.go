@@ -112,33 +112,33 @@ var agendaSetCmd = &cobra.Command{
 		createdAgendaID := uint64(0)
 		if len(assets) > 0 {
 			// Update existing agenda
-			resp, err = s.SendAndRecv(&protocol.Message{
+			resp = sendMutation(cmd, s, &protocol.Message{
 				Opcode: protocol.C_UpdateAsset,
 				Data:   protocol.EncodeUpdateAsset(s.RoomID, assets[0].AssetID, preview, content),
 			})
-			if err != nil {
-				conn.Fatal("Error: %v", err)
+			if resp == nil {
+				return nil
 			}
 			if resp.Opcode != protocol.S_AssetUpdated {
 				output.PrintError("Unexpected response: %d", resp.Opcode)
 			}
 		} else {
 			// Create new agenda asset
-			resp, err = s.SendAndRecv(&protocol.Message{
+			resp = sendMutation(cmd, s, &protocol.Message{
 				Opcode: protocol.C_CreateAsset,
 				Data:   protocol.EncodeCreateAsset(s.RoomID, protocol.AssetTypeAgenda, protocol.ParentTypeNone, 0, preview, content),
 			})
-			if err != nil {
-				conn.Fatal("Error: %v", err)
+			if resp == nil {
+				return nil
 			}
-			if resp.Opcode != protocol.S_AssetCreated {
-				output.PrintError("Unexpected response: %d", resp.Opcode)
-			}
-			created, err := protocol.DecodeAssetCreated(resp.Data)
+			createdAgendaID, err = assetCreateAckID(resp, protocol.AssetTypeAgenda, uint64(s.RoomID), 0)
 			if err != nil {
 				conn.Fatal("Error parsing created agenda: %v", err)
 			}
-			createdAgendaID = created.Asset.AssetID
+			if resp.Opcode == protocol.S_AssetUpdated {
+				output.Mutation("updated", "agenda", createdAgendaID, "Agenda updated", nil, nil)
+				return nil
+			}
 		}
 
 		if createdAgendaID != 0 {

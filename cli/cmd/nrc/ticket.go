@@ -232,6 +232,9 @@ func ticketCommand(action string) *cobra.Command {
 	if mutation {
 		c.Annotations = map[string]string{"mutation": "true"}
 	}
+	if action == "create" || action == "reply" || action == "internal-note" {
+		c.Flags().String("operation-id", "", operationIDHelp)
+	}
 	if action == "create" || action == "update" || action == "list" {
 		for _, f := range []string{"title", "requester", "requester-name", "company", "contact", "assignee", "status", "priority"} {
 			c.Flags().String(f, "", "Ticket "+f)
@@ -534,7 +537,7 @@ func ticketCreate(cmd *cobra.Command, s *conn.Session, kind uint16, parent uint6
 	if e != nil {
 		return e
 	}
-	r, e := s.SendAndRecv(&p.Message{Opcode: p.C_CreateAsset, Data: data})
+	r, e := s.SendWithOperationID(&p.Message{Opcode: p.C_CreateAsset, Data: data}, commandOperationID(cmd))
 	if e != nil {
 		var serverError *conn.ServerError
 		if errors.As(e, &serverError) {
@@ -542,14 +545,14 @@ func ticketCreate(cmd *cobra.Command, s *conn.Session, kind uint16, parent uint6
 		}
 		return fmt.Errorf("creation outcome unconfirmed; inspect before retrying: %v", e)
 	}
-	if r.Opcode != p.S_AssetCreated {
-		return fmt.Errorf("unexpected creation response %d", r.Opcode)
+	if reportReplay(r, assetTypeName(kind)) {
+		return nil
 	}
-	created, e := p.DecodeAssetCreated(r.Data)
+	id, e := assetCreateAckID(r, kind, 0, 0)
 	if e != nil {
 		return e
 	}
-	output.Mutation("created", assetTypeName(kind), created.Asset.AssetID, "Ticket record created", nil, map[string]any{"parent_id": parent})
+	output.Mutation("created", assetTypeName(kind), id, "Ticket record created", nil, map[string]any{"parent_id": parent})
 	return nil
 }
 func ticketSearchCommand() *cobra.Command {

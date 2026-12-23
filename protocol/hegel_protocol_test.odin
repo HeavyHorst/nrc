@@ -705,6 +705,7 @@ prop_create_task_and_asset_request_roundtrips :: proc(tc: ^hgl.Test_Case, _: raw
 		status         = status,
 		correlation_id = u32((seed >> 32) & 0xFFFF_FFFF),
 	}
+	if seed & 1 != 0 do fill_bytes(task_req.operation_id[:], seed)
 	task_buf: [512]byte
 	written := serializeCreateTaskRequest(task_req, task_buf[:])
 	if written != getSizeCreateTaskRequest(task_req) {
@@ -723,6 +724,7 @@ prop_create_task_and_asset_request_roundtrips :: proc(tc: ^hgl.Test_Case, _: raw
 	   parsed_task.due_at != task_req.due_at ||
 	   parsed_task.status != task_req.status ||
 	   parsed_task.correlation_id != task_req.correlation_id ||
+	   parsed_task.operation_id != task_req.operation_id ||
 	   len(parsed_task.attachments) != 0 {
 		return hgl.interesting("create task fixed-field roundtrip mismatch")
 	}

@@ -95,7 +95,7 @@ func EncodeTaskCreateWithAttachmentsAndCorrelation(convID int64, title, descript
 	return EncodeTaskCreateFullWithCorrelation(convID, title, description, priority, "", attachments, correlationID)
 }
 
-// EncodeTaskCreateFullWithCorrelation encodes C_CreateTask with all mutable create fields and a trailing correlation_id.
+// EncodeTaskCreateFullWithCorrelation encodes C_CreateTask without an operation ID.
 func EncodeTaskCreateFullWithCorrelation(convID int64, title, description string, priority int32, project string, attachments []Attachment, correlationID uint32) []byte {
 	buf := bytes.NewBuffer(nil)
 	binary.Write(buf, binary.BigEndian, convID)
@@ -112,12 +112,21 @@ func EncodeTaskCreateFullWithCorrelation(convID int64, title, description string
 		binary.Write(buf, binary.BigEndian, uint16(0)) // att_count = 0
 	}
 
-	// Server expects status before trailing correlation_id.
+	// Server expects status before correlation_id and project.
 	buf.WriteByte(TaskStatusBacklog)
 	binary.Write(buf, binary.BigEndian, correlationID)
 	writeString(buf, project)
 
 	return buf.Bytes()
+}
+
+// EncodeTaskCreateWithOperationID appends the same opaque ID on every attempt of a logical create.
+func EncodeTaskCreateWithOperationID(convID int64, title, description string, priority int32, project string, attachments []Attachment, correlationID uint32, operationID [16]byte) ([]byte, error) {
+	if operationID == [16]byte{} {
+		return nil, fmt.Errorf("task operation ID must not be all zero")
+	}
+	body := EncodeTaskCreateFullWithCorrelation(convID, title, description, priority, project, attachments, correlationID)
+	return append(body, operationID[:]...), nil
 }
 
 // EncodeTaskUpdate encodes a task update for C_UpdateTask.

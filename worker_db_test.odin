@@ -300,9 +300,11 @@ worker_db_test_spool_command :: proc(store: ^db.Store, request: ^db.Request, out
 	if request.opcode != .C_QueryTasks {
 		if rc := db.put_task(store, request.workspace, &task); rc != sql.OK do return rc
 	}
+	// Query scope selects the fixture's ID range. task_id selects a delivery fault.
+	base := request.opcode == .C_QueryTasks ? request.scope : 0
 	for i in 0 ..< 200 {
 		msg := pr.AssetDeletedMessage {
-			asset_id = u64(i + 1),
+			asset_id = base + u64(i + 1),
 		}
 		audience: db.Command_Audience = request.opcode == .C_QueryTasks || Worker_DB_Test_Fault(request.task_id) == .Requester ? .Requester : .Subscribers
 		body, rc := db.command_frame(output, pr.getSizeAssetDeletedMessage(msg), audience)
@@ -1244,11 +1246,11 @@ worker_db_test_task_facets :: proc(t: ^testing.T, c: ^NRC_Connection, path: cstr
 	testing.expect(t, td.database.port.in_flight == 0 && td.database.port.charged_bytes == 0)
 }
 
-worker_db_test_create_request :: proc(c: ^NRC_Connection, correlation: u32) {
+worker_db_test_create_request :: proc(c: ^NRC_Connection, correlation: u32, operation_id := [16]byte{}) {
 	attachments := [1]pr.Attachment{{file_id = transmute([]byte)string("created-file"), filename = transmute([]byte)string("create.txt"), size = 327}}
 	buffer: [2048]byte
 	n := pr.serializeCreateTaskRequest(
-		{title = transmute([]byte)string("created"), status = .Todo, priority = 3, attachments = attachments[:], correlation_id = correlation},
+		{title = transmute([]byte)string("created"), status = .Todo, priority = 3, attachments = attachments[:], correlation_id = correlation, operation_id = operation_id},
 		buffer[:],
 	)
 	assert(n > 0)
@@ -1314,11 +1316,17 @@ worker_db_test_create_handler :: proc(t: ^testing.T, c: ^NRC_Connection, path: c
 	subscribe_to_conversation(c, 0)
 	subscribe_to_conversation(observer, 0)
 	subscribe_to_conversation(outsider, 0)
-	worker_db_test_create_request(c, 201)
+	operation_id: [16]byte
+	operation_id[0] = 51
+	worker_db_test_create_request(c, 201, operation_id)
 	testing.expect(t, send_queue_len(c) == 0 && send_queue_len(observer) == 0)
 	worker_db_test_pump(t)
 	worker_db_test_created_response(t, c, 201, 20, 0)
 	worker_db_test_created_response(t, observer, 0, 20, 0)
+	worker_db_test_create_request(c, 208, operation_id)
+	worker_db_test_pump(t)
+	worker_db_test_created_response(t, c, 208, 20, 0)
+	testing.expect_value(t, send_queue_len(observer), 0)
 	probe, rc := db.open(path)
 	if !testing.expect_value(t, rc, sql.OK) do return
 	defer db.close(&probe)

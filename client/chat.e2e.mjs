@@ -802,7 +802,8 @@ try {
     window.gapSendOriginal = sendPacket;
     NRCAssets.requestAssetsByIds = async () => [{ assetId: 9007199254740993n, assetType: AssetType.Slice, preview: JSON.stringify({ version: 1, name: "Knowledge Gaps" }) }];
     sendPacket = packet => {
-      if (new DataView(packet).getUint16(0) === 27) window.gapPackets.push([...new Uint8Array(packet)]);
+      const view = new DataView(packet);
+      if (view.getUint16(0) === 81 && view.getUint16(18) === 27) window.gapPackets.push([...new Uint8Array(packet, 18)]);
       else window.gapSendOriginal(packet);
     };
     await NRCAI.openSullivanWithContext(0n, { focused: true });

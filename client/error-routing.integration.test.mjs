@@ -9,6 +9,7 @@ import NRCGraphRequests from './protocol-js/graph-requests.js';
 const clientDir = path.resolve("./client");
 const protocolSource = fs.readFileSync(path.join(clientDir, "protocol-js/protocol.js"), "utf8");
 const framesSource = fs.readFileSync(path.join(clientDir, "protocol-js/frames.js"), "utf8");
+const retrySource = fs.readFileSync(path.join(clientDir, "db-retry.js"), "utf8");
 
 function makeCustomEventClass() {
   return class CustomEvent {
@@ -31,6 +32,7 @@ function loadAssetsModule() {
 
   const sandbox = {
     console,
+    crypto,
     setTimeout,
     clearTimeout,
     TextEncoder,
@@ -66,6 +68,7 @@ function loadAssetsModule() {
   const source = fs.readFileSync(path.join(clientDir, "assets.js"), "utf8");
   vm.runInNewContext(protocolSource, sandbox, { filename: "protocol-js/protocol.js" });
   vm.runInNewContext(framesSource, sandbox, { filename: "protocol-js/frames.js" });
+  vm.runInNewContext(retrySource, sandbox, { filename: "db-retry.js" });
   vm.runInNewContext(source, sandbox, { filename: "assets.js" });
 
   return {
@@ -116,7 +119,8 @@ test("asset create optionally appends a positive big-endian parent version after
   const version = 0x0102030405060708n;
   assets.sendCreateAsset(0n, 14, 2, 42n, "{}", "reply", 123, { ifParentUpdatedAt: version });
   assert.equal(packets[1].byteLength, packets[0].byteLength + 8);
-  assert.deepEqual(new Uint8Array(packets[1], 0, packets[0].byteLength), new Uint8Array(packets[0]));
+  assert.deepEqual(new Uint8Array(packets[1], 18, packets[0].byteLength - 18), new Uint8Array(packets[0], 18));
+  assert.notDeepEqual(new Uint8Array(packets[1], 2, 16), new Uint8Array(packets[0], 2, 16));
   const view = new DataView(packets[1]);
   assert.equal(view.getUint32(view.byteLength - 12, false), 123);
   assert.equal(view.getBigInt64(view.byteLength - 8, false), version);
@@ -150,6 +154,8 @@ function loadEdgesModule() {
 
   const sandbox = {
     console,
+    crypto,
+    TextEncoder,
     TextDecoder,
     Uint8Array,
     ArrayBuffer,
@@ -188,6 +194,8 @@ function loadEdgesModule() {
   const source = fs.readFileSync(path.join(clientDir, "edges.js"), "utf8");
   sandbox.window.NRCGraphRequests = NRCGraphRequests;
   vm.runInNewContext(protocolSource, sandbox, { filename: "protocol-js/protocol.js" });
+  vm.runInNewContext(framesSource, sandbox, { filename: "protocol-js/frames.js" });
+  vm.runInNewContext(retrySource, sandbox, { filename: "db-retry.js" });
   vm.runInNewContext(source, sandbox, { filename: "edges.js" });
 
   return {
@@ -506,6 +514,79 @@ test("bulk comment ingestion notifies task comment-count consumers", () => {
 
   assert.equal(event.action, "list");
   assert.equal(event.asset.convId, 7n);
+});
+
+test("comment replay refreshes once with the original correlation and no simulated create", () => {
+  const { assets, packets, events } = loadAssetsModule();
+  const operationId = new Uint8Array(16).fill(9);
+  const results = [];
+  const send = () => assets.sendCreateComment(0n, 8n, "same", { operationId, onSuccess: result => results.push(result) });
+  const first = send();
+  assets.clearPendingAssetRpc();
+  const correlationId = send();
+  assert.notEqual(correlationId, first);
+  for (const packet of packets) {
+    assert.equal(new DataView(packet).getUint16(0), 81);
+    assert.deepEqual(new Uint8Array(packet, 2, 16), operationId);
+    assert.equal(new DataView(packet).getUint16(18), 30);
+  }
+  const replay = { correlationId, originOpcode: 30, entityId: 42n };
+  assets.handleAssetReplay({ ...replay, correlationId: first });
+  assets.handleAssetReplay({ ...replay, originOpcode: 31 });
+  assert.equal(packets.length, 2);
+  assets.handleAssetReplay(replay);
+  assets.handleAssetReplay(replay);
+  assert.equal(packets.length, 3);
+  const read = new DataView(packets[2]);
+  assert.equal(read.getUint16(0), 33);
+  assert.equal(read.getBigUint64(10), 42n);
+  assets.handleAssetFull(fullAssetPacket(read.getUint32(18), "current", false, 1));
+  assert.equal(results.length, 1);
+  assert.equal(results[0].correlationId, correlationId);
+  assert.equal(results[0].asset.payload, "current");
+  assert.equal(results[0].replayed, true);
+  assert.ok(!events.some(event => event.type === "nrc:asset-created"));
+});
+
+test("comment delete replay invalidates cached records and local listeners exactly once", () => {
+  const { assets, events, packets, windowRef } = loadAssetsModule();
+  const comment = { assetId: 43n, convId: 0n, assetType: 1, parentType: 1, parentId: 7n };
+  assets.roomAssets.set(0n, new Map([[43n, comment]]));
+  const changes = [];
+  assets.addCommentChangeListener((asset, reason) => changes.push([asset, reason]));
+  windowRef.NRCCalendar = { refreshSoon: () => changes.push("calendar") };
+  const correlationId = assets.sendDeleteComment(0n, 43n);
+  const replay = { correlationId, originOpcode: 32, entityId: 43n };
+  assets.handleAssetReplay(replay);
+  assets.handleAssetReplay(replay);
+  assert.equal(assets.roomAssets.get(0n).has(43n), false);
+  assert.deepEqual(changes, ["calendar", [comment, "deleted"]]);
+  assert.equal(events.filter(event => event.type === "nrc:asset-deleted").length, 1);
+  assert.equal(packets.length, 1);
+});
+
+test("edge delete replay matches both opcode and entity, and settles only once", () => {
+  const { edges, packets } = loadEdgesModule();
+  const results = [];
+  const edge = { edgeId: 43n, convId: 0n, sourceType: 1, sourceId: 2n, targetType: 2, targetId: 7n };
+  edges.roomEdges.set(0n, new Map([[43n, edge]]));
+  const changes = [];
+  edges.addEdgeChangeListener((record, reason) => changes.push([record, reason]));
+  const correlationId = edges.sendDeleteEdge(0n, 43n, { onSuccess: detail => results.push(detail) });
+  assert.equal(new DataView(packets[0]).getUint16(0), 81);
+  assert.equal(new DataView(packets[0]).getUint16(18), 41);
+  const replay = { correlationId, originOpcode: 41, entityId: 43n };
+  edges.handleEdgeReplay({ ...replay, entityId: 42n });
+  edges.handleEdgeReplay({ ...replay, originOpcode: 40 });
+  assert.equal(results.length, 0);
+  edges.handleEdgeReplay(replay);
+  edges.handleEdgeReplay(replay);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].edgeId, 43n);
+  assert.equal(results[0].replayed, true);
+  assert.equal(edges.roomEdges.get(0n).has(43n), false);
+  assert.deepEqual(changes, [[edge, "deleted"]]);
+  assert.equal(packets.length, 1);
 });
 
 test("edge create error settles pending request by origin opcode and correlation", () => {

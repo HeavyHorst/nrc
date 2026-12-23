@@ -669,7 +669,7 @@
                             </div>
                             <div class="nrc-dialog-actions"><button class="btn btn--ghost" type="button">Cancel</button><button class="btn btn--primary" type="button">Create Task</button></div>
                         </div>
-                        <p class="catalog-usage">NEW TASK reuses the shared slice link picker. Only the active slice view supplies a default; CLEAR SLICE makes membership optional. Wait for task and membership acknowledgements. If assignment fails after creation, show the created task ID and do not offer duplicate creation.</p>
+                        <p class="catalog-usage">NEW TASK reuses the shared slice link picker. Only the active slice view supplies a default; CLEAR SLICE makes membership optional. If creation times out or disconnects, lock the draft and offer RETRY CREATE for the same request. If slice assignment fails or times out after creation, show the created task ID and allow only CLOSE.</p>
                         <div class="nrc-dialog new-task-dialog knowledge-gap-dialog">
                             <div class="nrc-dialog-title">WISSENSLÜCKE ERFASSEN</div>
                             <div class="detail-edit-grid">

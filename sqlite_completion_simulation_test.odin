@@ -14,9 +14,72 @@ import sql "sqlite"
 import db "workspace_db"
 
 when NRC_SIMULATION {
+	// A disconnected rejection produces no frames. Count callback entry by the
+	// executor's request ID before forwarding to the registered handler.
+	Sim_Commit_Request :: struct {
+		id:       u64,
+		callback: Worker_DB_Callback,
+		calls:    int,
+	}
+
+	@(thread_local)
+	sim_commit_requests: [2]Sim_Commit_Request
+
+	sim_commit_track :: proc(index: int, id: u64) {
+		pending, ok := td.database.pending[id]
+		assert(ok)
+		sim_commit_requests[index] = {id, pending.callback, 0}
+		pending.callback = sim_commit_callback
+		td.database.pending[id] = pending
+	}
+
+	sim_commit_callback :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completion) {
+		for &request in sim_commit_requests {
+			if request.id != job.request.request_id do continue
+			request.calls += 1
+			request.callback(c, correlation, job)
+			return
+		}
+		panic("untracked completion request")
+	}
+
+	// Observe the worker port and decoded client output, not the expected schedule.
+	sim_commit_observe :: proc(trace: ^strings.Builder, sim: ^Sim_Runtime, writer, peer: net.TCP_Socket, action: string) {
+		if trace == nil do return
+		port := td.database.port
+		State :: struct {
+			pending, credits, replies, errors, broadcasts: int,
+			old_calls, new_calls:                          int,
+			charged:                                       bool,
+		}
+		model_observe(
+			trace,
+			action,
+			State {
+				len(td.database.pending),
+				port.in_flight,
+				nrc_sim_client_opcode_count(sim, writer, .S_TaskCreated),
+				nrc_sim_client_opcode_count(sim, writer, .S_TaskListResponse),
+				nrc_sim_client_opcode_count(sim, peer, .S_TaskCreated),
+				sim_commit_requests[0].calls,
+				sim_commit_requests[1].calls,
+				port.charged_bytes != 0,
+			},
+		)
+	}
+
 	@(test)
 	test_simulation_task_commit_across_socket_reuse :: proc(t: ^testing.T) {
-		for disconnect_first in ([2]bool{false, true}) {
+		dir := os.get_env_alloc("NRC_COMPLETION_TRACES", context.allocator)
+		defer delete(dir)
+		// Capture precedes delivery. Either can fall before EOF, during close or after reuse.
+		boundaries := [?][2]int{{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}}
+		for scenario in 0 ..< 2 * len(boundaries) {
+			rejected := scenario >= len(boundaries)
+			capture_at, deliver_at := expand_values(boundaries[scenario % len(boundaries)])
+			log := strings.builder_make()
+			defer strings.builder_destroy(&log)
+			trace := dir == "" ? (^strings.Builder)(nil) : &log
 			ctx: Sim_Test_Context
 			simulation_test_begin(&ctx)
 			defer simulation_test_end(&ctx)
@@ -30,47 +93,112 @@ when NRC_SIMULATION {
 			testing.expect(t, simulation_test_publish_output(&ctx.sim))
 			nrc_sim_clear_inboxes(&ctx.sim)
 			baseline := sim_worker_quiescence_baseline()
-			worker_db_test_create_request(writer, 703)
-			_ = simulation_test_capture_db(t, &ctx.sim)
-			probe, rc := db.open(database.path, read_only = true)
-			if !testing.expect_value(t, rc, sql.OK) do return
-			defer db.close(&probe)
-			sqlite_projection_test_assert(t, &probe, "SELECT (SELECT count(*) FROM tasks)=1 AND (SELECT count(*) FROM history)=1")
-			testing.expect_value(t, nrc_sim_client_frame_count(&ctx.sim, writer.sock), 0)
-			testing.expect_value(t, nrc_sim_client_frame_count(&ctx.sim, peer.sock), 0)
+			old, sock := writer.handle, writer.sock
+			if rejected {
+				buf: [64]byte
+				n := pr.serializeDeleteTaskRequest(0, 99, buf[:], 703)
+				process_protocol_payload(writer, buf[:n])
+			} else {
+				worker_db_test_create_request(writer, 703)
+			}
+			original_id := td.database.next_request
+			sim_commit_requests = {}
+			sim_commit_track(0, original_id)
+			replacement_id: u64
+			sim_commit_observe(trace, &ctx.sim, sock, peer.sock, rejected ? "DeleteMissing" : "Create")
 
-			if disconnect_first {
-				old := writer.handle
-				testing.expect(t, nrc_sim_enqueue_receive(&ctx.sim, writer, nil))
-				ids := [1]u64{ctx.sim.world.next_event_id}
-				testing.expect(t, sim_world_dispatch_callback_wave(&ctx.sim.world, ids[:]))
-				testing.expect(t, nrc_sim_run_next_close_completion(&ctx.sim))
-				connection_test_live_count -= 1
-				writer = simulation_test_install_client(&ctx.sim, 0, workspace, "alice", true)
-				ctx.conns[0] = writer
-				testing.expect(t, writer.handle != old && connection_get_by_handle(old) == nil)
-				testing.expect_value(t, len(td.database.pending), 1)
-			}
-			testing.expect(t, sim_world_run_runnable_rank(&ctx.sim.world, 0, .DB_Completion))
-			testing.expect(t, simulation_test_publish_output(&ctx.sim))
-			testing.expect(t, !sim_world_run_runnable_rank(&ctx.sim.world, 0, .DB_Completion))
-			for recipient in ([2]^NRC_Connection{writer, peer}) {
-				if recipient == writer && disconnect_first {
-					testing.expect_value(t, nrc_sim_client_frame_count(&ctx.sim, writer.sock), 0)
-					continue
+			for phase in 0 ..= 3 {
+				if phase == 1 {
+					testing.expect(t, nrc_sim_enqueue_receive(&ctx.sim, writer, nil))
+					ids := [1]u64{ctx.sim.world.next_event_id}
+					testing.expect(t, sim_world_dispatch_callback_wave(&ctx.sim.world, ids[:]))
+					sim_commit_observe(trace, &ctx.sim, sock, peer.sock, "EOF")
 				}
-				testing.expect_value(t, nrc_sim_client_opcode_count(&ctx.sim, recipient.sock, .S_TaskCreated), 1)
-				payload, found := nrc_sim_client_find_payload_by_opcode(&ctx.sim, recipient.sock, .S_TaskCreated)
-				if !testing.expect(t, found) do return
-				attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
-				created, err := pr.parseTaskCreated(payload, attachments[:])
-				testing.expect_value(t, err, nil)
-				testing.expect_value(t, created.correlation_id, recipient == writer ? u32(703) : u32(0))
-				testing.expect(t, created.task.id == 1 && string(created.task.title) == "created")
+				if phase == 2 {
+					testing.expect(t, nrc_sim_run_next_close_completion(&ctx.sim))
+					connection_test_live_count -= 1
+					writer = simulation_test_install_client(&ctx.sim, 0, workspace, "alice", true)
+					ctx.conns[0] = writer
+					testing.expect(t, writer.handle != old && connection_get_by_handle(old) == nil)
+					testing.expect_value(t, len(td.database.pending), deliver_at == 2 ? 1 : 0)
+					worker_db_test_create_request(writer, 901)
+					replacement_id = td.database.next_request
+					sim_commit_track(1, replacement_id)
+					sim_commit_observe(trace, &ctx.sim, sock, peer.sock, "ReuseAndCreate")
+				}
+				if phase == capture_at || phase == 3 {
+					_ = simulation_test_capture_db(t, &ctx.sim)
+					world := &ctx.sim.world
+					job := world.events[nrc_sim_db_event_index(world)].payload.(Sim_DB_Completion).job
+					testing.expect_value(t, job.request.request_id, phase == 3 ? replacement_id : original_id)
+					testing.expect_value(t, job.result.status, sql.OK)
+					if rejected && phase != 3 {
+						if !testing.expect(t, job.request.opcode == .C_DeleteTask && job.result.command.count == 1) do return
+						response, err := pr.parseTaskListResponse(job.result.command.frames[0].payload, nil, nil)
+						testing.expect(t, err == nil && !response.success && string(response.error) == "Task not found")
+					} else {
+						testing.expect(t, job.request.operation == .Create_Task && job.result.task.id == (phase == 3 && !rejected ? 2 : 1))
+					}
+					probe, rc := db.open(database.path, read_only = true)
+					if !testing.expect_value(t, rc, sql.OK) do return
+					defer db.close(&probe)
+					// After reuse the executor may already have committed both writes.
+					if phase == 2 && rejected {
+						sqlite_projection_test_assert(t, &probe, "SELECT count(*) BETWEEN 0 AND 1 AND count(*)=(SELECT count(*) FROM history) FROM tasks")
+					} else if phase == 2 {
+						sqlite_projection_test_assert(t, &probe, "SELECT count(*) BETWEEN 1 AND 2 AND count(*)=(SELECT count(*) FROM history) FROM tasks")
+					} else if rejected && phase != 3 {
+						sqlite_projection_test_assert(t, &probe, "SELECT (SELECT count(*) FROM tasks)=0 AND (SELECT count(*) FROM history)=0")
+					} else if rejected || phase != 3 {
+						sqlite_projection_test_assert(t, &probe, "SELECT (SELECT count(*) FROM tasks)=1 AND (SELECT count(*) FROM history)=1")
+					} else {
+						sqlite_projection_test_assert(t, &probe, "SELECT (SELECT count(*) FROM tasks)=2 AND (SELECT count(*) FROM history)=2")
+					}
+					sim_commit_observe(trace, &ctx.sim, sock, peer.sock, phase == 3 ? "CommitNew" : (rejected ? "Reject" : "Commit"))
+					testing.expect_value(t, nrc_sim_client_frame_count(&ctx.sim, sock), 0)
+					testing.expect_value(t, nrc_sim_client_frame_count(&ctx.sim, peer.sock), 0)
+				}
+				if phase != deliver_at && phase != 3 do continue
+				testing.expect(t, sim_world_run_runnable_rank(&ctx.sim.world, 0, .DB_Completion))
+				testing.expect_value(t, sim_commit_requests[0].calls, 1)
+				testing.expect_value(t, sim_commit_requests[1].calls, phase == 3 ? 1 : 0)
+				testing.expect(t, simulation_test_publish_output(&ctx.sim))
+				sim_commit_observe(trace, &ctx.sim, sock, peer.sock, phase == 3 ? "DeliverNew" : "DeliverOld")
+				sim_check_commit_output(t, &ctx.sim, sock, peer.sock, phase, rejected)
+				nrc_sim_clear_inboxes(&ctx.sim)
 			}
+			testing.expect(t, !sim_world_run_runnable_rank(&ctx.sim.world, 0, .DB_Completion))
+			model_save(t, dir, scenario, log)
 			testing.expect(t, td.database.port.in_flight == 0 && td.database.port.charged_bytes == 0)
 			handles := [2]Connection_Handle{writer.handle, peer.handle}
 			testing.expect_value(t, sim_worker_quiescence_reason(handles[:], baseline), "")
+		}
+	}
+
+	sim_check_commit_output :: proc(t: ^testing.T, sim: ^Sim_Runtime, sock, peer: net.TCP_Socket, phase: int, rejected: bool) {
+		for recipient in ([2]net.TCP_Socket{sock, peer}) {
+			if recipient == sock && (phase == 1 || phase == 2) || recipient == peer && rejected && phase != 3 {
+				testing.expect_value(t, nrc_sim_client_frame_count(sim, recipient), 0)
+				continue
+			}
+			testing.expect_value(t, nrc_sim_client_frame_count(sim, recipient), 1)
+			if rejected && phase == 0 {
+				testing.expect_value(t, nrc_sim_client_opcode_count(sim, recipient, .S_TaskListResponse), 1)
+				payload, found := nrc_sim_client_find_payload_by_opcode(sim, recipient, .S_TaskListResponse)
+				if !testing.expect(t, found) do return
+				response, err := pr.parseTaskListResponse(payload, nil, nil)
+				testing.expect(t, err == nil && !response.success && response.correlation_id == 703 && string(response.error) == "Task not found")
+				continue
+			}
+			testing.expect_value(t, nrc_sim_client_opcode_count(sim, recipient, .S_TaskCreated), 1)
+			payload, found := nrc_sim_client_find_payload_by_opcode(sim, recipient, .S_TaskCreated)
+			if !testing.expect(t, found) do return
+			attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
+			created, err := pr.parseTaskCreated(payload, attachments[:])
+			testing.expect_value(t, err, nil)
+			correlation := phase == 3 ? u32(901) : u32(703)
+			testing.expect_value(t, created.correlation_id, recipient == sock ? correlation : u32(0))
+			testing.expect(t, created.task.id == (phase == 3 && !rejected ? 2 : 1) && string(created.task.title) == "created")
 		}
 	}
 

@@ -84,6 +84,7 @@ func TestRequestRoleParity(t *testing.T) {
 		var encodedJS struct {
 			Frames       map[uint16]string
 			GroupedSlice string
+			TaskCreates  [2]string
 		}
 		if err := json.Unmarshal(out, &encodedJS); err != nil {
 			ht.Fatal(err)
@@ -100,7 +101,7 @@ func TestRequestRoleParity(t *testing.T) {
 			if _, exists := frames[op]; exists {
 				ht.Fatalf("duplicate opcode %d", op)
 			}
-			if op < 68 {
+			if op < 68 || op == 81 {
 				frame = append(binary.BigEndian.AppendUint16(nil, op), frame...)
 			}
 			frames[op] = frame
@@ -193,6 +194,7 @@ func TestRequestRoleParity(t *testing.T) {
 		add(77, must(p.EncodeReviewRequest(p.ReviewRequest{Op: "get", FormID: id}, c)))
 		add(78, must(p.EncodePortalAccountRequest(p.PortalAccountRequest{Op: "list", Cursor: id}, c)))
 		add(80, must(p.EncodeCustomerProjectRequest(p.CustomerProjectRequest{Op: "task_update", ProjectID: id, TaskID: other, IfRevision: rev, Title: s}, c)))
+		add(81, must(p.EncodeOperation(22, frames[22][2:], mid)))
 
 		// Independent wire oracle: matching producer bugs (e.g. swapping two
 		// u64s) still produce valid frames, so Odin acceptance alone is not enough.
@@ -231,13 +233,14 @@ func TestRequestRoleParity(t *testing.T) {
 			74: wire([]byte(`{"op":"status"}`), c), 75: wire(uint32(1), a, uint64(0), uint64(0), int64(0), false), 76: wire(c, b, byte(n)),
 			77: wire([]byte(goReview), c), 78: wire([]byte(`{"op":"list","cursor":"`+id+`"}`), c),
 			80: wire([]byte(fmt.Sprintf(`{"op":"task_update","project_id":"%s","task_id":"%s","if_revision":"%s","title":"%s"}`, id, other, rev, s)), c),
+			81: wire(a, b, uint16(22), room, a, c),
 		}
 		// Semantic oracle for the generated variant, independent of both the wire
 		// bytes and the parser. JSON tuples keep uint64s exact across the process boundary.
 		fields := map[uint16][]any{
 			1: {a, c, 1, s}, 2: {[]uint64{a, b}}, 3: {[]uint64{a, b}, c}, 8: {v, false, 0},
 			16: {s, c}, 17: {c}, 18: {a | p.DMConvFlag, c}, 19: {v},
-			20: {0, s, "desc", 1, 0, "", 0, 0, 0, "project", c},
+			20: {0, s, "desc", 1, 0, "", 0, 0, 0, "project", c, [16]byte{}},
 			21: {0, a, s, "desc", 1, "owner", 2, 0, "", v, b, 0, false, "project", c},
 			22: {0, a, c}, 23: {0, a, 1, 1, 0, c}, 24: {0, c}, 25: {0, 1, n, true, v, b, c}, 26: {0, a, c},
 			27: {1, c, 1, 0, 0, 128, 0, 0, 0, 1, 0, s, "desc", "", "", 5, 0, 1, 1, 0, 0, 2, b, 7},
@@ -257,13 +260,14 @@ func TestRequestRoleParity(t *testing.T) {
 			68: {c, a, v, b, true, 0}, 69: {c, a, v, b, 2}, 70: {c, a, v, 1, s}, 71: {c, a, 1, 6, 0, 0, ""},
 			72: {c, a, false, 0, 0, 0, 0}, 73: {c, a, 0, 0, 0, 16, true, 0, ""}, 74: {"status", c},
 			75: {1, a, 0, 0, 0, false}, 76: {c, b, n}, 77: {"get", id, c}, 78: {"list", id, c}, 80: {"task_update", id, other, rev, s, c},
+			81: {mid, 22, 0, a, c},
 		}
 		var codes []int
 		for op := range frames {
 			codes = append(codes, int(op))
 		}
 		sort.Ints(codes)
-		if len(codes)+1+len(responseModels) != len(declared) || len(js) != 60 {
+		if len(codes)+1+len(responseModels) != len(declared) || len(js) != 61 {
 			ht.Fatalf("opcode inventory: %d requests plus 79, %d responses, %d declared, %d JS request encoders plus 79", len(codes), len(responseModels), len(declared), len(js))
 		}
 		for _, value := range declared {
@@ -298,6 +302,23 @@ func TestRequestRoleParity(t *testing.T) {
 				ht.Fatalf("missing decoded field model for opcode %d", op)
 			}
 			queue(op, "Go", g, fields[op])
+			if op == 20 {
+				for i, project := range []string{"", "project"} {
+					body := must(p.EncodeTaskCreateWithOperationID(0, s, "desc", 1, project, nil, c, mid))
+					browser := must(hex.DecodeString(encodedJS.TaskCreates[i]))
+					prefix := wire(op, room, s, "desc", byte(1), byte(0), "", int64(0), uint16(0), byte(0), c, project)
+					want := wire(prefix, a, b)
+					if !bytes.Equal(wire(op, body), want) || !bytes.Equal(browser, want) {
+						ht.Fatalf("create operation ID: Go=%x JS=%x want=%x", wire(op, body), browser, want)
+					}
+					values := []any{0, s, "desc", 1, 0, "", 0, 0, 0, project, c, mid}
+					queue(op, "Go operation ID", wire(op, body), values)
+					queue(op, "JS operation ID", browser, values)
+					queue(op, "zero operation ID", wire(prefix, [16]byte{}), nil)
+					queue(op, "short operation ID", want[:len(want)-1], nil)
+					queue(op, "long operation ID", wire(want, byte(1)), nil)
+				}
+			}
 			if op == 52 {
 				checkRank := func(name string, as, cs []p.GraphRankEntity, valid bool) {
 					want, values := graphRankRequestModel(ht, as, cs, c)
@@ -395,6 +416,10 @@ func TestRequestRoleParity(t *testing.T) {
 				bad = bad[:7] // ticket query envelope requires at least two opaque JSON bytes
 			case 74, 77, 78, 80:
 				bad[2] = '!' // keep JSON length and correlation unchanged
+			case 81:
+				queue(op, "wrapped create task", wire(op, a, b, frames[20]), nil)
+				queue(op, "nested operation", wire(op, a, b, g), nil)
+				clear(bad[2:18])
 			default:
 				bad = bad[:len(bad)-1]
 			}

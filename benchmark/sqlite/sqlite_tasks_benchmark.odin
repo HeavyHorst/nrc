@@ -3,6 +3,9 @@ package sqlite_bench
 import nrc "../.."
 
 import "../../clock"
+import pr "../../protocol"
+import sql "../../sqlite"
+import db "../../workspace_db"
 import "core:c"
 import "core:encoding/endian"
 import "core:fmt"
@@ -10,9 +13,6 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
-import pr "../../protocol"
-import sql "../../sqlite"
-import db "../../workspace_db"
 
 SQLITE_TASKS_BENCH_PAGE :: 32
 SQLITE_TASKS_BENCH_CORRELATION :: 73
@@ -441,6 +441,9 @@ SQLite_Tasks_Bench_Write :: enum {
 	complete_unblock128,
 	delete_task,
 	delete_task_edge,
+	create_task_keyed,
+	create_task_replay,
+	delete_task_replay,
 }
 
 sqlite_tasks_bench_writes :: proc(t: ^testing.T, store: ^db.Store, _: cstring, n: int) {
@@ -465,11 +468,26 @@ sqlite_tasks_bench_writes :: proc(t: ^testing.T, store: ^db.Store, _: cstring, n
 		request: db.Request
 		status := pr.TaskStatus.Todo
 		order: u16 = 9
+		original: pr.Task
+		keyed := kind == .create_task_keyed || kind == .create_task_replay
 		switch kind {
 		case .put_insert, .put_replace, .remove_task:
-		case .create_task, .create_task_blocked:
+		case .create_task, .create_task_blocked, .create_task_keyed, .create_task_replay:
 			task.id = 0; task.status = .Todo
 			task.blocked_by = kind == .create_task_blocked ? 1 : 0
+			if kind == .create_task_keyed {
+				// Populate the receipt index at the same scale as the task table.
+				seed_sql :: `INSERT INTO operation_receipts(workspace,principal,operation_id,fingerprint,opcode,result)
+					SELECT workspace,CAST('u:fixture' AS BLOB),CAST(zeroblob(8)||id AS BLOB),zeroblob(32),21,id FROM tasks`
+				if !testing.expect_value(t, sql.exec(store.db, seed_sql, nil, nil, nil), sql.OK) do return
+			}
+			if kind == .create_task_replay {
+				original = task
+				first_replayed := true
+				if !testing.expect_value(t, sqlite_tasks_bench_primitive(store, .create_task_keyed, &original, &first_replayed), sql.OK) do return
+				if !testing.expect(t, !first_replayed && original.id > u64(n) && original.order_index == u16(n / 4)) do return
+				task.created_at += 100; task.updated_at = task.created_at
+			}
 		case .update_title, .update_attachment, .complete_unblock8, .complete_unblock128:
 			update := pr.UpdateTaskRequest {
 				task_id              = u64(id),
@@ -494,9 +512,24 @@ sqlite_tasks_bench_writes :: proc(t: ^testing.T, store: ^db.Store, _: cstring, n
 			if kind == .move_append {move.flags = {.Append}; order = u16(n / 4)}
 			size := pr.serializeMoveTaskRequest(move, buf[:])
 			request = sqlite_tasks_bench_command(.C_MoveTask, buf[:], size)
-		case .delete_task, .delete_task_edge:
+		case .delete_task, .delete_task_edge, .delete_task_replay:
 			size := pr.serializeDeleteTaskRequest(0, u64(id), buf[:], correlation)
 			request = sqlite_tasks_bench_command(.C_DeleteTask, buf[:], size)
+			when !COMPARE {
+				if kind == .delete_task_replay {
+					request.operation_id = {
+						0 = 2,
+					}
+					first := db.Command_Output {
+						limit = pr.MAX_PROTOCOL_PAYLOAD_SIZE,
+					}
+					defer db.destroy_command_output(&first)
+					if !testing.expect_value(t, sqlite_tasks_bench_execute(store, &request, &first), sql.OK) do return
+					// The delete_task_edge fixture restored its link. Only the first delete emits that cascade.
+					if !sqlite_tasks_bench_validate_write(t, &first, .delete_task_edge, u64(id), edge_id, children, child_first, order, changed_title, &attachments[0]) do return
+					request.timestamp += 100
+				}
+			}
 		}
 		if kind == .delete_task_edge && !testing.expect_value(t, sqlite_tasks_bench_reset(store, n, &seed, false, 0, 0, edge_id), sql.OK) do return
 		if COMPARE {
@@ -511,17 +544,29 @@ sqlite_tasks_bench_writes :: proc(t: ^testing.T, store: ^db.Store, _: cstring, n
 			}
 			defer db.destroy_command_output(&output)
 			current := task // Create_Task fills a new ID and position.
+			replayed := kind != .create_task_replay
 			start := clock.now_monotonic()
 			rc := sql.OK
 			if request.workspace != "" {
 				rc = sqlite_tasks_bench_execute(store, &request, &output)
 			} else {
-				rc = sqlite_tasks_bench_primitive(store, kind, &current)
+				rc = sqlite_tasks_bench_primitive(store, kind, &current, &replayed)
 			}
 			elapsed += i64(time.diff(start, clock.now_monotonic()))
 			if !testing.expect_value(t, rc, sql.OK) do return
+			if keyed && !testing.expect_value(t, replayed, kind == .create_task_replay) do return
+			if kind == .create_task_replay {
+				if !testing.expect(t, current.id == original.id && current.order_index == original.order_index && current.created_at == original.created_at) do return
+				rounds += 1
+				continue
+			}
 			if !sqlite_tasks_bench_validate_write(t, &output, kind, u64(id), edge_id, children, child_first, order, changed_title, &attachments[0]) do return
-			insert := kind == .put_insert || kind == .create_task || kind == .create_task_blocked
+			if kind == .delete_task_replay {
+				rounds += 1
+				continue
+			}
+			created := kind == .create_task || kind == .create_task_blocked || kind == .create_task_keyed
+			insert := kind == .put_insert || created
 			// Check the committed row separately from an ACK before restoring the
 			// fixture. Restores, result validation and destruction are untimed.
 			row, found, read_rc := db.get_task(store, workspace, 0, insert ? current.id : u64(id))
@@ -529,15 +574,16 @@ sqlite_tasks_bench_writes :: proc(t: ^testing.T, store: ^db.Store, _: cstring, n
 			removed := kind == .remove_task || kind == .delete_task || kind == .delete_task_edge
 			if !testing.expect(t, read_rc == sql.OK && found == !removed) do return
 			if (insert || kind == .put_replace || kind == .update_title) && !testing.expect_value(t, string(row.title), changed_title) do return
-			if (kind == .create_task || kind == .create_task_blocked) && !testing.expect(t, row.id > u64(n) && row.blocked_by == task.blocked_by && row.order_index == u16(n / 4)) do return
-			if !testing.expect_value(t, sqlite_tasks_bench_reset(store, n, &seed, insert, current.id, children, kind == .delete_task_edge ? edge_id : 0), sql.OK) do return
+			if created && !testing.expect(t, row.id > u64(n) && row.blocked_by == task.blocked_by && row.order_index == u16(n / 4)) do return
+			if keyed && !testing.expect(t, row.order_index == current.order_index && row.created_at == task.created_at && current.created_at == task.created_at) do return
+			if !testing.expect_value(t, sqlite_tasks_bench_reset(store, n, &seed, insert, current.id, children, kind == .delete_task_edge ? edge_id : 0, keyed), sql.OK) do return
 			rounds += 1
 		}
 		fmt.printf("SQLITE_TASKS,%v,%d,%d,%d\n", kind, n, rounds, elapsed)
 	}
 }
 
-sqlite_tasks_bench_primitive :: proc(store: ^db.Store, kind: SQLite_Tasks_Bench_Write, task: ^pr.Task) -> c.int {
+sqlite_tasks_bench_primitive :: proc(store: ^db.Store, kind: SQLite_Tasks_Bench_Write, task: ^pr.Task, replayed: ^bool = nil) -> c.int {
 	rc := db.begin(store)
 	if rc != sql.OK do return rc
 	defer if sql.get_autocommit(store.db) == 0 do db.rollback(store)
@@ -546,6 +592,12 @@ sqlite_tasks_bench_primitive :: proc(store: ^db.Store, kind: SQLite_Tasks_Bench_
 		rc = db.put_task(store, SQLITE_TASKS_BENCH_WORKSPACE, task)
 	case .create_task, .create_task_blocked:
 		rc, _ = db.create_task(store, SQLITE_TASKS_BENCH_WORKSPACE, task, "benchmark-user")
+	case .create_task_keyed, .create_task_replay:
+		when !COMPARE {
+			err: db.Create_Task_Error
+			rc, err = db.create_task(store, SQLITE_TASKS_BENCH_WORKSPACE, task, "benchmark-user", [16]byte{0 = 1}, replayed)
+			if rc == sql.OK && err != .None do return sql.MISUSE
+		}
 	case .remove_task:
 		rc = db.remove_task(store, SQLITE_TASKS_BENCH_WORKSPACE, 0, task.id)
 	case:
@@ -554,12 +606,25 @@ sqlite_tasks_bench_primitive :: proc(store: ^db.Store, kind: SQLite_Tasks_Bench_
 	return rc == sql.OK ? db.commit(store) : rc
 }
 
-sqlite_tasks_bench_reset :: proc(store: ^db.Store, n: int, seed: ^pr.Task, insert: bool, inserted_id: u64, children: int, edge_id: u64) -> c.int {
+sqlite_tasks_bench_reset :: proc(
+	store: ^db.Store,
+	n: int,
+	seed: ^pr.Task,
+	insert: bool,
+	inserted_id: u64,
+	children: int,
+	edge_id: u64,
+	keyed := false,
+) -> c.int {
 	workspace := SQLITE_TASKS_BENCH_WORKSPACE
 	if rc := db.begin(store); rc != sql.OK do return rc
 	defer if sql.get_autocommit(store.db) == 0 do db.rollback(store)
 	if insert {
 		if rc := db.remove_task(store, workspace, 0, inserted_id); rc != sql.OK do return rc
+		if keyed {
+			reset_sql :: `DELETE FROM operation_receipts WHERE workspace=CAST('bench' AS BLOB) AND principal=CAST('u:benchmark-user' AS BLOB)`
+			if rc := sql.exec(store.db, reset_sql, nil, nil, nil); rc != sql.OK do return rc
+		}
 	} else {
 		if rc := db.put_task(store, workspace, seed); rc != sql.OK do return rc
 	}
@@ -599,8 +664,20 @@ sqlite_tasks_bench_validate_write :: proc(
 ) -> bool {
 	correlation := u32(SQLITE_TASKS_BENCH_CORRELATION)
 	#partial switch kind {
-	case .put_insert, .put_replace, .remove_task, .create_task, .create_task_blocked:
+	case .put_insert, .put_replace, .remove_task, .create_task, .create_task_blocked, .create_task_keyed:
 		return true
+	case .delete_task_replay:
+		when !COMPARE {
+			expected: [16]byte
+			size := pr.serializeOperationReplay(.C_DeleteTask, id, correlation, expected[:])
+			return testing.expect(
+				t,
+				size == len(expected) &&
+				output.count == 1 &&
+				output.frames[0].audience == .Requester &&
+				string(output.frames[0].payload) == string(expected[:]),
+			)
+		}
 	case .delete_task, .delete_task_edge:
 		edges := kind == .delete_task_edge ? 1 : 0
 		if !testing.expect_value(t, output.count, edges + 2) do return false

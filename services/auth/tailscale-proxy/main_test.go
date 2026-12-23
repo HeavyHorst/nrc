@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -438,6 +439,13 @@ func TestHandleFeatures(t *testing.T) {
 			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 				t.Errorf("Cache-Control = %q, want no-store", got)
 			}
+			var wantScope []string
+			if test.wantStatus == http.StatusOK {
+				wantScope = []string{fmt.Sprintf("%x", sha256.Sum256([]byte(test.response.UserProfile.LoginName)))}
+			}
+			if got := rec.Result().Header.Values("X-NRC-Recovery-Scope"); !slices.Equal(got, wantScope) {
+				t.Errorf("recovery scope = %q, want %q", got, wantScope)
+			}
 			if test.wantBody != "" && rec.Body.String() != test.wantBody {
 				t.Errorf("body = %q, want %q", rec.Body.String(), test.wantBody)
 			}
@@ -542,6 +550,119 @@ func TestHandleUpload(t *testing.T) {
 				tt.checkResponse(t, rec)
 			}
 		})
+	}
+}
+
+type lostUploadResponse struct {
+	*httptest.ResponseRecorder
+	wrote bool
+}
+
+func (w *lostUploadResponse) Write([]byte) (int, error) {
+	w.wrote = true
+	return 0, io.ErrClosedPipe
+}
+
+func TestHandleUploadRetry(t *testing.T) {
+	old := fileStoragePath
+	fileStoragePath = t.TempDir()
+	t.Cleanup(func() { fileStoragePath = old })
+	data := bytes.Repeat([]byte("retry"), 100000)
+	id := generateFileID(data)
+	path := filepath.Join(fileStoragePath, id)
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "resume.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write(data)
+	form.Close()
+	post := func(w http.ResponseWriter, workspace string) {
+		r := httptest.NewRequest("POST", "/upload?workspace="+workspace, bytes.NewReader(body.Bytes()))
+		r.Header.Set("X-Tailscale-Login", "alice")
+		r.Header.Set("Content-Type", form.FormDataContentType())
+		handleUpload(w, r)
+	}
+	retry := func(workspace string) {
+		w := httptest.NewRecorder()
+		post(w, workspace)
+		var got UploadResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.FileID != id || got.URL != "/files/"+id || got.Size != int64(len(data)) || got.Filename != "resume.bin" {
+			t.Errorf("retry: %d %s", w.Code, w.Body)
+		}
+	}
+	private := searchFilesHandler("test-secret")
+	read := func(workspace string, want int) {
+		r := httptest.NewRequest("GET", "/files/"+id+"?workspace="+workspace, nil)
+		r.Header.Set("Authorization", "Bearer test-secret")
+		w := httptest.NewRecorder()
+		private.ServeHTTP(w, r)
+		if w.Code != want || (want == 200 && !bytes.Equal(w.Body.Bytes(), data)) {
+			t.Errorf("%s: got %d, %d bytes", workspace, w.Code, w.Body.Len())
+		}
+	}
+
+	lost := &lostUploadResponse{ResponseRecorder: httptest.NewRecorder()}
+	post(lost, "alice-private")
+	if !lost.wrote {
+		t.Fatal("no response attempted")
+	}
+	read("alice-private", 200)
+	read("team", 403)
+	stamp := time.Unix(123456789, 0)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { retry("alice-private") })
+		wg.Go(func() { retry("team") })
+		wg.Go(func() {
+			for range 4 {
+				read("alice-private", 200)
+			}
+		})
+	}
+	wg.Wait()
+	if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatalf("retry rewrote complete blob: %v %v", info, err)
+	}
+	read("team", 200)
+	read("bob-private", 403)
+
+	// A reader holding the legacy inode must not see the repair in place.
+	if err := os.WriteFile(path, data[:3], 0644); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	retry("team")
+	if got, err := io.ReadAll(legacy); err != nil || !bytes.Equal(got, data[:3]) {
+		t.Fatalf("old reader saw %d bytes: %v", len(got), err)
+	}
+	read("alice-private", 200)
+	read("team", 200)
+
+	// Force rename failure for a new grant without disturbing existing grants.
+	marker := fileWorkspaceMarker(id, "other")
+	if err := os.Mkdir(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	post(w, "other")
+	if w.Code != 500 {
+		t.Fatalf("grant failure: %d", w.Code)
+	}
+	read("alice-private", 200)
+	read("other", 403)
+	for _, dir := range []string{fileStoragePath, filepath.Dir(marker)} {
+		if files, err := filepath.Glob(filepath.Join(dir, ".upload-*")); err != nil || len(files) != 0 {
+			t.Fatalf("staging leftovers: %v %v", files, err)
+		}
 	}
 }
 

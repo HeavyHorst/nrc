@@ -727,6 +727,7 @@ test_executor_create_task_atomic_history_order_and_reopen :: proc(t: ^testing.T)
 
 	// Fail after task, attachment and BOTH floors have been written. The next
 	// successful create must reuse the uncommitted ID and column position.
+	request.operation_id[15] = 77
 	testing.expect_value(t, execute(&store, "CREATE TRIGGER fail_history BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT,'fixture'); END"), sql.OK)
 	testing.expect(t, submit(p, request))
 	job = await_completion(p)
@@ -736,11 +737,31 @@ test_executor_create_task_atomic_history_order_and_reopen :: proc(t: ^testing.T)
 	testing.expect(t, count_rc == sql.OK && count == 4)
 	count, count_rc = scalar(&store, "SELECT count(*) FROM task_attachments")
 	testing.expect(t, count_rc == sql.OK && count == 1)
+	count, count_rc = scalar(&store, "SELECT count(*) FROM operation_receipts")
+	testing.expect(t, count_rc == sql.OK && count == 0)
 	testing.expect_value(t, execute(&store, "DROP TRIGGER fail_history"), sql.OK)
 	testing.expect(t, submit(p, request))
 	job = await_completion(p)
 	testing.expect(t, job.result.status == sql.OK && job.result.task.id == 101 && job.result.task.order_index == 11)
+	testing.expect(t, !job.result.replayed)
 	release_completion(p, job)
+	request.task.created_at, request.task.updated_at = 991, 991
+	request.request_id = 78
+	request.task.created_by = transmute([]byte)string("bob")
+	attachments[0].uploaded_at = 932
+	testing.expect(t, submit(p, request))
+	job = await_completion(p)
+	testing.expect(t, job.result.status == sql.OK && job.result.replayed && job.result.task.id == 101)
+	testing.expect(t, job.result.task.order_index == 11 && job.result.task.created_at == 173 && job.result.task.updated_at == 173)
+	testing.expect(t, string(job.result.task.created_by) == "alice" && job.result.task.attachments[0].uploaded_at == 0)
+	release_completion(p, job)
+	request.task.created_by = transmute([]byte)string("alice")
+	attachments[0].size += 1
+	testing.expect(t, submit(p, request))
+	job = await_completion(p)
+	testing.expect(t, job.result.status == sql.CONSTRAINT && job.result.create_error == .Operation_Conflict && !job.result.found)
+	release_completion(p, job)
+	attachments[0].size -= 1
 	count, count_rc = scalar(
 		&store,
 		`SELECT count(*) FROM history WHERE
@@ -756,6 +777,7 @@ test_executor_create_task_atomic_history_order_and_reopen :: proc(t: ^testing.T)
 	job = await_completion(p)
 	testing.expect(t, job.result.status == sql.OK && job.result.task.id == 102 && job.result.task.order_index == max(u16))
 	release_completion(p, job)
+	request.operation_id = {}
 	count, count_rc = scalar(&store, "SELECT count(*) FROM history WHERE json_extract(body,'$.actorId')='service:alice'")
 	testing.expect(t, count_rc == sql.OK && count == 1)
 	testing.expect(t, submit(p, request))
@@ -778,6 +800,19 @@ test_executor_create_task_atomic_history_order_and_reopen :: proc(t: ^testing.T)
 	defer destroy_task(&persisted)
 	testing.expect(t, read_rc == sql.OK && found && persisted.order_index == 11 && string(persisted.title) == "  Created  ")
 	testing.expect_value(t, len(persisted.attachments), 1)
+
+	// A late retry still acknowledges the original creation after deletion.
+	testing.expect_value(t, begin(&store), sql.OK)
+	testing.expect_value(t, remove_task(&store, "w", 0, 101), sql.OK)
+	testing.expect_value(t, commit(&store), sql.OK)
+	request.subject = "subject-1"
+	request.operation_id[15] = 77
+	testing.expect(t, submit(p, request))
+	job = await_completion(p)
+	testing.expect(t, job.result.status == sql.OK && job.result.replayed && job.result.task.id == 101)
+	release_completion(p, job)
+	count, count_rc = scalar(&store, "SELECT count(*) FROM tasks")
+	testing.expect(t, count_rc == sql.OK && count == 5)
 }
 
 // A missed wake fails in finite time instead of hanging the test suite.

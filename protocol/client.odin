@@ -161,6 +161,7 @@ serializePingRequest :: proc(timestamp: i64, buf: []byte) -> int {
 
 getSizeCreateTaskRequest :: proc(req: CreateTaskRequest) -> int {
 	size := 2 + 8 + 2 + len(req.title) + 2 + len(req.description) + 1 + 1 + 2 + len(req.external_ref) + 8 + 2 + 1 + 4 + 2 + len(req.project)
+	if req.operation_id != ([16]byte{}) do size += len(req.operation_id)
 	for att in req.attachments {
 		size += 2 + len(att.file_id) + 2 + len(att.filename) + 8 + 2 + len(att.mime_type) + 8
 	}
@@ -217,6 +218,9 @@ serializeCreateTaskRequest :: proc(req: CreateTaskRequest, buf: []byte) -> int {
 	endian.put_u32(buf[offset:], .Big, req.correlation_id); offset += 4
 	endian.put_u16(buf[offset:], .Big, u16(len(req.project))); offset += 2
 	copy(buf[offset:], req.project); offset += len(req.project)
+	if req.operation_id != ([16]byte{}) {
+		for value, i in req.operation_id do buf[offset + i] = value
+	}
 
 	return total_size
 }

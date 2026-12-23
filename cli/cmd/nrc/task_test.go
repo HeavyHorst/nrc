@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -252,6 +253,61 @@ func TestToOutputTasksIncludesAttachmentURLs(t *testing.T) {
 	attachment := got[0].Attachments[0]
 	if attachment.FileID != "att_one" || attachment.URL != "https://files.example/files/att_one?filename=report+1.pdf" {
 		t.Fatalf("attachment = %#v, want metadata and download URL", attachment)
+	}
+}
+
+func TestCreateTaskConflictCLI(t *testing.T) {
+	const conflict = "CreateTask operation ID already used with different data"
+	var requests atomic.Uint32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer ws.Close()
+		for {
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			if len(data) < 2 || binary.BigEndian.Uint16(data) != protocol.C_CreateTask {
+				t.Errorf("unexpected request %x", data)
+				return
+			}
+			// Standalone uses 0, batch starts at 1. Send a stale reply for its second create.
+			correlation := requests.Add(1) - 1
+			if correlation == 2 {
+				correlation = 1
+			}
+			wire := make([]byte, 15) // opcode, workspace, failure, zero tasks, error length
+			binary.BigEndian.PutUint16(wire, protocol.S_TaskListResponse)
+			binary.BigEndian.PutUint16(wire[13:], uint16(len(conflict)))
+			wire = binary.BigEndian.AppendUint32(append(wire, conflict...), correlation)
+			if err := ws.WriteMessage(websocket.BinaryMessage, wire); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	dir, run := commandCLI(t, "task", "ws"+strings.TrimPrefix(server.URL, "http"))
+	data := run("", "server_error", "create", "x", "--operation-id", "00000000000000000000000000000001")
+	if !bytes.Contains(data, []byte(conflict)) || !bytes.Contains(data, []byte(`"retryable":false`)) {
+		t.Fatalf("standalone conflict: %s", data)
+	}
+	cmd := exec.Command(filepath.Join(dir, "nrc"), "batch", "apply")
+	cmd.Stdin = strings.NewReader(`{"operations":[{"op":"task.create","title":"x"},{"op":"task.create","title":"y"}]}`)
+	data, err := cmd.CombinedOutput()
+	var result batchEnvelope
+	if err == nil || json.Unmarshal(data, &result) != nil || len(result.Results) != 2 || requests.Load() != 3 {
+		t.Fatalf("batch: %s, %v, requests=%d", data, err, requests.Load())
+	}
+	if e := result.Results[0].Error; e == nil || e.Code != "server_error" || e.Retryable || !strings.Contains(e.Message, conflict) {
+		t.Fatalf("batch conflict: %s", data)
+	}
+	if e := result.Results[1].Error; e == nil || e.Code != "unexpected_response" {
+		t.Fatalf("mismatched correlation: %s", data)
 	}
 }
 

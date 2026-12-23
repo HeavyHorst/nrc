@@ -31,12 +31,25 @@ func TestSecureWebSocket(t *testing.T) {
 }
 
 func TestSessionRetriesOnlyExplicitDatabaseOverload(t *testing.T) {
-	for _, code := range []string{protocol.DBConnectionOverloaded, protocol.DBWorkerOverloaded} {
-		t.Run(code, func(t *testing.T) {
+	for _, name := range []string{protocol.DBConnectionOverloaded, protocol.DBWorkerOverloaded, "wrapped-asset"} {
+		t.Run(name, func(t *testing.T) {
+			code := name
 			correlation := uint32(73)
 			request := &protocol.Message{Opcode: protocol.C_ListTaskSlices, Data: protocol.EncodeListTaskSlices(0, protocol.SliceQuery{Project: "project-after-correlation", Limit: 10}, correlation)}
+			if name == "wrapped-asset" {
+				code = protocol.DBWorkerOverloaded
+				body, err := protocol.EncodeCreateAssetWithParentVersionAndCorrelation(0, protocol.AssetTypeComment, protocol.ParentTypeAsset, 9, "preview", "body", nil, 123, correlation)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request = &protocol.Message{Opcode: protocol.C_CreateAsset, Data: body}
+			}
 			if code == protocol.DBConnectionOverloaded {
-				request = &protocol.Message{Opcode: protocol.C_CreateTask, Data: protocol.EncodeTaskCreateFullWithCorrelation(0, "synthetic", "body", 1, "project-after-correlation", nil, correlation)}
+				body, err := protocol.EncodeTaskCreateWithOperationID(0, "synthetic", "body", 1, "project-after-correlation", nil, correlation, [16]byte{15: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				request = &protocol.Message{Opcode: protocol.C_CreateTask, Data: body}
 			}
 			upgrader := websocket.Upgrader{}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +68,9 @@ func TestSessionRetriesOnlyExplicitDatabaseOverload(t *testing.T) {
 					}
 					if i == 0 {
 						first = data
+						if request.Opcode == protocol.C_CreateAsset && (len(data) < 20 || binary.BigEndian.Uint16(data) != protocol.C_Operation || bytes.Equal(data[2:18], make([]byte, 16)) || binary.BigEndian.Uint16(data[18:]) != request.Opcode || !bytes.Equal(data[20:], request.Data)) {
+							t.Errorf("invalid wrapped asset request: %x", data)
+						}
 					} else if !bytes.Equal(first, data) {
 						t.Error("retry changed request bytes")
 					}

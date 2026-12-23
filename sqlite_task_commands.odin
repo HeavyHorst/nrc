@@ -10,6 +10,10 @@ import db "workspace_db"
 
 sqlite_command_error :: proc(output: ^db.Command_Output, opcode: pr.Opcode, correlation: u32, text: string) -> c.int {
 	if opcode == .C_DeleteTask do return sqlite_task_command_error(output, correlation, text)
+	return sqlite_error_response(output, opcode, correlation, text)
+}
+
+sqlite_error_response :: proc(output: ^db.Command_Output, opcode: pr.Opcode, correlation: u32, text: string) -> c.int {
 	msg := pr.ErrorResponse {
 		origin_opcode  = opcode,
 		error_msg      = transmute([]byte)text,
@@ -177,6 +181,11 @@ sqlite_unblock_tasks :: proc(store: ^db.Store, request: ^db.Request, completed: 
 
 sqlite_execute_command :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if request.chronicle_access & pr.CHRONICLE_ACCESS_SERVICE != 0 && request.opcode != .C_Chronicle do return sql.CONSTRAINT
+	if request.operation_id != ([16]byte{}) do return sqlite_execute_operation(store, request, output)
+	return sqlite_dispatch_command(store, request, output)
+}
+
+sqlite_dispatch_command :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	if request.operation == .Monitor_Maintenance do return sqlite_monitor_maintenance(store, request, output)
 	if request.opcode == .C_Chronicle do return sqlite_execute_chronicle(store, request, output)
 	if request.opcode == .C_Review do return sqlite_execute_review(store, request, output)
@@ -290,6 +299,7 @@ sqlite_update_or_move_task :: proc(store: ^db.Store, request: ^db.Request, outpu
 	if next.status == .Done && old.status != .Done {
 		if rc = sqlite_unblock_tasks(store, request, &next, output); rc != sql.OK do return rc
 	}
+	output.entity_id = next.id
 	for audience in ([?]db.Command_Audience{.Requester, .Other_Subscribers}) {
 		corr := audience == .Requester ? correlation : 0
 		if request.opcode == .C_UpdateTask {
@@ -312,10 +322,11 @@ sqlite_update_or_move_task :: proc(store: ^db.Store, request: ^db.Request, outpu
 	return sql.OK
 }
 
-worker_db_submit_command :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: []byte, correlation: u32) {
+worker_db_submit_command :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: []byte, correlation: u32, operation_id := [16]byte{}) {
 	if !c.authenticated {worker_db_command_error(c, opcode, correlation, "Access denied"); return}
 	request := db.Request {
 		operation = .Command,
+		operation_id = operation_id,
 		shard     = int(shard_for_workspace(transmute([]byte)c.workspace_id)),
 		opcode    = opcode,
 		body      = body,

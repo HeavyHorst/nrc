@@ -238,7 +238,8 @@ submit_monitor_request :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: []by
 	worker_db_submit_command(c, opcode, body, correlation)
 }
 
-process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_authorized := false) {
+process_protocol_payload :: proc(c: ^NRC_Connection, payload: []byte, dm_authorized := false) {
+	frame_data := payload
 	if len(frame_data) < 2 {
 		log.errorf("[T%d] Protocol payload too short (%d bytes) from %v", td.thread_index, len(frame_data), c.sock)
 		send_error_response(c, pr.Opcode(0xFFFF), "Protocol payload too short")
@@ -251,6 +252,16 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 		return
 	}
 	opcode := pr.get_opcode(frame_data)
+	operation_id: [16]byte
+	if opcode == .C_Operation {
+		err: pr.ProtocolParseError
+		operation_id, frame_data, err = pr.parseOperation(frame_data[2:])
+		if err != nil {
+			send_error_response(c, opcode, "Invalid operation envelope")
+			return
+		}
+		opcode = pr.get_opcode(frame_data)
+	}
 	if !chronicle_service_opcode_allowed(c.chronicle_access, opcode) {
 		send_error_response(c, opcode, "Chronicle service connection is restricted")
 		return
@@ -384,7 +395,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 		attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 		req, parse_err := pr.parseUpdateTaskRequest(frame_data[2:], attachments[:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse UpdateTaskRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_UpdateTask, "Failed to parse request")
@@ -392,7 +403,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 	case .C_DeleteTask:
 		req, parse_err := pr.parseDeleteTaskRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse DeleteTaskRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_DeleteTask, "Failed to parse request")
@@ -400,7 +411,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 	case .C_MoveTask:
 		req, parse_err := pr.parseMoveTaskRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse MoveTaskRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_MoveTask, "Failed to parse request")
@@ -447,7 +458,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 					return
 				}
 			}
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse ApplyTransactionRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_ApplyTransaction, "Failed to parse request")
@@ -528,7 +539,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 		attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 		req, parse_err := pr.parseCreateAssetRequestWithAttachments(frame_data[2:], attachments[:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse CreateAssetRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_CreateAsset, "Failed to parse request")
@@ -537,7 +548,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 		attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 		req, parse_err := pr.parseUpdateAssetRequestWithAttachments(frame_data[2:], attachments[:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse UpdateAssetRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_UpdateAsset, "Failed to parse request")
@@ -545,7 +556,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 	case .C_DeleteAsset:
 		req, parse_err := pr.parseDeleteAssetRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse DeleteAssetRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_DeleteAsset, "Failed to parse request")
@@ -610,7 +621,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 	case .C_CreateEdge:
 		req, parse_err := pr.parseCreateEdgeRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse CreateEdgeRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_CreateEdge, "Failed to parse request")
@@ -618,7 +629,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, frame_data: []byte, dm_auth
 	case .C_DeleteEdge:
 		req, parse_err := pr.parseDeleteEdgeRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
 		} else {
 			log.errorf("[T%d] Failed to parse DeleteEdgeRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_DeleteEdge, "Failed to parse request")

@@ -35,6 +35,57 @@ Rooms and DMs are chat-only. All stored work belongs to the configured workspace
 Changing chat rooms does not change the tasks, notes or other records you see.
 Use `--room` only for chat commands, not for data or graph commands.
 
+## Retrying writes
+
+The CLI generates a fresh operation ID for each task, asset (including comments),
+edge or transaction write. It reuses the same bytes when the server explicitly
+refuses a request due to database overload. It does not retry a lost connection.
+
+To repeat a write after a lost response, supply `--operation-id` **on the first
+attempt** and save it with the exact request. Use 32 hexadecimal digits, not all
+zero. Generate a new ID for each distinct write. For example:
+
+```sh
+id=$(openssl rand -hex 16)
+nrc asset create 'Reviewed' 'Looks good' --type comment --parent-type task --parent-id 42 --operation-id "$id"
+# If the response is lost, repeat the command without regenerating id.
+```
+
+`task move 42 done` appends the task to the destination column. Like `task update`,
+`task delete`, asset and edge writes, it accepts `--operation-id`. Check command
+help for other supported commands. A replay receipt reports `operation: "committed"`,
+the original `id` and `details.replayed: true`, without a record snapshot. Read
+the record separately for current data. Task creation and atomic transactions
+keep their usual response formats.
+
+For `nrc batch apply --atomic`, pass one `--operation-id` or one top-level JSON
+`operation_id`, never both. Do not put IDs on individual atomic operations.
+For sequential `nrc batch apply`, put a separate `operation_id` on each operation
+you may repeat. Keep their order unchanged. A `parent_ref`, `source_ref` or
+`target_ref` can refer to an earlier successful create, including a replay:
+
+```json
+{"operations":[
+  {"op":"task.create","title":"Review","ref":"work","operation_id":"3870994a222b4645b54e4bcb78e84fa1"},
+  {"op":"asset.create","asset_type":1,"parent_type":"task","parent_ref":"work","content":"Reviewed","operation_id":"2cd4bdea8f0b41b39096b0948acbd013"}
+]}
+```
+
+Sequential `asset.update` patches `preview`, `content` or both in a single-operation
+transaction. It preserves omitted fields and attachments and accepts `if_updated_at`.
+Use this batch operation to edit an attached record. The standalone `nrc asset update`
+command replaces the full record content, clears its attachments and writes an
+empty payload if you omit it.
+
+Omit `operation_id` to generate a fresh ID; `null` is invalid at either level.
+Sequential `task.move` takes `id` and
+`status`. Successful replay results contain the original `id` but no `resource`.
+Only repeat identical requests: uploads, relative dates, preflight reads and
+automatically filled versions can change the request or stop it before sending.
+An operation ID does not deduplicate a separate file upload. Inspect current
+state before retrying those commands. Never switch to a new ID just because an
+earlier write's outcome is unknown.
+
 ## Shared customer projects
 
 `nrc project` operates on the same records as **Meine Projekte** in the customer portal. Projects are separate from internal slices, tasks and tickets. A staff user creates a project for a company, then grants access to individual portal accounts from that company. `project directory` lists colleagues who have opened the project's workspace project register. `staff-add` names a colleague for a project; `staff-remove` withdraws that nomination. Use a key from `project assignees` to assign a task to a named colleague or an active portal member. Assignment grants no access.

@@ -133,6 +133,7 @@ const RESPONSE_KINDS = {
   182: "review",
   184: "incident_page",
   185: "customer_project",
+  186: "operation_replay",
 };
 
 test('every browser dispatch case that consumes a response has a corpus decoder', () => {
@@ -153,6 +154,16 @@ test('every browser dispatch case that consumes a response has a corpus decoder'
     handled.add(opcode);
   }
   assert.deepEqual(handled, new Set(SUPPORTED_OPCODES));
+});
+
+test('operation replay preserves the original request opcode, uint64 ID and unsigned correlation', () => {
+  const seed = readSeed('response_operation_replay.hex');
+  const frame = decodeServerFrame(viewOf(seed));
+  assert.equal(frame.originOpcode, 30);
+  assert.equal(frame.entityId, 9007199254740993n);
+  assert.equal(frame.correlationId, 0xfedcba98);
+  seed.writeUInt16BE(27, 2);
+  assert.throws(() => decodeServerFrame(viewOf(seed)), isProtocolError);
 });
 
 test('customer project preserves the unsigned correlation, task ID and UTF-8 title', () => {

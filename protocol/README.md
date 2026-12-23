@@ -124,8 +124,8 @@ its own cursor and the client asks for the next one when it needs it.
 invalid before any payload parsing happens, so a new opcode must be added to both
 the enum and the range check in `protocol/protocol.odin`.
 
-- Client to server: `1-3`, `8`, `16-80`
-- Server to client: `100`, `102-111`, `121-127`, `130-147`, `150-185`
+- Client to server: `1-3`, `8`, `16-81`
+- Server to client: `100`, `102-111`, `121-127`, `130-147`, `150-186`
 
 ### Client to Server
 
@@ -189,6 +189,7 @@ the enum and the range check in `protocol/protocol.odin`.
 | 78 | `C_PortalAccount` | Private portal account command; JSON with trailing correlation |
 | 79 | `C_ListIncidents` | Workspace incident history, with firing incidents first |
 | 80 | `C_CustomerProject` | Customer projects, membership and shared tasks; JSON followed by correlation u32 |
+| 81 | `C_Operation` | Optional operation ID followed by a complete mutation request |
 
 The staff-only `attention` and `calendar` operations return pages in `work`. Each row includes both `project_id` and the project-local task `id`. Attention resolves the authenticated subject to a current project nomination. `last_comment` is the latest comment by someone else; consumers compare it with their own read cursor, including for completed tasks. Calendar takes ISO dates `start_day` (inclusive) and `end_day` (exclusive) and returns open deadlines as civil dates. Pass an opaque nonempty `cursor` back with the same operation and range.
 
@@ -302,6 +303,7 @@ them.
 | 183 | `S_PortalAccount` | Private portal account result; correlation u32 followed by JSON ([operations](../docs/TICKETS.md#portal-account-administration)) |
 | 184 | `S_IncidentPage` | Correlation u32 followed by bounded version-1 incident-history JSON |
 | 185 | `S_CustomerProject` | Correlation u32 followed by customer project result JSON |
+| 186 | `S_OperationReplay` | Replay receipt for a wrapped mutation other than a transaction |
 
 #### Assets
 
@@ -460,13 +462,64 @@ pages forwards. `Limit` is bounded by `MAX_MESSAGE_PAGE_COUNT`.
 ```
 Each message is `[ConversationID: 8 bytes] [Seq: 8 bytes] [ClientMessageID: 16 bytes] [AuthorUsernameLength: 2 bytes] [AuthorUsername: variable] [Timestamp: 8 bytes] [ContentType: 1 byte] [ContentLength: 2 bytes] [Content: variable]`.
 
+### Optional operation IDs
+
+```
+C_Operation:       [81: u16] [OperationID: 16 bytes] [OriginalOpcode: u16] [OriginalBody: variable]
+S_OperationReplay: [186: u16] [OriginalOpcode: u16] [EntityID: u64] [CorrelationID: u32]
+```
+
+Wrap only task updates, deletes and moves (21–23), transactions (27), asset
+creates, updates and deletes (30–32), and edge creates and deletes (40–41).
+`C_CreateTask` (20) keeps its own suffix. The 131072-byte limit includes both
+opcodes and the ID. The original body stays unchanged, including its correlation.
+Use a fresh opaque 16-byte ID per logical operation, never all zeros. Reuse it
+on retries with the retry's correlation in the inner request.
+
+The first reply and error responses use the original request's formats. On
+replay, a transaction returns its original `S_TransactionResult` with the new
+correlation. Other operations return only `S_OperationReplay` with the retry's
+correlation. The receipt contains no record data. A replay confirms a past
+commit, even if the record has since changed or been deleted. Read the current
+record before showing its contents. A conflicting opcode or body returns
+`S_ErrorResponse` for the original inner opcode, including for task deletes.
+Uncommitted attempts do not reserve the ID. The server ignores upload timestamps
+on repeated single writes but compares the file IDs and other attachment data.
+Ticket writes with a portal proof must use their original unwrapped format.
+
+Go's `EncodeOperation(opcode, body, id)` returns the body after opcode 81.
+`DecodeOperationReplay` takes the body after 186 and returns `Opcode`, `EntityID`
+and `CorrelationID`. In JavaScript, `NRCFrames.encodeOperation(packet, operationId)`
+takes and returns complete `ArrayBuffer` packets. Pass the ID as a `Uint8Array`.
+`decodeServerFrame` returns `kind: 'operation_replay'`, `originOpcode`, `entityId`
+(`BigInt`) and `correlationId` for 186.
+
 ### Tasks
 
 #### C_CreateTask (Client → Server)
 ```
-[ConversationID: 8 bytes] [TitleLength: 2 bytes] [Title: variable] [DescriptionLength: 2 bytes] [Description: variable] [Priority: 1 byte] [Color: 1 byte] [ExternalRefLength: 2 bytes] [ExternalRef: variable] [DueAt: 8 bytes] [AttachmentCount: 2 bytes] [Attachments: variable] [Status: 1 byte (optional, default 0)] [ProjectLength: 2 bytes] [Project: variable] [CorrelationID: 4 bytes]
+[ConversationID: 8 bytes] [TitleLength: 2 bytes] [Title: variable] [DescriptionLength: 2 bytes] [Description: variable] [Priority: 1 byte] [Color: 1 byte] [ExternalRefLength: 2 bytes] [ExternalRef: variable] [DueAt: 8 bytes] [AttachmentCount: 2 bytes] [Attachments: variable] [Status: 1 byte] [CorrelationID: 4 bytes] [ProjectLength: 2 bytes] [Project: variable] [OperationID: 16 bytes, optional]
 ```
-Note: Status field is optional for backward compatibility. Default is Backlog (0). Use Status=4 to create notes.
+Use status 0 for Backlog or 4 for notes. Legacy requests end after the project
+or immediately after `CorrelationID`. To send an `OperationID`, include
+`ProjectLength` even for an empty project (two zero bytes), then append exactly
+16 opaque bytes after the project. An all-zero ID or any other nonempty suffix
+length is invalid. An all-zero Odin `operation_id` omits the suffix.
+
+Generate a fresh ID per logical create and reuse it for retries of that create.
+`CorrelationID` still identifies the request/response exchange. Go callers opt
+in with `EncodeTaskCreateWithOperationID`. The CLI generates IDs by default;
+to repeat a create across invocations, supply the same 32 hexadecimal digits
+with `nrc task create --operation-id` or `operation_id` on a sequential batch
+`task.create`. Atomic batches use `C_ApplyTransaction`, not `C_CreateTask`.
+
+The server scopes each ID to the workspace and authenticated subject, or to
+the service username when there is no subject. A retry returns the original
+`S_TaskCreated` with the new correlation and no second broadcast. The original
+creator and upload times survive a rename or re-upload of the same files.
+Changing the task or attachment content under that ID returns a conflict.
+The receipt survives deletion, so the ACK does not imply the task still exists.
+Upgrade the server before sending operation IDs from new clients.
 
 #### C_UpdateTask (Client → Server)
 ```

@@ -11,7 +11,10 @@
 
   const encoder = new TextEncoder();
 
-  function encodeCreateTask(convId, title, description, priority, color, externalRef, dueAt, attachments, status, correlationId, project) {
+  function encodeCreateTask(convId, title, description, priority, color, externalRef, dueAt, attachments, status, correlationId, project, operationId) {
+    if (operationId !== undefined && (!(operationId instanceof Uint8Array) || operationId.length !== 16 || !operationId.some(byte => byte !== 0))) {
+      throw new TypeError("CreateTask operationId must be a nonzero 16-byte Uint8Array");
+    }
     const titleBytes = encoder.encode(title);
     const descBytes = encoder.encode(description);
     const extRefBytes = encoder.encode(externalRef);
@@ -33,7 +36,7 @@
     }
 
     // Calculate buffer size
-    // Opcode(2) + conv_id(8) + title_len(2) + title + desc_len(2) + desc + priority(1) + color(1) + ext_ref_len(2) + ext_ref + due_at(8) + att_count(2) + status(1) + correlation_id(4) + project_len(2) + project
+    // Opcode(2) + conv_id(8) + title_len(2) + title + desc_len(2) + desc + priority(1) + color(1) + ext_ref_len(2) + ext_ref + due_at(8) + att_count(2) + status(1) + correlation_id(4) + project_len(2) + project + optional operation_id(16)
     let bufferSize =
       2 +
       8 +
@@ -50,7 +53,8 @@
       1 +
       4 +
       2 +
-      projectBytes.length;
+      projectBytes.length +
+      (operationId?.length ?? 0);
 
     // Add attachment sizes
     for (const att of encodedAttachments) {
@@ -138,6 +142,7 @@
     offset += 2;
     new Uint8Array(buffer, offset, projectBytes.length).set(projectBytes);
     offset += projectBytes.length;
+    if (operationId) new Uint8Array(buffer, offset).set(operationId);
     return buffer;
   }
 

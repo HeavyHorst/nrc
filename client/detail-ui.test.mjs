@@ -9,7 +9,8 @@ const source = fs.readFileSync(path.resolve("client/detail-ui.js"), "utf8");
 function loadDetailUI(maxCommentBytes = 5, parseMarkdown = null, coarsePointer = false) {
   const window = { NRCAssets: { MAX_PAYLOAD_LENGTH: maxCommentBytes }, matchMedia: () => ({ matches: coarsePointer }) };
   if (parseMarkdown) window.parseMarkdown = parseMarkdown;
-  vm.runInNewContext(source, { window, TextEncoder }, { filename: "detail-ui.js" });
+  vm.runInNewContext(source, { window, TextEncoder, Uint8Array, crypto, setTimeout, clearTimeout,
+    currentWorkspaceId: "workspace", myNickname: "tester" }, { filename: "detail-ui.js" });
   return window.NRCDetailUI;
 }
 
@@ -342,7 +343,7 @@ test("composer displays its byte limit and submits valid text", () => {
     root: dom.root,
     inputId: "commentInput",
     sendId: "commentSend",
-    onSubmit: (text) => submitted.push(text),
+    onSubmit: (text, options) => { submitted.push(text); options.onSuccess(); return 1; },
     onDelete() {},
   });
 
@@ -361,6 +362,48 @@ test("composer displays its byte limit and submits valid text", () => {
   assert.deepEqual(submitted, ["hello"]);
   assert.equal(dom.input.value, "");
   assert.equal(dom.byteCount.hidden, true, "sending hides the counter again");
+});
+
+test("comment retry belongs to its parent and an old acknowledgement never clears a new draft", () => {
+  const ui = loadDetailUI(4096), requests = [];
+  const bind = parentId => {
+    const dom = makeMessagesDom();
+    dom.input.value = ui.commentDraft("commentInput", parentId);
+    ui.bindMessagesArea({ root: dom.root, inputId: "commentInput", sendId: "commentSend", parentId,
+      onSubmit(text, options) { requests.push({ parentId, text, ...options }); return requests.length === 1 ? undefined : requests.length; },
+    });
+    return dom;
+  };
+  let dom = bind(7n);
+  dom.input.value = "same";
+  dom.send.onclick();
+  assert.equal(dom.input.value, "same");
+  assert.equal(dom.send.textContent, "RETRY");
+  assert.equal(bind(8n).input.value, "");
+  dom = bind(7n);
+  assert.equal(dom.input.value, "same");
+  dom.send.onclick();
+  dom.send.onclick();
+  assert.equal(dom.send.disabled, true);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].operationId, requests[0].operationId);
+  requests[1].onError({ message: "Disconnected" });
+  dom = bind(7n);
+  assert.equal(requests.length, 2);
+  dom.send.onclick();
+  assert.deepEqual(requests[2].operationId, requests[1].operationId);
+  dom.input.value = "next";
+  dom.input.oninput();
+  requests[2].onSuccess();
+  assert.equal(dom.input.value, "next");
+  dom.send.onclick();
+  assert.notDeepEqual(requests[3].operationId, requests[2].operationId);
+  requests[3].onSuccess();
+  assert.equal(dom.input.value, "");
+  dom.input.value = "next";
+  dom.send.onclick();
+  assert.notDeepEqual(requests[4].operationId, requests[3].operationId);
+  requests[4].onSuccess();
 });
 
 test("state changes report the draft so a re-render can restore it", () => {
@@ -415,7 +458,7 @@ for (const coarsePointer of [false, true]) test(`comment shortcuts match chat (t
     root: dom.root,
     inputId: "commentInput",
     sendId: "commentSend",
-    onSubmit: (text) => submitted.push(text),
+    onSubmit: (text, options) => { submitted.push(text); options.onSuccess(); return 1; },
     onDelete() {},
   });
 

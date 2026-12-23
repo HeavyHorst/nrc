@@ -290,7 +290,7 @@
   }
 
   function isOpen() { return typeof ws !== "undefined" && ws?.readyState === WebSocket.OPEN; }
-  function linkExisting(room, sourceType, sourceId, fileId, done, isCancelled = () => false) {
+  function linkExisting(room, sourceType, sourceId, fileId, done, isCancelled = () => false, operationId) {
     if (isCancelled()) return done(null);
     if (!isOpen()) return done(new Error("WebSocket is not connected"));
     // Always reconcile before creating: the previous acknowledgement may have
@@ -306,7 +306,7 @@
         edge.sourceType === sourceType && edge.sourceId === sourceId &&
         edge.targetType === 1 && edge.targetId === fileId && edge.relation === 2);
       if (existing) return done(null);
-      sendAcknowledged(options => window.NRCEdges.sendCreateEdge(room, sourceType, sourceId, 1, fileId, 2, options),
+      sendAcknowledged(options => window.NRCEdges.sendCreateEdge(room, sourceType, sourceId, 1, fileId, 2, { ...options, operationId }),
         () => done(null), e => done(Object.assign(new Error(e?.message || "Link failed"), e)));
     }, e => done(Object.assign(new Error(e.message || "Cannot reconcile links"), e)));
     reconcile();
@@ -314,8 +314,14 @@
 
   function openUpload(state) {
     const room = BigInt(state.entity.convId), sourceId = entityId(state.entity, state.sourceType);
-    const view = modal("UPLOAD FILE"); let writing = false, createdId = null, createUnknown = false;
+    const recovery = window.NRCRecovery;
+    const journalKey = () => recovery.key("file", String(room), state.sourceType, String(sourceId));
+    const key = journalKey();
+    let pending = recovery.read(key);
+    let transfer;
+    const view = modal("UPLOAD FILE"); let writing = false, createdId = null;
     view.canClose = () => {
+      if (transfer) { transfer.abort(); return false; }
       if (writing) return false;
       if (createdId) notify(`FILE #${createdId} WAS RETAINED. USE LINK EXISTING TO ASSIGN IT.`);
       return true;
@@ -327,40 +333,90 @@
     submit.setAttribute("form", form.id);
     view.actions.prepend(submit);
     view.box.append(form); const status = form.querySelector(".file-assets-write-status");
+    if (recovery.unavailable()) {
+      status.textContent = "CANNOT CHECK PENDING UPLOADS. RELOAD TO VERIFY YOUR ACCOUNT BEFORE UPLOADING.";
+      submit.disabled = true;
+      form.onsubmit = event => event.preventDefault();
+      return;
+    }
+    const discard = button("FORGET RETRY", () => {
+      if (writing) return;
+      recovery.clear(key, pending);
+      closeModal(view.root);
+      notify("RETRY REMOVED. CHECK LINK EXISTING FOR A FILE ALREADY CREATED.");
+    }, "btn btn--ghost");
+    view.actions.append(discard);
+    const update = () => {
+      submit.disabled = writing;
+      discard.hidden = !pending || writing;
+      for (const input of form.querySelectorAll("input, textarea")) input.disabled = writing || !!pending;
+    };
+    update();
+    if (pending) {
+      try {
+        const data = JSON.parse(pending.payload);
+        if (data.type !== "file" || !recovery.validId(pending.create) || !recovery.validId(pending.link) ||
+            !/^att_[0-9a-f]{32}$/.test(pending.attachment.fileId)) throw new Error();
+        for (const field of ["title", "category", "description"]) form.elements[field].value = data[field];
+        form.elements.tags.value = data.tags.join(", ");
+        form.elements.file.parentElement.textContent = `FILE: ${pending.attachment.filename}`;
+        submit.textContent = "RESUME";
+        status.textContent = "FILE UPLOADED. RESUME TO CONFIRM THE RECORD AND LINK WITHOUT UPLOADING AGAIN.";
+      } catch {
+        status.textContent = "CANNOT READ SAVED UPLOAD. CHECK LINK EXISTING BEFORE STARTING OVER.";
+        submit.disabled = true;
+        return;
+      }
+    }
+    const fail = message => { writing = false; update(); status.textContent = message; };
+    function link(socket) {
+      status.textContent = `FILE #${createdId} CREATED; LINKING…`;
+      const stale = () => ws !== socket || key !== journalKey();
+      linkExisting(room, state.sourceType, sourceId, createdId, err => {
+        if (stale()) return fail("CONNECTION CHANGED. REOPEN THE UPLOAD TO RESUME.");
+        if (err) return fail(`FILE #${createdId} EXISTS; LINK FAILED: ${err.message}. SUBMIT TO RETRY THIS LINK.`);
+        recovery.clear(key, pending);
+        writing = false; closeModal(view.root); refresh();
+      }, stale, new Uint8Array(pending.link));
+    }
     form.addEventListener("submit", async (event) => {
       event.preventDefault(); if (writing) return;
-      if (createUnknown) return notify("CREATE OUTCOME IS UNKNOWN. RECOVER WITH LINK EXISTING; DO NOT CREATE AGAIN.", true);
-      if (createdId) {
-        writing = true; submit.disabled = true;
-        return linkExisting(room, state.sourceType, sourceId, createdId, (err) => {
-          writing = false; submit.disabled = false;
-          if (err) status.textContent = `FILE #${createdId} EXISTS; LINK FAILED: ${err.message}`;
-          else { closeModal(view.root); refresh(); }
-        });
-      }
-      const file = form.elements.file.files?.[0], title = form.elements.title.value.trim();
-      if (!file || !title) return notify("FILE AND NONBLANK TITLE ARE REQUIRED", true);
-      if (!isOpen()) return notify("WEBSOCKET IS NOT CONNECTED", true);
-      const data = metadata({ title, description: form.elements.description.value, category: form.elements.category.value, tags: form.elements.tags.value.split(",") });
-      const payload = JSON.stringify(data), preview = JSON.stringify({ type: "file", version: 1, title: data.title, category: data.category, filename: file.name });
-      if (encoder.encode(preview).length > 4096 || encoder.encode(payload).length > 65535) { status.textContent = "METADATA EXCEEDS PROTOCOL LIMITS"; return; }
-      writing = true; submit.disabled = true;
-      for (const input of form.querySelectorAll("input, textarea")) input.disabled = true;
-      status.textContent = "UPLOADING BINARY…";
+      if (!isOpen() || !serverReady || recovery.unavailable() || key !== journalKey()) return fail("RECONNECT AND REOPEN THIS UPLOAD.");
+      const socket = ws;
+      writing = true; update();
+      if (createdId) return link(socket);
       try {
-        const attachment = await uploadFile(file, null, room);
+        if (!pending) {
+          const file = form.elements.file.files?.[0], title = form.elements.title.value.trim();
+          if (!file || !title) return fail("FILE AND NONBLANK TITLE ARE REQUIRED");
+          const data = metadata({ title, description: form.elements.description.value, category: form.elements.category.value, tags: form.elements.tags.value.split(",") });
+          const payload = JSON.stringify(data), preview = JSON.stringify({ type: "file", version: 1, title: data.title, category: data.category, filename: file.name });
+          if (encoder.encode(preview).length > 4096 || encoder.encode(payload).length > 65535) return fail("METADATA EXCEEDS PROTOCOL LIMITS");
+          status.textContent = "UPLOADING BINARY…";
+          transfer = new AbortController();
+          const attachment = await uploadFile(file, null, room, transfer.signal);
+          pending = { preview, payload, attachment: { ...attachment, size: String(attachment.size), uploadedAt: String(attachment.uploadedAt) },
+            create: [...crypto.getRandomValues(new Uint8Array(16))], link: [...crypto.getRandomValues(new Uint8Array(16))] };
+        } else {
+          transfer = new AbortController();
+          const response = await fetch(attachmentFileURL(pending.attachment.fileId), { method: "HEAD", cache: "no-store",
+            signal: AbortSignal.any([transfer.signal, AbortSignal.timeout(15000)]) });
+          if (!response.ok) return fail("CANNOT VERIFY UPLOADED FILE. CHECK THE CONNECTION AND FILE STORAGE.");
+        }
+        if (socket !== ws || key !== journalKey()) return fail("CONNECTION CHANGED. CHECK THE WORKSPACE AND RETRY.");
+        recovery.save(key, pending);
+        const { preview, payload, attachment } = pending;
         status.textContent = "CREATING FILE RECORD…";
-        sendAcknowledged(options => window.NRCAssets.sendCreateAsset(room, window.NRCAssets.AssetType.File, 0, 0n, preview, payload, 0, options, [attachment]),
+        sendAcknowledged(options => window.NRCAssets.sendCreateAsset(room, window.NRCAssets.AssetType.File, 0, 0n, preview, payload, 0,
+          { ...options, operationId: new Uint8Array(pending.create) }, [{ ...attachment, size: BigInt(attachment.size), uploadedAt: BigInt(attachment.uploadedAt) }]),
           (detail) => {
-            createdId = BigInt(detail.assetId ?? detail.asset?.assetId); status.textContent = `FILE #${createdId} CREATED; LINKING…`;
-            linkExisting(room, state.sourceType, sourceId, createdId, (err) => {
-              writing = false; submit.disabled = false;
-              if (err) { status.textContent = `FILE #${createdId} EXISTS; LINK FAILED: ${err.message}. SUBMIT TO RETRY THIS LINK.`; }
-              else { closeModal(view.root); refresh(); }
-            });
+            if (detail.replayed && !detail.asset) return fail("FILE WAS CREATED BUT IS NO LONGER AVAILABLE. CHECK LINK EXISTING.");
+            createdId = BigInt(detail.assetId ?? detail.asset?.assetId);
+            link(socket);
           },
-          (err) => { writing = false; createUnknown = true; status.textContent = `CREATE NOT CONFIRMED: ${err?.message || "unknown error"}. CLOSE AND CHECK LINK EXISTING BEFORE CREATING AGAIN.`; });
-      } catch (err) { writing = false; submit.disabled = false; for (const input of form.querySelectorAll("input, textarea")) input.disabled = false; status.textContent = err.message; }
+          (err) => fail(`CREATE NOT CONFIRMED: ${err?.message || "unknown error"}. SUBMIT TO RETRY.`));
+      } catch (err) { fail(err.name === "AbortError" ? "TRANSFER CANCELLED. SUBMIT TO RETRY." : err.message); }
+      finally { transfer = null; }
     });
   }
 

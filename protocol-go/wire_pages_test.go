@@ -22,6 +22,7 @@ func checkOdinPage[T any](t *testing.T, opcode uint16, decode func([]byte) (*T, 
 
 func TestOdinWirePages(t *testing.T) {
 	const conv = 0x0102030405060708
+	checkOdinPage(t, S_OperationReplay, DecodeOperationReplay, OperationReplay{Opcode: 41, EntityID: 0xf123456789abcdef, CorrelationID: 0x89abcdef})
 	checkOdinPage(t, S_TaskProjects, DecodeTaskProjects, TaskProjects{ConvID: 1<<53 + 17, Projects: []string{"Größe/0", "Z"}, HasMore: true, CorrelationID: 0xef010203})
 	for i, tc := range []struct {
 		op     uint16

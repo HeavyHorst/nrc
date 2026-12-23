@@ -69,6 +69,8 @@ func decodeServerFrame(data []byte) error {
 		_, err = DecodeTaskFull(payload)
 	case S_TransactionResult:
 		_, err = DecodeTransactionResult(payload)
+	case S_OperationReplay:
+		_, err = DecodeOperationReplay(payload)
 	case S_TaskQueryPage:
 		_, err = DecodeTaskQueryPage(payload)
 	case S_TaskProjects:
@@ -157,6 +159,7 @@ func decodeServerFrame(data []byte) error {
 // bytes the Odin fuzzer's response corpus uses. go test runs the seeds as
 // ordinary cases; a campaign runs with -fuzz.
 func FuzzDecodeServerFrame(f *testing.F) {
+	f.Add([]byte{0, 186, 0, 41, 0xf1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x89, 0xab, 0xcd, 0xef})
 	project := binary.BigEndian.AppendUint16(nil, S_CustomerProject)
 	project = binary.BigEndian.AppendUint32(project, 0xf1234567)
 	f.Add(append(project, `{"status":"ok","tasks":[{"id":"9007199254740993","revision":"2","title":"Review \"α\"","tags":["A","B"],"status":2}]}`...))

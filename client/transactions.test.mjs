@@ -7,17 +7,24 @@ const framesSource = await readFile(new URL("protocol-js/protocol.js", import.me
   await readFile(new URL("protocol-js/frames.js", import.meta.url), "utf8");
 const source = framesSource + await readFile(new URL("./protocol-js/opcodes.js", import.meta.url), "utf8") +
   await readFile(new URL("./protocol-js/transaction-requests.js", import.meta.url), "utf8") +
+  await readFile(new URL("./db-retry.js", import.meta.url), "utf8") +
   await readFile(new URL("./transactions.js", import.meta.url), "utf8");
 
 function fixture() {
   const packets = [];
+  const ids = [];
   let nextId = 0x01020304;
   const window = { NRCAssets: { generateCorrelationId: () => nextId++ } };
   const context = vm.createContext({
     window,
     ws: { readyState: 1 },
     WebSocket: { OPEN: 1 },
-    sendPacket: (packet) => packets.push(packet),
+    crypto,
+    sendPacket(packet) {
+      assert.equal(new DataView(packet).getUint16(0), 81);
+      ids.push(new Uint8Array(packet, 2, 16));
+      packets.push(packet.slice(18));
+    },
     TextEncoder,
     TextDecoder,
     DataView,
@@ -27,8 +34,23 @@ function fixture() {
     console,
   });
   vm.runInContext(source, context);
-  return { api: window.NRCTransactions, packets };
+  return { api: window.NRCTransactions, packets, ids };
 }
+
+test("explicit transaction repeat uses a fresh correlation and the original key", () => {
+  const { api, ids } = fixture();
+  const send = options => api.sendCreateLinkedAsset(0n, 8, "", "x", 9n, options);
+  const first = send();
+  api.clearPendingTransactionRpc();
+  const results = [];
+  const repeat = send({ operationId: ids[0], onSuccess: result => results.push(result) });
+  assert.notEqual(first, repeat);
+  assert.deepEqual(ids[0], ids[1]);
+  api.handleTransactionApplied(transactionResult(repeat, 0, 0xffff, [[3, 12n], [5, 13n]]));
+  assert.equal(results[0].assetId, 12n);
+  send();
+  assert.notDeepEqual(ids[0], ids[2]);
+});
 
 test("slice tasks encode atomic task membership and settle only a matching commit", () => {
   const { api, packets } = fixture();

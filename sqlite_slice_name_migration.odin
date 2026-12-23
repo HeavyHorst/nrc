@@ -49,7 +49,7 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
 				fmt.eprintf("Expected an NRC WAL shard at schema %d or %d: %s\n", target - 1, target, path)
 				return 0
 			}
-			if version == target || target == 43 {
+			if version == target || target >= 43 {
 				check: cstring = `SELECT count(*)=9 FROM sqlite_schema
  WHERE (type='table' AND name IN ('slice_name_docs','slice_name_trigrams'))
  OR (type='index' AND tbl_name='slice_name_docs' AND name IN ('slice_docs_workspace','slice_docs_owner','slice_docs_group'))
@@ -64,13 +64,24 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
  OR (type='index' AND name IN ('customer_project_members_account','customer_project_member_key','customer_projects_company','customer_project_urgent','customer_project_ticket_target','customer_project_assigned','customer_project_deadlines'))
  OR (type='view' AND name='customer_project_choices') OR (type='trigger' AND name IN ('customer_project_staff_removed','customer_project_member_removed','customer_project_account_changed'))`
 				if version >= 42 do check = PROJECT_CHECK
-				if version == 43 do check = `SELECT (` + PROJECT_CHECK + `) AND count(*)=15 AND EXISTS(SELECT 1 FROM pragma_table_info('customer_project_tasks') WHERE name='group_id') FROM sqlite_schema
+				INSPECTOR_CHECK ::
+					`SELECT (` +
+					PROJECT_CHECK +
+					`) AND count(*)=15 AND EXISTS(SELECT 1 FROM pragma_table_info('customer_project_tasks') WHERE name='group_id') FROM sqlite_schema
  WHERE (type='table' AND name IN ('customer_project_counts','customer_project_targets','customer_project_groups')) OR
  (type='index' AND name IN ('project_target_ticket_delete','project_group_page','project_group_tasks','project_group_urgent')) OR
  (type='trigger' AND name IN ('project_count_add','project_count_remove','project_count_change','project_target_add','project_target_remove','project_group_count_add','project_group_count_remove','project_group_count_change'))`
+				if version == 43 do check = INSPECTOR_CHECK
+				if target == 44 && version == 43 do check = `SELECT (` + INSPECTOR_CHECK + `) AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='operation_receipts')`
+				if version == 44 do check = `SELECT (` + INSPECTOR_CHECK + `)
+ AND EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='operation_receipts' AND strict AND wr AND ncol=6)
+ AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_list('operation_receipts'))
+ AND (SELECT count(*) FROM pragma_table_info('operation_receipts') WHERE "notnull" AND (name,type,pk) IN (
+ ('workspace','BLOB',1),('principal','BLOB',2),('operation_id','BLOB',3),('fingerprint','BLOB',0),
+ ('opcode','INTEGER',0),('result','BLOB',0)))=6`
 				complete, schema_status := sqlite_slice_name_migration_scalar(database, check)
 				if schema_status != sql.OK || complete != 1 {
-					fmt.eprintf("Schema-%d shard is missing required objects: %s\n", target, path)
+					fmt.eprintf("Unexpected schema-%d shard objects: %s\n", version, path)
 					return 0
 				}
 			}
@@ -83,6 +94,7 @@ sqlite_slice_name_migration_shard :: proc(path: string, preflight := false, upgr
 			migration := #load("workspace_db/ticket_search_rank.sql", cstring) if target == 41 else #load("workspace_db/slice_name_search.sql", cstring)
 			if target == 42 do migration = #load("workspace_db/customer_projects.sql", cstring)
 			if target == 43 do migration = #load("workspace_db/project_inspector.sql", cstring)
+			if target == 44 do migration = #load("workspace_db/operation_receipts.sql", cstring)
 			if rc == sql.OK do rc = sql.exec(database, migration, nil, nil, nil)
 		}
 		if rc == sql.OK {

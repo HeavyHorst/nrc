@@ -1,0 +1,27 @@
+# What the three streams observe
+
+The runner adds a driver to the existing Linux close-barrier test in a
+disposable snapshot. It uses the fixture's TLSF heap, byte pool, two TCP
+loopback pairs and isolated descriptor. The probe calls `schedule_next_recv`
+and `connection_close` directly. Only the test controls when nbio harvests
+CQEs and when it dispatches each callback.
+
+The logs share one owner. Stream 0 records connection actions, stream 1
+records submission and collection, and stream 2 records callback dispatch.
+`physical` requires a successful kernel close and an `EBADF` observation
+before the replacement claims the free number. `reclaim` runs the real old
+close callback. No operation overwrites an occupied descriptor.
+
+| Probe fields | Meaning |
+|---|---|
+| `job`, `found`, `accepted` | Old pin count, old context resolves, FD is open |
+| `more`, `write` | Active lookup exists, active handle differs from the old one |
+| `writers`, `own_slots` | Active sockets and retained connection allocations |
+| `failed`, `autocommit` | Old connection is closing or has submitted close |
+| `own_writes`, `writer_bytes` | Receive handle present, logical cleanup recorded |
+| `credits`, `frames`, `own_bytes` | nbio leases, queued SQEs, operations in kernel |
+| `bytes`, `counter`, `sequence` | Parser calls, buffers consumed and produced |
+
+The fixture also checks callback context, payload, active-set membership,
+replacement identity and distinct bytes in both directions. It does not
+use a second WebSocket handshake or replay an old callback artificially.

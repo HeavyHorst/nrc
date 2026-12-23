@@ -406,6 +406,7 @@ sqlite_execute_asset_write :: proc(store: ^db.Store, request: ^db.Request, outpu
 		buf, rc := db.command_frame(output, pr.getSizeErrorResponse(msg)); if rc != sql.OK do return rc
 		return pr.serializeErrorResponse(msg, buf) == len(buf) ? sql.OK : sql.CONSTRAINT
 	}
+	output.entity_id = r.asset.asset_id
 	for audience in ([2]db.Command_Audience{.Requester, .Other_Subscribers}) {
 		if audience != .Requester && !r.broadcast do continue
 		correlation := audience == .Requester ? r.correlation : 0

@@ -3,7 +3,9 @@ package conn
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -325,13 +327,55 @@ func DecodeServerError(data []byte) error {
 	return &ServerError{Message: resp.ErrorMessage, OriginOpcode: resp.OriginOpcode, CorrelationID: resp.CorrelationID}
 }
 
+// OperationID parses an explicit retry key or allocates one for a new write.
+func OperationID(value *string) ([16]byte, error) {
+	var id [16]byte
+	if value == nil {
+		for id == [16]byte{} {
+			if _, err := rand.Read(id[:]); err != nil {
+				return id, err
+			}
+		}
+		return id, nil
+	}
+	if len(*value) == hex.EncodedLen(len(id)) {
+		if _, err := hex.Decode(id[:], []byte(*value)); err == nil && id != [16]byte{} {
+			return id, nil
+		}
+	}
+	return [16]byte{}, fmt.Errorf("operation ID must be 32 hexadecimal digits and not all zero")
+}
+
 // SendAndRecv sends a message and waits for the response, skipping S_ServerReady.
-// Returns an error if the response is S_ErrorResponse or connection closes.
+// Returns an error for server refusals or a closed connection.
 func (s *Session) SendAndRecv(msg *protocol.Message) (*protocol.Message, error) {
+	return s.SendWithOperationID(msg, [16]byte{})
+}
+
+// SendWithOperationID envelopes writes once, keeping the inner request for
+// matching responses and overload refusals. CreateTask carries its own suffix.
+func (s *Session) SendWithOperationID(msg *protocol.Message, id [16]byte) (*protocol.Message, error) {
+	wire := msg
+	switch msg.Opcode {
+	case protocol.C_UpdateTask, protocol.C_DeleteTask, protocol.C_MoveTask, protocol.C_ApplyTransaction,
+		protocol.C_CreateAsset, protocol.C_UpdateAsset, protocol.C_DeleteAsset, protocol.C_CreateEdge, protocol.C_DeleteEdge:
+		if id == [16]byte{} {
+			var err error
+			id, err = OperationID(nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		body, err := protocol.EncodeOperation(msg.Opcode, msg.Data, id)
+		if err != nil {
+			return nil, &InvalidArgumentError{Err: err}
+		}
+		wire = &protocol.Message{Opcode: protocol.C_Operation, Data: body}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeout)
 	defer cancel()
 	exchange := func(ctx context.Context) (*protocol.Message, error) {
-		if err := s.Client.Send(msg); err != nil {
+		if err := s.Client.Send(wire); err != nil {
 			return nil, err
 		}
 		return s.Client.RecvContext(ctx)
@@ -351,10 +395,44 @@ func (s *Session) SendAndRecv(msg *protocol.Message) (*protocol.Message, error) 
 		if code := protocol.DatabaseOverload(resp, msg.Opcode, correlation); code != "" {
 			return nil, &ServerError{Message: code, OriginOpcode: msg.Opcode, CorrelationID: correlation}
 		}
+		if msg.Opcode == protocol.C_CreateTask && resp.Opcode == protocol.S_TaskListResponse {
+			// A decoded refusal returns both the response and an error; malformed frames return nil.
+			failure, _ := protocol.DecodeTaskListResponse(resp.Data)
+			if failure != nil && resp.Data[8] == 0 && failure.CorrelationID == correlation && failure.ConvID == binary.BigEndian.Uint64(msg.Data) {
+				return nil, &ServerError{Message: failure.ErrorMessage, OriginOpcode: msg.Opcode, CorrelationID: correlation}
+			}
+		}
 	}
 
 	if resp.Opcode == protocol.S_ErrorResponse {
 		return nil, DecodeServerError(resp.Data)
+	}
+	if resp.Opcode == protocol.S_OperationReplay {
+		r, err := protocol.DecodeOperationReplay(resp.Data)
+		if err != nil || wire == msg || !retryable || msg.Opcode == protocol.C_ApplyTransaction ||
+			r.Opcode != msg.Opcode || r.CorrelationID != correlation || r.EntityID == 0 {
+			return nil, fmt.Errorf("unexpected operation replay for opcode %d correlation %d", msg.Opcode, correlation)
+		}
+		if msg.Opcode != protocol.C_CreateAsset && msg.Opcode != protocol.C_CreateEdge &&
+			(len(msg.Data) < 16 || binary.BigEndian.Uint64(msg.Data[8:]) != r.EntityID) {
+			return nil, fmt.Errorf("operation replay entity mismatch")
+		}
+	} else if msg.Opcode == protocol.C_UpdateAsset || msg.Opcode == protocol.C_DeleteAsset {
+		if !retryable || len(msg.Data) < 16 {
+			return nil, fmt.Errorf("missing asset request identity")
+		}
+		workspace, id := binary.BigEndian.Uint64(msg.Data), binary.BigEndian.Uint64(msg.Data[8:])
+		if msg.Opcode == protocol.C_UpdateAsset {
+			ack, err := protocol.DecodeAssetUpdated(resp.Data)
+			if resp.Opcode != protocol.S_AssetUpdated || err != nil || id == 0 || ack.Asset.AssetID != id || ack.Asset.ConvID != workspace || ack.CorrelationID != correlation {
+				return nil, fmt.Errorf("asset update response mismatch")
+			}
+		} else {
+			ack, err := protocol.DecodeAssetDeleted(resp.Data)
+			if resp.Opcode != protocol.S_AssetDeleted || err != nil || id == 0 || ack.AssetID != id || ack.ConvID != workspace || ack.CorrelationID != correlation {
+				return nil, fmt.Errorf("asset delete response mismatch")
+			}
+		}
 	}
 
 	return resp, nil

@@ -57,6 +57,10 @@ build_task_and_asset_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	n = pr.serializeCreateTaskRequest(task_create, buf)
 	assert(n > 0)
 	add_seed(seeds, "create_task_attachments", buf[:n])
+	task_create.operation_id[15] = 1
+	n = pr.serializeCreateTaskRequest(task_create, buf)
+	assert(n > 0)
+	add_seed(seeds, "create_task_operation_id", buf[:n])
 
 	task_update := pr.UpdateTaskRequest {
 		conv_id        = 42,
@@ -323,6 +327,10 @@ build_request_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	n = pr.serializeDeleteTaskRequest(42, 7, buf, 0x01020304)
 	assert(n > 0)
 	add_seed(seeds, "delete_task", buf[:n])
+	copy(buf[18:18 + n], buf[:n])
+	endian.put_u16(buf, .Big, u16(pr.Opcode.C_Operation))
+	copy(buf[2:18], bstr("\x00operation-id-01"))
+	add_seed(seeds, "operation_delete_task", buf[:18 + n])
 	move := pr.MoveTaskRequest {
 		conv_id        = 42,
 		task_id        = 7,

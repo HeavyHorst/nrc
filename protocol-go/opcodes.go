@@ -63,6 +63,7 @@ const (
 	C_PortalAccount          uint16 = 78
 	C_ListIncidents          uint16 = 79
 	C_CustomerProject        uint16 = 80
+	C_Operation              uint16 = 81
 
 	// Assets (Client -> Server)
 	C_CreateAsset              uint16 = 30
@@ -164,6 +165,7 @@ const (
 	S_PortalAccount             uint16 = 183
 	S_IncidentPage              uint16 = 184
 	S_CustomerProject           uint16 = 185
+	S_OperationReplay           uint16 = 186
 
 	// Assets (Server -> Client)
 	S_AssetCreated    uint16 = 140

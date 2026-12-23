@@ -27,7 +27,8 @@ function sendCreateLinkedAsset(convId, assetType, preview, payload, companyId, o
 
   const prepared = window.NRCTransactionRequests.prepareLinkedAsset(assetType, preview, payload, companyId);
   const correlationId = window.NRCAssets.generateCorrelationId();
-  const buffer = window.NRCTransactionRequests.createLinkedAsset(prepared, correlationId);
+  const packet = window.NRCTransactionRequests.createLinkedAsset(prepared, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, options);
 
   const requestOptions = options && typeof options === "object" ? options : null;
   pendingTransactionRpc.set(correlationId, {
@@ -47,7 +48,8 @@ function sendCreateSliceTask(title, description, sliceId, options = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const prepared = window.NRCTransactionRequests.prepareSliceTask(title, description, sliceId);
   const correlationId = window.NRCAssets.generateCorrelationId();
-  const buffer = window.NRCTransactionRequests.createSliceTask(prepared, correlationId);
+  const packet = window.NRCTransactionRequests.createSliceTask(prepared, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, options);
   pendingTransactionRpc.set(correlationId, { kind: "slice_task", ...options });
   sendPacket(buffer, correlationId);
   return correlationId;
@@ -57,7 +59,8 @@ function sendAssetMetadataPatch(asset, preview, payload, options = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   const prepared = window.NRCTransactionRequests.prepareAssetPatch(preview, payload);
   const correlationId = window.NRCAssets.generateCorrelationId();
-  const buffer = window.NRCTransactionRequests.assetMetadataPatch(asset, prepared, correlationId);
+  const packet = window.NRCTransactionRequests.assetMetadataPatch(asset, prepared, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, options);
   pendingTransactionRpc.set(correlationId, { kind: "asset_patch", onSuccess: options.onSuccess, onError: options.onError });
   sendPacket(buffer, correlationId);
   return correlationId;

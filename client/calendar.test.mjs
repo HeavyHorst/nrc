@@ -269,8 +269,11 @@ test("project metadata error transitions calendar to error immediately and ignor
 test("remote task deletion notifies summary views without a task cache", () => {
   const source = fs.readFileSync(new URL("./tasks.js", import.meta.url), "utf8");
   const events = [];
+  const invalidations = [];
   const window = {};
   const context = { window, roomTasks: new Map(), selectedTaskId: null, selectedTaskConvId: null,
+    invalidateTaskList: convId => invalidations.push(convId),
+    pendingTaskRpcs: new Map(), pendingTaskDeletes: new Set(),
     taskMutationVersions: new Map(), taskMutationSequence: 0,
     kanbanVisible: false, refreshTaskSearchAfterMutation() {}, console,
     TextDecoder, ArrayBuffer, DataView, Uint8Array,
@@ -281,5 +284,6 @@ test("remote task deletion notifies summary views without a task cache", () => {
   view.setUint16(0, 132);
   view.setBigUint64(2, 19n);
   context.handleTaskDeleted(view);
+  assert.deepEqual(invalidations, [0n]);
   assert.deepEqual(events, [["19", "0", "deleted"]]);
 });

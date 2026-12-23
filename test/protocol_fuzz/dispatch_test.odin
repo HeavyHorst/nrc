@@ -113,6 +113,7 @@ RESPONSE_OPCODES_WITHOUT_ODIN_PARSER := [?]pr.Opcode {
 	.S_Review,
 	.S_PortalAccount,
 	.S_CustomerProject,
+	.S_OperationReplay,
 }
 
 @(test)
@@ -128,7 +129,7 @@ test_client_wire_inventory :: proc(t: ^testing.T) {
 		defer delete(go_path)
 		testing.expectf(t, os.exists(go_path), "missing Go receiver check for %v", op)
 	}
-	for op in ([?]pr.Opcode{.S_TaskQueryPage, .S_TaskProjects, .S_TaskAssignees, .S_WorkspaceOverview, .S_HistoryPage, .S_TicketPage, .S_TaskDependentsPage, .S_SliceOwners, .S_TicketAssignees, .S_CalendarPeople, .S_IncidentActionApplied, .S_MonitorStatusPage, .S_Chronicle, .S_OpenIncidentPage, .S_Review, .S_IncidentPage, .S_CustomerProject}) {
+	for op in ([?]pr.Opcode{.S_TaskQueryPage, .S_TaskProjects, .S_TaskAssignees, .S_WorkspaceOverview, .S_HistoryPage, .S_TicketPage, .S_TaskDependentsPage, .S_SliceOwners, .S_TicketAssignees, .S_CalendarPeople, .S_IncidentActionApplied, .S_MonitorStatusPage, .S_Chronicle, .S_OpenIncidentPage, .S_Review, .S_IncidentPage, .S_CustomerProject, .S_OperationReplay}) {
 		path := fmt.aprintf("%s/%d.js.checked", dir, u16(op))
 		defer delete(path)
 		testing.expectf(t, os.exists(path), "missing JS receiver check for %v", op)

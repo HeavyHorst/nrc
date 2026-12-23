@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import {webcrypto} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
@@ -204,6 +205,7 @@ test('4096-byte findings create UTF-8-safe task excerpts through the real task e
     assert.equal(new TextEncoder().encode(comment).length,4096);
     const c=client({prompts:['Repair mobile tax line']});let edge;
     c.context.window.NRCTaskWire=require('./protocol-js/task-requests.js');
+    c.context.crypto=webcrypto;
     vm.runInNewContext(`const MAX_TASK_TITLE_LENGTH=256, MAX_TASK_DESCRIPTION_LENGTH=4096; const pendingTaskRpcs=new Map(); const TaskStatus={Backlog:0}; const Opcode={C_CreateTask:20}; ${encoder}; window.NRCTasks={sendCreateTask}; window.taskReply=id=>pendingTaskRpcs.get(id).onSuccess({task:{id:'99'}});`,c.context);
     c.context.sendPacket=(buffer,id)=>{c.packets.push(new DataView(buffer));queueMicrotask(()=>c.context.window.taskReply(id));};
     c.context.window.NRCEdges={RelationType:{RelatedTo:2},sendCreateEdge(...args){edge=args;args.at(-1).onSuccess({});return true;}};

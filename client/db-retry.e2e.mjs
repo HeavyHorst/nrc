@@ -16,7 +16,7 @@ try {
     ws.send = packet => {
       const view = new DataView(packet);
       if (view.getUint16(0) === 20) {
-        const id = view.getUint32(view.byteLength - 6);
+        const id = view.getUint32(view.byteLength - 22); // empty project and 16-byte CreateTask suffix
         sends.set(id, (sends.get(id) || 0) + 1);
       }
       send(packet);
@@ -53,10 +53,11 @@ try {
     const send = ws.send.bind(ws);
     let refuse = true;
     ws.send = packet => {
-      const view = new DataView(packet);
+      if (new DataView(packet).getUint16(0) !== 81) return send(packet);
+      const view = new DataView(packet, 18);
       if (view.getUint16(0) === 21 && view.getBigUint64(10) === task.id) {
         const offset = 20 + view.getUint16(18);
-        const description = new TextDecoder().decode(new Uint8Array(packet, offset + 2, view.getUint16(offset)));
+        const description = new TextDecoder().decode(new Uint8Array(packet, view.byteOffset + offset + 2, view.getUint16(offset)));
         descriptionRetryCheck.attempts.push(description);
         if (refuse) {
           refuse = false;
@@ -97,7 +98,8 @@ try {
     window.descriptionConflict = { id: task.id, attempts: 0, refuseNext: true };
     const send = ws.send.bind(ws);
     ws.send = packet => {
-      const view = new DataView(packet);
+      if (new DataView(packet).getUint16(0) !== 81) return send(packet);
+      const view = new DataView(packet, 18);
       if (view.getUint16(0) === 21 && view.getBigUint64(10) === task.id) {
         descriptionConflict.attempts++;
         if (descriptionConflict.refuseNext) {

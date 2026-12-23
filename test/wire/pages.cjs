@@ -1,6 +1,11 @@
 const assert = require('node:assert/strict');
 const frame = require('./frame.js');
 
+assert.deepEqual(frame(186), {
+  opcode: 186, kind: 'operation_replay', originOpcode: 41,
+  entityId: 0xf123456789abcdefn, correlationId: 0x89abcdef,
+});
+
 const query = frame(138);
 const dependents = frame(170);
 for (const page of [query, dependents]) {

@@ -69,6 +69,13 @@ func TestMonitorCLI(t *testing.T) {
 				t.Error(err)
 				return
 			}
+			if m.Opcode == p.C_Operation {
+				m, err = p.ReadMessage(m.Data[16:])
+				if err != nil || m.Opcode != p.C_ApplyTransaction {
+					t.Error("expected wrapped transaction")
+					return
+				}
+			}
 			mu.Lock()
 			var b bytes.Buffer
 			code := p.S_AssetFull

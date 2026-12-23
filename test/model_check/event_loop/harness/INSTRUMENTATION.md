@@ -1,0 +1,28 @@
+# The poll descriptor and the work queue have separate lifetimes
+
+The [runner](../../../run_executor_model.py) extracts the loop body from
+`begin_input_turn` through activity accounting in a disposable worker copy.
+It runs those statements with the [budget fixture](../../budget/harness/INSTRUMENTATION.md),
+without a listener, startup timers or the outer shutdown check. The fixture
+uses a real SQLite shard, fake connection handles and a Unix stream socket
+pair. The ring has 16 submission slots. The callback limits remain 1,024
+for I/O and 64 per SQLite drain.
+
+`pre` and `post` record the number of database callbacks since the previous
+boundary, outstanding credits and SQLite descriptor readability. `poll`
+brackets `linux.ppoll` and records `POLLIN` for the ring, pending-connection
+eventfd and database eventfd in `write`, `more` and `found`. The connection
+signal exercises the descriptor without accepting a new client. `tick`
+samples both external descriptors after nbio returns. `counter` and `frames`
+count cumulative sends and receives; `own_slots` counts remaining I/O.
+
+For the simultaneous case, the harness writes a socket byte after the first
+flush and waits for ring readiness before entering the measured syscall.
+For the backlog, it submits sends in batches of 16, checks the peer's bytes
+and retires CQEs without running callbacks. A buffered receive then competes
+with the 1,024 send callbacks. Each send has a separate completion flag.
+
+The model imports the budget transitions and matcher. Its extra `fd` bit
+tracks physical readability separately from the budget model's ready work.
+The runner checks owner intervals and replays the entire witness, including
+the final balance. A timeout cannot substitute for a missing poll event.

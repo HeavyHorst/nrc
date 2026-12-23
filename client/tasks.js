@@ -59,7 +59,6 @@ let currentDetailTask = null; // The task currently being edited in the detail p
 // is handed back to the renderer.
 let taskMessagesOpen = null; // Until toggled, open only when comments exist.
 let taskComposerOpen = false;
-let taskComposerDraft = "";
 let taskMessagesController = null;
 // Resource registers (files, links) collapse to one line each so the document
 // keeps the panel. Read back from the live panel before every render.
@@ -1426,10 +1425,16 @@ function sendCreateTask(
     return;
   }
 
-  const buffer = window.NRCTaskWire.encodeCreateTask(convId, title, description, priority, color, externalRef, dueAt, attachments, status, correlationId, project);
+  const operationId = requestOptions?.operationId ?? crypto.getRandomValues(new Uint8Array(16));
+  const buffer = window.NRCTaskWire.encodeCreateTask(convId, title, description, priority, color, externalRef, dueAt, attachments, status, correlationId, project, operationId);
 
   if (requestOptions && typeof requestOptions === "object") {
     pendingTaskRpcs.set(correlationId, {
+      // Shared with the dialog so even the original ACK sees a later timeout.
+      createSubmission: requestOptions.createSubmission,
+      // Public callers can supply a key from an earlier session. Only the
+      // dialog knows when it has just minted the key for its first attempt.
+      explicitCreateKey: requestOptions.operationId != null && !requestOptions.createSubmission,
       onSuccess: requestOptions.onSuccess,
       onError: requestOptions.onError,
     });
@@ -1557,6 +1562,18 @@ function taskAttachmentsControl(task) {
   return window.NRCDetailUI.attachmentControl?.(task, attachments => taskUpdatePromise(getCanonicalTask(task), { attachments }), () => getCanonicalTask(task)) || "";
 }
 
+function sendTaskMutation(packet, correlationId, taskId, options) {
+  const buffer = window.NRCDBRetry.operation(packet, options);
+  const originOpcode = window.NRCFrames.opcode(new DataView(packet));
+  pendingTaskRpcs.set(correlationId, {
+    originOpcode, taskId: BigInt(taskId), onSuccess: options?.onSuccess, onError: options?.onError,
+  });
+  if (originOpcode === Opcode.C_UpdateTask) pendingTaskUpdateCorrelations.add(correlationId);
+  if (originOpcode === Opcode.C_DeleteTask) pendingTaskDeletes.add(BigInt(taskId));
+  sendPacket(buffer, correlationId);
+  return correlationId;
+}
+
 function sendUpdateTask(
   convId,
   taskId,
@@ -1580,20 +1597,10 @@ function sendUpdateTask(
 
   const buffer = window.NRCTaskWire.encodeUpdateTask(convId, taskId, title, description, status, assignee, priority, color, externalRef, dueAt, blockedBy, attachments, project, correlationId);
 
-  // Track this update to skip self-notification
-  pendingTaskUpdateCorrelations.add(correlationId);
-  if (requestOptions && typeof requestOptions === "object") {
-    pendingTaskRpcs.set(correlationId, {
-      onSuccess: requestOptions.onSuccess,
-      onError: requestOptions.onError,
-    });
-  }
-
-  sendPacket(buffer, correlationId);
-  return correlationId;
+  return sendTaskMutation(buffer, correlationId, taskId, requestOptions);
 }
 
-function sendDeleteTask(convId, taskId) {
+function sendDeleteTask(convId, taskId, requestOptions = null) {
   convId = 0n;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
@@ -1601,10 +1608,7 @@ function sendDeleteTask(convId, taskId) {
 
   const buffer = window.NRCTaskWire.encodeDeleteTask(convId, taskId, correlationId);
 
-  // Track this delete to skip self-notification
-  pendingTaskDeletes.add(BigInt(taskId));
-
-  sendPacket(buffer, correlationId);
+  return sendTaskMutation(buffer, correlationId, taskId, requestOptions);
 }
 
 // A move asks the server for the end of the target column instead of naming a
@@ -1619,15 +1623,7 @@ function sendMoveTask(convId, taskId, status, requestOptions = null) {
 
   const buffer = window.NRCTaskWire.encodeMoveTask(convId, taskId, status, correlationId);
 
-  if (requestOptions && typeof requestOptions === "object") {
-    pendingTaskRpcs.set(correlationId, {
-      onSuccess: requestOptions.onSuccess,
-      onError: requestOptions.onError,
-    });
-  }
-
-  sendPacket(buffer, correlationId);
-  return correlationId;
+  return sendTaskMutation(buffer, correlationId, taskId, requestOptions);
 }
 
 function sendGetTasks(convId) {
@@ -1929,14 +1925,29 @@ function handleTaskFull(dataView) {
 
 function handleTaskCreated(dataView) {
   const { task, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
-  taskMutationVersions.set(task.id, { version: ++taskMutationSequence });
+  // A replay acknowledges the create, not a new revision. Even an absent row
+  // may already have been deleted or moved out of the loaded status cache.
+  const current = roomTasks.get(task.convId)?.get(task.id);
+  const known = current || taskMutationVersions.has(task.id);
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (pendingRpc) {
     pendingTaskRpcs.delete(correlationId);
-    if (typeof pendingRpc.onSuccess === "function") {
-      pendingRpc.onSuccess({ task, correlationId });
+    if (pendingRpc.explicitCreateKey || pendingRpc.createSubmission?.uncertain) {
+      // The receipt proves identity only. After reconnect there may be no
+      // cache or tombstone to distinguish the original body from live state.
+      requestTask(task.convId, task.id, { force: true });
+      refreshTaskSearchAfterMutation(task.convId);
+      pendingRpc.onSuccess?.({ task: current ?? task, correlationId });
+      return;
     }
+    pendingRpc.onSuccess?.({ task: current ?? task, correlationId });
   }
+  if (known) {
+    // Correlated listeners (e.g. extracted note links) still need the ACK.
+    if (pendingRpc) document.dispatchEvent(new CustomEvent("nrc:task-created", { detail: { task: current ?? task, correlationId } }));
+    return;
+  }
+  taskMutationVersions.set(task.id, { version: ++taskMutationSequence });
 
   // Store only statuses whose partial cache is present. Active creates are retained
   // during startup as that cache is being drained.
@@ -1969,16 +1980,48 @@ function handleTaskCreated(dataView) {
   document.dispatchEvent(new CustomEvent("nrc:task-created", { detail: { task, correlationId } }));
 }
 
+function handleTaskReplay({ originOpcode, entityId: taskId, correlationId }) {
+  const pending = pendingTaskRpcs.get(correlationId);
+  if (!pending || pending.originOpcode !== originOpcode || pending.taskId !== taskId) return;
+  pendingTaskRpcs.delete(correlationId);
+  pendingTaskUpdateCorrelations.delete(correlationId);
+  const detail = { convId: 0n, taskId, correlationId, replayed: true };
+  const deleted = originOpcode === Opcode.C_DeleteTask;
+  const version = ++taskMutationSequence;
+  taskMutationVersions.set(taskId, { version, deleted });
+  if (deleted) {
+    pendingTaskDeletes.delete(taskId);
+    evictDeletedTask(0n, taskId);
+    pending.onSuccess?.(detail);
+    return;
+  } else {
+    const onError = ({ message }) => {
+      if (/task not found/i.test(message) && taskMutationVersions.get(taskId)?.version === version) {
+        taskMutationVersions.set(taskId, { version: ++taskMutationSequence, deleted: true });
+        evictDeletedTask(0n, taskId);
+      }
+      pending.onSuccess?.({ ...detail, refreshError: message });
+    };
+    if (!sendGetTask(0n, taskId, {
+      onSuccess: ({ task }) => pending.onSuccess?.({ ...detail, task, status: task.status, orderIndex: task.orderIndex }),
+      onError,
+    })) onError({ message: "Task transport unavailable" });
+  }
+  refreshTaskSearchAfterMutation(0n);
+}
+
 function handleTaskErrorResponse(originOpcode, correlationId, errorMsg = "") {
-  if (originOpcode !== Opcode.C_CreateTask && originOpcode !== Opcode.C_UpdateTask && originOpcode !== Opcode.C_MoveTask && originOpcode !== Opcode.C_GetTask && originOpcode !== Opcode.C_GetTasksByIDs && originOpcode !== Opcode.C_ListTaskDependents) return false;
+  if (originOpcode !== Opcode.C_CreateTask && originOpcode !== Opcode.C_UpdateTask && originOpcode !== Opcode.C_DeleteTask && originOpcode !== Opcode.C_MoveTask && originOpcode !== Opcode.C_GetTask && originOpcode !== Opcode.C_GetTasksByIDs && originOpcode !== Opcode.C_ListTaskDependents) return false;
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (!pendingRpc) return false;
+  if (pendingRpc.originOpcode != null && pendingRpc.originOpcode !== originOpcode) return false;
+  if (originOpcode === Opcode.C_DeleteTask) pendingTaskDeletes.delete(pendingRpc.taskId);
   pendingTaskRpcs.delete(correlationId);
   pendingTaskUpdateCorrelations.delete(correlationId);
   if (typeof pendingRpc.onError === "function") {
     pendingRpc.onError({ correlationId, message: errorMsg || "Task request failed" });
   }
-  return true;
+  return typeof pendingRpc.onError === "function";
 }
 
 function handleTaskUpdated(dataView) {
@@ -2060,6 +2103,12 @@ function notifyTaskChanged(task, reason) {
 function handleTaskDeleted(dataView) {
   const { taskId, convId, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
   taskMutationVersions.set(taskId, { version: ++taskMutationSequence, deleted: true });
+  const pending = pendingTaskRpcs.get(correlationId);
+  if (pending && pending.originOpcode === Opcode.C_DeleteTask && pending.taskId === taskId) {
+    pendingTaskRpcs.delete(correlationId);
+    pending.onSuccess?.({ taskId, convId, correlationId });
+  }
+  const selfDelete = pendingTaskDeletes.delete(taskId);
 
   // Remove from store
   if (roomTasks.has(convId)) {
@@ -2068,20 +2117,24 @@ function handleTaskDeleted(dataView) {
     const taskTitle = task ? task.title : `#${taskId}`;
 
     // Notify if your task was deleted (but not if you deleted it yourself)
-    if (pendingTaskDeletes.has(taskId)) {
-      pendingTaskDeletes.delete(taskId);
-    } else if (task && task.assignee === myNickname) {
+    if (!selfDelete && task && task.assignee === myNickname) {
       const workspaceId = currentWorkspaceId;
       sendNotification("Task Deleted", { body: taskTitle }, () => {
         if (currentWorkspaceId === workspaceId) showKanban();
       });
     }
 
-    tasks.delete(taskId);
-    invalidateTaskList(convId);
-
     logSystem(`TASK #${taskId} DELETED`, "tasks");
   }
+  evictDeletedTask(convId, taskId);
+  if (correlationId) {
+    console.debug("[S_TaskDeleted] correlation_id:", correlationId);
+  }
+}
+
+function evictDeletedTask(convId, taskId) {
+  roomTasks.get(convId)?.delete(taskId);
+  invalidateTaskList(convId);
   notifyTaskChanged({ id: taskId, convId }, "deleted");
 
   if (selectedTaskId === taskId && selectedTaskConvId === convId) {
@@ -2094,10 +2147,6 @@ function handleTaskDeleted(dataView) {
   // Update UI if viewing this room's tasks
   if (convId === 0n && kanbanVisible) {
     renderCurrentTaskView();
-  }
-
-  if (correlationId) {
-    console.debug("[S_TaskDeleted] correlation_id:", correlationId);
   }
 }
 
@@ -2180,6 +2229,7 @@ function handleTaskListResponse(dataView) {
     pendingTaskUpdateCorrelations.delete(correlationId);
     const pendingRpc = pendingTaskRpcs.get(correlationId);
     if (pendingRpc) {
+      if (pendingRpc.originOpcode === Opcode.C_DeleteTask) pendingTaskDeletes.delete(pendingRpc.taskId);
       pendingTaskRpcs.delete(correlationId);
       if (typeof pendingRpc.onError === "function") {
         pendingRpc.onError({ convId, correlationId, message: error });
@@ -2233,6 +2283,7 @@ function clearPendingTaskRpcs() {
   const pendingRequests = [...pendingTaskRpcs];
   pendingTaskRpcs.clear();
   pendingTaskUpdateCorrelations.clear();
+  pendingTaskDeletes.clear();
   taskPageState.clear();
   taskMutationVersions.clear();
   roomTasks.clear();
@@ -3340,7 +3391,6 @@ function selectTask(task, { fromInspector = false, subview = null, focusId = nul
   if (selectedTaskConvId !== task.convId || selectedTaskId !== task.id) {
     taskMessagesOpen = null;
     taskComposerOpen = false;
-    taskComposerDraft = "";
     taskResourceOpen = {};
   }
   if (subview === "comments") taskMessagesOpen = true;
@@ -3365,7 +3415,6 @@ function clearTaskSelection({ fromInspector = false, preserveDetail = false } = 
   selectedTaskId = null;
   taskMessagesOpen = null;
   taskComposerOpen = false;
-  taskComposerDraft = "";
   taskResourceOpen = {};
   descriptionFocusMode = false;
   descriptionFocusDraft = null;
@@ -3756,10 +3805,7 @@ function showTaskDetailPanel(task, { view = true } = {}) {
   if (window.NRCInspector?.isLoading?.()) return;
   window.NRCPageTitle?.set(task.title || `TASK #${task.id}`);
 
-  // Stash the live draft so a re-render (an arriving message, for example)
-  // cannot discard a message the operator is still writing.
-  const liveComposer = document.getElementById("taskCommentInput");
-  if (liveComposer) taskComposerDraft = liveComposer.value;
+  const taskComposerDraft = window.NRCDetailUI.commentDraft("taskCommentInput", task.id);
   const livePanel = document.querySelector(".agenda-panel .agenda-content");
   taskResourceOpen = window.NRCDetailUI.readResourceState(livePanel);
 
@@ -3826,7 +3872,7 @@ function showTaskDetailPanel(task, { view = true } = {}) {
         count: commentCount,
         preview: lastMessagePreview,
         persistent: true,
-        open: taskMessagesOpen ?? commentCount > 0,
+        open: taskMessagesOpen ?? (Boolean(taskComposerDraft) || commentCount > 0),
         composerOpen: taskComposerOpen,
         draft: taskComposerDraft,
         inputId: "taskCommentInput",
@@ -3900,12 +3946,12 @@ function showTaskDetailPanel(task, { view = true } = {}) {
     root: agendaContent,
     inputId: "taskCommentInput",
     sendId: "taskCommentSend",
-    onSubmit: (text) => window.NRCAssets.sendCreateComment(task.convId, task.id, text),
+    parentId: task.id,
+    onSubmit: (text, options) => window.NRCAssets.sendCreateComment(task.convId, task.id, text, options),
     onDelete: (assetId) => window.NRCAssets.sendDeleteComment(task.convId, BigInt(assetId)),
-    onToggle: ({ messagesOpen, composerOpen, draft }) => {
+    onToggle: ({ messagesOpen, composerOpen }) => {
       taskMessagesOpen = messagesOpen;
       taskComposerOpen = composerOpen;
-      taskComposerDraft = draft ?? "";
     },
     focusPending: pendingCommentFocusAssetId != null,
   });
@@ -4329,6 +4375,7 @@ window.NRCTasks = {
   sendCreateTask,
   handleTaskErrorResponse,
   handleTaskCreated,
+  handleTaskReplay,
   handleTaskUpdated,
   handleTaskDeleted,
   handleTaskMoved,
@@ -4373,6 +4420,8 @@ window.NRCTasks = {
   fieldControl,
   openField,
   sendUpdateTask,
+  sendMoveTask,
+  sendDeleteTask,
   // The status token in a table is the control that changes it: a slice's member
   // table draws its own rows as markup and opens the shared menu from there, and
   // a container that is rebuilt closes the menu its rows own.

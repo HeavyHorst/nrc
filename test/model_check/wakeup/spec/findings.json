@@ -1,0 +1,7 @@
+{
+  "schema_version": "2",
+  "system": "NRC SQLite eventfd rearming and final request wakeup",
+  "generated_by": "validation-workflow",
+  "workflow_complete": false,
+  "findings": []
+}

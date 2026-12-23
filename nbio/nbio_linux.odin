@@ -714,9 +714,10 @@ cancel :: proc(io: ^IO, target: ^Completion) {
 }
 
 /*
-Cancels a pending recv_provided operation. Its callback is delivered exactly once
-with a terminal receive error. Cancellation also disables ENOBUFS/EWOULDBLOCK
-retries immediately, including when the original CQE was already awaiting dispatch.
+Requests cancellation of a pending recv_provided operation. The callback runs
+exactly once. A successful read can win the race and deliver data even after
+this call. A cancelled read reports a terminal error. Cancellation disables
+ENOBUFS/EWOULDBLOCK retries even for errors already awaiting dispatch.
 
 The Completion handle is one-shot and valid only while pending. Discard it when
 cancelling or when its terminal callback runs.

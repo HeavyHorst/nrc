@@ -404,6 +404,61 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	storeUpload(w, r, workspace, login)
 }
 
+// Reuse complete blobs and grants. Older in-place writes may have left a
+// partial file, so existence alone isn't enough to acknowledge a retry.
+func uploadMatches(path string, data []byte) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != int64(len(data)) {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	buf := make([]byte, min(len(data), 32<<10))
+	for len(data) > 0 {
+		chunk := buf[:min(len(buf), len(data))]
+		if _, err := io.ReadFull(f, chunk); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(chunk, data[:len(chunk)]) {
+			return false, nil
+		}
+		data = data[len(chunk):]
+	}
+	return true, nil
+}
+
+// Concurrent publishers for the same name have identical bytes. Rename in
+// the destination directory so readers never see an in-progress write.
+func publishUploadFile(path string, data []byte, mode os.FileMode) error {
+	if match, err := uploadMatches(path, data); err != nil || match {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".upload-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Chmod(mode)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 // storeUpload shares bounded multipart parsing and storage between authenticated endpoints.
 func storeUpload(w http.ResponseWriter, r *http.Request, workspace, login string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxFileSize+64*1024)
@@ -475,7 +530,7 @@ func storeUpload(w http.ResponseWriter, r *http.Request, workspace, login string
 
 	// Store file in shared storage (content-addressed)
 	filePath := filepath.Join(fileStoragePath, fileID)
-	if err := os.WriteFile(filePath, fileData, 0644); err != nil {
+	if err := publishUploadFile(filePath, fileData, 0644); err != nil {
 		http.Error(w, fmt.Sprintf("failed to store file: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -1209,6 +1264,8 @@ func handleFeatures(allowed customerUsers, localClient whoIsClient) http.Handler
 		}
 		_, calls := callsBackend(os.Getenv("NRC_CALLS_BACKEND"))
 		reviewPortalOrigin := strings.TrimSpace(os.Getenv("TICKETS_ORIGIN"))
+		scope := sha256.Sum256([]byte(whois.UserProfile.LoginName))
+		w.Header().Set("X-NRC-Recovery-Scope", hex.EncodeToString(scope[:]))
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
 			Customers           bool   `json:"customers"`

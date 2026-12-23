@@ -155,16 +155,59 @@ Do not remove the mount to bypass the guard. A schema-changing cutover needs its
 own approved stopped-writer backup, migration and recovery procedure. Never
 build a candidate over an accepted immutable image ID or overwrite a rollback tag.
 
-## SQLite schema 43: project inspector
+## SQLite schema 44: operation receipts
+
+Stop all writers and back up the installation. With every shard on 43, run
+`server migrate-operation-receipts /app/data`. The command locks the data
+directory and checks all shards before upgrading any. Each shard commits
+separately. If interrupted, rerun the command with writers still stopped.
+Start the current server only after the command verifies schema 44 on every shard.
+
+The migration creates an empty `operation_receipts` table. Existing writes
+have no operation IDs to backfill. Each keyed write stores its opcode, request
+fingerprint and result under the workspace, principal and operation ID.
+The result holds an entity ID, task creation details or a transaction response.
+Deleting an entity leaves its receipts intact so a retry cannot recreate it.
+
+### Resume a browser submission
+
+After restarting the browser, open the same task or note and choose RETRY
+for an unconfirmed comment. Changes to surrounding whitespace reuse the key.
+Sending different text asks before replacing the pending retry. For a File
+asset, open + UPLOAD on the original record and choose RESUME. The client
+checks the binary, reuses the File operation ID and checks for an existing
+link before writing one. FORGET RETRY removes only the browser entry. Check
+LINK EXISTING before creating a new record. If the upload response never
+arrived, select the same file again. Identical bytes use the same blob ID.
+
+Restart recovery requires the same browser profile, origin, workspace and
+account. Before the first submission, `/api/features` must return the proxy's
+full-login digest in `X-NRC-Recovery-Scope`. An older proxy without that
+header supports only in-page retries. If lookup fails or a saved retry exists
+without a known identity, reload to verify the account before sending
+comments or uploading File assets.
+
+The journal stores submitted
+comment text, File metadata and operation IDs in localStorage until confirmed
+or discarded. It stores no file bytes or unsent drafts. The account namespace
+prevents accidental reuse, but anyone with access to the browser profile can
+read localStorage. Use separate profiles on shared machines.
+
+## Historical SQLite schema 43: project inspector
 
 Stop all writers and back up the installation. With every shard on 42, run
 `server migrate-project-inspector /app/data`. The migration backfills per-project
 task counts and references from existing task links. It does not grant access
-or create direct links. Existing tasks start ungrouped. Restart only after all shards reach 43.
+or create direct links. Existing tasks start ungrouped. Once all shards reach
+43, continue to schema 44 without restarting the server.
 
 ## Historical SQLite schema 42: customer projects
 
-Stop all writers and back up the installation as for schema 41. With every shard on 41, run `server migrate-customer-projects /app/data` against the stopped installation. The current schema-43 build provides both project migration commands: run this step first, then `server migrate-project-inspector /app/data`, without starting the server between them. Restart the current build only after all shards reach 43. This creates empty project tables; it does not publish existing tasks or slices. The customer-facing project page requires database-backed portal accounts and explicit per-project membership.
+Stop all writers and back up the installation as for schema 41. With every shard
+on 41, run `server migrate-customer-projects /app/data`. This creates empty
+project tables; it does not publish existing tasks or slices. The customer-facing
+project page requires database-backed portal accounts and explicit per-project
+membership. Continue to schemas 43 and 44 without restarting the server.
 
 ## Historical SQLite schema 41
 
@@ -1465,9 +1508,9 @@ identity follow the existing protocol. Large cascades spill prepared frames to
 the executor-owned output file; test output budgets are not new product limits.
 
 The executor groups eligible writes from one worker port to the same shard
-into one SQLite transaction. When no next request is queued, it waits once for
-1 ms before beginning; shutdown skips that wait. This is a collection delay,
-not a maximum request latency. Each group stops at 32 requests or 100 MiB of
+into one SQLite transaction. It starts immediately and adds ready writes as it
+goes. If no eligible write is ready, it commits without waiting for more work.
+Each group stops at 32 requests or 100 MiB of
 admitted charges, whichever comes first. Existing port admission credits remain
 in force and can impose a smaller upper bound on group size. Requests blocked by
 their connection's earlier read are skipped. A ready shard change, non-groupable

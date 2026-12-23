@@ -1,0 +1,1011 @@
+"""Replay Linux executor timeboxes before exploring the same bounded workloads."""
+import argparse
+from collections import Counter
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from campaign_report import campaign_report, pinned_hegel
+import crash_probes
+from executor_probes import instrument_executor
+from group_probes import instrument_groups
+from model_coverage import audit, sensitivity, write_results
+from model_hunts import HUNTS, bfs, controls, hunt
+from run_mutation_audit import mutate
+
+ROOT = Path(__file__).resolve().parents[1]
+TRANSACTIONS = ['long_reader', 'long_writer', 'visible_first']
+TX_REPLAYS = [*TRANSACTIONS, 'windows', 'pairs']
+CASES = {
+    'sqlite_crash': ['before_commit', 'partial_frame', 'after_sync', 'after_commit', 'after_publish', 'after_receive', 'legacy_commit', 'after_receive_retry'],
+    'sqlite_rollback': ['commit_fk', 'check_abort', 'trigger_rollback', 'before_rollback',
+                        *(f'race_commit_{i}' for i in range(4)), 'wal_write', 'wal_sync', 'rollback_denied'],
+    'sqlite_executor': ['merge', 'reader', 'writer', 'read_failure', *TRANSACTIONS],
+    'group_commit': ['constraint', 'deferred_fk', 'too_big', 'auto_rollback', 'projection', 'spool_seal', 'success'],
+    'concurrent_groups': ['mixed', 'local_rejection', 'held_stream', 'rollback_stream'],
+    'admission': ['slots', 'bytes', 'connection_count', 'connection_bytes', 'stream_pressure', 'borrowing'],
+    'fairness': ['group_first', 'group_last', 'spool_first', 'spool_last'],
+    'stream_return': ['live', 'gone', 'mid_disconnect', 'stop_live', 'shutdown_mid', 'detach_first'],
+    'wakeup': ['coalesced', 'late', 'delayed_write', 'merge_ready', 'merge_blocked',
+               'close_during_drain', 'request_before_poll', 'request_during_scan'],
+    'rearm': ['refill', 'carry_write'],
+    'budget': ['below', 'exact', 'queue_tail', 'two_waves'],
+    'event_loop': ['db_poll', 'all_ready', 'ring_first', 'pre_tail', 'io_backlog'],
+    'starvation': ['alternating', 'both_drains'],
+    'duplex': ['single', 'odd', 'worker'],
+    'recovery': ['retry', 'cancel_error', 'cancel_data', 'pending', 'twice'],
+    'close_reuse': ['late_data', 'pending', 'extra_pin', 'shutdown'],
+}
+
+
+def instrument(work, model):
+    db = work / 'workspace_db'
+    common = model.parent / 'sqlite_executor'
+
+    def replace(anchor, replacement, count=1):
+        nonlocal source
+        if source.count(anchor) != count:
+            raise RuntimeError(f'Executor probe needs review: {anchor}')
+        source = source.replace(anchor, replacement)
+
+    def wrap(anchor, before, after, count=1):
+        replace(anchor, f'{before}\n{anchor}\n{after}', count)
+
+    if model != common:
+        for filename in ('Trace.tla', 'Trace.cfg', 'Search.cfg'):
+            shutil.copyfile(common / 'spec' / filename, model / 'spec' / filename)
+    if model.name == 'sqlite_crash':
+        return crash_probes.instrument_crash(db, model)
+    if model.name == 'recovery':
+        path = work / 'nbio/nbio_internal_linux.odin'
+        source = path.read_text()
+        shutil.copyfile(model.parent / 'duplex/harness/duplex.odin', work / 'nbio/duplex_test.odin')
+        shutil.copyfile(model / 'harness/recovery.odin', work / 'nbio/recovery_test.odin')
+        for queue in ('buffered_recvs', 'completed'):
+            wrap(f'queue.push_back(&io.{queue}, completion)', 'at := duplex_now()',
+                 'recovery_cqe(io, completion, at)')
+        wrap('context = completed.ctx', 'recovery_picked = recovery_id(completed)', '')
+        path.write_text(source)
+        return
+    if model.name == 'duplex':
+        if 'WORKER_CALLBACK_BUDGET :: 1024' not in (work / 'worker.odin').read_text().splitlines():
+            raise RuntimeError('Review duplex workload against the current worker callback budget')
+        path = work / 'nbio/nbio_internal_linux.odin'
+        source = path.read_text()
+        shutil.copyfile(model / 'harness/duplex.odin', work / 'nbio/duplex_test.odin')
+        wrap('queue.push_back(&io.buffered_recvs, completion)', 'at := duplex_now()',
+             'duplex_selected(io, completion, int(cqe.flags >> u32(io_uring.IORING_CQE.BUFFER_SHIFT)), at)')
+        wrap('queue.push_back(&io.completed, completion)', '', 'duplex_queued(completion)')
+        wrap('op.callback(completion.user_data, op.received, op.buf, {}, nil)', '',
+             'duplex_event(io, 2, "returned", int(op.bid), duplex_now())')
+        wrap('_buf_ring_advance(io.pbuf_ring.br, 1)', 'published_at := duplex_now()', '')
+        wrap('io.pbuf_ring.produced += 1', '', 'duplex_event(io, 2, "recycle", int(buf_desc.bid), published_at)')
+        path.write_text(source)
+        return
+    shutil.copyfile(common / 'harness/probe.odin', db / 'probe_test.odin')
+    if model.name == 'close_reuse':
+        shutil.copyfile(model / 'harness/close.odin', work / 'reuse_probe_test.odin')
+        path = work / 'connection_close_barrier_linux_test.odin'
+        source = path.read_text()
+        wrap('partial := kind == .Partial_Send || kind == .Partial_Writev', '''if reuse_enabled {
+            reuse_case(t, conn, peer_sock, replacement_source, replacement_peer)
+            counted = false
+            return
+        }''', '')
+        path.write_text(source)
+        path = work / 'callbacks.odin'
+        source = path.read_text()
+        wrap('c.recv_completion = nil', 'reuse_received(ctx, received, buf, err)', '')
+        wrap('receive_websocket_input(c, buf[:received])', 'reuse_parsed += 1', '')
+        path.write_text(source)
+        path = work / 'nbio/nbio_internal_linux.odin'
+        source = path.read_text()
+        wrap('target := op.target\n\tassert(target != nil, "recv cancel missing target Completion")',
+             'reuse_callback = "ack"', '')
+        wrap('op.callback(completion.user_data, errno == .NONE || errno == .EINTR)',
+             'assert(errno == .NONE); reuse_callback = "reclaim"', '')
+        path.write_text(source)
+        # Export only the two test gates from a separate package file.
+        (work / 'nbio/reuse_gate_test.odin').write_text('''package nbio
+import "core:sys/linux"
+reuse_callback: string
+reuse_harvest :: proc(io: ^IO) -> linux.Errno {return flush_completions(io, 0)}
+reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
+''')
+        return
+    path = db / 'executor_linux.odin'
+    source = path.read_text()
+    if model.name == 'sqlite_rollback':
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-fPIC', '-c', model/'harness/fault.c',
+                        '-o', db/'fault.o'], check=True)
+        shutil.copyfile(model/'harness/rollback.odin', db/'rollback_probe_test.odin')
+        wrap('execute_job(store, job, e.max_result_bytes, e.command_handler)',
+             '''executor_tx = probe_begin("result", job)
+             if executor_tx.job == 1 do assert(execute(store, "CREATE TEMP TABLE writer_marker(id INTEGER)") == sql.OK)''',
+             '''resolved := probe_begin("result", job)
+             assert(sync.atomic_load(&job.order.finished) + 1 == job.sequence)
+             resolved.found = store.db != nil
+             resolved.autocommit = store.db != nil && sql.get_autocommit(store.db) != 0
+             failure_record(lane, resolved)
+             executor_tx = {}''')
+        replace('if rollback_rc != sql.OK {close_rc := close(store); assert(close_rc == sql.OK)}',
+                '''if rollback_rc != sql.OK {
+                    start := probe_now()
+                    close_rc := close(store)
+                    failure_record(0, {op="discard", job=executor_tx.job, start=start, status=close_rc, found=store.db != nil})
+                    assert(close_rc == sql.OK)
+                }''')
+        wrap('if job.result.command.spool.open {port.streaming += 1} else {finish_lane_job(port, job, lane)}',
+             '', 'assert(sync.atomic_load(&job.order.finished) == job.sequence)')
+        path.write_text(source)
+        path = db/'store.odin'
+        source = path.read_text()
+        replace('return sql.exec(store.db, c_query, nil, nil, nil)', '''if !store.read_only && executor_tx.job != 0 && (query == "COMMIT" || query == "ROLLBACK") {
+            return failure_boundary(store, query, c_query)
+        }
+        return sql.exec(store.db, c_query, nil, nil, nil)''')
+        path.write_text(source)
+        return
+    if model.name in ('budget', 'event_loop', 'starvation'):
+        budget = model.parent / 'budget'
+        shutil.copyfile(budget / 'harness/worker.odin', work / 'budget_worker_test.odin')
+        shutil.copyfile(budget / 'harness/lane.odin', db / 'budget_lane_test.odin')
+        wrap('cleanup_shard := 0', '_, _ = chan.recv(budget_gate)', '')
+        wrap('pushed := spsc.try_push(port.completions, job)',
+             'publication := probe_begin("publish", job)', '', 2)
+        wrap('wake_signal(&owner.wake)', '', 'budget_signal(lane, publication, 1)', 2)
+        wrap('for completed in jobs[:count] {', 'publication := probe_begin("publish", first)', '')
+        wrap('wake_signal(&port.owner.wake)', '', 'budget_signal(0, publication, count)')
+        path.write_text(source)
+        path = work / 'worker_db.odin'
+        source = path.read_text()
+        wrap('worker_db_release(job, pending)', 'released := db.probe_begin("release", job)',
+             'released.counter = u64(len(state.pending)); db.probe_end(2, released, port.in_flight)')
+        path.write_text(source)
+        path = work / 'worker_db_test.odin'
+        source = path.read_text()
+        startup = (work / 'sqlite_startup.odin').read_text()
+        reserves = '\n'.join(line for line in startup.splitlines() if 'read_reserved_' in line)
+        replace('capacity := budget_case ? WORKER_DB_COMPLETION_BUDGET + 1 : 2', 'capacity := SQLITE_QUEUE_CAPACITY')
+        replace('mem.Megabyte,\n\t\t4096,', 'SQLITE_PORT_BYTES,\n\t\tSQLITE_RESULT_BYTES,')
+        wrap('create_databases = true,', '', reserves)
+        drive = {'budget': 'budget_waves', 'event_loop': 'loop_drive', 'starvation': 'load_drive'}[model.name]
+        wrap('if fault != .None {', f'if budget_target > 0 {{budget_run({drive}); return}}', '')
+        path.write_text(source)
+        if model.name in ('event_loop', 'starvation'):
+            hooks = 'loop'
+            if model.name == 'starvation':
+                hooks = 'load'
+                shutil.copyfile(model / 'harness/load.odin', work / 'load_probe_test.odin')
+            shutil.copyfile(model.parent / 'event_loop/harness/loop.odin', work / 'loop_probe_test.odin')
+            shutil.copyfile(budget / 'spec/base.tla', model / 'spec/base.tla')
+            match = (budget / 'spec/Match.tla').read_text()
+            (model / 'spec/Budget.tla').write_text(match.replace('MODULE Match', 'MODULE Budget'))
+            # Use the production turn without starting listeners, timers or persistence.
+            path = work / 'worker.odin'
+            source = path.read_text()
+            start = source.index('\t\tbegin_input_turn()', source.index('worker_thread :: proc('))
+            stop = source.index('\n\t}\n\n\twhen ODIN_DEBUG', start)
+            source = 'loop_turn :: proc() {\n' + source[start:stop] + '\n}\n'
+            wrap('did_work := worker_run_pre_tick()', '', f'{hooks}_after_pre()')
+            wrap('errno2 := worker_wait_io(worker_tick_timeout())', '', f'assert(errno2 == .NONE); {hooks}_after_tick()')
+            wrap('callback_work, _ := worker_finish_callback_wave()', '', 'loop_boundary("post")')
+            path.write_text(path.read_text() + '\n' + source)
+            path = work / 'nbio/nbio_linux.odin'
+            source = path.read_text()
+            wrap('n, err := linux.ppoll(poll_fds[:poll_count], &timeout_spec, nil)',
+                 'if loop_before_poll != nil do loop_before_poll()',
+                 'if loop_polled != nil && err == .NONE do loop_polled(poll_fds[:poll_count])')
+            path.write_text(source + '\nloop_before_poll: proc()\nloop_polled: proc([]linux.Poll_Fd)\n'
+                            'loop_retire_cqes :: proc(io: ^IO) -> linux.Errno {return flush_completions(io, 0)}\n')
+        return
+    if model.name in ('wakeup', 'rearm'):
+        wake = model.parent / 'wakeup'
+        shutil.copyfile(wake / 'harness/wakeup.odin', db / 'probe_wakeup_test.odin')
+        if model.name == 'rearm':
+            shutil.copyfile(model / 'harness/rearm.odin', db / 'probe_rearm_test.odin')
+            replace('job, ok := spsc.try_pop(lane.completions); if !ok do break', '''pop_at := probe_now()
+                job, ok := spsc.try_pop(lane.completions)
+                wake_event("pop", pop_at, lane.completions == port.lanes[0].completions ? 1 : 2,
+                           ok, ok ? job.request.request_id : 0)
+                if !ok do break''')
+            wrap('pushed := spsc.try_push(port.completions, job)',
+                 'wake_actor = lane+1; published_id := job.request.request_id; pushed_at := probe_now()',
+                 'wake_event("publish", pushed_at, wake_actor, pushed, published_id)', 2)
+            wrap('wake_signal(&owner.wake)', '', 'cycle_signalled(lane)', 2)
+        else:
+            wrap('pushed := spsc.try_push(port.completions, job)',
+                 'if wake_mode < 5 do wake_publisher(lane); pushed_at := probe_now()',
+                 'if wake_mode < 5 do wake_event("publish", pushed_at, wake_actor)', 2)
+            wrap('wake_signal(&owner.wake)', '', 'if wake_mode < 5 do chan.send(wake_ack[lane], true)', 2)
+        wrap('e.threads[0] = thread.create_and_start_with_poly_data(e, writer_run)',
+             'wake_target = wake_mode < 5 ? &e.ports[0].wake : &e.wakes[0]', '')
+        replace('if sync.atomic_exchange(&wake.pending, true) do return', '''claim_start := probe_now()
+            previous := sync.atomic_exchange(&wake.pending, true)
+            if wake == wake_target do wake_claim(claim_start, previous)
+            if previous do return''')
+        wrap('_, err := linux.write(wake.fd, ([^]byte)(&value)[:size_of(value)])', 'written := probe_now()',
+             'if wake == wake_target && err == .NONE do wake_event("write", written, wake_actor)')
+        wrap('_, err := linux.read(wake.fd, ([^]byte)(&value)[:size_of(value)])', 'read_at := probe_now()',
+             'if wake == wake_target && wake_tracking && err != .EINTR do wake_drained(read_at, value)')
+        for target in ('port.wake', 'e.wakes[lane]'):
+            replace(f'_ = sync.atomic_exchange(&{target}.pending, false)', f'''clear_at := probe_now()
+                was_pending := sync.atomic_exchange(&{target}.pending, false)
+                if &{target} == wake_target && wake_tracking do wake_event("clear", clear_at, 0, was_pending)''')
+        if model.name == 'rearm':
+            wrap('if wake == wake_target do wake_claim(claim_start, previous)', '',
+                 'if wake == wake_target do cycle_claimed()')
+        wrap('wake_drain(&port.wake)', 'assert(port.head == nil || port.head.next == nil)',
+             'wake_worker_cut()')
+        wrap('rearm_completions :: proc(port: ^Worker_Port) {', '', 'if wake_mode < 5 {wake_actor = 3; wake_tracking = true}')
+        replace('if job.sequence == job.order.received + 1 && !(job.lane == 0 && writer_blocked) do wake_signal(&port.wake)',
+                '''scan_at := probe_now()
+                ready := job.sequence == job.order.received + 1 && !(job.lane == 0 && writer_blocked)
+                wake_event("scan", scan_at, 0, ready)
+                if ready do wake_signal(&port.wake)''')
+        replace('if spsc.can_pop(lane.completions) do wake_signal(&port.wake)', '''scan_at := probe_now()
+            ready := spsc.can_pop(lane.completions)
+            if wake_mode < 5 do wake_event("scan", scan_at, lane.completions == port.lanes[0].completions ? 1 : 2, ready)
+            if ready do wake_signal(&port.wake)''')
+        if model.name == 'rearm':
+            path.write_text(source)
+            return
+        wrap('pushed := spsc.try_push(port.lanes[job.lane].requests, job)', 'published_at := probe_now()',
+             'if wake_mode >= 5 {wake_actor = 1; wake_event("publish", published_at, 1)}')
+        wrap('sync.atomic_store(&port.closed, true)', 'closed_at := probe_now()',
+             'if wake_mode >= 5 {wake_actor = 2; wake_event("publish", closed_at, 2)}')
+        wrap('wake_drain(&e.wakes[lane])', 'if lane == 0 && wake_mode >= 5 do wake_idle_begin()', '')
+        wrap('if !sync.atomic_load(&owner.closed) || port.streaming != 0 || port.head != nil do all_closed = false',
+             'closed_at := probe_now()', 'if wake_tracking do wake_closed(closed_at, all_closed); scan_at = probe_now()')
+        wrap('pending, all_closed := false, true', 'scan_at: i64', '')
+        wrap('if pending do continue', 'if wake_tracking do wake_decision(scan_at, pending)', '')
+        replace('_, err := linux.poll(poll_fd[:], lane == 0 && e.chronicle_maintenance ? 1000 : -1)', '''wait_at := probe_now()
+            n, err := linux.poll(poll_fd[:], lane == 0 && e.chronicle_maintenance ? 1000 : -1)
+            if wake_tracking && err == .NONE do wake_event("poll", wait_at, 0, n == 1 && .IN in poll_fd[0].revents)''')
+        wrap('job := take_lane_job(port)', 'take_at := probe_now()',
+             'if job != nil && wake_mode >= 5 {wake_event("take", take_at, 1); wake_tracking = false}')
+        wrap('if all_closed do return', 'if all_closed && wake_mode >= 5 do probe_end(lane, {op="exit", start=probe_now(), job=u64(lane+1)})', '')
+        path.write_text(source)
+        return
+    if model.name == 'fairness':
+        shutil.copyfile(model / 'harness/fairness.odin', db / 'probe_fairness_test.odin')
+        wrap('cleanup_shard := 0', '_, _ = chan.recv(fair_gate)', '')
+        wrap('if job, ok := spsc.try_pop(port.returns); ok {',
+             'fair_begin(port, lane); defer fair_end(port, lane)',
+             'fair_event.frames = job.result.command.more ? 2 : 4')
+        path.write_text(source)
+        return
+    wrap('pushed := spsc.try_push(port.completions, job)', 'send_event := probe_begin("publish", job)',
+         'probe_end(lane, send_event)', 2)
+    if model.name == 'stream_return':
+        shutil.copyfile(model / 'harness/worker.odin', work / 'stream_probe_test.odin')
+        shutil.copyfile(model / 'harness/lane.odin', db / 'stream_lane_test.odin')
+        wrap('wake_signal(&owner.wake)', '', 'stream_pause(send_event)', 2)
+        wrap('job := take_lane_job(port)', 'scan := probe_now()',
+             'if job != nil {ev := probe_begin("take", job); ev.start = scan; probe_end(lane, ev)}')
+        wrap('if job, ok := spsc.try_pop(port.returns); ok {', 'pop := probe_now()',
+             'ret := probe_begin("consume", job); ret.start = pop; probe_end(lane, ret)')
+        wrap('free_completion(job, e.allocator)\n\t\t\t\t\tport.streaming -= 1',
+             'ret.op = "dispose"; ret.start = probe_now()', 'probe_end(lane, ret, port.streaming)')
+        wrap('if all_closed do return', 'if all_closed do probe_end(lane, {op = "exit", job = u64(lane+1), start = probe_now()})', '')
+        path.write_text(source)
+        path = work / 'worker_db.odin'
+        source = path.read_text()
+        wrap('job, ok := nrc_db_receive(port)', 'receive_start := db.probe_now()',
+             'if ok {received := db.probe_begin("receive", job); received.start = receive_start; db.probe_end(2, received, port.in_flight)}')
+        wrap('worker_db_release(job, pending)', 'ev := db.probe_begin("release", job)',
+             'ev.counter = u64(len(state.pending)); db.probe_end(2, ev, port.in_flight)')
+        wrap('db.finish_submissions(td.database.port)', 'stop := db.probe_now()',
+             'db.probe_end(2, {op = "stop", start = stop}, td.database.port.in_flight)')
+        wrap('td.database = {}', 'detach := db.probe_now(); detached_port := td.database.port',
+             'db.probe_end(2, {op = "detach", start = detach}, detached_port.in_flight)')
+        path.write_text(source)
+        path = work / 'worker_db_test.odin'
+        source = path.read_text()
+        wrap('if fault != .None {', 'if stream_testing {stream_run(t, &c); return}', '')
+        wrap('db.join_executor(executor)\n\t\tworker_db_detach()', '',
+             'if stream_testing do stream_join(executor, path)')
+        wrap('worker_db_test_spool_command :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {',
+             '', 'if stream_testing do return stream_command(store, request, output)')
+        path.write_text(source)
+        return
+    if model.name == 'admission':
+        shutil.copyfile(model / 'harness/admission.odin', db / 'probe_admission_test.odin')
+        path.write_text(source)
+        return
+    if model == common:
+        wrap('job, ok := spsc.try_pop(lane.completions); if !ok do break', 'pop_start := probe_now()',
+             'pop := probe_begin("pop", job); pop.start = pop_start; probe_end(2, pop, port.in_flight)')
+    wrap('if !job.result.command.more do job.order.received += 1', 'selected := probe_begin("receive", job)',
+         'selected.counter = job.order.received; probe_end(2, selected, port.in_flight)')
+    wrap('sync.atomic_store(&job.order.finished, job.sequence)', 'store_event := probe_begin("finish", job)',
+         'probe_end(lane, store_event)')
+    wrap('job := take_lane_job(port)', 'scan_start := probe_now()',
+         'if job != nil {take := probe_begin("take", job); take.start = scan_start; probe_end(lane, take)}')
+    if model != common:
+        shutil.copyfile(model.parent / 'group_commit/harness/group.odin', db / 'probe_group_test.odin')
+        if model.name == 'concurrent_groups':
+            shutil.copyfile(model / 'harness/concurrent.odin', db / 'probe_concurrent_test.odin')
+        wrap('execute_job(store, job, e.max_result_bytes, e.command_handler, grouped = true, execution_started = count == 1 ? started : 0)',
+             'probe_stage_start = probe_now()', '''executed := probe_begin("execute", job)
+             executed.counter = probe_mask(store)
+             executed.autocommit = sql.get_autocommit(store.db) != 0
+             probe_end(0, executed)''')
+        wrap('next := take_lane_job(port, jobs[:count], GROUP_COMMIT_MAX_BYTES - bytes)',
+             'scan := probe_now()', '''if next == nil {
+                 probe_end(0, {op = "seal", job = job.request.request_id, start = scan})
+             } else {
+                 take := probe_begin("take", next); take.start = scan; probe_end(0, take)
+             }''')
+        wrap('if rc == sql.OK do rc = commit(store, first.request.shard, count)',
+             'probe_first = first.request.request_id', '')
+        wrap('if rollback(store) != sql.OK {close_rc := close(store); assert(close_rc == sql.OK)}',
+             'rollback_start := probe_now()', 'probe_end(0, {op = "rollback", job = probe_first, start = rollback_start})')
+        wrap('for completed in jobs[:count] {', '''probe_end(0, {op = "resolve", job = probe_first, start = probe_now(),
+             counter = u64(count), status = rc, autocommit = sql.get_autocommit(store.db) != 0})''', '')
+        wrap('pushed := spsc.try_push(port.completions, completed); assert(pushed)',
+             'event := probe_begin("publish", completed)', 'probe_end(0, event)')
+        path.write_text(source)
+        path = db / 'executor_linux_test.odin'
+        source = path.read_text()
+        wrap('_, rc := command_frame(output, 2, .Subscribers)', '', '''probe_end(0, {
+             op = "stage", job = request.request_id, start = probe_stage_start, status = rc,
+             frames = output.count, counter = probe_mask(store), autocommit = sql.get_autocommit(store.db) != 0})''')
+        path.write_text(source)
+        path = db / 'store.odin'
+        source = path.read_text()
+        for op, anchor in [('finalize', 'rc := finalize_slices(store)'), ('commit', 'rc = execute(store, "COMMIT")')]:
+            wrap(anchor, f'{op}_start := probe_now()',
+                 f'if jobs > 0 do probe_end(0, {{op = "{op}", job = probe_first, start = {op}_start, status = rc}})')
+    path.write_text(source)
+    if model == common:
+        instrument_executor(work, model)
+    else:
+        instrument_groups(work, model)
+
+
+def merge(folder, mode, model):
+    logs = [[json.loads(line) for line in (folder / f'{mode}-{tid}.ndjson').read_text().splitlines()]
+            for tid in range(3)]
+    for log in logs:
+        if not log or any(e['start'] > e['stop'] or (i and log[i-1]['stop'] > e['start'])
+                          for i, e in enumerate(log)):
+            raise RuntimeError('Missing events or non-monotonic owner clock')
+    events = [e for log in logs for e in log]
+    serial = model in ('duplex', 'recovery', 'close_reuse', 'sqlite_crash')
+    if serial:
+        # Serial roles use observed event order, not overlapping timeboxes.
+        if len({e['stop'] for e in events}) != len(events):
+            raise RuntimeError('Ambiguous serial observation order')
+        for event in events:
+            event['start'] = event['stop']
+    times = ('start', 'stop')
+    if model == 'sqlite_rollback':
+        for lane in logs:
+            for event in lane:
+                event['fault_code'] = event.pop('trial')
+    if model == 'sqlite_executor' and mode >= 4:
+        times += ('sql_start', 'sql_stop', 'point_start', 'point_stop')
+    rank_times(logs, times)
+    return logs, trace_metrics(logs, serial)
+
+
+def rank_times(logs, times):
+    events = [e for log in logs for e in log]
+    ranks = {n: i for i, n in enumerate(sorted({e[k] for e in events for k in times}))}
+    for e in events:
+        # TLC integers cannot hold a generation in the upper 32 bits.
+        if 'key' in e:
+            e['key'] = str(e['key'])
+        for k in times:
+            e[k] = ranks[e[k]]
+
+
+def trace_metrics(logs, serial=False):
+    overlaps = sum(a['start'] <= b['stop'] and b['start'] <= a['stop']
+                   for i, log in enumerate(logs) for other in logs[:i] for a in log for b in other)
+    pairs = 0 if serial else sum(len(log)*len(other) for i, log in enumerate(logs) for other in logs[:i])
+    return dict(owners=1 if serial else len(logs), overlaps=overlaps, cross_thread_pairs=pairs,
+                overlap_ratio=overlaps/pairs if pairs else None,
+                actions=Counter(e['op'] for log in logs for e in log))
+
+
+def sql_overlap(logs, name):
+    writers, readers = [[e for e in log if e['op'] == 'execute'] for log in logs[:2]]
+    for e in writers + readers:
+        if not e['start'] <= e['sql_start'] < e['sql_stop'] <= e['stop']:
+            raise RuntimeError('Invalid SQLite work interval')
+    pairs = [(w, r) for w in writers for r in readers
+             if max(w['sql_start'], r['sql_start']) < min(w['sql_stop'], r['sql_stop'])]
+    # Require opposite completion orders, without gating the measured calls.
+    if name == 'long_reader':
+        covered = any(w['stop'] < r['sql_stop'] for w, r in pairs)
+    else:
+        covered = any(r['stop'] < w['sql_stop'] for w, r in pairs)
+    if not covered:
+        raise RuntimeError(f'{name}: insufficient schedule coverage for opposite SQL completion orders')
+    return pairs
+
+
+def check(runner, spec, output, mode, logs, negative=False, witness=None):
+    config = 'Search' if witness is None else 'Trace'
+    cases = TX_REPLAYS if spec.parent.name == 'sqlite_transactions' else CASES[spec.parent.name]
+    name = config + '_' + cases[mode]
+    if negative:
+        name += '_' + (negative if isinstance(negative, str) else 'negative')
+    cfg = output / (name + '.cfg')
+    cfg.write_text((spec / (config + '.cfg')).read_text().replace('Mode = 0', f'Mode = {mode}'))
+    env = os.environ.copy()
+    module = spec / 'Trace.tla'
+    if witness is not None:
+        env['WITNESS'] = str(witness)
+        replay = module.read_text().replace('MODULE Trace', 'MODULE Audit')
+        anchor = '    /\\ Matches(t,e,j)'
+        replay = mutate(replay, dict(name='field audit', old=anchor,
+                                    new=anchor+'\n'+sensitivity(spec.parent.name, logs)))
+        selected, trigger, _, _ = HUNTS[spec.parent.name]
+        replay = replay.replace('====', f'TriggerReached == <>({trigger})\n====')
+        if mode == selected:
+            cfg.write_text(cfg.read_text()+'\nPROPERTY TriggerReached\n')
+        module = spec / 'Audit.tla'
+        module.write_text(replay)
+        (output / module.name).write_text(replay)
+    path = output / (name + '.ndjson')
+    path.write_text(''.join(json.dumps(log) + '\n' for log in logs))
+    env['JSON'] = str(path)
+    log = output / (name + '.log')
+    with (output / (name + '.runner')).open('w') as stream:
+        result = subprocess.run([sys.executable, '-B', runner, 'check', str(module),
+                                 '--config', str(cfg), '--heap', '256m', '--log', str(log)],
+                                cwd=spec, env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=120)
+    text = log.read_text()
+    if config == 'Search' and not negative:
+        ok = result.returncode == 12 and 'Invariant NoMatch is violated' in text
+    else:
+        ok = result.returncode == 0 and 'Model checking completed. No error has been found.' in text
+    if not ok:
+        raise RuntimeError(f'Unexpected TLC result for {name}: {log}')
+    stats = next(line for line in reversed(text.splitlines()) if 'states generated,' in line)
+    print(name, stats, flush=True)
+    if config == 'Search' and not negative:
+        states = json.loads(Path(str(log) + '.trace.json').read_text())['counterexample']['state']
+        path = output / (name + '.witness.ndjson')
+        path.write_text(''.join(json.dumps(s['pc']) + '\n' for _, s in states[1:]))
+        return check(runner, spec, output, mode, logs, witness=path)
+    return stats
+
+
+def transaction_logs(full):
+    logs = [[e for e in log if e['op'] == 'execute'] for log in full[:2]]
+    if [len(log) for log in logs] != [2, 2] or any(e['op'] == 'execute' for e in full[2]):
+        raise RuntimeError('Expected two transactions on each database lane')
+    validate_windows(logs)
+    return logs
+
+
+def validate_windows(logs):
+    for lane, log in enumerate(logs):
+        for i, e in enumerate(log):
+            start, stop = e['point_start'], e['point_stop']
+            if not (0 < e['start'] <= start < stop <= e['stop'] and
+                    (not i or log[i-1]['stop'] <= e['start']) and
+                    e['start'] <= e['sql_start'] <= e['sql_stop'] <= e['stop'] and
+                    (stop <= e['sql_start'] if lane else e['sql_stop'] <= start)):
+                raise RuntimeError(f"Invalid SQLite boundary in trial {e['trial']}, job {e['job']}")
+
+
+def window_histories(folder, name, width, trials):
+    states = json.loads((folder/f'Search_{name}.log.trace.json').read_text())['counterexample']['state']
+    histories = [s['history'] for _, s in states if len(s['history']) == 2*width]
+    if len(histories) != trials:
+        raise RuntimeError('Expected one complete serialization per SQLite trial')
+    return histories
+
+
+def check_window_trials(runner, spec, folder, traces, name):
+    pair = name == 'pairs'
+    source, trials, width, reader = (8, 128, 1, 1) if pair else (7, 256, 2, 4)
+    mode = TX_REPLAYS.index(name)
+    logs = [[json.loads(line) for line in (traces/f'{source}-{lane}.ndjson').read_text().splitlines()]
+            for lane in range(2)]
+    validate_windows(logs)
+    if any(len(log) != trials*width for log in logs):
+        raise RuntimeError('Incomplete SQLite window trials')
+    for i in range(width, trials*width, width):
+        if max(log[i-1]['stop'] for log in logs) > min(log[i]['start'] for log in logs):
+            raise RuntimeError('SQLite trials overlap across fixture reset')
+    rank_times(logs, ('start', 'stop', 'sql_start', 'sql_stop', 'point_start', 'point_stop'))
+    replay = check(runner, spec, folder, mode, logs)
+    histories = window_histories(folder, name, width, trials)
+    orders, outcomes = Counter(), Counter()
+    races = []
+    alternate = None
+    for trial, history in enumerate(histories):
+        writers, readers = [log[width*trial:width*(trial+1)] for log in logs]
+        orders[''.join(str(e['job']) for e in writers)] += 1
+        for w in writers:
+            for r in readers:
+                if max(w['point_start'], r['point_start']) > min(w['point_stop'], r['point_stop']):
+                    continue
+                wi, ri = history.index(w['job']), history.index(r['job'])
+                outcome = 'commit_first' if wi < ri else 'snapshot_first'
+                outcomes[outcome] += 1
+                races.append(dict(trial=trial, writer=w['job'], reader=r['job'], history=history))
+                # Swapping adjacent, independent events leaves every other
+                # snapshot unchanged. Test both outcomes on identical clocks.
+                if alternate is None and r['job'] == reader and abs(wi-ri) == 1:
+                    alternate = (trial, w['job'])
+    if len(orders) != width or alternate is None:
+        raise RuntimeError(f'Insufficient SQLite {name} coverage: {orders}, {len(races)} overlapping pairs')
+    trial, writer = alternate
+    control = deepcopy(logs)
+    read = control[1][width*(trial+1)-1]
+    mask = read['ids_before'] ^ (1 << (writer-2))
+    read['ids_after'], read['rows_after'] = mask, mask.bit_count()
+    check(runner, spec, folder, mode, control, negative='torn_snapshot')
+    read['ids_before'], read['rows_before'] = mask, mask.bit_count()
+    other = folder/f'alternate_{name}'
+    other.mkdir()
+    check(runner, spec, other, mode, control)
+    expected = deepcopy(histories)
+    h = expected[trial]
+    wi, ri = h.index(writer), h.index(reader)
+    h[wi], h[ri] = h[ri], h[wi]
+    if window_histories(other, name, width, trials) != expected:
+        raise RuntimeError('Alternate witness must reverse only the selected commit and snapshot')
+    if pair:
+        # Keep the real clocks. An empty view is stable but impossible if
+        # COMMIT returned before the first step began.
+        control = deepcopy(logs)
+        late = next((r for w, r in zip(*control) if w['point_stop'] < r['point_start']), None)
+        if late is None:
+            raise RuntimeError('No disjoint commit-first pair for the stale snapshot control')
+        late['ids_before'] = late['ids_after'] = late['rows_before'] = late['rows_after'] = 0
+        check(runner, spec, folder, mode, control, negative='disjoint')
+        control = deepcopy(logs)
+        early = next((r for w, r in zip(*control) if r['point_stop'] < w['point_start']), None)
+        if early is None:
+            raise RuntimeError('No disjoint snapshot-first pair for the future insert control')
+        early['ids_before'] = early['ids_after'] = 2
+        early['rows_before'] = early['rows_after'] = 1
+        check(runner, spec, folder, mode, control, negative='future_insert')
+    return dict(replay=replay, trials=len(histories), writer_orders=orders, outcomes=outcomes,
+                cross_thread_pairs=width*width*trials, races=races, alternate_trial=trial,
+                overlapping_trials=len({r['trial'] for r in races}), alternate_history=h,
+                full_trace=trace_metrics(logs))
+
+
+def check_transactions(runner, executor, output, tree):
+    model = executor.parent / 'sqlite_transactions'
+    spec = model / 'spec'
+    folder = output / 'transactions'
+    folder.mkdir()
+    for cfg in ('Search.cfg', 'Trace.cfg'):
+        shutil.copyfile(executor / 'spec' / cfg, spec / cfg)
+    # Counterfactual only: could the identical dirty-read observation pass
+    # if the search knew the call boundaries but not the internal SQL bounds?
+    relaxed = folder / 'outer_only' / model.name / 'spec'
+    shutil.copytree(spec, relaxed)
+    trace = relaxed / 'Trace.tla'
+    source = trace.read_text()
+    for old, new in [('Event(t).point_start', 'Event(t).start'), ('Event(t).point_stop', 'Event(t).stop')]:
+        source = mutate(source, dict(name='outer_only', old=old, new=new))
+    trace.write_text(source)
+    report = dict(tree=tree, cases={})
+    write_results(spec, folder, report)
+    for mode, name in enumerate(TRANSACTIONS):
+        # Project the accepted baseline, never a mutated or resampled run.
+        full = [json.loads(line) for line in (output / f'Trace_{name}.ndjson').read_text().splitlines()]
+        logs = transaction_logs(full)
+        case = report['cases'][name] = trace_metrics(logs)
+        case['writer_order'] = [e['job'] for e in logs[0]]
+        case['first_read_nonempty'] = logs[1][0]['rows_before'] > 0
+        # Trace.tla can rule out some orders even when the calls overlap.
+        case['linearization_overlaps'] = sum(w['point_start'] <= r['point_stop'] and r['point_start'] <= w['point_stop']
+                                             for w in logs[0] for r in logs[1])
+        case['replay'] = check(runner, spec, folder, mode, logs)
+        # Swap the only visible task without changing either count.
+        wrong = deepcopy(logs)
+        first = wrong[0][0]
+        first['ids_before'] = first['ids_after'] = 3 - first['ids_before']
+        check(runner, spec, folder, mode, wrong, negative='wrong_id')
+        if name == 'visible_first':
+            wrong = deepcopy(logs)
+            reader = wrong[1][0]
+            reader['ids_before'] = reader['ids_after'] = 1
+            check(runner, spec, folder, mode, wrong, negative='reader_id')
+            later = logs[1][1]
+            later['ids_before'] = later['ids_after'] = later['ids_before'] - 2
+            later['rows_before'] = later['rows_after'] = later['rows_before'] - 1
+            check(runner, spec, folder, mode, logs, negative='lost_insert')
+            continue
+        w, r = sql_overlap(logs, name)[-1]
+        r['rows_before'] = r['rows_after'] = w['rows_after']
+        r['ids_before'] = r['ids_after'] = w['ids_after']
+        check(runner, spec, folder, mode, logs, negative='uncommitted')
+        case['outer_only_control'] = check(runner, relaxed, folder/'outer_only', mode, logs)
+    for name in ('windows', 'pairs'):
+        report[name] = check_window_trials(runner, spec, folder, output/'traces', name)
+    report['coverage'] = audit(model, folder, report['cases'])
+    windows = report['windows']
+    pairs = report['pairs']
+    pairs['overlap_ratio'] = len(pairs['races'])/pairs['trials']
+    pairs['target_met'] = pairs['overlap_ratio'] >= .2 and len(pairs['outcomes']) == 2
+    ratios = {name: c['linearization_overlaps']/c['cross_thread_pairs'] for name, c in report['cases'].items()}
+    ratios['windows'] = len(windows['races'])/windows['full_trace']['cross_thread_pairs']
+    ratios['pairs'] = len(pairs['races'])/pairs['full_trace']['cross_thread_pairs']
+    report['coverage']['boundary_ratios'] = ratios
+    report['coverage']['below_boundary_target'] = [name for name, ratio in ratios.items() if ratio < .2]
+    report['coverage']['no_window_overlap'] = [name for name, case in report['cases'].items()
+                                               if not case['linearization_overlaps']]
+    if set(report['coverage']['low_overlap']) - {'visible_first'}:
+        raise RuntimeError('Insufficient transaction overlap')
+    report['trace_negatives'] = sorted(p.stem for p in folder.glob('Search_*.log')
+                                       if p.stem[7:] not in TX_REPLAYS)
+    report['exploration'] = bfs(runner, spec/'MC.tla', (spec/'MC.cfg').read_text(), folder, 'MC')
+    pair_cfg = (spec/'Pair.cfg').read_text()
+    pairs['premises'] = {}
+    for invariant in ('NoSnapshotFirst', 'NoCommitFirst'):
+        cfg = pair_cfg.split('INVARIANTS')[0] + f'INVARIANT {invariant}\n'
+        pairs['premises'][invariant] = bfs(runner, spec/'MC.tla', cfg, folder, 'MC_pairs_'+invariant, invariant)
+    pairs['exploration'] = bfs(runner, spec/'MC.tla', pair_cfg, folder, 'MC_pairs')
+    report['hunt'] = hunt(runner, spec, folder, TRANSACTIONS)
+    report['model_mutations'] = controls(runner, spec, folder)
+    return report
+
+
+def implementation_control(work, spec, output, runner, command, env):
+    model = spec.parent.name
+    if model == 'sqlite_crash':
+        path = work/'workspace_db/task_create.odin'
+        fault = 'omit_history'
+        folder = output/fault
+        folder.mkdir()
+        path.write_text(mutate(path.read_text(), dict(name=fault,
+            old='return append_task_created_history(store, workspace, task, subject), .None', new='return sql.OK, .None')))
+        crash_probes.capture(work, env, folder, [3])
+        logs, _ = merge(folder, 3, model)
+        check(runner, spec, folder, 3, logs, negative=fault)
+        for event in logs[1]:
+            if event['op'] in ('recover', 'check'):
+                if event['history'] or event['history_floor']:
+                    raise RuntimeError('History mutation did not take effect')
+                event['history'] = event['history_floor'] = event['value']
+        check(runner, spec, folder, 3, logs)
+        return {fault: ['after_commit']}
+    if model == 'sqlite_transactions':
+        path = work / 'workspace_db/probe_test.odin'
+        old, new = 'id     = request.request_id,', 'id     = probe_pair ? request.request_id : 5 - request.request_id,'
+        fault = 'swap_inserts'
+    elif model == 'sqlite_rollback':
+        path = work / 'workspace_db/executor_linux.odin'
+        old, new = 'if rc != sql.OK do destroy_command_output(&job.result.command)', ''
+        fault = 'retain_failed_frame'
+    elif model == 'group_commit':
+        path = work / 'workspace_db/commands.odin'
+        old, new = 'frame^ = {audience, scope,', 'frame^ = {audience, scope + 1,'
+        fault = 'shift_scope'
+    elif model == 'stream_return':
+        path = work / 'sqlite_task_commands.odin'
+        old, new = 'if frame.audience == .Requester {', 'if frame.audience != .Requester {'
+        fault = 'swap_audiences'
+    elif model == 'starvation':
+        path = work / 'nbio/nbio_internal_linux.odin'
+        old, new = 'queue.pop_front(&io.completed)', 'queue.pop_back(&io.completed)'
+        fault = 'fresh_first'
+    else:
+        return {}
+    folder = output / fault
+    folder.mkdir()
+    path.write_text(mutate(path.read_text(), dict(name=fault, old=old, new=new)))
+    subprocess.run(command, cwd=work, env=dict(env, NRC_EXECUTOR_TRACES=str(folder)), timeout=300, check=True)
+    if model == 'sqlite_transactions':
+        for mode, name in enumerate(TRANSACTIONS):
+            original = CASES['sqlite_executor'].index(name)
+            full, _ = merge(folder, original, 'sqlite_executor')
+            # The original queue and row-count contract still accepts this exact run.
+            check(runner, spec.parent.parent/'sqlite_executor/spec', folder, original, full)
+            logs = transaction_logs(full)
+            first = logs[0][0]
+            if not (first['rows_before'] == first['rows_after'] == 1 and
+                    first['ids_before'] == first['ids_after'] == 4 - first['job']):
+                raise RuntimeError('Expected the other task in the first writer snapshot')
+            check(runner, spec, folder, mode, logs, negative=fault)
+        return {fault: TRANSACTIONS}
+    for mode in range(len(CASES[model])):
+        logs, _ = merge(folder, mode, model)
+        if model == 'sqlite_rollback':
+            received = next(e for e in logs[2] if e['op'] == 'receive' and e['job'] == 1)
+            detected = received['status'] == {8: 778, 9: 10}.get(mode, 19) and received['frames'] == 1
+        elif model == 'group_commit':
+            observed = next(e for e in logs[0] if e['op'] == 'stage')
+            detected = observed['scope'] == observed['job'] + 1
+        elif model == 'stream_return':
+            peer = next(e for e in logs[2] if e['op'] == 'disconnect' and e['job'] == 2)
+            n = peer['counter']
+            detected = (n in (1, 3) and peer['failed'] and peer['bytes'] == 18*n
+                        and peer['sequence'] == (0x11 if n == 1 else 0x111213))
+        else:
+            detected = [e['own_writes'] for e in logs[2] if e['op'] == 'tick' and 2 <= e['job'] <= 16] == [1]*15
+        if not detected:
+            raise RuntimeError(f'{fault}: expected implementation effect missing')
+        check(runner, spec, folder, mode, logs, negative=fault)
+        if model == 'sqlite_rollback':
+            # Keep the mutant's schedule. Repair just the failed output on
+            # both sides of the queue to isolate the reason for rejection.
+            repaired = deepcopy(logs)
+            for lane, op in [(0, 'result'), (2, 'receive')]:
+                event = next(e for e in repaired[lane] if e['op'] == op and e['job'] == 1)
+                if event['frames'] != 1:
+                    raise RuntimeError('Missing retained frame at '+op)
+                event['frames'] = 0
+            check(runner, spec, folder, mode, repaired)
+    return {fault: CASES[model]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--model', choices=CASES, default='sqlite_executor')
+    args = parser.parse_args()
+    cases = CASES[args.model]
+    test = {'sqlite_executor': 'test_executor_timeboxes', 'group_commit': 'test_group_timeboxes',
+            'sqlite_crash': 'test_crash_recovery',
+            'sqlite_rollback': 'test_failure_timeboxes',
+            'concurrent_groups': 'test_concurrent_timeboxes', 'admission': 'test_admission_timeboxes',
+            'fairness': 'test_fairness_timeboxes', 'stream_return': 'test_stream_timeboxes',
+            'wakeup': 'test_wakeup_timeboxes', 'rearm': 'test_rearm_timeboxes',
+            'budget': 'test_budget_timeboxes', 'event_loop': 'test_loop_timeboxes',
+            'starvation': 'test_load_timeboxes', 'duplex': 'test_duplex_timeboxes',
+            'recovery': 'test_recovery_timeboxes', 'close_reuse': 'test_reuse_timeboxes'}[args.model]
+    with campaign_report(ROOT, args.model.replace('_', '-'), args) as (work, output, report):
+        model = work / 'test/model_check' / args.model
+        spec = model / 'spec'
+        write_results(spec, output, report)
+        instrument(work, model)
+        traces = output / 'traces'
+        traces.mkdir()
+        env = dict(os.environ, HEGEL_LIBHEGEL_PATH=pinned_hegel(ROOT, work), NRC_EXECUTOR_TRACES=str(traces))
+        package, prefix = ('.', 'main') if args.model in ('stream_return', 'budget', 'event_loop', 'starvation', 'close_reuse') else ('workspace_db', 'workspace_db')
+        if args.model in ('duplex', 'recovery'):
+            package = prefix = 'nbio'
+        command = ['./test/run_odin_tests.sh', package, f'-define:ODIN_TEST_NAMES={prefix}.{test}']
+        if args.model == 'sqlite_crash':
+            crash_probes.capture(work, env, traces, range(len(cases)))
+        else:
+            subprocess.run(command, cwd=work, env=env, timeout=300, check=True)
+        runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
+        report['cases'] = {}
+        for mode, name in enumerate(cases):
+            logs, coverage = merge(traces, mode, args.model)
+            report['cases'][name] = coverage
+            coverage['replay'] = check(runner, spec, output, mode, logs)
+            baseline = deepcopy(logs)
+            if args.model == 'sqlite_crash':
+                coverage['recovered'] = logs[1][-2]['value']
+                coverage['final'] = logs[1][-1]['value']
+                for op, field in [('recover', 'value'), ('check', 'history'), ('reopen', 'value'), ('recover', 'receipts')]:
+                    control = deepcopy(logs)
+                    event = next(e for lane in control for e in lane if e['op'] == op)
+                    event[field] ^= 1
+                    check(runner, spec, output, mode, control, negative=op+'_'+field)
+            if name.startswith('race_commit_'):
+                commit = next(e for e in logs[0] if e['op'] == 'commit' and e['job'] == 1)
+                snapshot = next(e for e in logs[1] if e['op'] == 'snapshot')
+                coverage['competing'] = max(commit['start'], snapshot['start']) < min(commit['stop'], snapshot['stop'])
+            if args.model == 'sqlite_rollback' and mode >= 8:
+                site = {8: 'flush', 9: 'commit', 10: 'rollback'}[mode]
+                for op, job, field, wrong in [(site, 1, 'fault_code', 0), ('restart', 2, 'status', 4),
+                                               ('stage', 2, 'found', mode == 10),
+                                               ('receive', 1, 'status', 23 if mode == 10 else 0)]:
+                    control = deepcopy(logs)
+                    event = next(e for lane in control for e in lane if e['op'] == op and e['job'] == job)
+                    event[field] = wrong
+                    check(runner, spec, output, mode, control, negative=op+'_'+field)
+            if args.model == 'sqlite_rollback' and mode <= 4:
+                for op, job, field, wrong in [('snapshot', 3, 'counter', 1), ('reread', 3, 'counter', 2),
+                                               ('observe', 1, 'counter', 1), ('stage', 2, 'found', False),
+                                               ('receive', 1, 'status', 0), ('release', 1, 'counter', 1)]:
+                    control = deepcopy(logs)
+                    event = next(e for lane in control for e in lane if e['op'] == op and e['job'] == job)
+                    event[field] = wrong
+                    check(runner, spec, output, mode, control, negative=op+'_'+field)
+            if name in ('long_reader', 'long_writer'):
+                pairs = sql_overlap(logs, name)
+                coverage['sql_overlap_pairs'] = [[w['job'], r['job']] for w, r in pairs]
+                # Change the last overlapping read so a later read cannot
+                # independently reject the mutation through monotonicity.
+                w, r = pairs[-1]
+                r['rows_before'] = r['rows_after'] = w['rows_after']
+                check(runner, spec, output, mode, logs, negative='uncommitted')
+                logs = deepcopy(baseline)
+                first = next(e for e in logs[1] if e['op'] == 'execute' and e['job'] == 1)
+                first['rows_after'] += 1
+                check(runner, spec, output, mode, logs, negative='changed_snapshot')
+                first['rows_before'] = first['rows_after'] = 2
+                check(runner, spec, output, mode, logs, negative='future_write')
+            if name == 'merge':
+                received = next(e for e in logs[2] if e['op'] == 'receive' and e['job'] == 1)
+                received['key'] = str(int(received['key']) + (1 << 32))
+                check(runner, spec, output, mode, logs, negative='generation')
+                logs = deepcopy(baseline)
+                next(e for log in logs for e in log if e['op'] == 'finish')['counter'] += 1
+                check(runner, spec, output, mode, logs, negative='frontier')
+                logs = deepcopy(baseline)
+                next(e for e in logs[2] if e['op'] == 'empty')['job'] = 2
+                check(runner, spec, output, mode, logs, negative='lane_order')
+            if name == 'cancel_data':
+                i = next(i for i, e in enumerate(logs[2]) if e['op'] == 'callback' and e['job'] == 3)
+                logs[2].insert(i, logs[2][i])
+                check(runner, spec, output, mode, logs, negative='duplicate')
+                logs = deepcopy(baseline)
+            if name == 'constraint':
+                logs[2].remove(next(e for e in logs[2] if e['op'] == 'observe'))
+                check(runner, spec, output, mode, logs, negative='missing_observation')
+                for field in ('scope', 'audience', 'payload'):
+                    logs = deepcopy(baseline)
+                    next(e for e in logs[2] if e['op'] == 'receive' and e['frames'])[field] ^= 1
+                    check(runner, spec, output, mode, logs, negative=field)
+                logs = deepcopy(baseline)
+            if name == 'mixed':
+                next(e for e in logs[1] if e['op'] == 'reread')['counter'] += 1
+                check(runner, spec, output, mode, logs, negative='snapshot')
+            if name in ('success', 'mixed'):
+                for job, expected, wrong in ([(4, 1, 2)] if name == 'success' else [(6, 2, 3), (7, 3, 2)]):
+                    logs = deepcopy(baseline)
+                    hit = next(e for e in logs[2] if e['op'] == 'receive' and e['job'] == job)
+                    assert hit['found'] and hit['task_id'] == expected
+                    hit['task_id'] = wrong
+                    check(runner, spec, output, mode, logs, negative=f'wrong_task_{job}')
+            if name in ('deferred_fk', 'rollback_stream'):
+                for field in ('counter', 'autocommit'):
+                    logs = deepcopy(baseline)
+                    rollback = next(e for e in logs[0] if e['op'] == 'rollback')
+                    assert rollback['autocommit']
+                    rollback[field] = False if field == 'autocommit' else rollback[field] ^ 1
+                    check(runner, spec, output, mode, logs, negative=f'rollback_{field}')
+            if args.model == 'close_reuse':
+                op, field = [('data', 'bytes'), ('detach', 'accepted'), ('data', 'job'), ('reclaim', 'write')][mode]
+                event = next(e for log in logs for e in log if e['op'] == op)
+                original = event[field]
+                event[field] = not original if isinstance(original, bool) else original ^ 1
+                check(runner, spec, output, mode, logs, negative=True)
+                event[field] = original
+            if args.model == 'recovery':
+                op, field = {'retry': ('retry', 'queued'), 'cancel_error': ('error', 'credits'),
+                             'cancel_data': ('success', 'op'), 'pending': ('retire', 'credits'),
+                             'twice': ('retry', 'retries')}[name]
+                event = next(e for e in reversed(logs[2]) if e['op'] == op and e['job'] in (3, 6))
+                original = event[field]
+                event[field] = 'error' if field == 'op' else original ^ 1
+                check(runner, spec, output, mode, logs, negative=True)
+                event[field] = original
+            if args.model == 'duplex':
+                op, field = [('recycle', 'job'), ('end', 'last_rx'), ('returned', 'tail')][mode]
+                event = next(e for e in logs[2] if e['op'] == op)
+                original = event[field]
+                event[field] = not original if isinstance(original, bool) else original ^ 1
+                check(runner, spec, output, mode, logs, negative=True)
+                event[field] = original
+            if args.model == 'starvation':
+                tick = next(e for e in logs[2] if e['op'] == 'tick' and e['job'] == 16)
+                field = 'own_writes' if mode == 0 else 'found'
+                original = tick[field]
+                tick[field] = 1 if mode == 0 else False
+                check(runner, spec, output, mode, logs, negative=True)
+                tick[field] = original
+            if args.model == 'event_loop':
+                op, field, wrong = {
+                    'db_poll': ('tick', 'found', True),
+                    'all_ready': ('poll', 'more', False),
+                    'ring_first': ('tick', 'frames', 0),
+                    'pre_tail': ('pre', 'found', False),
+                    'io_backlog': ('tick', 'own_slots', 0),
+                }[name]
+                event = next(e for e in logs[2] if e['op'] == op)
+                original = event[field]
+                event[field] = wrong
+                check(runner, spec, output, mode, logs, negative=True)
+                event[field] = original
+            if args.model == 'budget':
+                waves = [e for e in logs[2] if e['op'] == 'wave']
+                field = ('counter', 'found', 'write', 'frames')[mode]
+                wave = waves[1 if name == 'two_waves' else 0]
+                original = wave[field]
+                wave[field] = not original if isinstance(original, bool) else original ^ 1
+                check(runner, spec, output, mode, logs, negative=True)
+                wave[field] = original
+            if name == 'refill':
+                # Replay a previous generation on the same lane.
+                stale = next(e for e in logs[2] if e['op'] == 'deliver' and e['counter'] == 9)
+                stale['counter'] = 7
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'carry_write':
+                drains = [e for e in logs[2] if e['op'] == 'drain']
+                if [e['counter'] for e in drains[:3]] != [0, 1, 2]:
+                    raise RuntimeError('Delayed writer did not cross two rearms')
+                drains[2]['counter'] = 1
+                check(runner, spec, output, mode, logs, negative=True)
+                drains[2]['counter'] = 2
+            if args.model == 'wakeup' and name in ('coalesced', 'delayed_write', 'close_during_drain'):
+                tid, op = {'coalesced': (1, 'claim'), 'delayed_write': (2, 'sample'),
+                           'close_during_drain': (0, 'decision')}[name]
+                event = next(e for e in logs[tid] if e['op'] == op)
+                event['found'] = not event['found']
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'mid_disconnect':
+                second = next(e for e in logs[2] if e['op'] == 'callback' and e['counter'] == 34)
+                second['writers'] = 0
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'shutdown_mid':
+                logs[0].remove(next(e for e in logs[0] if e['op'] == 'consume' and not e['more']))
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'group_first':
+                logs[0][0]['counter'] += 1
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'spool_first':
+                blocked = next(e for e in logs[0] if e['frames'] == 2)
+                blocked['more'] = False
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'bytes':
+                refused = next(e for e in logs[2] if e['op'] == 'attempt' and e['job'] == 2)
+                refused['status'] = 3
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'held_stream':
+                for field in ('scope', 'audience', 'payload'):
+                    logs = deepcopy(baseline)
+                    next(e for e in logs[2] if e['op'] == 'release' and e['scope'] == 33)[field] ^= 1
+                    check(runner, spec, output, mode, logs, negative=field)
+                logs = deepcopy(baseline)
+                fresh = next(e for e in logs[1] if e['op'] == 'take' and e['job'] == 6)
+                fresh['key'] = '3'
+                check(runner, spec, output, mode, logs, negative=True)
+            if name == 'constraint':
+                # A rejected savepoint must remove its own row, not the earlier member.
+                rejected = next(e for e in logs[0] if e['op'] == 'execute' and e['job'] == 2)
+                rejected['counter'] = 2
+                check(runner, spec, output, mode, logs, negative=True)
+        if args.model != 'sqlite_crash':
+            baseline[2][-1]['credits'] += 1
+            check(runner, spec, output, mode, baseline, negative='credits')
+        report['coverage'] = audit(model, output, report['cases'])
+        if args.model == 'sqlite_rollback':
+            attempts = [case['competing'] for case in report['cases'].values() if 'competing' in case]
+            report['rollback_concurrency'] = dict(attempts=len(attempts), overlapping=sum(attempts),
+                                                   full_trace_target_met=not report['coverage']['low_overlap'])
+        report['trace_negatives'] = sorted(p.stem for p in output.glob('Search_*.log')
+                                           if p.stem[7:] not in cases)
+        if args.model == 'sqlite_executor':
+            report['transactions'] = check_transactions(runner, model, output, report['tree'])
+            report['transaction_concurrency'] = 'insufficient' if report['transactions']['coverage']['below_boundary_target'] else 'met'
+        for mode, name in enumerate(cases):
+            cfg = (spec / 'MC.cfg').read_text().replace('Mode = 0', f'Mode = {mode}')
+            report['cases'][name]['exploration'] = bfs(runner, spec / 'MC.tla', cfg, output, 'MC_'+name)
+            if args.model == 'sqlite_crash':
+                violation = 'AtMostOnce' if name == 'legacy_commit' else None
+                report['cases'][name]['at_most_once'] = bfs(runner, spec/'MC.tla',
+                    cfg+'\nINVARIANT AtMostOnce\n', output, 'Once_'+name, violation)
+        if args.model == 'rearm':
+            report['ordinary'] = bfs(runner, spec/'MC.tla', (spec/'Ordinary.cfg').read_text(), output, 'Ordinary')
+        report['hunt'] = hunt(runner, spec, output, cases)
+        report['model_mutations'] = controls(runner, spec, output)
+        if args.model == 'sqlite_executor':
+            tx = report['transactions']
+            tx_spec = model.parent/'sqlite_transactions/spec'
+            tx['odin_mutations'] = implementation_control(work, tx_spec, output/'transactions', runner, command, env)
+            write_results(tx_spec, output/'transactions', tx)
+        report['odin_mutations'] = implementation_control(work, spec, output, runner, command, env)
+        write_results(spec, output, report)
+        if args.model == 'sqlite_rollback' and not report['rollback_concurrency']['overlapping']:
+            raise RuntimeError('Insufficient coverage: no failed COMMIT overlapped the first reader step')
+        if args.model == 'sqlite_executor' and not report['transactions']['pairs']['target_met']:
+            raise RuntimeError('Insufficient pair coverage: require 20% overlap and both observed orders among overlaps')
+        report['status'] = 'passed'
+
+
+if __name__ == '__main__':
+    main()

@@ -54,7 +54,7 @@ async function handleUpload(req, res) {
   const file = form.get("file");
   if (!file || typeof file === "string") { jsonResponse(res, 400, { error: "missing file field" }); return; }
   const bytes = Buffer.from(await file.arrayBuffer());
-  const fileId = `att_${crypto.randomBytes(16).toString("hex")}`;
+  const fileId = `att_${crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 32)}`;
   const filename = file.name || "upload.bin";
   const declared = file.type && file.type !== "application/octet-stream" ? file.type : "";
   const mimeType = declared || MIME_BY_EXTENSION[path.extname(filename).toLowerCase()] || "application/octet-stream";
@@ -76,6 +76,8 @@ const server = http.createServer((req, res) => {
   const pathname = new URL(req.url, "http://fixture").pathname;
   res.setHeader("Cache-Control", "no-store");
   if (pathname === "/api/features") {
+    const login = req.headers['x-nrc-test-user'] || 'customer-preview';
+    res.setHeader('X-NRC-Recovery-Scope', crypto.createHash('sha256').update(login).digest('hex'));
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end('{"customers":true}');
     return;
@@ -84,7 +86,7 @@ const server = http.createServer((req, res) => {
     handleUpload(req, res).catch(() => jsonResponse(res, 400, { error: "malformed upload" }));
     return;
   }
-  if (pathname.startsWith("/files/") && req.method === "GET") {
+  if (pathname.startsWith("/files/") && (req.method === "GET" || req.method === "HEAD")) {
     handleDownload(req, res, decodeURIComponent(pathname.slice("/files/".length)));
     return;
   }

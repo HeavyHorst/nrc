@@ -81,7 +81,7 @@ try {
   for (const [name, passed] of Object.entries(result)) assert.equal(passed, true, name);
 
   await page.clock.install();
-  await page.clock.pauseAt(new Date());
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.evaluate(() => {
     window.delayedPager = document.createElement("nrc-page-loader");
     document.body.append(delayedPager);
@@ -150,7 +150,7 @@ try {
 
   // Initial register errors must retry the first page, not an invalid continuation.
   await page.waitForFunction(() => NRCCustomers.isEnabled());
-  await page.clock.pauseAt(await page.evaluate(() => new Date().toISOString()));
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.evaluate(() => {
     serverReady = true;
     window.customerRequests = [];

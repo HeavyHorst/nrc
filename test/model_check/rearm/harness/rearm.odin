@@ -1,0 +1,91 @@
+package workspace_db
+
+import sql "../sqlite"
+import "core:os"
+import "core:sync/chan"
+import "core:testing"
+
+cycle_hold: bool
+@(thread_local)
+cycle_first_done: bool
+
+cycle_claimed :: proc() {
+	if cycle_hold && wake_actor == 1 && !cycle_first_done do wake_barrier(0)
+}
+
+cycle_signalled :: proc(lane: int) {
+	if !cycle_hold || cycle_first_done do return
+	cycle_first_done = true
+	chan.send(wake_ack[lane], true)
+}
+
+cycle_submit :: proc(p: ^Worker_Port, id: u64) {
+	lane := int((id - 1) % 2) + 1
+	r := Request {
+		operation    = .Command,
+		opcode       = lane == 1 ? .C_ListDMs : .C_GetTasks,
+		workspace    = "w",
+		ordering_key = u64(lane),
+		request_id   = id,
+		body         = []byte{0},
+	}
+	start := probe_now()
+	assert(submit(p, r))
+	if id > 2 do probe_end(2, {op = "refill", start = start, job = u64(lane), counter = id}, p.in_flight)
+}
+
+@(test)
+test_rearm_timeboxes :: proc(t: ^testing.T) {
+	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
+	defer delete(out)
+	for mode in 0 ..< 2 {
+		probe_logs = {}
+		wake_mode = 1
+		wake_actor = 3
+		cycle_hold = mode == 1
+		for i in 0 ..< 2 {
+			wake_ack[i], _ = chan.create_buffered(chan.Chan(bool), 1, context.allocator)
+		}
+		defer for ack in wake_ack do chan.destroy(ack)
+		wake_go[0], _ = chan.create_buffered(chan.Chan(bool), 1, context.allocator)
+		defer chan.destroy(wake_go[0])
+		dir, path := test_database_path(t)
+		defer test_remove_database(dir, path)
+		paths := [1]cstring{path}
+		e, err := start_executor(paths[:], 1, 4, 128 * 1024, 1024, context.allocator, true, probe_command)
+		if !testing.expect_value(t, err, .None) do return
+		defer destroy_executor(e)
+		p := &e.ports[0]
+		cycle_submit(p, 1)
+		if cycle_hold do _, _ = chan.recv(wake_ack[0])
+		cycle_submit(p, 2)
+		if cycle_hold do _, _ = chan.recv(wake_ack[1])
+		next := [2]u64{1, 2}
+		for turn := 0; p.in_flight > 0; turn += 1 {
+			assert(turn < 32)
+			rearm_completions(p)
+			if cycle_hold && turn == 1 do wake_allow(0)
+			wake_poll(false)
+			job, ok := receive(p)
+			start := probe_now()
+			if !ok {
+				probe_end(2, {op = "deliver", start = start}, p.in_flight)
+				continue
+			}
+			lane, id := job.lane, job.request.request_id
+			assert(id == next[lane] && job.result.status == sql.OK && !job.result.command.more)
+			release_completion(p, job)
+			probe_end(2, {op = "deliver", start = start, job = u64(lane + 1), counter = id}, p.in_flight)
+			next[lane] += 2
+			if id <= 10 do cycle_submit(p, id + 2)
+		}
+		assert(next == [2]u64{13, 14} && p.charged_bytes == 0)
+		finish_submissions(p)
+		join_executor(e)
+		probe_end(2, {op = "join", start = probe_now()}, p.in_flight)
+		rearm_completions(p)
+		wake_poll(true)
+		probe_end(2, {op = "check", start = probe_now()}, p.in_flight)
+		probe_flush(t, out, mode)
+	}
+}

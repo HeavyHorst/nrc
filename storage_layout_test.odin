@@ -262,10 +262,12 @@ test_customer_project_migration_resumes_without_replacing_records :: proc(t: ^te
 	if !testing.expect(t, ok) do return
 	release_data_directory_lock(&lock)
 	// Leave the first shard on 41, as in an interrupted upgrade with a mix of versions.
-	for shard in ([2]int{0, 1}) {
+	for shard in 0 ..< LOGICAL_SHARD_COUNT {
 		path := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, shard); defer delete(path)
 		name := strings.clone_to_cstring(path); defer delete(name)
 		store, rc := db.open(name); assert(rc == sql.OK); defer db.close(&store)
+		assert(sql.exec(store.db, "DROP TABLE operation_receipts; PRAGMA user_version=43", nil, nil, nil) == sql.OK)
+		if shard > 1 do continue
 		assert(sql.exec(store.db, `INSERT INTO assets VALUES(x'77',x'0000000000000001',0,0,zeroblob(8),x'',1,1,0,0,x'',x'')`, nil, nil, nil) == sql.OK)
 		assert(
 			sql.exec(
@@ -310,11 +312,27 @@ test_customer_project_migration_resumes_without_replacing_records :: proc(t: ^te
 	first := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, 0); defer delete(first)
 	if !testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true, target = 42), i64(41)) do return
 	if !testing.expect_value(t, sqlite_slice_name_migration_shard(first, upgrade = true, target = 42), i64(42)) do return
+	testing.expect_value(t, sqlite_slice_name_migration_shard(first, preflight = true, target = 44), i64(0))
 	if !testing.expect(t, sqlite_migrate_slice_name_search(dir, target = 43)) do return
+	// Resume a partial 44 upgrade without replacing an already recorded result.
+	second := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, 1); defer delete(second)
+	if !testing.expect_value(t, sqlite_slice_name_migration_shard(second, upgrade = true, target = 44), i64(44)) do return
+	{
+		name := strings.clone_to_cstring(second); defer delete(name)
+		store, rc := db.open(name); assert(rc == sql.OK); defer db.close(&store)
+		insert :: `INSERT INTO operation_receipts VALUES(x'77',x'01',zeroblob(16),zeroblob(32),22,x'0000000000000007')`
+		assert(sql.exec(store.db, insert, nil, nil, nil) == sql.OK)
+	}
+	if !testing.expect(t, sqlite_migrate_slice_name_search(dir, target = 44)) do return
 	for shard in ([2]int{0, 1}) {
 		path := sqlite_shard_path(dir, FRESH_STORAGE_LAYOUT_GENERATION, shard); defer delete(path)
 		name := strings.clone_to_cstring(path); defer delete(name)
 		store, rc := db.open(name); assert(rc == sql.OK); defer db.close(&store)
+		operations, orc := sqlite_slice_name_migration_scalar(
+			store.db,
+			"SELECT count(*) FROM operation_receipts WHERE opcode=22 AND result=x'0000000000000007'",
+		)
+		testing.expect(t, orc == sql.OK && operations == i64(shard))
 		assets, arc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM assets WHERE workspace=x'77'")
 		projects, prc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM customer_projects WHERE title='Retained project'")
 		testing.expect(t, arc == sql.OK && assets == 1 && prc == sql.OK && projects == i64(shard))
@@ -324,8 +342,13 @@ test_customer_project_migration_resumes_without_replacing_records :: proc(t: ^te
 		)
 		refs, rrc := sqlite_slice_name_migration_scalar(store.db, "SELECT count(*) FROM customer_project_targets WHERE direct=0 AND task_count=1")
 		testing.expect(t, crc == sql.OK && rrc == sql.OK && counts == i64(shard) && refs == i64(shard))
-		if shard ==
-		   1 {assert(sql.exec(store.db, "DROP TRIGGER project_count_change", nil, nil, nil) == sql.OK); testing.expect_value(t, sqlite_slice_name_migration_shard(path, preflight = true, target = 43), i64(0))}
+		if shard == 0 {
+			assert(sql.exec(store.db, "DROP TABLE operation_receipts", nil, nil, nil) == sql.OK)
+		} else {
+			assert(sql.exec(store.db, "DROP TRIGGER project_count_change; DROP TABLE operation_receipts; PRAGMA user_version=43", nil, nil, nil) == sql.OK)
+			testing.expect_value(t, sqlite_slice_name_migration_shard(path, preflight = true, target = 43), i64(0))
+		}
+		testing.expect_value(t, sqlite_slice_name_migration_shard(path, preflight = true, target = 44), i64(0))
 	}
 }
 

@@ -309,7 +309,7 @@ func TestCustomerTransactionLostAcknowledgement(t *testing.T) {
 			return
 		}
 		msg, err := protocol.ReadMessage(data)
-		if err == nil && msg.Opcode == protocol.C_ApplyTransaction {
+		if err == nil && msg.Opcode == protocol.C_Operation && len(msg.Data) >= 18 && binary.BigEndian.Uint16(msg.Data[16:]) == protocol.C_ApplyTransaction {
 			received.Add(1)
 		}
 		// Model a committed request whose acknowledgement is lost.

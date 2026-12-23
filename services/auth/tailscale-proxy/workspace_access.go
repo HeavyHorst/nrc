@@ -216,7 +216,7 @@ func recordFileWorkspace(fileID, workspace string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(workspace), 0600)
+	return publishUploadFile(path, []byte(workspace), 0600)
 }
 
 // Explicit offline migration for installations whose old blobs all belong to

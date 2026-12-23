@@ -1,0 +1,7 @@
+{
+  "schema_version": "2",
+  "system": "SQLite rollback and same-key recovery",
+  "generated_by": "validation-workflow",
+  "workflow_complete": false,
+  "findings": []
+}

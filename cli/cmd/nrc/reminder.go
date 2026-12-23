@@ -193,24 +193,20 @@ var reminderCreateCmd = &cobra.Command{
 		payload := buildReminderPayload(title, deadline, windowStart, urgencyDays, noteID, visibility)
 		preview := buildReminderPreview(title, deadline, visibility)
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_CreateAsset,
 			Data:   protocol.EncodeCreateAsset(s.RoomID, protocol.AssetTypeReminder, protocol.ParentTypeNone, 0, preview, payload),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
-		if resp.Opcode != protocol.S_AssetCreated {
-			output.PrintError("Unexpected response: %d", resp.Opcode)
-		}
-
-		created, err := protocol.DecodeAssetCreated(resp.Data)
+		id, err := assetCreateAckID(resp, protocol.AssetTypeReminder, uint64(s.RoomID), 0)
 		if err != nil {
 			conn.Fatal("Error parsing created reminder: %v", err)
 		}
 
-		output.PrintCreatedID("Reminder", created.Asset.AssetID)
+		output.PrintCreatedID("Reminder", id)
 	},
 }
 
@@ -368,12 +364,12 @@ var reminderUpdateCmd = &cobra.Command{
 		payload := buildReminderPayload(title, deadline, windowStart, urgencyDays, noteID, entry.Visibility)
 		preview := buildReminderPreview(title, deadline, entry.Visibility)
 
-		resp, err = s.SendAndRecv(&protocol.Message{
+		resp = sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   protocol.EncodeUpdateAsset(s.RoomID, reminderID, preview, payload),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_AssetUpdated {
@@ -402,12 +398,12 @@ var reminderDeleteCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_DeleteAsset,
 			Data:   protocol.EncodeDeleteAsset(s.RoomID, reminderID),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_AssetDeleted {

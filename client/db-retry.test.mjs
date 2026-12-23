@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import NRCFrames from "./protocol-js/frames.js";
+import NRCTaskWire from "./protocol-js/task-requests.js";
 
 function harness() {
   let now = 0, serial = 0, response;
@@ -55,6 +56,56 @@ for (const [code, base] of [["db_connection_overloaded", 50], ["db_worker_overlo
     assert.equal(h.timers.size, 0);
   });
 }
+
+test("CreateTask keeps the operation ID on refusal and explicit repeat, not a separate identical submission", () => {
+  const h = harness(), packets = [];
+  let correlation = 6, draws = 0;
+  const source = fs.readFileSync(new URL("./tasks.js", import.meta.url), "utf8");
+  const context = {
+    window: { NRCTaskWire }, TextEncoder, Uint8Array, ws: { readyState: 1 }, WebSocket: { OPEN: 1 }, serverReady: true,
+    MAX_TASK_TITLE_LENGTH: 256, MAX_TASK_DESCRIPTION_LENGTH: 4096, pendingTaskRpcs: new Map(),
+    crypto: { getRandomValues: bytes => bytes.fill(++draws) }, getRpcCorrelationId: () => ++correlation,
+    sendPacket(packet, id) { packets.push(packet); h.retry.track(packet, id); },
+  };
+  vm.runInNewContext(source.slice(source.indexOf("function sendCreateTask("), source.indexOf("// Sentinel values for update fields:")), context);
+  const create = options => context.sendCreateTask(0n, "Same", "", 128, 0, "", 0n, [], 0, 0, "", options);
+  assert.equal(create(), 7);
+  assert.equal(h.refusal("db_worker_overloaded", 20, 7), true);
+  h.advance(150);
+  assert.deepEqual(h.sent, [packets[0]]);
+  const id = packet => new Uint8Array(packet.slice(-16));
+  assert.deepEqual(id(h.sent[0]), new Uint8Array(16).fill(1));
+  const createSubmission = { uncertain: true };
+  assert.equal(create({ operationId: id(packets[0]), createSubmission }), 8);
+  assert.equal(context.pendingTaskRpcs.get(8).createSubmission, createSubmission);
+  assert.equal(new DataView(packets[1]).getUint32(packets[1].byteLength - 22), 8);
+  assert.deepEqual(id(packets[1]), id(packets[0]));
+  assert.equal(create(), 9);
+  assert.deepEqual(id(packets[2]), new Uint8Array(16).fill(2));
+});
+
+test("wrapped writes retry identical bytes by inner opcode and stop on replay or transaction result", () => {
+  for (const opcode of [21, 22, 23, 27, 30, 31, 32, 40, 41]) {
+    const h = harness();
+    new DataView(h.packet).setUint16(0, opcode);
+    const wrapped = NRCFrames.encodeOperation(h.packet, new Uint8Array(16).fill(3));
+    h.retry.track(wrapped, 7);
+    assert.equal(h.refusal(undefined, 81), false);
+    assert.equal(h.refusal(undefined, opcode), true);
+    h.advance(50);
+    assert.deepEqual(h.sent, [wrapped]);
+    assert.equal(h.refusal(undefined, opcode), true);
+    const ack = new DataView(new ArrayBuffer(16));
+    if (opcode === 27) {
+      ack.setUint16(0, 137); ack.setUint32(4, 7);
+    } else {
+      ack.setUint16(0, 186); ack.setUint16(2, opcode); ack.setBigUint64(4, 49n); ack.setUint32(12, 7);
+    }
+    assert.equal(h.retry.receive(ack), false);
+    h.advance(2000);
+    assert.deepEqual(h.sent, [wrapped]);
+  }
+});
 
 test("only matching explicit refusals retry; success and terminal errors cancel retries", () => {
   const h = harness();
@@ -114,4 +165,37 @@ test("task mutation refusals use the legacy task-list error envelope", () => {
     response.setUint32(15 + code.length, 73);
     assert.equal(retry.receive(response), true);
   } finally { retry.clear(); }
+});
+
+test("pending submissions stay with the full login and target, and late cleanup cannot erase a replacement", async () => {
+  const data = new Map();
+  let scope = "a".repeat(64);
+  const context = { window: {}, currentWorkspaceId: "blue", myNickname: "alex", AbortSignal,
+    fetch: async () => ({ ok: true, headers: { get: () => scope } }),
+    localStorage: { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) } };
+  vm.runInNewContext(fs.readFileSync(new URL("./db-retry.js", import.meta.url), "utf8"), context);
+  const journal = context.window.NRCRecovery;
+  const name = () => journal.key("comment", "taskCommentInput", "17");
+  assert.equal(name(), null);
+  await journal.identify();
+  const first = name();
+  const original = { draft: "one" }, next = { draft: "two" };
+  journal.save(first, original);
+  assert.throws(() => journal.save(first, next), /Cannot save/);
+  assert.equal(journal.read(journal.key("comment", "noteCommentInput", "17")), null);
+  context.currentWorkspaceId = "green";
+  assert.equal(journal.read(name()), null);
+  context.currentWorkspaceId = "blue";
+  scope = "b".repeat(64);
+  await journal.identify();
+  assert.equal(journal.read(name()), null);
+  scope = null;
+  await journal.identify();
+  assert.equal(name(), null);
+  journal.clear(first, original);
+  journal.save(first, next);
+  journal.clear(first, original);
+  assert.equal(journal.read(first).draft, "two");
+  context.localStorage.setItem = () => { throw new Error("quota"); };
+  assert.throws(() => journal.save("another", original), /Cannot save/);
 });

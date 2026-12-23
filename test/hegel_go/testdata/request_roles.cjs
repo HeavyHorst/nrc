@@ -1,6 +1,6 @@
 // Receives semantic inputs only, never the Go producer's bytes. IDs cross the
 // process boundary as decimal strings to avoid rounding through Number.
-const { Opcode: op, chat, retained, tasks, assets, graph, workspace, transactions } = require('../../../protocol-js');
+const { Opcode: op, chat, retained, tasks, assets, graph, workspace, transactions, frames: codec } = require('../../../protocol-js');
 const { id, other, corr: c, text: s, limit: n, revision, ids } = JSON.parse(process.argv[2]);
 const a = BigInt(id), b = BigInt(other), v = BigInt(revision), room = 0n;
 const data = new TextEncoder().encode(s), dm = a | (1n << 63n);
@@ -20,6 +20,7 @@ add(19, chat.encodePing(v));
 add(20, tasks.encodeCreateTask(room, s, 'desc', 1, 0, '', 0n, [], 0, c, 'project'));
 add(21, tasks.encodeUpdateTask(room, a, s, 'desc', 1, 'owner', 2, 0, '', v, b, [], 'project', c));
 add(22, tasks.encodeDeleteTask(room, a, c));
+add(81, codec.encodeOperation(tasks.encodeDeleteTask(room, a, c), mid));
 add(23, tasks.encodeMoveTask(room, a, 1, c));
 add(24, tasks.encodeGetTasks(room, c));
 add(25, tasks.encodeListTasksPaged(room, 1, n, true, v, b, c));
@@ -72,4 +73,6 @@ add(77, workspace.encodeReview({op:'get', form_id:id}, c));
 add(80, workspace.encodeCustomerProject({op:'task_update', project_id:id, task_id:other, if_revision:revision, title:s}, c));
 const groupedSlice = graph.listSlices(room, n, c,
   {closed:true, sortAt:-v, sliceId:a | (1n << 63n)}, {owner:s, project:'project', group:BigInt(n)}, true);
-process.stdout.write(JSON.stringify({frames:Object.fromEntries(frames), groupedSlice:Buffer.from(groupedSlice).toString('hex')}));
+const taskCreates = ['', 'project'].map(project => Buffer.from(
+  tasks.encodeCreateTask(room, s, 'desc', 1, 0, '', 0n, [], 0, c, project, mid)).toString('hex'));
+process.stdout.write(JSON.stringify({frames:Object.fromEntries(frames), groupedSlice:Buffer.from(groupedSlice).toString('hex'), taskCreates}));

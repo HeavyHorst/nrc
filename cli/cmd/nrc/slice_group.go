@@ -62,6 +62,7 @@ func init() {
 		{"dissolve <id>", "Delete a group and keep its slices"},
 	} {
 		cmd := &cobra.Command{Use: spec.use, Short: spec.short, Args: cobra.ExactArgs(1), Annotations: map[string]string{"mutation": "true"}, Run: mutateSliceGroup}
+		cmd.Flags().String("operation-id", "", operationIDHelp)
 		if cmd.Name() == "update" {
 			cmd.Flags().String("name", "", "New group name")
 			_ = cmd.MarkFlagRequired("name")
@@ -115,19 +116,18 @@ func mutateSliceGroup(cmd *cobra.Command, args []string) {
 		msg = p.Message{Opcode: p.C_DeleteAsset, Data: p.EncodeDeleteAsset(0, id)}
 		response, verb = p.S_AssetDeleted, "dissolved"
 	}
-	reply, err := s.SendAndRecv(&msg)
-	if err != nil {
-		conn.Fatal("%v", err)
+	reply := sendMutation(cmd, s, &msg)
+	if reply == nil {
+		return
 	}
 	if reply.Opcode != response {
 		conn.Fatal("Unexpected response: %d", reply.Opcode)
 	}
 	if response == p.S_AssetCreated {
-		created, err := p.DecodeAssetCreated(reply.Data)
+		id, err = assetCreateAckID(reply, p.AssetTypeSliceGroup, 0, 0)
 		if err != nil {
 			conn.Fatal("%v", err)
 		}
-		id = created.Asset.AssetID
 	}
 	output.Mutation(verb, "slice_group", id, fmt.Sprintf("Slice group %d %s", id, verb), nil, nil)
 }

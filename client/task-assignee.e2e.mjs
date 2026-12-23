@@ -58,7 +58,10 @@ try {
     window.NRCTaskQuery = undefined; // This fixture renders its local task cache.
     taskListDirty = true;
     window.__sends = [];
-    ws.send = buffer => { if (new DataView(buffer).getUint16(0, false) === Opcode.C_UpdateTask) window.__sends.push(1); };
+    ws.send = buffer => {
+      const view = new DataView(buffer);
+      if (view.getUint16(0) === Opcode.C_Operation && view.getUint16(18) === Opcode.C_UpdateTask) window.__sends.push(1);
+    };
   });
 
   await page.evaluate(() => { setTaskGrouping('flat'); NRCViewManager.setActiveView('kanban'); renderTaskList(); });

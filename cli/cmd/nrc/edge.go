@@ -271,12 +271,12 @@ var edgeCreateCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_CreateEdge,
 			Data:   protocol.EncodeCreateEdge(s.RoomID, st, sid, tt, tid, rel),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_EdgeCreated {
@@ -310,12 +310,12 @@ var edgeDeleteCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp, err := s.SendAndRecv(&protocol.Message{
+		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_DeleteEdge,
 			Data:   protocol.EncodeDeleteEdge(s.RoomID, edgeID),
 		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		if resp == nil {
+			return
 		}
 
 		if resp.Opcode != protocol.S_EdgeDeleted {
