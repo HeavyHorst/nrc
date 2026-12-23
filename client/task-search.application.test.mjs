@@ -162,6 +162,30 @@ test("a task page and a live update leave the newest task cached in either arriv
   }
 });
 
+test("a delayed update ACK resolves once without undoing a newer broadcast", () => {
+  for (const ackFirst of [true, false]) {
+    const { window, sandbox } = makeHarness();
+    const api = window.NRCTasks;
+    const results = [], changes = [];
+    sandbox.Opcode.C_UpdateTask = 21;
+    window.NRCDBRetry = { operation: packet => packet };
+    sandbox.document.dispatchEvent = event => changes.push(event.detail.task.title);
+    sandbox.CustomEvent = class { constructor(_, { detail }) { this.detail = detail; } };
+    const old = { id: 7n, convId: 0n, title: "mine", status: 1, updatedAt: 9007199254740992n };
+    const current = { ...old, title: "new", updatedAt: old.updatedAt + 1n };
+    const correlationId = api.sendUpdateTask(0n, 7n, "mine", "", 1, "", 255, 255, "", 0n, 0n, [], "", {
+      onSuccess: ({ task }) => results.push(task.title),
+    });
+    window.NRCFrames = { decodeServerFrame: frame => frame };
+    const ack = () => api.handleTaskUpdated({ task: old, correlationId });
+    const broadcast = () => api.handleTaskUpdated({ task: current, correlationId: 0 });
+    for (const deliver of ackFirst ? [ack, broadcast, ack] : [broadcast, ack, ack]) deliver();
+    assert.equal(api.roomTasks.get(0n).get(7n), current);
+    assert.deepEqual(results, [ackFirst ? "mine" : "new"]);
+    assert.deepEqual(changes, ackFirst ? ["mine", "new"] : ["new"]);
+  }
+});
+
 test("deleting a task during a read keeps it out of the cache and its caller's result", async () => {
   for (const path of ['exact', 'batch', 'page', 'list', 'query']) {
     const { window, sandbox, sent } = makeHarness();

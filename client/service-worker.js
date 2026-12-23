@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261223tabs2";
+const CACHE_NAME = "nrc-terminal-20261223clients1";
 
 const APP_SHELL = [
   "./",
@@ -55,7 +55,7 @@ const APP_SHELL = [
   "./detail-ui.js?v=20261223tabs2",
   "./column-resize.js?v=20261028fit2",
   "./record-activity.js?v=20261210cache2",
-  "./tasks.js?v=20261223operation3",
+  "./tasks.js?v=20261223clients1",
   "./attention.js?v=20261210cache2",
   "./calendar.js?v=20261211codec1",
   "./appointments.js?v=20261124personlabels1",

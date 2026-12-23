@@ -77,6 +77,10 @@ For [two tabs sharing a journal](../test/model_check/multi_tab/modeling-brief.md
 `python3 -B test/run_multi_tab.py --output /tmp/nrc-multi-tab` with a new output
 directory. This uses the same Chromium fixture, including real NRC and SQLite.
 
+For [two browser clients and the Go CLI](../test/model_check/multi_client/modeling-brief.md),
+run `python3 -B test/run_multi_client.py --output /tmp/nrc-multi-client` with a
+new output directory. It checks delayed replies and reconnect against SQLite.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then

@@ -2026,12 +2026,16 @@ function handleTaskErrorResponse(originOpcode, correlationId, errorMsg = "") {
 
 function handleTaskUpdated(dataView) {
   const { task, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  const oldTask = roomTasks.get(task.convId)?.get(task.id);
+  const pendingRpc = pendingTaskRpcs.get(correlationId);
+  if (oldTask?.updatedAt > task.updatedAt) {
+    // A late acknowledgement completes the request, not a second mutation.
+    pendingTaskRpcs.delete(correlationId);
+    pendingTaskUpdateCorrelations.delete(correlationId);
+    pendingRpc?.onSuccess?.({ task: oldTask, correlationId });
+    return;
+  }
   taskMutationVersions.set(task.id, { version: ++taskMutationSequence });
-
-  // Get old task for comparison (before updating store)
-  const oldTask = roomTasks.has(task.convId)
-    ? roomTasks.get(task.convId).get(task.id)
-    : null;
 
   // Update task in store
   if (!roomTasks.has(task.convId)) {
@@ -2045,7 +2049,6 @@ function handleTaskUpdated(dataView) {
   invalidateTaskList(task.convId);
   refreshTaskSearchAfterMutation(task.convId);
 
-  const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (pendingRpc) {
     pendingTaskRpcs.delete(correlationId);
     if (typeof pendingRpc.onSuccess === "function") {
