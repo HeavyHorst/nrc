@@ -2175,6 +2175,7 @@ function handleTaskDeleted(dataView) {
 
 function evictDeletedTask(convId, taskId) {
   roomTasks.get(convId)?.delete(taskId);
+  window.NRCEdges?.removeTaskLinks?.(convId, taskId);
   invalidateTaskList(convId);
   notifyTaskChanged({ id: taskId, convId }, "deleted");
 

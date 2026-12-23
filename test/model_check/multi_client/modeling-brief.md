@@ -22,3 +22,12 @@ Inspect `traces.json` for the received frames and cache/DOM pairs, and
 status window loaded. `summary.json`
 records the source tree, SQLite history, replay witnesses and search results.
 The [source analysis](analysis-report.md) explains what the test delays.
+
+## Can a late reply restore a deleted note, comment or link?
+
+Run `python3 -B test/run_graph_model.py --output /tmp/nrc-graph` separately.
+One browser updates a note, adds a comment and links the note to another note.
+The second browser edits or deletes the first note after zero, one, two or
+three replies have reached the first browser's handlers. Check each callback,
+the comment count and both link indexes. The second note must survive.
+Compare both caches with SQLite and check the first note's history.

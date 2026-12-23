@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261223clients2";
+const CACHE_NAME = "nrc-terminal-20261223graph1";
 
 const APP_SHELL = [
   "./",
@@ -37,10 +37,10 @@ const APP_SHELL = [
   "./protocol-js/workspace-requests.js?v=20261211codec2",
   "./protocol-js/frames.js?v=20261223operation1",
   "./db-retry.js?v=20261223tabs1",
-  "./assets.js?v=20261223operation2",
+  "./assets.js?v=20261223graph1",
   "./transactions.js?v=20261223operation1",
-  "./edges.js?v=20261223operation2",
-  "./files.js?v=20261223tabs2",
+  "./edges.js?v=20261223graph1",
+  "./files.js?v=20261223graph1",
   "./links-ui.js?v=20261216monnotes1",
   "./inspector.js?v=20261212escape1",
   "./view-manager.js?v=20261208projects1",
@@ -55,7 +55,7 @@ const APP_SHELL = [
   "./detail-ui.js?v=20261223tabs2",
   "./column-resize.js?v=20261028fit2",
   "./record-activity.js?v=20261210cache2",
-  "./tasks.js?v=20261223clients2",
+  "./tasks.js?v=20261223graph1",
   "./attention.js?v=20261210cache2",
   "./calendar.js?v=20261211codec1",
   "./appointments.js?v=20261124personlabels1",

@@ -82,6 +82,10 @@ run `python3 -B test/run_multi_client.py --output /tmp/nrc-multi-client` with a
 new output directory. It checks delayed replies and reconnect against SQLite,
 then races updates and moves against updates, moves and deletes.
 
+For [notes, comments and links](../test/model_check/multi_client/analysis-report.md#deleting-a-note-also-removes-its-links),
+run `python3 -B test/run_graph_model.py --output /tmp/nrc-graph` with a new
+directory. Two Chromium clients edit or delete a note while replies are pending.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then

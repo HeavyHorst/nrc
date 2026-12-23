@@ -41,6 +41,20 @@ try {
   await dialog.getByRole("button", { name: "UPLOAD", exact: true }).click();
   await page.waitForFunction(() => document.querySelector(".file-assets-write-status")?.textContent.includes("LINK FAILED"));
   const creates = sent.filter(b => b.readUInt16BE(0) === 30).length;
+  const journal = () => page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('nrc:pending:v1:')));
+  const saved = await journal();
+  assert.equal(saved.length, 1);
+  await page.evaluate(() => {
+    const original = NRCEdges.sendCreateEdge;
+    NRCEdges.sendCreateEdge = (...args) => {
+      NRCEdges.sendCreateEdge = original;
+      args.at(-1).onSuccess({ replayed: true, edgeId: 42n, edge: undefined });
+      return 999;
+    };
+  });
+  await dialog.getByRole("button", { name: "UPLOAD", exact: true }).click();
+  await dialog.getByText(/WAS REMOVED\. USE LINK EXISTING/).waitFor();
+  assert.deepEqual(await journal(), saved, 'a receipt alone cannot confirm a live link');
   await dialog.getByRole("button", { name: "UPLOAD", exact: true }).click();
   await dialog.waitFor({ state: "detached" });
   assert.equal(sent.filter(b => b.readUInt16BE(0) === 30).length, creates, "retry creates no second File asset");

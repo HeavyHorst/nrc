@@ -307,7 +307,13 @@
         edge.targetType === 1 && edge.targetId === fileId && edge.relation === 2);
       if (existing) return done(null);
       sendAcknowledged(options => window.NRCEdges.sendCreateEdge(room, sourceType, sourceId, 1, fileId, 2, { ...options, operationId }),
-        () => done(null), e => done(Object.assign(new Error(e?.message || "Link failed"), e)));
+        detail => {
+          if (detail.replayed && !detail.edge) {
+            if (detail.refreshError) return done(new Error(detail.refreshError));
+            return done(Object.assign(new Error("Link no longer exists"), { removed: true }));
+          }
+          done(null);
+        }, e => done(Object.assign(new Error(e?.message || "Link failed"), e)));
     }, e => done(Object.assign(new Error(e.message || "Cannot reconcile links"), e)));
     reconcile();
   }
@@ -376,6 +382,7 @@
       const stale = () => ws !== socket || key !== journalKey();
       linkExisting(room, state.sourceType, sourceId, createdId, async err => {
         if (stale()) return fail("CONNECTION CHANGED. REOPEN THE UPLOAD TO RESUME.");
+        if (err?.removed) return fail(`LINK TO FILE #${createdId} WAS REMOVED. USE LINK EXISTING TO RESTORE IT.`);
         if (err) return fail(`FILE #${createdId} EXISTS; LINK FAILED: ${err.message}. SUBMIT TO RETRY THIS LINK.`);
         await recovery.clear(key, pending);
         writing = false; closeModal(view.root); refresh();

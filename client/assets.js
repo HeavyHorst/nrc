@@ -112,8 +112,9 @@ function registerPendingAssetRpc(correlationId, request) {
 
 function mergeAssetRead(asset, pending) {
   const previous = roomAssets.get(asset.convId)?.get(asset.assetId);
-  const mutation = assetMutationVersions.get(assetMutationKey(asset.convId, asset.assetId))?.version ?? 0;
-  if (mutation > pending?.readVersion || previous?.updatedAt > asset.updatedAt) return previous;
+  const mutation = assetMutationVersions.get(assetMutationKey(asset.convId, asset.assetId));
+  if (mutation?.deleted) return;
+  if (mutation?.version > pending?.readVersion || previous?.updatedAt > asset.updatedAt) return previous;
   storeAsset(asset);
   return asset;
 }
@@ -1201,6 +1202,7 @@ function handleAssetReplay({ originOpcode, entityId: assetId, correlationId }) {
   if (kind === "delete") return applyAssetDeletion(detail);
   pendingAssetRpcByCorrelation.delete(correlationId);
   const finish = extra => finishAssetRpc(pending, correlationId, true, { ...detail, ...extra });
+  if (assetMutationVersions.get(assetMutationKey(convId, assetId))?.deleted) return finish({ refreshError: "Asset not found" });
   markAssetMutation(convId, assetId);
   // A replay confirms a commit, not the revision currently on the server.
   if (!serverReady || ws?.readyState !== WebSocket.OPEN) return finish({ refreshError: "Asset transport unavailable" });
@@ -1209,16 +1211,34 @@ function handleAssetReplay({ originOpcode, entityId: assetId, correlationId }) {
     onSuccess: ({ asset }) => finish({ asset }),
     onError: ({ message }) => {
       if (/asset not found/i.test(message) && assetMutationVersions.get(assetMutationKey(convId, assetId))?.version === version) {
-        markAssetMutation(convId, assetId, true);
-        roomAssets.get(convId)?.delete(assetId);
+        applyAssetDeletion({ kind: "delete", convId, assetId, correlationId: 0 });
       }
       finish({ refreshError: message });
     },
   });
 }
 
+function acceptAssetMutation(asset, correlationId, kind) {
+  const { convId, assetId } = asset;
+  const last = assetMutationVersions.get(assetMutationKey(convId, assetId));
+  if (last?.deleted) {
+    settlePendingAssetRpc(correlationId, false, { kind, convId, assetId, correlationId, message: "Asset no longer exists" });
+    return false;
+  }
+  const current = roomAssets.get(convId)?.get(assetId);
+  if (current?.updatedAt > asset.updatedAt) {
+    const pending = settlePendingAssetRpc(correlationId, true, { kind, asset: current, correlationId });
+    if (kind === "create" && pending) {
+      document.dispatchEvent(new CustomEvent("nrc:asset-created", { detail: { asset: current, correlationId } }));
+    }
+    return false;
+  }
+  return true;
+}
+
 function handleAssetCreated(dataView) {
   const { asset, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  if (!acceptAssetMutation(asset, correlationId, "create")) return;
   decodeFrameAssetPayload(asset);
 
   settlePendingAssetRpc(correlationId, true, {
@@ -1255,6 +1275,7 @@ function handleAssetCreated(dataView) {
 
 function handleAssetUpdated(dataView) {
   const { asset, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  if (!acceptAssetMutation(asset, correlationId, "update")) return;
   decodeFrameAssetPayload(asset);
 
   settlePendingAssetRpc(correlationId, true, {
@@ -1298,6 +1319,7 @@ function applyAssetDeletion(detail) {
   const { convId, assetId, correlationId } = detail;
   markAssetMutation(convId, assetId, true);
   const deletedAsset = roomAssets.get(convId)?.get(assetId) || null;
+  window.NRCEdges?.removeAssetLinks?.(convId, assetId);
 
   settlePendingAssetRpc(correlationId, true, detail);
 

@@ -423,6 +423,41 @@ test("exact, list and streamed asset reads do not return a concurrently deleted 
   }
 });
 
+test("late asset mutations and unsolicited reads respect deletion until disconnect", () => {
+  const { api } = load('assets.js');
+  const row = { type: 5, id: 8n, updated: 2n, payload: '' };
+  api.handleAssetUpdated(fullAsset(141, 0, { ...row, updated: 3n }));
+  api.handleAssetUpdated(fullAsset(141, 0, row));
+  assert.equal(api.roomAssets.get(0n).get(8n).updatedAt, 3n);
+  api.handleAssetDeleted(fullAsset(142, 0, row, true));
+  api.handleAssetCreated(fullAsset(140, 0, row));
+  api.handleAssetFull(fullAsset(143, 0, row));
+  assert.equal(api.roomAssets.get(0n).has(8n), false);
+  api.clearPendingAssetRpc();
+  api.handleAssetCreated(fullAsset(140, 0, row));
+  assert.equal(api.roomAssets.get(0n).has(8n), true);
+});
+
+test("a delayed create acknowledges the current note once and a missing replay clears links", () => {
+  const { api, context, packets } = load('assets.js');
+  const created = [], removed = [];
+  context.window.NRCDBRetry = { operation: packet => packet };
+  context.window.NRCEdges = { removeAssetLinks: (room, id) => removed.push([room, id]) };
+  context.document.dispatchEvent = e => {
+    if (e.type === 'nrc:asset-created') created.push([e.detail.correlationId, e.detail.asset.updatedAt]);
+  };
+  const row = { type: 5, id: 8n, updated: 2n, payload: '' };
+  const cid = api.sendCreateAsset(0n, 5, 0, 0n, 'note', 'body');
+  api.handleAssetUpdated(fullAsset(141, 0, { ...row, updated: 3n }));
+  for (let i = 0; i < 2; i++) api.handleAssetCreated(fullAsset(140, cid, row));
+  assert.deepEqual(created, [[cid, 3n]]);
+  const retry = api.sendCreateAsset(0n, 5, 0, 0n, 'note', 'body');
+  api.handleAssetReplay({ originOpcode: 30, entityId: 8n, correlationId: retry });
+  api.handleAssetErrorResponse(33, new DataView(packets.at(-1)).getUint32(18), 'Asset not found');
+  assert.deepEqual(removed, [[0n, 8n]]);
+  assert.equal(api.roomAssets.get(0n).has(8n), false);
+});
+
 test("a full read cannot deliver a newer header as a complete asset", async () => {
   for (const batch of [false, true]) {
     const { api, packets } = load('assets.js');
@@ -516,6 +551,25 @@ test("generic note prefetch invalidates the Notes view without emitting paging e
   assert.equal(changes.every(({ convId }) => convId === 0n), true);
   assert.equal(changes.some(({ action }) => action === "list_page"), false,
     "generic prefetch must leave Notes pagination state untouched");
+});
+
+test("endpoint deletion covers unseen links, preserves equal task IDs and expires on disconnect", () => {
+  const { api } = load('edges.js');
+  const edge = { id: 1n, sourceId: 10n, targetId: 20n };
+  const task = { ...edge, id: 2n, targetType: 2 };
+  const unseen = { ...edge, id: 3n };
+  for (const e of [edge, task]) api.handleEdgeCreated(edgeEvent(150, 0, e));
+  api.removeAssetLinks(0n, 20n);
+  api.handleEdgeCreated(edgeEvent(150, 0, unseen));
+  api.handleEdgeList(scopedEdges(0, { type: 1, id: 10n }, [edge, task, unseen]));
+  assert.equal(api.getEdgesForEntity(0n, 1, 10n).map(e => e.edgeId).join(), '2');
+  assert.equal(api.getEdgesForEntity(0n, 1, 20n).length, 0);
+  api.handleEdgeDeleted(edgeEvent(151, 0, task, true));
+  api.handleEdgeCreated(edgeEvent(150, 0, task));
+  assert.equal(api.getEdgesForRoom(0n).length, 0);
+  api.clearPendingEdgeRpc();
+  for (const e of [edge, task]) api.handleEdgeCreated(edgeEvent(150, 0, e));
+  assert.equal(api.getEdgesForRoom(0n).length, 2);
 });
 
 test("full and scoped edge snapshots remove stale edges from map and both endpoint indexes", async () => {

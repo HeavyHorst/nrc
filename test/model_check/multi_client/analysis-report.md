@@ -75,3 +75,31 @@ more than two writers. The client unit test separately delivers a delete while
 the exact read is outstanding and tests two overlapping reads in both orders.
 Removing the update guard in the disposable
 client must reproduce the deleted row immediately after ACK dispatch.
+
+## Deleting a note also removes its links
+
+`sqlite_asset_delete.odin` sends the direct link deletion to other subscribers.
+The browser that deletes the note gets the note deletion and must remove the
+link from both indexes itself. Before the fix, that browser kept the link.
+On the other browser, dispatching three held replies after the delete brought
+back Rev2, its comment and the link, in that order. The probe holds JavaScript
+handler calls after receipt. It does not reorder WebSocket bytes.
+
+`graph.mjs` samples both sides of each held handler and the second writer's
+cache immediately after its reply. It checks the raw adjacency sets because
+the public lookup filters out IDs whose edge row has already disappeared.
+The seven values are the note revision, comment presence, comment count, link
+presence, membership at each endpoint and presence of the second note. The
+runner checks exact IDs, parent, relation and previews in SQLite. It projects
+the one link row onto the three link positions for comparison.
+
+`Graph.tla` starts after the first three writes commit. It groups the second
+writer's action and its broadcasts into one step. Reads may fill the cache
+between batches, never inside a synchronous batch during replay.
+The browser preserves reply order; the independent search
+allows all three replies in any order. The runner first matches all eight
+histories, then changes individual observations and requires replay to fail.
+It checks that late edits and deletes are reachable and tests each invariant
+against a changed model. Separate browser runs remove the deletion guard or
+skip target index cleanup in a temporary source copy. The bounds exclude reconnects, nested comments,
+other asset types and partial delivery within a cascade.

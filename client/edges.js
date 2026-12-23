@@ -60,6 +60,8 @@ function addGraphQueryListener(callback) {
 const pendingEdgeRpcByCorrelation = new Map();
 let edgeMutationSequence = 0;
 const edgeMutationVersions = new Map();
+const deletedEdges = new Set();
+const deletedEndpoints = new Set();
 
 const { EdgeOriginOpcode } = window.NRCGraphRequests;
 
@@ -505,6 +507,10 @@ function handleEdgeReplay({ originOpcode, entityId: edgeId, correlationId }) {
 function handleEdgeCreated(dataView) {
   console.log("[NRCEdges] handleEdgeCreated received");
   const { edge, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  if (isDeletedEdge(edge)) {
+    settlePendingEdgeRpc(correlationId, false, { kind: "create", correlationId, message: "Edge no longer exists" });
+    return;
+  }
 
   settlePendingEdgeRpc(correlationId, true, {
     kind: "create",
@@ -528,6 +534,7 @@ function handleEdgeDeleted(dataView) {
 
 function applyEdgeDeletion(detail) {
   const { convId, edgeId, correlationId } = detail;
+  deletedEdges.add(`${convId}:${edgeId}`);
   markEdgeMutation(convId, edgeId);
 
   settlePendingEdgeRpc(correlationId, true, detail);
@@ -731,6 +738,8 @@ function handleEdgeErrorResponse(originOpcode, correlationId, errorMsg = "") {
 }
 
 function clearPendingEdgeRpc() {
+  deletedEdges.clear();
+  deletedEndpoints.clear();
   for (const [correlationId, pending] of pendingEdgeRpcByCorrelation) {
     settlePendingEdgeRpc(correlationId, false, {
       kind: pending.kind, originOpcode: pending.originOpcode, correlationId,
@@ -743,7 +752,23 @@ function clearPendingEdgeRpc() {
 // STORAGE HELPERS
 // =============================================================================
 
+function isDeletedEdge(edge) {
+  return deletedEdges.has(`${edge.convId}:${edge.edgeId}`) ||
+    deletedEndpoints.has(`${edge.convId}:${makeEntityKey(edge.sourceType, edge.sourceId)}`) ||
+    deletedEndpoints.has(`${edge.convId}:${makeEntityKey(edge.targetType, edge.targetId)}`);
+}
+
+// The deleting client receives the root deletion instead of an EdgeDeleted
+// frame for each direct link. Cover links not yet in the adjacency index too.
+function removeEndpoint(convId, type, id) {
+  deletedEndpoints.add(`${convId}:${makeEntityKey(type, id)}`);
+  for (const edge of getEdgesForEntity(convId, type, id)) {
+    applyEdgeDeletion({ kind: "delete", convId, edgeId: edge.edgeId, correlationId: 0 });
+  }
+}
+
 function storeEdge(edge) {
+  if (isDeletedEdge(edge)) return;
   // Store in edge map
   if (!roomEdges.has(edge.convId)) {
     roomEdges.set(edge.convId, new Map());
@@ -941,6 +966,8 @@ window.NRCEdges = {
   getEdge,
   getEdgesForRoom,
   getEdgesForEntity,
+  removeAssetLinks: (convId, id) => removeEndpoint(convId, TargetType.Asset, id),
+  removeTaskLinks: (convId, id) => removeEndpoint(convId, TargetType.Task, id),
   roomEdges,
   roomEdgesByEntity,
 
