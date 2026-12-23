@@ -79,7 +79,8 @@ directory. This uses the same Chromium fixture, including real NRC and SQLite.
 
 For [two browser clients and the Go CLI](../test/model_check/multi_client/modeling-brief.md),
 run `python3 -B test/run_multi_client.py --output /tmp/nrc-multi-client` with a
-new output directory. It checks delayed replies and reconnect against SQLite.
+new output directory. It checks delayed replies and reconnect against SQLite,
+then races updates and moves against updates, moves and deletes.
 
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.

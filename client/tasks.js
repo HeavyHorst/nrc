@@ -1342,7 +1342,9 @@ const taskMutationVersions = new Map();
 
 function mergeTaskRead(tasks, task, readVersion) {
   const current = tasks.get(task.id);
-  if (taskMutationVersions.get(task.id)?.version > readVersion || current?.updatedAt > task.updatedAt) return current;
+  const last = taskMutationVersions.get(task.id);
+  if (last?.version > readVersion || current?.updatedAt > task.updatedAt) return current;
+  if (last?.unresolved) last.unresolved = false;
   tasks.set(task.id, task);
   return task;
 }
@@ -1566,7 +1568,8 @@ function sendTaskMutation(packet, correlationId, taskId, options) {
   const buffer = window.NRCDBRetry.operation(packet, options);
   const originOpcode = window.NRCFrames.opcode(new DataView(packet));
   pendingTaskRpcs.set(correlationId, {
-    originOpcode, taskId: BigInt(taskId), onSuccess: options?.onSuccess, onError: options?.onError,
+    originOpcode, taskId: BigInt(taskId), readVersion: taskMutationSequence,
+    onSuccess: options?.onSuccess, onError: options?.onError,
   });
   if (originOpcode === Opcode.C_UpdateTask) pendingTaskUpdateCorrelations.add(correlationId);
   if (originOpcode === Opcode.C_DeleteTask) pendingTaskDeletes.add(BigInt(taskId));
@@ -1913,7 +1916,10 @@ function handleTaskFull(dataView) {
   }
   if (!roomTasks.has(convId)) roomTasks.set(convId, new Map());
   const current = mergeTaskRead(roomTasks.get(convId), task, pending?.readVersion);
-  if (!current && pending && !taskMutationVersions.get(task.id)?.deleted) {
+  const last = taskMutationVersions.get(task.id);
+  // A second ambiguous ACK advances the version without supplying a body.
+  // The previous cached row cannot settle a read from before that ACK.
+  if (pending && !last?.deleted && (!current || (last?.unresolved && last.version > pending.readVersion))) {
     if (!sendGetTask(convId, task.id, pending)) pending.onError?.({ message: "Task transport unavailable" });
     return;
   }
@@ -2024,8 +2030,42 @@ function handleTaskErrorResponse(originOpcode, correlationId, errorMsg = "") {
   return typeof pendingRpc.onError === "function";
 }
 
+function reconcileTaskAck(convId, taskId, correlationId, opcode) {
+  const last = taskMutationVersions.get(taskId);
+  if (!correlationId) return !!last?.deleted;
+  const pending = pendingTaskRpcs.get(correlationId);
+  if (pending?.originOpcode !== opcode || pending.taskId !== taskId) return true;
+  if (last?.deleted) {
+    pendingTaskRpcs.delete(correlationId);
+    pendingTaskUpdateCorrelations.delete(correlationId);
+    pending.onError?.({ correlationId, message: "Task not found" });
+    return true;
+  }
+  if (!last || last.version <= pending.readVersion) return false;
+  // Two full updates carry comparable timestamps. A move has no timestamp,
+  // and an evicted row has no body to compare. Either writer may have won.
+  if (opcode === Opcode.C_UpdateTask && !last.moved && roomTasks.get(convId)?.has(taskId)) return false;
+  pendingTaskRpcs.delete(correlationId);
+  pendingTaskUpdateCorrelations.delete(correlationId);
+  taskMutationVersions.set(taskId, { version: ++taskMutationSequence, moved: true, unresolved: true });
+  const onError = ({ message }) => pending.onError?.({ correlationId, message });
+  if (!sendGetTask(convId, taskId, {
+    onSuccess: ({ task }) => {
+      const { status, orderIndex, completedAt, completedBy } = task;
+      window.NRCSlices?.onTaskMoved?.(taskId, status, orderIndex);
+      refreshSelectedTask(task);
+      refreshTaskSearchAfterMutation(convId);
+      notifyTaskChanged(task, opcode === Opcode.C_MoveTask ? "moved" : "updated");
+      pending.onSuccess?.({ task, convId, taskId, status, orderIndex, completedAt, completedBy, correlationId });
+    },
+    onError,
+  })) onError({ message: "Task transport unavailable" });
+  return true;
+}
+
 function handleTaskUpdated(dataView) {
   const { task, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
+  if (reconcileTaskAck(task.convId, task.id, correlationId, Opcode.C_UpdateTask)) return;
   const oldTask = roomTasks.get(task.convId)?.get(task.id);
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (oldTask?.updatedAt > task.updatedAt) {
@@ -2056,19 +2096,7 @@ function handleTaskUpdated(dataView) {
     }
   }
 
-  if (
-    selectedTaskId === task.id &&
-    selectedTaskConvId === task.convId
-  ) {
-    currentDetailTask = task;
-    if (descriptionFocusMode) enterDescriptionFocus();
-    else {
-      const workflow = document.querySelector('[data-detail-section="workflow"] .detail-edit-grid');
-      const people = document.querySelector('[data-detail-section="people"] .detail-edit-grid');
-      if (workflow) workflow.innerHTML = ["status", "priority", "category", "dueAt"].map(field => fieldControl(task, field)).join("");
-      if (people) people.innerHTML = ["assignee", "blockedBy", "project", "externalRef", "title"].map(field => fieldControl(task, field)).join("");
-    }
-  }
+  refreshSelectedTask(task);
 
   // Update UI if viewing this room's tasks
   if (task.convId === 0n && kanbanVisible) {
@@ -2095,6 +2123,16 @@ function handleTaskUpdated(dataView) {
   } else if (wasAssignedToMe && isAssignedToMe) {
     sendNotification("Task Updated", { body: task.title }, { type: "task", id: task.id });
   }
+}
+
+function refreshSelectedTask(task) {
+  if (selectedTaskId !== task.id || selectedTaskConvId !== task.convId) return;
+  currentDetailTask = task;
+  if (descriptionFocusMode) return enterDescriptionFocus();
+  const workflow = document.querySelector('[data-detail-section="workflow"] .detail-edit-grid');
+  const people = document.querySelector('[data-detail-section="people"] .detail-edit-grid');
+  if (workflow) workflow.innerHTML = ["status", "priority", "category", "dueAt"].map(field => fieldControl(task, field)).join("");
+  if (people) people.innerHTML = ["assignee", "blockedBy", "project", "externalRef", "title"].map(field => fieldControl(task, field)).join("");
 }
 
 // Derived views refresh on a mutation instead of polling: the attention
@@ -2156,7 +2194,9 @@ function evictDeletedTask(convId, taskId) {
 function handleTaskMoved(dataView) {
   const { taskId, convId, status, orderIndex, completedAt, completedBy, correlationId } =
     window.NRCFrames.decodeServerFrame(dataView);
-  taskMutationVersions.set(taskId, { version: ++taskMutationSequence });
+  if (reconcileTaskAck(convId, taskId, correlationId, Opcode.C_MoveTask)) return;
+  const unresolved = taskMutationVersions.get(taskId)?.unresolved;
+  taskMutationVersions.set(taskId, { version: ++taskMutationSequence, moved: true, unresolved });
 
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (pendingRpc) {

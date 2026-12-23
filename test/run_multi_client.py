@@ -104,6 +104,81 @@ Missing == ~(Done /\ Cardinality(s.seen) = Len(Log))
     model.write_text(source)
 
 
+def mixed_history(tmp, rows):
+    cases = {(l, r, m, False) for l in (131, 133) for r in (131, 132, 133) for m in range(3)}
+    cases.add((131, 133, 1, True))
+    if len(rows) != len(cases) or {(x['local'], x['remote'], x['mode'], x['partial']) for x in rows} != cases:
+        raise ValueError('Missing mixed operation pair or schedule')
+    workspace = rows[0]['workspace'].encode()
+    history = {}
+    tasks = {}
+    for path in Path(tmp).rglob('workspace.sqlite3'):
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            for key, body in db.execute('SELECT entity_id,body FROM history WHERE workspace=? AND entity_kind=1 ORDER BY id', (workspace,)):
+                h = json.loads(body)
+                history.setdefault(int.from_bytes(key, 'big'), []).append([h['action'], h['actorName']])
+            for key, title, status in db.execute('SELECT id,title,status FROM tasks WHERE workspace=?', (workspace,)):
+                tasks[int.from_bytes(key, 'big')] = int(title.decode().removeprefix('Rev')) * 10 + status + 1
+    if len(history) != len(rows) or set(history) != {x['id'] for x in rows}:
+        raise ValueError(history)
+    for row in rows:
+        ident = row['id']
+        local = ['updated', 'writer1']
+        remote = ['deleted' if row['remote'] == 132 else 'updated', 'customer-preview']
+        actions = [local, remote]
+        if row['mode'] == 2:
+            actions = [remote] if row['remote'] == 132 else [remote, local]
+        if history[ident] != [['created', 'customer-preview'], *actions]:
+            raise ValueError((history[ident], actions))
+        row['db'] = tasks.get(ident, 0)
+    return history
+
+
+def check_mixed(runner, spec, output, rows):
+    observations = [[x['local'], x['remote'], x['mode'], x['before'], x['after'],
+                     *(p['value'] for p in x['states']), x['value'], x['db'], *x['peer']] for x in rows]
+    trace = spec / 'MixedTrace.tla'
+
+    def replay(name, values, reject=False):
+        trace.write_text(rf'''---- MODULE MixedTrace ----
+EXTENDS Mutations
+VARIABLE i
+Log == <<{','.join(map(vector, values))}>>
+Matches == Done /\ Observation = Log[i]
+Start == Init /\ i = 1
+Step == \/ Action /\ UNCHANGED i
+        \/ Matches /\ i < Len(Log) /\ s' \in Initials /\ i' = i+1
+        \/ UNCHANGED <<s,i>>
+Missing == ~(i = Len(Log) /\ Matches)
+====
+''')
+        (output / (name + '.tla')).write_text(trace.read_text())
+        return bfs(runner, trace, 'INIT Start\nNEXT Step\nINVARIANT Missing\n', output, name, None if reject else 'Missing')
+
+    result = {'replay': replay('mixed', observations), 'cases': len(rows)}
+    for name, col in [('resurrected', 4), ('wrongPeer', 6), ('wrongCallback', 7), ('wrongDatabase', 8)]:
+        wrong = observations[0].copy()
+        wrong[col] = 21
+        result[name] = replay(name, [wrong], True)
+    live = next(x for x in observations if x[:3] == [133, 133, 2])
+    result['reversedMoves'] = replay('reversedMoves', [live[:-2] + live[-2:][::-1]], True)
+    result['lostLaterMove'] = replay('lostLaterMove', [live[:5] + [13] + live[6:]], True)
+    model = spec / 'Mutations.tla'
+    result['search'] = bfs(runner, model, CFG + 'INVARIANTS Deleted NoRegression Converged Callback\n', output, 'pairs')
+    for inv in ('NoRefresh', 'NoLateDelete'):
+        result[inv] = bfs(runner, model, CFG + f'INVARIANT {inv}\n', output, inv, inv)
+    source = model.read_text()
+    result['mutants'] = {}
+    for inv, old, new in [('Deleted', 'IF gone \\/ ambiguous', 'IF ambiguous'),
+                          ('NoRegression', 'ambiguous == s.remote', 'ambiguous == FALSE /\\ s.remote'),
+                          ('Converged', '!.a = s.db', '!.a = s.ack'),
+                          ('Callback', '!.reply = Result(s.db)', '!.reply = Result(s.ack)')]:
+        model.write_text(mutate(source, dict(name=inv, old=old, new=new)))
+        result['mutants'][inv] = bfs(runner, model, CFG + f'INVARIANT {inv}\n', output, 'mixed' + inv, inv)
+    model.write_text(source)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -119,8 +194,13 @@ def main():
             subprocess.run(['node', suite / 'probe.mjs'], env=env, check=True, timeout=180)
             rows = json.loads((output / 'traces.json').read_text())
             report['sqlite'] = [persisted(tmp, row) for row in rows]
+            env['NRC_BROWSER_TRACE'] = str(output / 'mixed.json')
+            subprocess.run(['node', suite / 'mutations.mjs'], env=env, check=True, timeout=180)
+            mixed = json.loads((output / 'mixed.json').read_text())
+            report['mixed_history'] = mixed_history(tmp, mixed)
             client = work / 'client/tasks.js'
-            client.write_text(mutate(client.read_text(), dict(name='late ACK',
+            original = client.read_text()
+            client.write_text(mutate(original, dict(name='late ACK',
                                      old='if (oldTask?.updatedAt > task.updatedAt)', new='if (false)')))
             env.update(NRC_MUTANT='mutant', NRC_BROWSER_TRACE=str(output / 'mutant.json'))
             result = subprocess.run(['node', suite / 'probe.mjs'], env=env, capture_output=True, text=True, timeout=180)
@@ -128,7 +208,15 @@ def main():
             if result.returncode != 1 or 'AssertionError [ERR_ASSERTION]: late ACK regressed cache' not in result.stderr:
                 raise RuntimeError('Expected stale ACK: see client-mutant.log')
             report['client_mutant'] = 'late ACK regressed cache'
+            client.write_text(mutate(original, dict(name='resurrection',
+                old='if (reconcileTaskAck(task.convId, task.id, correlationId, Opcode.C_UpdateTask)) return;', new='')))
+            result = subprocess.run(['node', suite / 'mutations.mjs'], env=env, capture_output=True, text=True, timeout=180)
+            (output / 'resurrection.log').write_text(result.stdout + result.stderr)
+            if result.returncode != 1 or 'AssertionError [ERR_ASSERTION]: late ACK resurrected deleted task' not in result.stderr:
+                raise RuntimeError('Expected resurrection: see resurrection.log')
+            report['mixed_client_mutant'] = 'late ACK resurrected deleted task'
         check(runner, suite / 'spec', output, rows, report)
+        report['mixed'] = check_mixed(runner, suite / 'spec', output, mixed)
         report['status'] = 'passed'
 
 

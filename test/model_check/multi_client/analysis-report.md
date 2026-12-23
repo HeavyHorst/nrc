@@ -40,3 +40,38 @@ both delayed replies in one run. Four model mutations must violate their
 respective invariants. The model groups the two offline writes and assumes a
 successful reload. It does not prove eventual reconnect, cover partial cache
 eviction, moves or deletes, or enumerate arbitrary transport schedules.
+
+## Moves have no timestamp
+
+`sqlite_update_or_move_task` increments `updated_at` for both operations.
+`S_TaskUpdated` carries the whole task. `S_TaskMoved` carries status, position
+and completion metadata, but omits `updated_at`. If the browser sent a change
+while another change was pending, the order in which the handlers run cannot
+tell which move won. `reconcileTaskAck` reads the task again when the two
+changes cannot be ordered by timestamp. A delete marker takes precedence:
+the caller receives `Task not found` and no row reappears.
+
+`mutations.mjs` captures socket arrival and handler order separately. Browser A
+updates the title to Rev2 or moves to TODO. The CLI sets Rev3 and IN PROGRESS,
+moves to IN PROGRESS or deletes the task. Browser B checks the broadcast order.
+SQLite history distinguishes a committed write followed by deletion from a
+write rejected after deletion. Both leave the same empty register.
+
+`Mutations.tla` allows either writer to commit first. Mode 0 delivers A's reply
+before the CLI writes. Mode 1 delays A's reply. Mode 2 holds A's outgoing packet
+until the CLI broadcast. The trace records the cache immediately before and
+after releasing the gate, both final registers, A's callback and the SQLite row.
+The tens digit identifies the title and the units digit is status plus one.
+Zero means absent. A move callback contains only the status code plus one.
+
+The model folds B's ordered deliveries into commits and records their payloads.
+The probe checks the visible title button and status on each row. When a move
+overtakes an update ACK, one run lets a full read supply the committed title
+first. The extra run loads the active window and defers reads so the old title
+remains until reconciliation. The ACK must preserve IN PROGRESS in both runs.
+The model assumes a successful exact read for a surviving task. It checks title
+and status, not column position, notifications or arbitrary interleavings of
+more than two writers. The client unit test separately delivers a delete while
+the exact read is outstanding and tests two overlapping reads in both orders.
+Removing the update guard in the disposable
+client must reproduce the deleted row immediately after ACK dispatch.

@@ -197,6 +197,96 @@ test("public keyed CreateTask retry after disconnect never publishes the histori
   }
 });
 
+test("a delete wins over a pending update, move or reconciliation read", () => {
+  for (const path of ["update", "move", "refresh"]) {
+    const { window, sent, document, sandbox } = makeHarness();
+    const api = window.NRCTasks, outcomes = [], changes = [];
+    sandbox.CustomEvent = CustomEvent;
+    document.dispatchEvent = e => changes.push(e.detail.reason);
+    api.roomTasks.set(0n, new Map([[7n, task(7n, 1)]]));
+    const options = { onSuccess: () => outcomes.push("success"), onError: e => outcomes.push(e.message) };
+    const correlationId = path === "update"
+      ? api.sendUpdateTask(0n, 7n, "mine", "", 255, "", 255, 255, "", 0n, 0n, [], "", options)
+      : api.sendMoveTask(0n, 7n, 2, options);
+    window.NRCFrames.decodeServerFrame = frame => frame;
+    const ack = () => path === "update" ? api.handleTaskUpdated({ task: task(7n, 1), correlationId })
+      : api.handleTaskMoved({ taskId: 7n, convId: 0n, status: 2, correlationId });
+    if (path === "refresh") {
+      api.handleTaskUpdated({ task: task(7n, 1), correlationId: 0 });
+      ack();
+      assert.equal(api.roomTasks.get(0n).get(7n).status, 1);
+      assert.equal(outcomes.length, 0);
+    }
+    api.handleTaskDeleted({ taskId: 7n, convId: 0n, correlationId: 0 });
+    if (path === "refresh") {
+      api.handleTaskFull({ convId: 0n, task: task(7n, 2), success: true, hasTask: true,
+        correlationId: new DataView(sent[1]).getUint32(18) });
+    }
+    ack(); ack();
+    assert.deepEqual(outcomes, ["Task not found"]);
+    assert.equal(api.roomTasks.get(0n).has(7n), false);
+    assert.equal(changes.at(-1), "deleted");
+    assert.equal(sent.length, path === "refresh" ? 2 : 1);
+  }
+});
+
+test("overlapping move confirmations wait for a current body and refresh the selected task", () => {
+  for (const firstReadWins of [true, false]) {
+    const { window, sent, document, sandbox } = makeHarness();
+    const api = window.NRCTasks, outcomes = [], changes = [], people = {};
+    sandbox.CustomEvent = CustomEvent;
+    window.NRCDetailUI = { inlineField: spec => spec.value };
+    document.dispatchEvent = e => changes.push(e.detail.task.status);
+    document.querySelector = selector => selector.includes('"people"') ? people : null;
+    const options = { onSuccess: f => outcomes.push([f.correlationId, f.status]) };
+    const ids = [1, 2].map(status => api.sendMoveTask(0n, 7n, status, options));
+    window.NRCFrames.decodeServerFrame = frame => frame;
+    api.handleTaskUpdated({ task: task(7n, 0), correlationId: 0 });
+    vm.runInContext('selectedTaskId = 7n; selectedTaskConvId = 0n;', sandbox);
+    ids.forEach((correlationId, i) => api.handleTaskMoved({ taskId: 7n, convId: 0n, status: i+1, correlationId }));
+    const winner = { ...task(7n, 2), title: "Winning title" };
+    const read = i => api.handleTaskFull({ convId: 0n, task: winner, success: true, hasTask: true,
+      correlationId: new DataView(sent[i]).getUint32(18) });
+    if (firstReadWins) {
+      read(2);
+      assert.equal(outcomes.length, 0);
+    }
+    read(3);
+    read(firstReadWins ? 4 : 2);
+    assert.deepEqual(outcomes.sort(), ids.map(id => [id, 2]));
+    assert.deepEqual(changes, [0, 2, 2]);
+    assert.equal(vm.runInContext('currentDetailTask', sandbox), winner);
+    assert.match(people.innerHTML, /Winning title/);
+  }
+});
+
+test("a peer move during update reconciliation cannot confirm the old cached title", () => {
+  const { window, sent, document, sandbox } = makeHarness();
+  const api = window.NRCTasks, outcomes = [];
+  sandbox.CustomEvent = CustomEvent;
+  document.dispatchEvent = () => {};
+  const page = api.sendListTasksPaged(0n, 7);
+  const correlationId = api.sendUpdateTask(0n, 7n, "Mine", "", 255, "", 255, 255, "", 0n, 0n, [], "", {
+    onSuccess: f => outcomes.push([f.task.title, f.task.status]),
+  });
+  window.NRCFrames.decodeServerFrame = frame => frame;
+  api.handleTaskListPage({ convId: 0n, success: true, tasks: [task(7n, 0)], correlationId: page });
+  vm.runInContext('selectedTaskId = 7n; selectedTaskConvId = 0n; currentDetailTask = roomTasks.get(0n).get(7n);', sandbox);
+  const move = status => api.handleTaskMoved({ taskId: 7n, convId: 0n, status, correlationId: 0 });
+  const mine = status => ({ ...task(7n, status), title: "Mine" });
+  move(1);
+  api.handleTaskUpdated({ task: mine(0), correlationId });
+  const reconciliation = sent.at(-1);
+  const read = (packet, status) => api.handleTaskFull({ convId: 0n, task: mine(status), success: true, hasTask: true,
+    correlationId: new DataView(packet).getUint32(18) });
+  move(2);
+  read(reconciliation, 1);
+  assert.deepEqual(outcomes, []);
+  read(sent.at(-1), 2);
+  assert.deepEqual(outcomes, [["Mine", 2]]);
+  assert.equal(vm.runInContext('currentDetailTask.title', sandbox), "Mine");
+});
+
 test("replayed move reads today's status and does not recreate the original move", () => {
   const { window, sent, document, sandbox } = makeHarness();
   const api = window.NRCTasks, outcomes = [];
