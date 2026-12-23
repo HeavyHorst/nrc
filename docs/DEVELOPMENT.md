@@ -187,6 +187,13 @@ header supports only in-page retries. If lookup fails or a saved retry exists
 without a known identity, reload to verify the account before sending
 comments or uploading File assets.
 
+Tabs sharing a profile use the Web Locks API (HTTPS or localhost) to update
+one journal entry at a time. Reload older tabs after an upgrade. A fresh
+submission needs an empty slot; a retry, replacement or removal must still
+match the saved record. If another tab changed it, reopen the original record
+and check the current submission. The lock covers only the storage operation.
+Both tabs can send the same retry and the server deduplicates it by ID.
+
 The journal stores submitted
 comment text, File metadata and operation IDs in localStorage until confirmed
 or discarded. It stores no file bytes or unsent drafts. The account namespace

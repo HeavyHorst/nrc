@@ -171,6 +171,7 @@ test("pending submissions stay with the full login and target, and late cleanup 
   const data = new Map();
   let scope = "a".repeat(64);
   const context = { window: {}, currentWorkspaceId: "blue", myNickname: "alex", AbortSignal,
+    navigator: { locks: { request: async (_, apply) => apply() } },
     fetch: async () => ({ ok: true, headers: { get: () => scope } }),
     localStorage: { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) } };
   vm.runInNewContext(fs.readFileSync(new URL("./db-retry.js", import.meta.url), "utf8"), context);
@@ -180,8 +181,9 @@ test("pending submissions stay with the full login and target, and late cleanup 
   await journal.identify();
   const first = name();
   const original = { draft: "one" }, next = { draft: "two" };
-  journal.save(first, original);
-  assert.throws(() => journal.save(first, next), /Cannot save/);
+  await journal.save(first, original);
+  await journal.save(first, original, original);
+  await assert.rejects(journal.save(first, next), /Cannot save/);
   assert.equal(journal.read(journal.key("comment", "noteCommentInput", "17")), null);
   context.currentWorkspaceId = "green";
   assert.equal(journal.read(name()), null);
@@ -192,10 +194,11 @@ test("pending submissions stay with the full login and target, and late cleanup 
   scope = null;
   await journal.identify();
   assert.equal(name(), null);
-  journal.clear(first, original);
-  journal.save(first, next);
-  journal.clear(first, original);
+  await journal.clear(first, original);
+  await assert.rejects(journal.save(first, original, original), /Cannot save/);
+  await journal.save(first, next);
+  await journal.clear(first, original);
   assert.equal(journal.read(first).draft, "two");
   context.localStorage.setItem = () => { throw new Error("quota"); };
-  assert.throws(() => journal.save("another", original), /Cannot save/);
+  await assert.rejects(journal.save("another", original), /Cannot save/);
 });

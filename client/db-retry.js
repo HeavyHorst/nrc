@@ -120,22 +120,32 @@ window.NRCRecovery = (() => {
     try { return JSON.parse(localStorage.getItem(name)); }
     catch { return null; }
   }
-  function save(name, record, replaces) {
-    if (!name) return;
+  // All tabs compare and change one slot under the same origin lock. Never
+  // hold it across a network wait. A retry must still own a nonempty slot.
+  async function save(name, record, replaces = null, current = () => true) {
+    if (!name) return current();
     const value = JSON.stringify(record);
     try {
-      const prior = localStorage.getItem(name);
-      if (prior && prior !== value && prior !== JSON.stringify(replaces)) throw new Error();
-      localStorage.setItem(name, value);
+      return await navigator.locks.request(name, () => {
+        if (!current()) return false;
+        const prior = localStorage.getItem(name);
+        if (prior !== (replaces ? JSON.stringify(replaces) : null)) throw new Error();
+        if (prior !== value) localStorage.setItem(name, value);
+        return true;
+      });
     } catch {
       throw new Error("Cannot save retry. Check browser storage or reopen the pending operation.");
     }
   }
-  function clear(name, record) {
-    if (!name) return;
+  async function clear(name, record) {
+    if (!name) return true;
     try {
-      if (localStorage.getItem(name) === JSON.stringify(record)) localStorage.removeItem(name);
-    } catch { /* A retained receipt is safe to replay. */ }
+      return await navigator.locks.request(name, () => {
+        if (localStorage.getItem(name) !== JSON.stringify(record)) return false;
+        localStorage.removeItem(name);
+        return true;
+      });
+    } catch { return false; }
   }
   function validId(id) {
     return Array.isArray(id) && id.length === 16 && id.some(Boolean) &&

@@ -73,6 +73,10 @@ This requires Playwright and Chromium. It checks the upload handler under
 Go's race detector and replays six browser restarts against a disposable
 NRC server before exploring up to two restarts per submission.
 
+For [two tabs sharing a journal](../test/model_check/multi_tab/modeling-brief.md), run
+`python3 -B test/run_multi_tab.py --output /tmp/nrc-multi-tab` with a new output
+directory. This uses the same Chromium fixture, including real NRC and SQLite.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then

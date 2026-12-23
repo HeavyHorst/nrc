@@ -318,6 +318,7 @@
     const journalKey = () => recovery.key("file", String(room), state.sourceType, String(sourceId));
     const key = journalKey();
     let pending = recovery.read(key);
+    let saved = pending;
     let transfer;
     const view = modal("UPLOAD FILE"); let writing = false, createdId = null;
     view.canClose = () => {
@@ -339,18 +340,21 @@
       form.onsubmit = event => event.preventDefault();
       return;
     }
-    const discard = button("FORGET RETRY", () => {
+    const discard = button("FORGET RETRY", async () => {
       if (writing) return;
-      recovery.clear(key, pending);
+      writing = true; update();
+      if (saved && !await recovery.clear(key, saved)) return fail("RETRY CHANGED OR UNAVAILABLE. REOPEN THE UPLOAD.");
       closeModal(view.root);
       notify("RETRY REMOVED. CHECK LINK EXISTING FOR A FILE ALREADY CREATED.");
     }, "btn btn--ghost");
     view.actions.append(discard);
+    let malformed = false;
     const update = () => {
-      submit.disabled = writing;
+      submit.disabled = writing || malformed;
       discard.hidden = !pending || writing;
       for (const input of form.querySelectorAll("input, textarea")) input.disabled = writing || !!pending;
     };
+    const fail = message => { writing = false; update(); status.textContent = message; };
     update();
     if (pending) {
       try {
@@ -363,19 +367,17 @@
         submit.textContent = "RESUME";
         status.textContent = "FILE UPLOADED. RESUME TO CONFIRM THE RECORD AND LINK WITHOUT UPLOADING AGAIN.";
       } catch {
-        status.textContent = "CANNOT READ SAVED UPLOAD. CHECK LINK EXISTING BEFORE STARTING OVER.";
-        submit.disabled = true;
-        return;
+        malformed = true;
+        return fail("CANNOT READ SAVED UPLOAD. CHECK LINK EXISTING BEFORE STARTING OVER.");
       }
     }
-    const fail = message => { writing = false; update(); status.textContent = message; };
     function link(socket) {
       status.textContent = `FILE #${createdId} CREATED; LINKING…`;
       const stale = () => ws !== socket || key !== journalKey();
-      linkExisting(room, state.sourceType, sourceId, createdId, err => {
+      linkExisting(room, state.sourceType, sourceId, createdId, async err => {
         if (stale()) return fail("CONNECTION CHANGED. REOPEN THE UPLOAD TO RESUME.");
         if (err) return fail(`FILE #${createdId} EXISTS; LINK FAILED: ${err.message}. SUBMIT TO RETRY THIS LINK.`);
-        recovery.clear(key, pending);
+        await recovery.clear(key, pending);
         writing = false; closeModal(view.root); refresh();
       }, stale, new Uint8Array(pending.link));
     }
@@ -384,7 +386,6 @@
       if (!isOpen() || !serverReady || recovery.unavailable() || key !== journalKey()) return fail("RECONNECT AND REOPEN THIS UPLOAD.");
       const socket = ws;
       writing = true; update();
-      if (createdId) return link(socket);
       try {
         if (!pending) {
           const file = form.elements.file.files?.[0], title = form.elements.title.value.trim();
@@ -397,14 +398,18 @@
           const attachment = await uploadFile(file, null, room, transfer.signal);
           pending = { preview, payload, attachment: { ...attachment, size: String(attachment.size), uploadedAt: String(attachment.uploadedAt) },
             create: [...crypto.getRandomValues(new Uint8Array(16))], link: [...crypto.getRandomValues(new Uint8Array(16))] };
-        } else {
+        } else if (!createdId) {
           transfer = new AbortController();
           const response = await fetch(attachmentFileURL(pending.attachment.fileId), { method: "HEAD", cache: "no-store",
             signal: AbortSignal.any([transfer.signal, AbortSignal.timeout(15000)]) });
           if (!response.ok) return fail("CANNOT VERIFY UPLOADED FILE. CHECK THE CONNECTION AND FILE STORAGE.");
         }
         if (socket !== ws || key !== journalKey()) return fail("CONNECTION CHANGED. CHECK THE WORKSPACE AND RETRY.");
-        recovery.save(key, pending);
+        const current = () => socket === ws && key === journalKey() && !transfer?.signal.aborted;
+        if (!await recovery.save(key, pending, saved, current)) return fail("REOPEN THE UPLOAD TO RESUME.");
+        saved = pending;
+        if (!current()) return fail("REOPEN THE UPLOAD TO RESUME.");
+        if (createdId) return link(socket);
         const { preview, payload, attachment } = pending;
         status.textContent = "CREATING FILE RECORD…";
         sendAcknowledged(options => window.NRCAssets.sendCreateAsset(room, window.NRCAssets.AssetType.File, 0, 0n, preview, payload, 0,

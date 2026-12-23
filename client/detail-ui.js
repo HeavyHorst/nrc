@@ -670,6 +670,17 @@
   // Only persist submitted comments. Unsent edits stay in this page.
   const commentDrafts = new Map();
   let activeComposer;
+  window.addEventListener?.("storage", ({ key, oldValue }) => {
+    const entry = commentDrafts.get(key);
+    if (!entry?.saved || JSON.stringify(entry.saved) !== oldValue) return;
+    // Another tab confirmed or explicitly replaced this submission. Keep edits
+    // made locally since sending, but discard the retired operation key.
+    clearTimeout(entry.pending);
+    const unchanged = entry.draft.trim() === entry.submitted;
+    if (unchanged) commentDrafts.delete(key);
+    else commentDrafts.set(key, { draft: entry.draft });
+    if (activeComposer?.key === key) activeComposer.refresh(unchanged);
+  });
   function commentKey(inputId, parentId) {
     return window.NRCRecovery?.key("comment", inputId, String(parentId)) ??
       JSON.stringify([currentWorkspaceId, myNickname, inputId, String(parentId)]);
@@ -677,10 +688,11 @@
 
   function commentDraft(inputId, parentId) {
     const key = commentKey(inputId, parentId);
-    if (!commentDrafts.has(key)) {
+    const local = commentDrafts.get(key);
+    if (!local?.operationId && !local?.saving) {
       const saved = window.NRCRecovery?.read(window.NRCRecovery.key("comment", inputId, String(parentId)));
       if (typeof saved?.draft === "string" && window.NRCRecovery.validId(saved.operationId)) {
-        commentDrafts.set(key, { draft: saved.draft, submitted: saved.draft.trim(), operationId: new Uint8Array(saved.operationId),
+        commentDrafts.set(key, { draft: local?.draft ?? saved.draft, submitted: saved.draft.trim(), operationId: new Uint8Array(saved.operationId),
           saved, message: "Not confirmed. Retry this message." });
       }
     }
@@ -776,7 +788,7 @@
         }
         input.setAttribute("aria-invalid", String(invalid));
         const submission = commentDrafts.get(key);
-        send.disabled = invalid || Boolean(submission?.pending);
+        send.disabled = invalid || Boolean(submission?.pending || submission?.saving);
         send.textContent = submission?.pending ? "WAIT" : submission?.submitted === input.value.trim() ? "RETRY" : "SEND";
         send.title = submission?.message ?? "";
       };
@@ -791,7 +803,7 @@
       } };
       const saveDraft = () => {
         const previous = commentDrafts.get(key);
-        if (previous?.operationId) {
+        if (previous?.operationId || previous?.saving) {
           previous.draft = input.value;
         } else if (input.value !== previous?.draft) {
           if (input.value) commentDrafts.set(key, { draft: input.value });
@@ -809,7 +821,7 @@
         if (new TextEncoder().encode(text).length > MAX_COMMENT_BYTES) return;
         saveDraft();
         const previous = commentDrafts.get(key);
-        if (previous.pending) return;
+        if (previous.pending || previous.saving) return;
         if (previous.submitted && previous.submitted !== text) {
           if (!await window.NRCDialog.confirm("The previous message may already exist. Forget its retry and send the edited message separately?")) return;
           if (commentDrafts.get(key) !== previous || key !== commentKey(inputId, parentId) || input.value.trim() !== text || !input.isConnected) return;
@@ -819,24 +831,42 @@
         };
         if (journal) {
           submission.saved ??= { draft: submission.draft, operationId: [...submission.operationId] };
-          try { window.NRCRecovery.save(journal, submission.saved, previous.saved); }
-          catch (error) {
-            submission.message = error.message;
-            updateByteCount();
+          const socket = ws;
+          previous.saving = true;
+          updateByteCount();
+          const current = () => socket === ws && key === commentKey(inputId, parentId) && input.isConnected &&
+            commentDrafts.get(key) === previous && previous.draft.trim() === text;
+          try {
+            if (!await window.NRCRecovery.save(journal, submission.saved, previous.saved, current)) return;
+          } catch (error) {
+            previous.message = error.message;
             window.NRCDialog.notify(error.message, { logType: "Error" });
+            return;
+          } finally {
+            previous.saving = false;
+            if (activeComposer?.key === key) activeComposer.refresh(false);
+          }
+          if (commentDrafts.get(key) !== previous) return;
+          submission.draft = previous.draft;
+          if (!current()) {
+            commentDrafts.set(key, submission);
+            if (activeComposer?.key === key) activeComposer.refresh(false);
             return;
           }
         }
         commentDrafts.set(key, submission);
         submission.message = "Waiting for confirmation";
-        const finish = (confirmed, message) => {
+        const finish = async (confirmed, message) => {
           clearTimeout(timer);
           // A late success still confirms an unchanged retry. A late error
           // cannot unlock a newer attempt or overwrite an edited draft.
           if (commentDrafts.get(key) !== submission || (!confirmed && submission.pending !== timer)) return;
           if (confirmed) {
             clearTimeout(submission.pending);
-            if (submission.saved) window.NRCRecovery.clear(journal, submission.saved);
+            if (submission.saved) {
+              await window.NRCRecovery.clear(journal, submission.saved);
+              if (commentDrafts.get(key) !== submission) return;
+            }
             if (submission.draft.trim() === text) commentDrafts.delete(key);
             else commentDrafts.set(key, { draft: submission.draft });
           } else {
