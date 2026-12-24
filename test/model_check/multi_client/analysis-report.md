@@ -274,6 +274,29 @@ browser caches, special asset types and child records. A disposable server
 build omits the version comparisons to test whether the matcher detects two
 commits against one version. The ordinary build keeps those checks intact.
 
+## Guarded operation envelopes
+
+Can a stale write consume its operation ID, or a retry apply twice after
+deletion? `TestGuardedEnvelope` sends the five supported inner opcodes to
+one real server. For each ID it sends a future revision, a stale one, the current one,
+a changed revision and no revision. After both deletes it retries the
+original requests with new correlations and upload timestamps.
+
+`TestGuardedCommit` separately kills the process immediately before and
+after SQLite commits a guarded task update. After restart, a second client
+must see one update on a fresh commit and none on receipt replay. A later
+task creation marks the end of the observation window. The runner records
+these two checks separately from the model replay.
+
+`sqlite_execute_operation` checks the receipt first. On a miss the task,
+asset or cascade handler compares the revision in the writer savepoint.
+The probe checks the reply and correlation, reads the affected rows and
+compares full SQLite snapshots around refusals and replays. `Envelope.tla`
+projects the replies, live records, attachment counts, history and receipts.
+It explores other orderings with one task, one Document and one key per
+opcode. The model abstracts revisions to increasing integers. It does not
+model binary uploads, other principals or simultaneous SQLite calls.
+
 ## Unversioned writes
 
 `sqlite_update_or_move_task` reads the current task. It keeps a color or
@@ -285,6 +308,10 @@ existing sentinels. The short Go encoder used by `task attach` follows the
 same rule. The campaign does not upload files.
 
 `unversioned.mjs` uses the real drop handlers, browser senders and CLI.
+The priority drop now guards the revision captured on drag start. When
+the CLI commits first, the browser must leave both title and priority alone.
+The disposable drop mutant removes that guard. Other modes exercise the
+legacy senders without a guard.
 It holds the encoded browser packet before `ws.send`, then takes a SQLite
 snapshot after each writer. The matcher checks the target, correlation,
 actor, changed fields, timestamps and new operation receipts. Values come

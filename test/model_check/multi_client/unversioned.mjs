@@ -68,9 +68,10 @@ async function run(open,mode,webFirst,mutant) {
     if (mode===3) {
       const row = id => document.querySelector(`#taskListBody tr[data-task-id="${id}"]`);
       const source = row(itemId), target = row(anchorId);
-      handleRowDragStart({currentTarget:source,dataTransfer:{}});
-      handleRowDrop({currentTarget:target,clientY:target.getBoundingClientRect().top,preventDefault(){}});
-      handleRowDragEnd({currentTarget:source});
+      const dataTransfer = new DataTransfer();
+      source.dispatchEvent(new DragEvent('dragstart',{dataTransfer}));
+      target.dispatchEvent(new DragEvent('drop',{dataTransfer,clientY:target.getBoundingClientRect().top}));
+      source.dispatchEvent(new DragEvent('dragend',{dataTransfer}));
     } else if (mode===5) NRCTasks.sendMoveTask(0n,itemId,1);
     else if (mode===6) NRCTasks.sendDeleteTask(0n,itemId);
     else if (mode===8) NRCAssets.sendDeleteAsset(0n,itemId);

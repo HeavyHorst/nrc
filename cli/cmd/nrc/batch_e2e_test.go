@@ -71,11 +71,10 @@ func TestGuardedMutationsCLI(t *testing.T) {
 	for _, value := range []string{"", "0", "-1", "9223372036854775808", "bad"} {
 		task("", "invalid_argument", "delete", "42", "--if-updated-at="+value)
 	}
-	task("", "invalid_argument", "move", "42", "done", "--if-updated-at", stamp)
+	task("", "invalid_argument", "move", "42", "done", "--if-updated-at", "0")
+	task("", "invalid_argument", "attach", "42", "file", "--if-updated-at", "-1")
 	task("", "invalid_argument", "update", "42", "--blk", "18446744073709551615", "--if-updated-at", stamp)
-	if out := task("", "invalid_argument", "update", "42", "--attach", "file", "--if-updated-at", stamp); !bytes.Contains(out, []byte("--attach")) {
-		t.Fatalf("attachment diagnostic: %s", out)
-	}
+	task("", "invalid_argument", "update", "42", "--attach", "file", "--if-updated-at", "9223372036854775808")
 	for i, c := range cases {
 		for j := 0; j < 2; j++ {
 			args := append(c.args, "--if-updated-at", stamp, "--operation-id", fmt.Sprintf("%032x", 2*i+j+1))

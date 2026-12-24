@@ -14,7 +14,7 @@ from run_mutation_audit import mutate
 from run_optimistic_model import require
 
 
-def project(row):
+def project(row, drop_mutant=False):
     m, entity, seed = row['mode'], row['id'], row['seed']
     doc = m in (7,8,10,11)
     kind = 'asset' if doc else 'task'
@@ -25,8 +25,9 @@ def project(row):
     cli = {5:23,7:27,8:27,9:22,10:32,11:31}.get(m,21)
     packet = bytes(row['packet'])
     cid = int.from_bytes(packet[-6:-2] if web==21 else packet[-4:],'big')
+    prefix = b'\xff\xff'+int(seed['stamp']).to_bytes(8,'big') if m==3 and not drop_mutant else b''
     require(packet[:2]==b'\x00Q' and any(packet[2:18]) and cid and
-            packet[18:36]==bytes([0,web])+bytes(8)+entity.to_bytes(8,'big'), 'browser operation')
+            packet[18:36+len(prefix)]==prefix+bytes([0,web])+bytes(8)+entity.to_bytes(8,'big'), 'browser operation')
     reply = row['reply']
     if m in (2,7,8,10):
         result, = reply['results']
@@ -58,7 +59,8 @@ def project(row):
             (token,code), = new-old
             require(old<new and code==op and (actor==2 or token==packet[2:18].hex().upper()), 'receipt')
         else:
-            require(actor==1 and before==state and frame==[104 if doc else 134,cid,0,kind.title()+' not found'], 'missing target')
+            reason = 'Version conflict' if m==3 else kind.title()+' not found'
+            require(actor==1 and before==state and frame==[104 if doc else 134,cid,0,reason], 'rejection')
         value = [0]*5
         if state['fields']:
             name,body,*rest = state['fields']
@@ -101,9 +103,12 @@ Missing == ~(i=Len(Log) /\ Done)
     mutants = json.loads((output/'color.json').read_text()) + json.loads((output/'priority.json').read_text())
     for row,(m,web_first) in zip(mutants,[(1,True),(2,True),(3,False)],strict=True):
         require((row['mode'],row['webFirst'])==(m,web_first), 'implementation control order')
-        wrong = project(row)
+        wrong = project(row,drop_mutant=m==3)
         expected = [v.copy() for v in logs[schedules.index((m,web_first))]]
-        expected[-1][5 if m<3 else 3] = 0 if m<3 else 1
+        if m<3:
+            expected[-1][5] = 0
+        else:
+            expected[-1][2],expected[-1][6],expected[-1][8] = 1,210,2
         require(wrong==expected, ('unexpected mutant',wrong,expected))
         name = ['direct','batch','drop'][m-1]
         report['implementation'][name] = replay(name,[wrong],True)
@@ -113,7 +118,7 @@ Missing == ~(i=Len(Log) /\ Done)
         report[inv] = bfs(runner,model,CFG+f'INVARIANT {inv}\n',output,inv,inv)
     source = model.read_text()
     report['mutants'] = {}
-    for inv,old,new in [('Color','!.name=3]','!.name=3, !.color=0]'),('Priority','!.priority=210','!.priority=210, !.name=1'),
+    for inv,old,new in [('Color','!.name=3]','!.name=3, !.color=0]'),('Priority','stale == m=3','stale == FALSE'),
                         ('Absent','IF ok=0 THEN Empty','IF ok=0 THEN (IF m=9 THEN Seed(m) ELSE Empty)')]:
         model.write_text(mutate(source,dict(name=inv,old=old,new=new)))
         report['mutants'][inv] = bfs(runner,model,CFG+f'INVARIANT {inv}\n',output,inv,inv)
@@ -136,8 +141,7 @@ def main():
                         path.write_text(mutate(path.read_text(),dict(name=file,old='protocol.TaskColorUnchanged',new='protocol.TaskColorNone')))
                 if name=='priority':
                     path = work/'client/tasks.js'
-                    path.write_text(mutate(path.read_text(),dict(name='drop',old='draggedRow.taskId, "", "", 255',
-                                                                 new='draggedRow.taskId, draggedTaskData.title, "", 255')))
+                    path.write_text(mutate(path.read_text(),dict(name='drop',old='ifUpdatedAt: draggedRow.updatedAt,',new='')))
                 if name!='baseline':
                     env['NRC_MUTANT'] = name
                 if name!='priority':

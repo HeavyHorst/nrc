@@ -111,6 +111,10 @@ run `python3 -B test/run_guarded_model.py --output /tmp/nrc-guarded` with a
 new directory. Compare `baseline.json` with `unguarded.json` from the
 disposable server mutant. The campaign builds the Go CLI and Odin server.
 
+For [guarded operation envelopes](../test/model_check/multi_client/analysis-report.md#guarded-operation-envelopes),
+run `python3 -B test/run_envelope_model.py --output /tmp/nrc-envelope` with a
+new directory. `envelope.json` records WebSocket replies and SQLite counts.
+
 For [unversioned browser and CLI writes](../test/model_check/multi_client/analysis-report.md#unversioned-writes),
 run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`
 with Node 24, Playwright Chromium and a new output directory. Compare

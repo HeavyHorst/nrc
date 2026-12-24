@@ -43,10 +43,10 @@ sqlite_operation_key :: proc(r: ^db.Request) -> (key: db.Operation_Key, correlat
 			offset = 4
 		} else if !pr.operation_replay_opcode(r.opcode) do return {}, 0, sql.CONSTRAINT
 		correlation, _ = endian.get_u32(r.body[offset:], .Big)
-		return db.operation_key(r.workspace, r.subject, r.actor, r.operation_id, r.opcode, r.body, offset), correlation, sql.OK
+		return db.operation_key(r.workspace, r.subject, r.actor, r.operation_id, r.opcode, r.body, offset, r.if_updated_at), correlation, sql.OK
 	}
 	if n != len(buf) do return {}, 0, sql.CONSTRAINT
-	return db.operation_key(r.workspace, r.subject, r.actor, r.operation_id, r.opcode, buf), correlation, sql.OK
+	return db.operation_key(r.workspace, r.subject, r.actor, r.operation_id, r.opcode, buf, if_updated_at = r.if_updated_at), correlation, sql.OK
 }
 
 // The executor encloses both the domain write and its receipt in the same

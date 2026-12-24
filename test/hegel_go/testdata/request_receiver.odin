@@ -23,10 +23,8 @@ decode :: proc(frame: []byte) {
 	att: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 	#partial switch pr.get_opcode(frame) {
 	case .C_Operation:
-		id, inner, e := pr.parseOperation(d)
-		if e != nil {row(nil, e); return}
-		r, err := pr.parseDeleteTaskRequest(inner[2:])
-		row({id, u16(pr.get_opcode(inner)), r.conv_id, r.task_id, r.correlation_id}, err)
+		id, inner, if_updated_at, e := pr.parseOperation(d)
+		row({id, if_updated_at, inner}, e)
 	case .C_SendMessage:
 		r, e := pr.parseSendMessageRequest(d); row({r.conv_id, r.client_req_id, r.content_type, string(r.content)}, e)
 	case .C_SubscribeConvs:

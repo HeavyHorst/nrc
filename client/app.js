@@ -2214,6 +2214,19 @@ function parseErrorResponse(dataView) {
   const errorMsg = error.errorMsg;
   const correlationId = error.correlationId;
 
+  // Older servers reject every guarded envelope before reading its correlation.
+  // Use the session RPCs, which outlive the two-second admission retry window.
+  if (originOpcode === 81 && correlationId === 0 && errorMsg === "Invalid operation envelope") {
+    const message = "Server rejected the operation. Upgrade the server before saving versioned changes.";
+    for (const [id, rpc] of [...pendingTaskRpcs, ...pendingAssetRpcByCorrelation]) {
+      if (!rpc.guarded) continue;
+      dbRetries.remove(id);
+      dispatchCentralizedErrorResponse(rpc.originOpcode, id, message);
+    }
+    logMessage("Error", message);
+    return;
+  }
+
   if (window.NRCMonitoring?.handleError(error)) return;
   if (originOpcode === Opcode.C_CustomerProject && window.NRCCustomerProjects?.handleError(correlationId, errorMsg)) return;
   if (originOpcode === Opcode.C_Review && window.NRCReviews?.handleError(correlationId, errorMsg)) return;

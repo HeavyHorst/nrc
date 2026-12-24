@@ -535,7 +535,7 @@
     groupLoad = request;
     request.then(({ assets }) => {
       if (groupLoad !== request) return;
-      groups = new Map(assets.map(asset => [String(asset.assetId), asset.preview]));
+      groups = new Map(assets.map(asset => [String(asset.assetId), asset]));
       groupError = "";
       if (state.filters.group && state.filters.group !== "0" && !groups.has(state.filters.group)) {
         state.filters.group = "";
@@ -550,7 +550,8 @@
   }
 
   function sortedGroups() {
-    return [...groups].sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0]));
+    return [...groups].map(([id, asset]) => [id, asset.preview])
+      .sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0]));
   }
 
   function groupOptions(selected = "0") {
@@ -561,7 +562,9 @@
   async function mutateGroup(action, id) {
     if (groupPending) return;
     if (!connected()) { groupError = "OFFLINE — reconnect before changing a group."; render(); return; }
-    const current = groups.get(id);
+    const group = groups.get(id);
+    const current = group?.preview;
+    const ifUpdatedAt = group?.updatedAt;
     let name;
     if (action !== "dissolve-group") {
       const entered = await window.NRCDialog.prompt("Group name:", { title: current ? "RENAME GROUP" : "NEW GROUP", initialValue: current ?? "" });
@@ -579,8 +582,8 @@
       onError: detail => { groupPending = false; groupError = detail?.message || "Group update failed"; render(); },
     };
     const sent = action === "new-group" ? window.NRCAssets.sendCreateAsset(0n, SLICE_GROUP_ASSET_TYPE, 0, 0n, name, "", 0, options)
-      : action === "rename-group" ? window.NRCAssets.sendUpdateAsset(0n, BigInt(id), name, "", SLICE_GROUP_ASSET_TYPE, 0, options)
-      : window.NRCAssets.sendDeleteAsset(0n, BigInt(id), options);
+      : action === "rename-group" ? window.NRCAssets.sendUpdateAsset(0n, BigInt(id), name, "", SLICE_GROUP_ASSET_TYPE, 0, { ...options, ifUpdatedAt })
+      : window.NRCAssets.sendDeleteAsset(0n, BigInt(id), { ...options, ifUpdatedAt });
     if (sent == null) options.onError({ message: "Group update was not sent." });
     render();
   }
@@ -1030,6 +1033,7 @@
     const group = String((record.version === 2 ? record.group_id : undefined) ?? slice.groupId ?? 0);
     return {
       sliceId: slice.sliceId,
+      updatedAt: window.NRCAssets?.roomAssets?.get(0n)?.get(slice.sliceId)?.updatedAt,
       owner: record.owner ?? slice.owner ?? "",
       outcome: record.outcome ?? "",
       group: groups.has(group) ? group : "0",
@@ -1363,7 +1367,8 @@
     const record = sliceRecordData(slice) ?? {};
     const owner = document.getElementById("sliceOwner")?.value ?? record.owner ?? "";
     const outcome = document.getElementById("sliceOutcome")?.value ?? record.outcome ?? "";
-    const currentGroup = recordFields(slice).group;
+    const fields = paintedFields?.sliceId === slice.sliceId ? paintedFields : recordFields(slice);
+    const currentGroup = fields.group;
     const group = document.getElementById("sliceGroup")?.value || currentGroup;
     const next = {
       owner,
@@ -1388,6 +1393,7 @@
     state.writeError = "";
     render();
     const sent = window.NRCAssets.sendUpdateAsset(0n, slice.sliceId, preview, outcome, SLICE_ASSET_TYPE, 0, {
+      ifUpdatedAt: fields.updatedAt,
       onSuccess: () => {
         state.writePending = false;
         invalidate({ debounce: false });
@@ -1409,6 +1415,7 @@
 
   function setClosed(slice, closed) {
     if (recordRefreshRequired) return;
+    const fields = paintedFields?.sliceId === slice.sliceId ? paintedFields : recordFields(slice);
     const record = sliceRecordData(slice) ?? {};
     const owner = record.owner ?? slice.owner ?? "";
     const outcome = document.getElementById("sliceOutcome")?.value ?? record.outcome ?? "";
@@ -1429,6 +1436,7 @@
     state.writeError = "";
     render();
     window.NRCAssets.sendUpdateAsset(0n, slice.sliceId, preview, next.outcome, SLICE_ASSET_TYPE, 0, {
+      ifUpdatedAt: fields.updatedAt,
       onSuccess: () => {
         state.writePending = false;
         invalidate({ debounce: false });
@@ -1462,6 +1470,7 @@
       render();
       return false;
     }
+    const { updatedAt } = paintedFields?.sliceId === slice.sliceId ? paintedFields : recordFields(slice);
     const members = memberCount(slice);
     const message = members
       ? `Delete slice “${slice.name}”? Its ${members} ${members === 1 ? "membership is" : "memberships are"} released and the record, including its outcome, is gone. The member records themselves stay.`
@@ -1478,6 +1487,7 @@
     state.writeError = "";
     render();
     const sent = window.NRCAssets.sendDeleteAsset(0n, slice.sliceId, {
+      ifUpdatedAt: updatedAt,
       onSuccess: () => {
         state.writePending = false;
         if (state.selected === slice.sliceId) state.selected = null;
@@ -1546,7 +1556,7 @@
     if (reason !== "mutation" || asset?.convId !== state.roomId) return;
     if (detailLoading && [NOTE_ASSET_TYPE, FILE_ASSET_TYPE, TICKET_ASSET_TYPE, REVIEW_FORM_ASSET_TYPE].includes(asset.assetType)) loadDetail();
     if (asset.assetType === SLICE_GROUP_ASSET_TYPE) {
-      groups.set(String(asset.assetId), asset.preview);
+      groups.set(String(asset.assetId), asset);
       render();
       return;
     }
@@ -1601,17 +1611,14 @@
   // register does not hold leaves that snapshot as the only copy of the confirmed
   // status, so the confirmation is what the member rows read. Nothing is written
   // here: the register already wrote the move, and this follows its answer.
-  function onTaskMoved(taskId, status, orderIndex) {
+  function onTaskMoved(taskId, status, orderIndex, refreshed) {
     if (detailLoading) loadDetail();
-    let changed = false;
-    for (const task of state.members.tasks) {
-      if (task.id !== taskId) continue;
-      task.status = status;
-      task.orderIndex = orderIndex;
-      changed = true;
-    }
+    const tasks = state.members.tasks;
+    const index = tasks.findIndex(task => task.id === taskId);
+    if (index !== -1) tasks[index] = refreshed ?? { ...tasks[index], status, orderIndex };
     const affected = invalidateMemberSummary(edgeTargets().Task, taskId);
-    if (changed || affected) render();
+    if (index !== -1 || affected) render();
+    return index !== -1;
   }
 
   // Membership is represented by MemberOf edges. Edge broadcasts are stored
@@ -1766,6 +1773,7 @@
     const slice = selectedSlice();
     const fields = slice ? recordFields(slice) : null;
     const draft = liveDraft(paintedFields);
+    if (draft) fields.updatedAt = paintedFields.updatedAt;
     updateHtml(list, renderGroups());
     const groupStatus = document.getElementById("sliceGroupError");
     if (groupStatus) { groupStatus.hidden = !groupError; groupStatus.textContent = groupError; }
@@ -1982,7 +1990,7 @@
       // The status a row draws is the control that changes it, so a member is
       // re-statused without opening it. The token and the menu are the task
       // register's, so one task reads the same in both tables.
-      return `<div class="slice-member slice-member--task${selected ? " slice-member-selected" : ""}" data-member-task="${task.id}">
+      return `<div class="slice-member slice-member--task${selected ? " slice-member-selected" : ""}" data-member-task="${task.id}" data-revision="${task.updatedAt ?? ""}">
         <span class="slice-dim">#${task.id}</span>
         <span class="slice-dim">${window.NRCTasks?.fieldControl?.(task, "priority", { label: "" }) ?? task.priority ?? 0}</span>
         <span class="inline-title"><button type="button" class="slice-member-open" data-member-open="${identity}"${selected ? ' aria-current="true"' : ""}>${escape(task.title || "untitled")}</button>${window.NRCTasks?.fieldControl?.(task, "title", { label: "", rename: true }) || ""}</span>

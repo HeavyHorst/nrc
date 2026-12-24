@@ -52,6 +52,8 @@ func sendOperation(t *testing.T, c *websocket.Conn, op uint16, body []byte, key 
 // without adding history when the old and new user-visible fields match.
 type operationState struct {
 	Tasks, Assets, Edges, History, Receipts int
+	TaskRev, AssetRev                       int64
+	Files                                   int
 	Rows                                    string
 }
 
@@ -61,10 +63,12 @@ func readOperationState(t *testing.T, path, effect string) operationState {
 import json, sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute('BEGIN')
-    tables = ('tasks', 'assets', 'edges', 'history', 'operation_receipts')
+    tables = ('tasks', 'assets', 'edges', 'history', 'operation_receipts', 'task_attachments', 'asset_attachments')
     rows = [db.execute('SELECT * FROM ' + table + ' ORDER BY 1,2,3').fetchall() for table in tables]
     assert db.execute('SELECT ' + sys.argv[2]).fetchone() == (1,), (sys.argv[2], rows)
-    print(json.dumps(dict(zip(('Tasks','Assets','Edges','History','Receipts'), map(len, rows)), Rows=repr(rows))))
+    rev = lambda table: db.execute('SELECT coalesce(max(updated_at),0) FROM '+table).fetchone()[0]
+    print(json.dumps(dict(zip(('Tasks','Assets','Edges','History','Receipts'), map(len, rows)), Rows=repr(rows),
+                          TaskRev=rev('tasks'), AssetRev=rev('assets'), Files=len(rows[5])+len(rows[6]))))
 `, path, effect).CombinedOutput()
 	if err != nil {
 		t.Fatalf("operation state: %v\n%s", err, out)
@@ -91,6 +95,200 @@ func writeOperationTrace(t *testing.T, name string, observations any) {
 	}
 	if err := os.WriteFile(filepath.Join(dest, name+".json"), data, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGuardedEnvelope(t *testing.T) {
+	dir := t.TempDir()
+	server := startServerInWorkDirWithEnv(t, dir, nil)
+	t.Cleanup(func() { server.killAndWait(t) })
+	c := operationWriter(t)
+	path := operationDB(dir)
+	sendOperation(t, c, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(0, "seed", "", 1, 1), 0)
+	mustReadUntilOpcode(t, c, protocol.S_TaskCreated, 12)
+	sendOperation(t, c, protocol.C_CreateAsset, protocol.EncodeCreateAssetWithCorrelation(0, protocol.AssetTypeDocument, 0, 0, "seed", "original", 2), 0)
+	mustReadUntilOpcode(t, c, protocol.S_AssetCreated, 12)
+	state := readOperationState(t, path, "1")
+	var trace [][]int
+	var late []func()
+	for _, tc := range []struct {
+		op, ack uint16
+		effect  string
+	}{
+		{protocol.C_UpdateTask, protocol.S_TaskUpdated, `EXISTS(SELECT 1 FROM tasks JOIN task_attachments ON id=task_id WHERE title=CAST('edit' AS BLOB) AND file_id=CAST('file-21' AS BLOB))`},
+		{protocol.C_MoveTask, protocol.S_TaskMoved, `EXISTS(SELECT 1 FROM tasks WHERE status=2 AND order_index=4)`},
+		{protocol.C_UpdateAsset, protocol.S_AssetUpdated, `EXISTS(SELECT 1 FROM assets JOIN asset_attachments ON id=asset_id WHERE payload=CAST('body' AS BLOB) AND file_id=CAST('file-31' AS BLOB))`},
+		{protocol.C_DeleteTask, protocol.S_TaskDeleted, `NOT EXISTS(SELECT 1 FROM tasks)`},
+		{protocol.C_DeleteAsset, protocol.S_AssetDeleted, `NOT EXISTS(SELECT 1 FROM assets)`},
+	} {
+		op := tc.op
+		revision := func(s operationState) int64 {
+			if op < 30 {
+				return s.TaskRev
+			}
+			return s.AssetRev
+		}
+		guard := revision(state)
+		if guard <= 1 {
+			t.Fatal("missing revision")
+		}
+		send := func(g int64, corr uint32) {
+			t.Helper()
+			files := []protocol.Attachment{{FileId: fmt.Sprintf("file-%d", op), Filename: "notes.txt", Size: 327, MimeType: "text/plain", UploadedAt: int64(corr)}}
+			var body []byte
+			var err error
+			switch op {
+			case protocol.C_UpdateTask:
+				body = protocol.EncodeTaskUpdateWithAttachmentsAndCorrelation(0, 1, "edit", "", 1, 1, 0, files, corr)
+			case protocol.C_MoveTask:
+				body = protocol.EncodeTaskMoveWithCorrelation(0, 1, protocol.TaskStatusInProgress, 4, corr)
+			case protocol.C_UpdateAsset:
+				body, err = protocol.EncodeUpdateAssetWithAttachmentsAndCorrelation(0, 1, "edited", "body", files, corr)
+			case protocol.C_DeleteTask:
+				body = protocol.EncodeTaskDeleteWithCorrelation(0, 1, corr)
+			case protocol.C_DeleteAsset:
+				body = protocol.EncodeDeleteAssetWithCorrelation(0, 1, corr)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g == 0 {
+				sendOperation(t, c, op, body, byte(op))
+				return
+			}
+			wire, err := protocol.EncodeGuardedOperation(op, body, [16]byte{1, 15: byte(op)}, g)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sendOperation(t, c, protocol.C_Operation, wire, 0)
+		}
+		observe := func(corr uint32, reply uint16) {
+			t.Helper()
+			if readOperationState(t, path, "1") != state {
+				t.Fatalf("%d/%d: unexpected durable change", op, corr)
+			}
+			trace = append(trace, []int{int(op), int(corr), int(reply), state.Tasks, state.Assets, state.Files, state.History, state.Receipts})
+		}
+		for _, corr := range []uint32{100, 101} {
+			candidate := guard + 1
+			if corr == 101 {
+				candidate = guard - 1
+			}
+			send(candidate, corr)
+			msg := mustReadProtocolMessage(t, c)
+			if op < 30 {
+				r, err := protocol.DecodeTaskListResponse(msg.Data)
+				if msg.Opcode != protocol.S_TaskListResponse || err == nil || r == nil || r.Success || r.ErrorMessage != "Version conflict" || r.CorrelationID != corr {
+					t.Fatalf("stale task %d: %+v %v", op, msg, err)
+				}
+			} else {
+				r, err := protocol.DecodeErrorResponse(msg.Data)
+				if msg.Opcode != protocol.S_ErrorResponse || err != nil || r.OriginOpcode != op || r.ErrorMessage != "Version conflict" || r.CorrelationID != corr {
+					t.Fatalf("stale asset %d: %+v %v", op, msg, err)
+				}
+			}
+			observe(corr, msg.Opcode)
+		}
+		send(guard, 102)
+		data := mustReadUntilOpcode(t, c, tc.ack, 12)
+		if len(data) < 4 || binary.BigEndian.Uint32(data[len(data)-4:]) != 102 {
+			t.Fatal("wrong correlation")
+		}
+		next := readOperationState(t, path, tc.effect)
+		if next.History != state.History+1 || next.Receipts != state.Receipts+1 || (revision(next) != 0 && revision(next) <= guard) {
+			t.Fatalf("%d: %+v", op, next)
+		}
+		state = next
+		observe(102, tc.ack)
+		for i, g := range []int64{guard + 1, 0} {
+			corr := uint32(103 + i)
+			send(g, corr)
+			if mustReadErrorResponse(t, c, op, corr).ErrorMessage != "Operation ID already used with different data" {
+				t.Fatal("wrong conflict")
+			}
+			observe(corr, protocol.S_ErrorResponse)
+		}
+		late = append(late, func() {
+			send(guard, 105)
+			r, err := protocol.DecodeOperationReplay(mustReadUntilOpcode(t, c, protocol.S_OperationReplay, 12))
+			if err != nil || r.Opcode != op || r.CorrelationID != 105 || r.EntityID != 1 {
+				t.Fatalf("replay %d: %+v %v", op, r, err)
+			}
+			observe(105, protocol.S_OperationReplay)
+		})
+	}
+	for _, retry := range late {
+		retry()
+	}
+	writeOperationTrace(t, "envelope", trace)
+}
+
+func TestGuardedCommit(t *testing.T) {
+	lib := buildCommitFault(t)
+	for _, phase := range []string{"before", "after"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			path := operationDB(dir)
+			arm, reached := filepath.Join(dir, "arm"), filepath.Join(dir, "reached")
+			server := startServerInWorkDirWithEnv(t, dir, map[string]string{
+				"NRC_THREAD_COUNT": "1", "LD_PRELOAD": lib, "NRC_TEST_COMMIT_KIND": "task",
+				"NRC_TEST_COMMIT_DB": path, "NRC_TEST_COMMIT_ARM": arm, "NRC_TEST_COMMIT_REACHED": reached,
+			})
+			t.Cleanup(func() { server.killAndWait(t) })
+			c := operationWriter(t)
+			sendOperation(t, c, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(0, "seed", "", 1, 1), 0)
+			mustReadUntilOpcode(t, c, protocol.S_TaskCreated, 12)
+			seed := readOperationState(t, path, "1")
+			send := func(corr uint32) {
+				body := protocol.EncodeTaskUpdateWithCorrelation(0, 1, "commit candidate", "", 255, 255, 0, corr)
+				wire, err := protocol.EncodeGuardedOperation(protocol.C_UpdateTask, body, [16]byte{9}, seed.TaskRev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sendOperation(t, c, protocol.C_Operation, wire, 0)
+			}
+			if err := os.WriteFile(arm, []byte(phase), 0600); err != nil {
+				t.Fatal(err)
+			}
+			send(2)
+			waitForCommitBoundary(t, reached, phase)
+			server.killAndWait(t)
+			if msg, err := readFaultCampaignMessage(c); !websocket.IsCloseError(err, websocket.CloseAbnormalClosure) {
+				t.Fatalf("expected lost ACK: %+v %v", msg, err)
+			}
+			server = startServerInWorkDirWithEnv(t, dir, nil)
+			c = operationWriter(t)
+			peer, err := dialNamedFaultCampaignClient(serverPort, operationWorkspace, "observer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			mustSetReadDeadline(t, peer, 10*time.Second)
+			mustSubscribeWorkspaceData(t, peer)
+			recovered := readOperationState(t, path, "1")
+			send(3)
+			msg := mustReadProtocolMessage(t, c)
+			final := readOperationState(t, path, `EXISTS(SELECT 1 FROM tasks WHERE title=CAST('commit candidate' AS BLOB))`)
+			if final.History != 2 || final.Receipts != 1 || final.TaskRev <= seed.TaskRev {
+				t.Fatalf("final: %+v", final)
+			}
+			if phase == "before" {
+				if recovered != seed || msg.Opcode != protocol.S_TaskUpdated || mustReadProtocolMessage(t, peer).Opcode != protocol.S_TaskUpdated {
+					t.Fatal("expected one new update")
+				}
+			} else {
+				r, err := protocol.DecodeOperationReplay(msg.Data)
+				if recovered != final || msg.Opcode != protocol.S_OperationReplay || err != nil || r.CorrelationID != 3 || r.Opcode != protocol.C_UpdateTask || r.EntityID != 1 {
+					t.Fatalf("unexpected replay: %+v %v", msg, err)
+				}
+			}
+			// A subsequent broadcast fences the peer stream without a sleep.
+			sendOperation(t, c, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(0, "barrier", "", 1, 4), 0)
+			if got := mustReadProtocolMessage(t, peer); got.Opcode != protocol.S_TaskCreated {
+				t.Fatalf("extra event before barrier: %+v", got)
+			}
+			writeOperationTrace(t, "guarded-"+phase, []int{recovered.History, recovered.Receipts, int(msg.Opcode), final.History, final.Receipts})
+		})
 	}
 }
 

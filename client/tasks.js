@@ -67,6 +67,7 @@ let pendingCommentFocusAssetId = null;
 let selectedReminderAssetId = null;
 let currentDetailReminder = null;
 let reminderDetailDirty = false;
+let reminderEditVersion = 0;
 let reminderNotePreviewPortal = null;
 let reminderNotePreviewHideTimer = null;
 
@@ -470,31 +471,26 @@ function buildReminderPayload(reminder) {
   });
 }
 
-function deleteReminder(reminderAssetId, roomId = 0n) {
-  if (!window.NRCAssets || roomId == null) return;
-  window.NRCAssets.sendDeleteAsset(roomId, reminderAssetId);
-}
-
 async function confirmAndDeleteReminder(reminder) {
   if (!reminder) return false;
+  const { convId, assetId, updatedAt } = reminder.asset;
+  const editVersion = reminderEditVersion;
   const confirmed = await window.NRCDialog.confirm(
     `Delete reminder #${reminder.asset.assetId} “${reminder.title || "(untitled)"}”?`,
     { title: "DELETE REMINDER", confirmLabel: "Delete Reminder" },
   );
   if (!confirmed) return true;
 
-  const convId = reminder.asset.convId;
-  const assetId = reminder.asset.assetId;
-  const isInspected = selectedReminderAssetId === assetId && currentDetailReminder?.asset?.convId === convId;
-  if (isInspected) {
-    reminderDetailDirty = false;
-    if (window.NRCInspector) {
-      if (!(await window.NRCInspector.close())) return true;
-    } else {
-      clearReminderSelection({ fromInspector: true });
-    }
-  }
-  deleteReminder(assetId, convId);
+  const sent = window.NRCAssets.sendDeleteAsset(convId, assetId, {
+    ifUpdatedAt: updatedAt,
+    onSuccess: () => {
+      if (currentDetailReminder !== reminder || reminderEditVersion !== editVersion) return;
+      reminderDetailDirty = false;
+      clearReminderSelection();
+    },
+    onError: ({ message }) => logMessage("Error", message),
+  });
+  if (!sent) logMessage("Error", "REMINDER DELETE NOT SENT");
   return true;
 }
 
@@ -630,8 +626,23 @@ function saveReminderFromDetailPanel() {
   const payload = buildReminderPayload(updatedReminder);
   const preview = payload;
 
-  window.NRCAssets.sendUpdateAsset(currentDetailReminder.asset.convId, currentDetailReminder.asset.assetId, preview, payload);
-  reminderDetailDirty = false;
+  const reminder = currentDetailReminder;
+  const editVersion = reminderEditVersion;
+  const sent = window.NRCAssets.sendUpdateAsset(reminder.asset.convId, reminder.asset.assetId, preview, payload, null, 0, {
+    ifUpdatedAt: reminder.asset.updatedAt,
+    onSuccess: ({ asset, acknowledgedUpdatedAt, replayed }) => {
+      if (currentDetailReminder !== reminder || replayed) return;
+      // The asset listener runs after this callback. Keep it from repainting
+      // a later draft, and never adopt a newer peer's revision as its base.
+      const updatedAt = acknowledgedUpdatedAt ?? asset.updatedAt;
+      currentDetailReminder = { ...updatedReminder, asset: { ...reminder.asset, updatedAt } };
+      reminderDetailDirty = editVersion !== reminderEditVersion || updatedAt !== asset.updatedAt;
+    },
+    onError: ({ message }) => {
+      if (currentDetailReminder === reminder) setValidationError(message);
+    },
+  });
+  if (!sent) setValidationError("REMINDER UPDATE NOT SENT");
 }
 
 function showReminderDetailPanel(reminder) {
@@ -680,7 +691,7 @@ function showReminderDetailPanel(reminder) {
       </article>`;
     document.getElementById("reminderDetailEdit").onclick = () => changeView("edit");
     document.getElementById("reminderDetailOpenNote")?.addEventListener("click", () => openReminderLinkedNote(reminder.noteAssetId));
-    document.getElementById("reminderDetailDelete").onclick = () => confirmAndDeleteReminder(reminder);
+    document.getElementById("reminderDetailDelete").onclick = () => confirmAndDeleteReminder(currentDetailReminder);
     return;
   }
   document.getElementById("reminderDetailView").onclick = () => changeView("read");
@@ -726,6 +737,7 @@ function showReminderDetailPanel(reminder) {
   const reminderDirtyFields = new Set(["reminderDetailTitle", "reminderDetailWindowStart", "reminderDetailDeadline", "reminderDetailUrgency", "reminderDetailNoteId"]);
   const markReminderDirty = (event) => {
     if (reminderDirtyFields.has(event.target.id)) {
+      reminderEditVersion++;
       reminderDetailDirty = true;
       window.NRCDetailUI.setSaveState("UNSAVED", agendaPanel);
       if (event.target.id === "reminderDetailNoteId") {
@@ -781,7 +793,7 @@ function showReminderDetailPanel(reminder) {
 
   const deleteBtn = document.getElementById("reminderDetailDelete");
   if (deleteBtn) {
-    deleteBtn.onclick = () => confirmAndDeleteReminder(reminder);
+    deleteBtn.onclick = () => confirmAndDeleteReminder(currentDetailReminder);
   }
 }
 
@@ -1455,7 +1467,7 @@ function taskUpdatePromise(task, patch) {
   return new Promise((resolve, reject) => {
     const fail = (detail) => reject(new Error(detail?.message || "TASK UPDATE FAILED"));
     if (patch.status !== undefined) {
-      const sent = sendMoveTask(task.convId, task.id, patch.status, { onSuccess: resolve, onError: fail });
+      const sent = sendMoveTask(task.convId, task.id, patch.status, { ifUpdatedAt: task.updatedAt, onSuccess: resolve, onError: fail });
       if (!sent) fail({ message: "STATUS CHANGE WAS NOT SENT" });
       return;
     }
@@ -1465,7 +1477,7 @@ function taskUpdatePromise(task, patch) {
       patch.assignee ?? "", patch.priority ?? 255, patch.color ?? 255,
       patch.externalRef ?? "", patch.dueAt ?? 0n, patch.blockedBy ?? 0n,
       patch.attachments ?? null, patch.project ?? "",
-      { onSuccess: ({ task: updatedTask }) => resolve(updatedTask), onError: fail },
+      { ifUpdatedAt: task.updatedAt, onSuccess: ({ task: updatedTask }) => resolve(updatedTask), onError: fail },
     );
     if (!sent) fail({ message: "TASK UPDATE WAS NOT SENT" });
   });
@@ -1546,7 +1558,7 @@ function fieldControl(task, field, { label, rename = false } = {}) {
     label: label ?? spec.label,
     display: rename ? "RENAME" : spec.display,
     save: async (value) => {
-      const patch = taskFieldSpec(getCanonicalTask(task), field).save(String(value));
+      const patch = spec.save(String(value));
       delete patch.moveStatus;
       return taskUpdatePromise(task, patch);
     },
@@ -1561,14 +1573,16 @@ function openField(anchor, task, field) {
 }
 
 function taskAttachmentsControl(task) {
-  return window.NRCDetailUI.attachmentControl?.(task, attachments => taskUpdatePromise(getCanonicalTask(task), { attachments }), () => getCanonicalTask(task)) || "";
+  return window.NRCDetailUI.attachmentControl?.(task, (attachments, opening) => taskUpdatePromise(opening, { attachments }), () => getCanonicalTask(task)) || "";
 }
 
 function sendTaskMutation(packet, correlationId, taskId, options) {
   const buffer = window.NRCDBRetry.operation(packet, options);
+  if (!buffer) return;
   const originOpcode = window.NRCFrames.opcode(new DataView(packet));
   pendingTaskRpcs.set(correlationId, {
     originOpcode, taskId: BigInt(taskId), readVersion: taskMutationSequence,
+    guarded: options?.ifUpdatedAt !== undefined,
     onSuccess: options?.onSuccess, onError: options?.onError,
   });
   if (originOpcode === Opcode.C_UpdateTask) pendingTaskUpdateCorrelations.add(correlationId);
@@ -2030,7 +2044,7 @@ function handleTaskErrorResponse(originOpcode, correlationId, errorMsg = "") {
   return typeof pendingRpc.onError === "function";
 }
 
-function reconcileTaskAck(convId, taskId, correlationId, opcode) {
+function reconcileTaskAck(convId, taskId, correlationId, opcode, acknowledgedTask) {
   const last = taskMutationVersions.get(taskId);
   if (!correlationId) return !!last?.deleted;
   const pending = pendingTaskRpcs.get(correlationId);
@@ -2052,11 +2066,11 @@ function reconcileTaskAck(convId, taskId, correlationId, opcode) {
   if (!sendGetTask(convId, taskId, {
     onSuccess: ({ task }) => {
       const { status, orderIndex, completedAt, completedBy } = task;
-      window.NRCSlices?.onTaskMoved?.(taskId, status, orderIndex);
+      window.NRCSlices?.onTaskMoved?.(taskId, status, orderIndex, task);
       refreshSelectedTask(task);
       refreshTaskSearchAfterMutation(convId);
       notifyTaskChanged(task, opcode === Opcode.C_MoveTask ? "moved" : "updated");
-      pending.onSuccess?.({ task, convId, taskId, status, orderIndex, completedAt, completedBy, correlationId });
+      pending.onSuccess?.({ task, acknowledgedTask, convId, taskId, status, orderIndex, completedAt, completedBy, correlationId });
     },
     onError,
   })) onError({ message: "Task transport unavailable" });
@@ -2065,14 +2079,14 @@ function reconcileTaskAck(convId, taskId, correlationId, opcode) {
 
 function handleTaskUpdated(dataView) {
   const { task, correlationId } = window.NRCFrames.decodeServerFrame(dataView);
-  if (reconcileTaskAck(task.convId, task.id, correlationId, Opcode.C_UpdateTask)) return;
+  if (reconcileTaskAck(task.convId, task.id, correlationId, Opcode.C_UpdateTask, task)) return;
   const oldTask = roomTasks.get(task.convId)?.get(task.id);
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (oldTask?.updatedAt > task.updatedAt) {
     // A late acknowledgement completes the request, not a second mutation.
     pendingTaskRpcs.delete(correlationId);
     pendingTaskUpdateCorrelations.delete(correlationId);
-    pendingRpc?.onSuccess?.({ task: oldTask, correlationId });
+    pendingRpc?.onSuccess?.({ task: oldTask, acknowledgedTask: task, correlationId });
     return;
   }
   taskMutationVersions.set(task.id, { version: ++taskMutationSequence });
@@ -2129,6 +2143,12 @@ function refreshSelectedTask(task) {
   if (selectedTaskId !== task.id || selectedTaskConvId !== task.convId) return;
   currentDetailTask = task;
   if (descriptionFocusMode) return enterDescriptionFocus();
+  const editor = document.getElementById("taskDetailDesc");
+  if (editor && !taskDetailDirty && !taskDetailSaves.has(getTaskMarkdownUpdateKey(task))) {
+    editor.value = task.description || "";
+    snapshotTaskDetail(task);
+    updateDetailFieldStats();
+  }
   const workflow = document.querySelector('[data-detail-section="workflow"] .detail-edit-grid');
   const people = document.querySelector('[data-detail-section="people"] .detail-edit-grid');
   if (workflow) workflow.innerHTML = ["status", "priority", "category", "dueAt"].map(field => fieldControl(task, field)).join("");
@@ -2196,8 +2216,7 @@ function handleTaskMoved(dataView) {
   const { taskId, convId, status, orderIndex, completedAt, completedBy, correlationId } =
     window.NRCFrames.decodeServerFrame(dataView);
   if (reconcileTaskAck(convId, taskId, correlationId, Opcode.C_MoveTask)) return;
-  const unresolved = taskMutationVersions.get(taskId)?.unresolved;
-  taskMutationVersions.set(taskId, { version: ++taskMutationSequence, moved: true, unresolved });
+  taskMutationVersions.set(taskId, { version: ++taskMutationSequence, moved: true, unresolved: true });
 
   const pendingRpc = pendingTaskRpcs.get(correlationId);
   if (pendingRpc) {
@@ -2207,22 +2226,18 @@ function handleTaskMoved(dataView) {
     }
   }
 
-  // S_TaskMoved has no full task body. Remove entries which moved outside the
-  // loaded partial cache, and retrieve the body when they enter one.
-  let enteredLoadedCache = false;
+  // S_TaskMoved has no revision. Refresh even within the same loaded page;
+  // replace the row rather than changing the base of an open editor.
+  const loaded = isTaskStatusCacheLoaded(convId, status);
   if (roomTasks.has(convId)) {
     const tasks = roomTasks.get(convId);
     const task = tasks.get(taskId);
     if (task) {
       const prevStatus = task.status;
-      enteredLoadedCache = prevStatus !== status && isTaskStatusCacheLoaded(convId, status);
-      if (!isTaskStatusCacheLoaded(convId, status)) {
+      if (!loaded) {
         tasks.delete(taskId);
       } else {
-        task.status = status;
-        task.orderIndex = orderIndex;
-        task.completedAt = completedAt;
-        task.completedBy = completedBy;
+        tasks.set(taskId, { ...task, status, orderIndex, completedAt, completedBy });
       }
 
       if (prevStatus !== status) {
@@ -2242,15 +2257,19 @@ function handleTaskMoved(dataView) {
       }
     }
   }
-  if (!roomTasks.get(convId)?.has(taskId) && isTaskStatusCacheLoaded(convId, status)) {
-    enteredLoadedCache = true;
-  }
   // A move into a status window the register does not hold takes the task out of
   // the partial cache, and the tables that hold their own snapshot of it — a
   // slice's member list — keep the status the server just confirmed.
-  window.NRCSlices?.onTaskMoved?.(taskId, status, orderIndex);
+  const member = window.NRCSlices?.onTaskMoved?.(taskId, status, orderIndex);
   invalidateTaskList(convId);
-  if (enteredLoadedCache) sendGetTask(convId, taskId);
+  if (loaded || member || selectedTaskId === taskId) {
+    sendGetTask(convId, taskId, {
+      onSuccess: ({ task }) => {
+        refreshSelectedTask(task);
+        window.NRCSlices?.onTaskMoved?.(task.id, task.status, task.orderIndex, task);
+      },
+    });
+  }
   refreshTaskSearchAfterMutation(convId);
 
   // Update UI if viewing this room's tasks
@@ -2631,7 +2650,7 @@ function createTaskRow(task, { draggable = true } = {}) {
 
   // Drag events for priority reordering
   if (draggable) {
-    row.addEventListener("dragstart", handleRowDragStart);
+    row.addEventListener("dragstart", event => handleRowDragStart(event, task.updatedAt));
     row.addEventListener("dragend", handleRowDragEnd);
     row.addEventListener("dragover", handleRowDragOver);
     row.addEventListener("dragleave", handleRowDragLeave);
@@ -2880,6 +2899,7 @@ function moveTaskToStatus(task, status) {
     return;
   }
   const sent = sendMoveTask(task.convId ?? 0n, task.id, status, {
+    ifUpdatedAt: task.updatedAt,
     onError: (detail) => reportTaskStatusError(detail?.message || "STATUS CHANGE FAILED"),
   });
   if (!sent) reportTaskStatusError("STATUS CHANGE WAS NOT SENT");
@@ -3189,9 +3209,10 @@ function buildBlockedByOptions(convId, currentTaskId, currentBlockedBy) {
 
 let draggedRow = null;
 
-function handleRowDragStart(e) {
+function handleRowDragStart(e, updatedAt) {
   document.getElementById("taskListBody")?.virtualList?.pin(e.currentTarget);
   draggedRow = {
+    updatedAt,
     taskId: BigInt(e.currentTarget.dataset.taskId),
     convId: BigInt(e.currentTarget.dataset.convId),
     element: e.currentTarget,
@@ -3249,8 +3270,7 @@ function handleRowDrop(e) {
   const tasks = roomTasks.get(draggedRow.convId);
   if (!tasks) return;
 
-  const draggedTaskData = tasks.get(draggedRow.taskId);
-  if (!draggedTaskData) return;
+  if (!tasks.has(draggedRow.taskId)) return;
 
   // Determine drop position
   const rect = e.currentTarget.getBoundingClientRect();
@@ -3272,12 +3292,12 @@ function handleRowDrop(e) {
   // Calculate new priority based on adjacent tasks
   const newPriority = calculateListPriority(sortedTasks, targetIndex, isAbove);
 
-  // Optimistic update
-  draggedTaskData.priority = newPriority;
-  renderTaskList();
-
-  // A drop changes only priority. Repeating cached fields can undo a peer's edit.
-  sendUpdateTask(draggedRow.convId, draggedRow.taskId, "", "", 255, "", newPriority, 255, "", 0n, 0n, null, "");
+  // Wait for the ACK: a rejected drop must not reorder the shared cache.
+  const sent = sendUpdateTask(draggedRow.convId, draggedRow.taskId, "", "", 255, "", newPriority, 255, "", 0n, 0n, null, "", {
+    ifUpdatedAt: draggedRow.updatedAt,
+    onError: ({ message }) => reportTaskStatusError(message),
+  });
+  if (!sent) reportTaskStatusError("PRIORITY CHANGE WAS NOT SENT");
 }
 
 function calculateListPriority(sortedTasks, targetIndex, isAbove) {
@@ -3329,7 +3349,7 @@ function markTaskDoneFromPalette(taskIdValue) {
   }
   const tasks = roomTasks.get(0n);
   if (tasks && tasks.has(taskId)) {
-    sendMoveTask(0n, taskId, TaskStatus.Done);
+    moveTaskToStatus(tasks.get(taskId), TaskStatus.Done);
   } else {
     logMessage("Error", `Task #${taskIdStr} not found`);
   }
@@ -3615,19 +3635,28 @@ function sendPendingTaskMarkdown(state, task) {
     null,
     "",
     {
-      onSuccess: ({ task: updatedTask }) => {
+      ifUpdatedAt: task.updatedAt,
+      onSuccess: ({ task: updatedTask, acknowledgedTask = updatedTask }) => {
         if (taskMarkdownUpdates.get(state.key) !== state) return;
         state.inFlight = false;
         if (state.draft !== sentMarkdown) {
-          sendPendingTaskMarkdown(state, updatedTask);
+          sendPendingTaskMarkdown(state, acknowledgedTask);
         } else {
           taskMarkdownUpdates.delete(state.key);
           renderSelectedTaskMarkdown(updatedTask);
         }
       },
-      onError: () => {
+      onError: (error) => {
         if (taskMarkdownUpdates.get(state.key) !== state) return;
         taskMarkdownUpdates.delete(state.key);
+        if (error?.message === "Version conflict" && descriptionFocusMode && selectedTaskId === task.id) {
+          currentDetailTask = task;
+          descriptionFocusDraft = state.draft;
+          exitDescriptionFocus();
+          window.NRCDetailUI.setSaveState("FAILED", document);
+          logMessage("Error", error.message);
+          return;
+        }
         renderSelectedTaskMarkdown(getCanonicalTask(task));
         logMessage("Error", "TASK CHECKBOX UPDATE FAILED; REFRESHING TASKS");
         requestTask(task.convId, task.id);
@@ -3655,7 +3684,7 @@ function queueTaskMarkdownUpdate(task, markdown) {
   }
   state.draft = markdown;
   renderSelectedTaskMarkdown(getCanonicalTask(task));
-  if (!state.inFlight) sendPendingTaskMarkdown(state, getCanonicalTask(task));
+  if (!state.inFlight) sendPendingTaskMarkdown(state, task);
 }
 
 function formatCommentTime(nanos) {
@@ -4123,7 +4152,7 @@ function exitDescriptionFocus() {
 function saveTaskFromDetailPanel() {
   if (!currentDetailTask) return;
 
-  const task = currentDetailTask;
+  const task = taskDetailSnapshot?.id === currentDetailTask.id ? taskDetailSnapshot : currentDetailTask;
   const key = getTaskMarkdownUpdateKey(task);
   if (taskMarkdownUpdates.has(key)) {
     showToast("WAIT FOR THE CHECKBOX UPDATE TO FINISH BEFORE SAVING");
@@ -4161,11 +4190,19 @@ function sendPendingTaskDetailSave(state) {
   };
   const sent = sendUpdateTask(task.convId, task.id, "", description, 255, "", 255, 255, "", 0n, 0n,
     null, "", {
-      onSuccess: ({ task: updatedTask }) => {
+      ifUpdatedAt: task.updatedAt,
+      onSuccess: ({ task: updatedTask, acknowledgedTask = updatedTask }) => {
         if (taskDetailSaves.get(state.key) !== state) return;
+        // Only our actual ACK can advance a queued draft, never a newer
+        // cached body supplied by late-ACK reconciliation.
+        if (taskDetailSnapshot === task) taskDetailSnapshot = acknowledgedTask;
         if (state.generation !== generation) {
-          state.task = updatedTask;
+          state.task = acknowledgedTask;
           sendPendingTaskDetailSave(state);
+          return;
+        }
+        if (acknowledgedTask.updatedAt !== updatedTask.updatedAt) {
+          fail();
           return;
         }
         taskDetailSaves.delete(state.key);

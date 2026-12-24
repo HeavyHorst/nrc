@@ -143,7 +143,7 @@ function patchNotePreview(preview, changes) {
 
 // A transaction ACK contains only IDs; the requester receives no asset broadcast.
 // Hold the per-note write barrier through the authoritative read, including for
-// attachments, whose legacy update sends the entire saved asset.
+// attachments, whose guarded update sends the entire saved asset.
 const noteWritesInFlight = new Set();
 
 function readNoteForWrite(note) {
@@ -216,9 +216,9 @@ function noteFieldControl(note, field, { label, rename = false } = {}) {
 }
 
 function noteAttachmentsControl(note) {
-  return window.NRCDetailUI.attachmentControl?.(note, attachments => writeNote(note, (current, callbacks) =>
+  return window.NRCDetailUI.attachmentControl?.(note, (attachments, opening) => writeNote(opening, (current, callbacks) =>
     window.NRCAssets.sendUpdateAsset(current.convId, current.assetId, current.preview, current.payload,
-      window.NRCAssets.AssetType.Note, 0, callbacks, attachments),
+      window.NRCAssets.AssetType.Note, 0, { ...callbacks, ifUpdatedAt: opening.updatedAt }, attachments),
   ), () => getCanonicalNote(note)) || "";
 }
 

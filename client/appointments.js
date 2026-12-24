@@ -184,7 +184,8 @@ window.NRCAppointments = (() => {
       setError(result?.message || "APPOINTMENT SAVE FAILED");
     } };
     const sent = selected?.asset
-      ? assets.sendUpdateAsset(0n, selected.asset.assetId, preview, "", assets.AssetType.Appointment, 0, options)
+      ? assets.sendUpdateAsset(0n, selected.asset.assetId, preview, "", assets.AssetType.Appointment, 0,
+          { ...options, ifUpdatedAt: selected.asset.updatedAt })
       : assets.sendCreateAsset(0n, assets.AssetType.Appointment, assets.ParentType.None, 0n, preview, "", 0, options);
     if (!sent) options.onError({ message: "APPOINTMENT SAVE NOT SENT · CHECK CONNECTION AND RETRY" });
     return Boolean(sent);
@@ -192,12 +193,13 @@ window.NRCAppointments = (() => {
   async function remove() {
     if (saving || !selected?.asset) return;
     const id = selected.asset.assetId, token = generation;
+    const ifUpdatedAt = selected.asset.updatedAt;
     if (!(await window.NRCDialog.confirm(`Delete ${selected.repeat ? "the entire series and all its occurrences" : "appointment"} #${id} “${selected.title}”?`,
       { title: selected.repeat ? "DELETE ENTIRE SERIES" : "DELETE APPOINTMENT", confirmLabel: selected.repeat ? "Delete Series" : "Delete Appointment" }))) return;
     if (token !== generation || saving) return;
     if (typeof serverReady === "undefined" || !serverReady) { setError("OFFLINE · RECONNECT BEFORE DELETING"); return; }
     setSaving(true);
-    const options = { onSuccess: () => {
+    const options = { ifUpdatedAt, onSuccess: () => {
       if (token === generation) setSaving(false);
       window.NRCInspector?.entityDeleted?.({ roomId: 0n, type: "appointment", id });
       window.NRCCalendar?.refreshSoon?.();

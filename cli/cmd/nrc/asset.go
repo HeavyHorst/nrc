@@ -355,7 +355,11 @@ var assetUpdateCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid asset ID: %v", err)
 		}
-		if cmd.Flags().Changed("if-updated-at") {
+		replace, _ := cmd.Flags().GetBool("replace")
+		if replace && !cmd.Flags().Changed("if-updated-at") {
+			conn.FatalInvalid("--replace requires --if-updated-at")
+		}
+		if !replace && cmd.Flags().Changed("if-updated-at") {
 			op := batchOperation{Op: "asset.update", Preview: &args[1]}
 			if len(args) == 3 {
 				op.Content = &args[2]
@@ -367,6 +371,7 @@ var assetUpdateCmd = &cobra.Command{
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 
+		stamp := commandRevision(cmd, assetID)
 		preview := args[1]
 		payload := ""
 		if len(args) > 2 {
@@ -379,10 +384,10 @@ var assetUpdateCmd = &cobra.Command{
 		}
 		defer s.Close()
 
-		resp := sendMutation(cmd, s, &protocol.Message{
+		resp := sendMutationAt(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   protocol.EncodeUpdateAsset(s.RoomID, assetID, preview, payload),
-		})
+		}, stamp)
 		if resp == nil {
 			return
 		}

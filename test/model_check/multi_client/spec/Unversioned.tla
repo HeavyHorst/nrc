@@ -20,16 +20,18 @@ CLI(m,r) == CASE m=5 -> [r EXCEPT !.status=2]
               [] m \in {9,10} -> Empty
               [] m=11 -> [r EXCEPT !.name=3, !.body=0]
               [] OTHER -> [r EXCEPT !.name=3]
-Write(m,a,r) == LET ok == IF r=Empty THEN 0 ELSE 1 IN
+Write(m,a,r) == LET stale == m=3 /\ a=1 /\ s.phase=1
+                    ok == IF r=Empty \/ stale THEN 0 ELSE 1 IN
     [s EXCEPT !.mode=m, !.actor=a, !.phase=@+1, !.ok=ok, !.commits=@+ok,
-              !.row=IF ok=0 THEN Empty ELSE IF a=1 THEN Web(m,r) ELSE CLI(m,r)]
+              !.row=IF stale THEN r ELSE IF ok=0 THEN Empty ELSE IF a=1 THEN Web(m,r) ELSE CLI(m,r)]
 Action == \/ /\ s.phase=0 /\ \E m \in 1..11, a \in 1..2 : s'=Write(m,a,Seed(m))
           \/ /\ s.phase=1 /\ s'=Write(s.mode,3-s.actor,s.row)
 Next == Action \/ UNCHANGED s
 Done == s.phase=2
 Obs == <<s.mode,s.actor,s.ok,s.row.name,s.row.body,s.row.color,s.row.priority,s.row.status,s.commits>>
 Color == Done /\ s.mode \in {1,2} => s.row.color=4 /\ s.row.name=3
-Priority == Done /\ s.mode=3 => s.row.priority=210 /\ s.row.name=3 /\ s.row.color=3
+Priority == Done /\ s.mode=3 => s.row.name=3 /\ s.row.color=3 /\
+            IF s.actor=1 THEN s.row.priority=128 /\ s.ok=0 /\ s.commits=1 ELSE s.row.priority=210 /\ s.commits=2
 Absent == Done /\ s.mode \in {6,8,9,10} => s.row=Empty /\ (s.ok=0 <=> s.commits=1)
 \* Policy probes, not guarantees of the unversioned protocol.
 NoLostTitle == ~(Done /\ s.mode=4 /\ s.actor=1 /\ s.row.name=2 /\ s.commits=2)

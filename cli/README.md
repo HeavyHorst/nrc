@@ -84,27 +84,41 @@ record again before making another change.
 ```sh
 nrc task get 42 --fields id,updated_at
 nrc task update 42 --status done --if-updated-at "$task_stamp" --operation-id "$id"
+nrc task move 42 done --if-updated-at "$task_stamp"
+nrc task attach 42 a.pdf b.pdf --if-updated-at "$task_stamp"
+nrc task update 42 --title 'Review' --attach a.pdf,b.pdf --if-updated-at "$task_stamp"
 nrc task delete 42 --if-updated-at "$task_stamp"
 nrc asset get 17 --fields id,updated_at
 nrc asset update 17 'Reviewed' --if-updated-at "$asset_stamp"
+nrc asset update 17 'Reviewed' 'New body' --replace --if-updated-at "$asset_stamp"
 nrc asset delete 17 --if-updated-at "$asset_stamp"
 ```
 
-Guarded writes use one atomic transaction and keep the usual success output.
-On rejection, the CLI exits 1 with `transaction_rejected` on stderr. It never
-retries without the guard. A guarded asset update keeps attachments and preserves
-the payload when omitted. Pass `''` as the payload to clear it. Guarded task
-updates cannot upload files with `--attach`. `task move` does not support the
-guard: changing `--status` does not append the task to the destination column.
+By default, a guarded asset update keeps attachments and preserves an omitted
+payload. Pass `''` to clear just the payload. Add `--replace` to clear attachments
+and replace the entire content, including an empty payload if you omit it.
+`--replace` requires `--if-updated-at`.
+
+`task attach` and `task update --attach` read the task before uploading, check
+any supplied revision, and append files to the existing list. Even without the
+flag, the server checks the revision from that read at commit. Note edits and
+attachment changes also use the revision read before the edit. If another write
+wins during an upload, the files may have uploaded but the record won't change.
+
+Guarded moves, attachment writes and full replacements report stale revisions
+as `server_error` with `Version conflict`. Guarded patches and deletes use a
+transaction and report `transaction_rejected`. The CLI never retries without
+the guard. Read the record again before deciding whether to submit a new write.
 
 Omit `operation_id` to generate a fresh ID; `null` is invalid at either level.
 Sequential `task.move` takes `id` and
 `status`. Successful replay results contain the original `id` but no `resource`.
-Only repeat identical requests: uploads, relative dates, preflight reads and
-automatically filled versions can change the request or stop it before sending.
-An operation ID does not deduplicate a separate file upload. Inspect current
-state before retrying those commands. Never switch to a new ID just because an
-earlier write's outcome is unknown.
+Only repeat identical requests. If you lose the acknowledgement, commands that
+rebuild a snapshot or upload files again cannot reliably replay the write on a
+later CLI invocation, even with the same `--operation-id`. A fresh read may see
+a different revision, and each upload can create a new file ID. Relative dates
+can also change the request. Inspect the record and its attachments before
+retrying. Never switch to a new ID just because a write's outcome is unknown.
 
 ## Shared customer projects
 

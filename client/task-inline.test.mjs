@@ -72,7 +72,8 @@ function descriptionHarness() {
   const editor = { value: "" }, sent = [], states = [], messages = [];
   const context = {
     TextEncoder, MAX_TASK_DESCRIPTION_LENGTH: 4096,
-    currentDetailTask: { id: 7n, convId: 0n, description: "original" },
+    currentDetailTask: { id: 7n, convId: 0n, description: "original", updatedAt: 7n },
+    taskDetailSnapshot: { id: 7n, convId: 0n, description: "original", updatedAt: 7n },
     taskDetailSaveGeneration: 0, taskDetailDirty: false, taskDetailSaves: new Map(),
     taskMarkdownUpdates: new Map(),
     getTaskMarkdown: task => task.description,
@@ -100,6 +101,28 @@ function descriptionHarness() {
     },
   };
 }
+
+test("a peer revision cannot rebase an editor or a queued description save", () => {
+  const h = descriptionHarness();
+  const peer = { ...h.context.currentDetailTask, updatedAt: 10n, description: "peer" };
+  h.context.currentDetailTask = peer;
+  h.save("A");
+  h.save("B");
+  assert.equal(h.sent[0].callbacks.ifUpdatedAt, 7n);
+  h.sent[0].callbacks.onSuccess({ task: peer, acknowledgedTask: { ...peer, updatedAt: 8n, description: "A" } });
+  assert.equal(h.sent[1].callbacks.ifUpdatedAt, 8n);
+  h.sent[1].callbacks.onError({ message: "Version conflict" });
+  assert.equal(h.editor.value, "B");
+  h.save("B");
+  assert.equal(h.sent[2].callbacks.ifUpdatedAt, 8n);
+});
+
+test("a checkbox uses the displayed revision and not a newer cached body", () => {
+  const h = descriptionHarness();
+  h.context.getCanonicalTask = task => ({ ...task, updatedAt: 10n });
+  h.context.queueTaskMarkdownUpdate(h.context.currentDetailTask, "- [x] done");
+  assert.equal(h.sent[0].callbacks.ifUpdatedAt, 7n);
+});
 
 test("description saves wait for the previous result and retain only the latest submitted draft", () => {
   const h = descriptionHarness();

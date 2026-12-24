@@ -262,6 +262,7 @@ sqlite_update_or_move_task :: proc(store: ^db.Store, request: ^db.Request, outpu
 	defer db.destroy_task(&old)
 	if rc != sql.OK do return rc
 	if !found do return sqlite_task_command_error(output, correlation, "Task not found")
+	if request.if_updated_at != 0 && old.updated_at != request.if_updated_at do return sqlite_task_command_error(output, correlation, "Version conflict")
 	if old.updated_at == max(i64) do return sql.FULL
 	next := old // Borrow old/input bytes only until serialization inside this call.
 	if request.opcode == .C_UpdateTask {
@@ -322,15 +323,16 @@ sqlite_update_or_move_task :: proc(store: ^db.Store, request: ^db.Request, outpu
 	return sql.OK
 }
 
-worker_db_submit_command :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: []byte, correlation: u32, operation_id := [16]byte{}) {
+worker_db_submit_command :: proc(c: ^NRC_Connection, opcode: pr.Opcode, body: []byte, correlation: u32, operation_id := [16]byte{}, if_updated_at: i64 = 0) {
 	if !c.authenticated {worker_db_command_error(c, opcode, correlation, "Access denied"); return}
 	request := db.Request {
-		operation = .Command,
-		operation_id = operation_id,
-		shard     = int(shard_for_workspace(transmute([]byte)c.workspace_id)),
-		opcode    = opcode,
-		body      = body,
-		timestamp = nrc_time_unix_nanos(),
+		operation     = .Command,
+		operation_id  = operation_id,
+		if_updated_at = if_updated_at,
+		shard         = int(shard_for_workspace(transmute([]byte)c.workspace_id)),
+		opcode        = opcode,
+		body          = body,
+		timestamp     = nrc_time_unix_nanos(),
 	}
 	admission_error: string
 	if !worker_db_submit(c, request, correlation, worker_db_complete_command, &admission_error) do worker_db_command_error(c, opcode, correlation, admission_error)

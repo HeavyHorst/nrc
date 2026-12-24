@@ -91,6 +91,69 @@ test("today uses local midnight boundaries, including the 23-hour DST day", () =
   assert.equal(matches({ deadlineAt: now }, "upcoming", now), true);
 });
 
+test("a delayed reminder save advances only its own base and preserves later input through conflict", () => {
+  const { context } = harness();
+  const reminder = context.window.NRCTasks.getReminderSnapshot().reminders[0];
+  reminder.asset.updatedAt = 7n;
+  const title = { id: "reminderDetailTitle", value: "First edit" };
+  const fields = { reminderDetailTitle: title, reminderDetailDeadline: { value: "2026-04-10T12:00" },
+    reminderDetailValidationError: { style: {} }, agendaActions: { style: {} }, reminderDetailView: {}, reminderDetailClose: {} };
+  let renders = 0, sent;
+  const content = { querySelectorAll: () => [], set innerHTML(value) { renders++; } };
+  context.document.getElementById = id => fields[id] ?? null;
+  context.document.querySelector = () => ({ querySelector: selector => selector === ".agenda-content" ? content : {} });
+  context.window.NRCInspector = { current: () => ({ subview: "edit" }) };
+  context.window.NRCDetailUI = { renderHeaderMetadata() {}, formatHeaderDate() {}, renderSaveState() {},
+    renderHeaderAction() {}, renderCloseControl() {}, setSaveState() {} };
+  context.window.NRCAssets.getAssetsByType = (_, type) => type === 9 ? [reminder.asset] : [];
+  context.window.NRCAssets.sendUpdateAsset = (...args) => { sent = args; return 1; };
+  context.reminder = reminder;
+  vm.runInContext("selectedReminderAssetId = reminder.asset.assetId; showReminderDetailPanel(reminder)", context);
+  content.oninput({ target: title });
+  context.saveReminderFromDetailPanel();
+  assert.equal(sent[6].ifUpdatedAt, 7n);
+  title.value = "Later draft";
+  content.oninput({ target: title });
+  const ack = { ...reminder.asset, updatedAt: 8n, payload: sent[3] };
+  sent[6].onSuccess({ asset: ack });
+  context.handleReminderChanged(ack);
+  assert.equal(renders, 1);
+  assert.equal(vm.runInContext("reminderDetailDirty", context), true);
+  context.saveReminderFromDetailPanel();
+  assert.equal(sent[6].ifUpdatedAt, 8n);
+  assert.equal(JSON.parse(sent[3]).title, "Later draft");
+  sent[6].onError({ message: "Version conflict" });
+  context.handleReminderChanged({ ...ack, updatedAt: 9n });
+  assert.equal(renders, 1);
+  assert.equal(fields.reminderDetailValidationError.textContent, "Version conflict");
+  context.saveReminderFromDetailPanel();
+  assert.equal(sent[6].ifUpdatedAt, 8n);
+  assert.equal(JSON.parse(sent[3]).title, "Later draft");
+});
+
+test("reminder deletion keeps the displayed revision and a conflicting draft", async () => {
+  const { context } = harness();
+  const reminder = context.window.NRCTasks.getReminderSnapshot().reminders[0];
+  context.reminder = reminder;
+  reminder.asset.updatedAt = 12n;
+  vm.runInContext("currentDetailReminder = reminder; reminderDetailDirty = true", context);
+  let pending, closed = 0, error;
+  context.window.NRCInspector = { hasEntity: () => true, close: () => closed++ };
+  context.window.NRCDialog = { confirm: () => { reminder.asset.updatedAt = 13n; return true; } };
+  context.window.NRCAssets.sendDeleteAsset = (_, id, options) => { pending = options; return 1; };
+  context.logMessage = (_, message) => { error = message; };
+  await context.confirmAndDeleteReminder(reminder);
+  assert.equal(pending.ifUpdatedAt, 12n);
+  pending.onError({ message: "Version conflict" });
+  assert.equal(error, "Version conflict");
+  assert.equal(closed, 0);
+  assert.equal(vm.runInContext("reminderDetailDirty", context), true);
+  await context.confirmAndDeleteReminder(reminder);
+  assert.equal(pending.ifUpdatedAt, 13n);
+  pending.onSuccess();
+  assert.equal(closed, 1);
+});
+
 test("public reminder snapshot and queue distinguish personal, team and legacy preview records", () => {
   const { context, body } = harness();
   const deadline = String(nanos("2026-04-10T12:00:00+02:00"));
@@ -105,16 +168,20 @@ test("public reminder snapshot and queue distinguish personal, team and legacy p
   assert.match(body.innerHTML, /PERSONAL · OPEN/);
   assert.match(body.innerHTML, /TEAM · OPEN/);
   for (const reminder of reminders) {
+    reminder.asset.updatedAt = 123n;
     context.reminderForSave = reminder;
-    vm.runInContext("currentDetailReminder = reminderForSave", context);
+    vm.runInContext("currentDetailReminder = reminderForSave; reminderDetailDirty = true", context);
     const fields = {
       reminderDetailTitle: { value: "Edited" }, reminderDetailDeadline: { value: "2026-04-10T12:00" },
       reminderDetailWindowStart: { value: "" }, reminderDetailUrgency: { value: "3" }, reminderDetailNoteId: { value: "" },
     };
     context.document.getElementById = id => fields[id] || null;
     let sent;
-    context.window.NRCAssets.sendUpdateAsset = (...args) => { sent = args; };
+    context.window.NRCAssets.sendUpdateAsset = (...args) => { sent = args; return 1; };
     vm.runInContext("saveReminderFromDetailPanel()", context);
+    assert.equal(sent[6].ifUpdatedAt, 123n);
+    sent[6].onError({ message: "Version conflict" });
+    assert.equal(vm.runInContext("reminderDetailDirty", context), true);
     assert.equal(sent[2], sent[3], "preview and payload share JSON contract");
     assert.equal(JSON.parse(sent[3]).visibility, reminder.visibility);
     assert.equal(JSON.parse(sent[3]).title, "Edited");

@@ -259,6 +259,7 @@ sqlite_mutate_asset :: proc(store: ^db.Store, request: ^db.Request, allocator: m
 		old, found, result.rc = sqlite_read_asset(store, request.workspace, request.actor, update.asset_id, true)
 		if result.rc != sql.OK do return
 		if !found {result.error = "Asset not found"; return}
+		if request.if_updated_at != 0 && old.updated_at != request.if_updated_at {result.error = "Version conflict"; return}
 		if old.asset_type == .RoomMapping {result.error = "Room mappings are immutable"; return}
 		if old.asset_type == .ReviewForm || old.asset_type == .ReviewAnswer {result.error = "Use review commands for review records"; return}
 		if old.updated_at == max(i64) {result.rc = sql.FULL; return}

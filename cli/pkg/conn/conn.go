@@ -372,6 +372,19 @@ func (s *Session) SendWithOperationID(msg *protocol.Message, id [16]byte) (*prot
 		}
 		wire = &protocol.Message{Opcode: protocol.C_Operation, Data: body}
 	}
+	return s.exchange(msg, wire)
+}
+
+// SendGuardedOperation reuses exactly the same guard and ID on overload retries.
+func (s *Session) SendGuardedOperation(msg *protocol.Message, id [16]byte, ifUpdatedAt int64) (*protocol.Message, error) {
+	body, err := protocol.EncodeGuardedOperation(msg.Opcode, msg.Data, id, ifUpdatedAt)
+	if err != nil {
+		return nil, &InvalidArgumentError{Err: err}
+	}
+	return s.exchange(msg, &protocol.Message{Opcode: protocol.C_Operation, Data: body})
+}
+
+func (s *Session) exchange(msg, wire *protocol.Message) (*protocol.Message, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeout)
 	defer cancel()
 	exchange := func(ctx context.Context) (*protocol.Message, error) {
@@ -395,7 +408,7 @@ func (s *Session) SendWithOperationID(msg *protocol.Message, id [16]byte) (*prot
 		if code := protocol.DatabaseOverload(resp, msg.Opcode, correlation); code != "" {
 			return nil, &ServerError{Message: code, OriginOpcode: msg.Opcode, CorrelationID: correlation}
 		}
-		if msg.Opcode == protocol.C_CreateTask && resp.Opcode == protocol.S_TaskListResponse {
+		if msg.Opcode >= protocol.C_CreateTask && msg.Opcode <= protocol.C_MoveTask && len(msg.Data) >= 8 && resp.Opcode == protocol.S_TaskListResponse {
 			// A decoded refusal returns both the response and an error; malformed frames return nil.
 			failure, _ := protocol.DecodeTaskListResponse(resp.Data)
 			if failure != nil && resp.Data[8] == 0 && failure.CorrelationID == correlation && failure.ConvID == binary.BigEndian.Uint64(msg.Data) {

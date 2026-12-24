@@ -60,7 +60,7 @@ try {
     window.__sends = [];
     ws.send = buffer => {
       const view = new DataView(buffer);
-      if (view.getUint16(0) === Opcode.C_Operation && view.getUint16(18) === Opcode.C_UpdateTask) window.__sends.push(1);
+      if (view.getUint16(0) === Opcode.C_Operation && view.getUint16(18) === 0xffff && view.getUint16(28) === Opcode.C_UpdateTask) window.__sends.push(1);
     };
   });
 

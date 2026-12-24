@@ -54,7 +54,7 @@ try {
     let refuse = true;
     ws.send = packet => {
       if (new DataView(packet).getUint16(0) !== 81) return send(packet);
-      const view = new DataView(packet, 18);
+      const view = new DataView(packet, new DataView(packet).getUint16(18) === 0xffff ? 28 : 18);
       if (view.getUint16(0) === 21 && view.getBigUint64(10) === task.id) {
         const offset = 20 + view.getUint16(18);
         const description = new TextDecoder().decode(new Uint8Array(packet, view.byteOffset + offset + 2, view.getUint16(offset)));
@@ -99,7 +99,7 @@ try {
     const send = ws.send.bind(ws);
     ws.send = packet => {
       if (new DataView(packet).getUint16(0) !== 81) return send(packet);
-      const view = new DataView(packet, 18);
+      const view = new DataView(packet, new DataView(packet).getUint16(18) === 0xffff ? 28 : 18);
       if (view.getUint16(0) === 21 && view.getBigUint64(10) === task.id) {
         descriptionConflict.attempts++;
         if (descriptionConflict.refuseNext) {
@@ -154,4 +154,23 @@ try {
   });
   assert.deepEqual(reverse, { description: "- [x] new description", attempts: 4 });
   console.log("PASS detail/checkbox exclusion in both directions, notices visible, final checked description persisted");
+  const legacy = await page.evaluate(() => {
+    const packets = [], errors = [];
+    ws.send = packet => packets.push(new DataView(packet).getUint16(18));
+    const options = { ifUpdatedAt: 42n, onError: e => errors.push(e.message) };
+    const task = NRCTasks.sendMoveTask(0n, 1n, 2, options);
+    const asset = NRCAssets.sendDeleteAsset(0n, 2n, options);
+    const other = NRCTasks.sendMoveTask(0n, 3n, 2);
+    dbRetries.clear(); // The refusal may arrive after the retry window.
+    const text = new TextEncoder().encode('Invalid operation envelope');
+    const frame = new DataView(new ArrayBuffer(10 + text.length));
+    frame.setUint16(0, 104); frame.setUint16(2, 81); frame.setUint16(4, text.length);
+    new Uint8Array(frame.buffer, 6, text.length).set(text);
+    handleBinaryMessage(frame.buffer);
+    return { packets, errors, pending: [pendingTaskRpcs.has(task), pendingAssetRpcByCorrelation.has(asset), pendingTaskRpcs.has(other)] };
+  });
+  assert.deepEqual(legacy.packets, [65535,65535,23]);
+  assert.deepEqual(legacy.pending, [false,false,true]);
+  assert.equal(legacy.errors.length, 2);
+  for (const message of legacy.errors) assert.match(message, /Upgrade the server/);
 } finally { await browser.close(); }

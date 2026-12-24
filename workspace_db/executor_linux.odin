@@ -28,6 +28,7 @@ Operation :: enum {
 Request :: struct {
 	request_id:                               u64,
 	operation_id:                             [16]byte, // Client identity for one logical write across attempts.
+	if_updated_at:                            i64, // Optional revision from the operation envelope.
 	ordering_key:                             u64, // Generational connection identity; zero is the internal default stream.
 	shard:                                    int, // Index into the executor's explicit path list.
 	operation:                                Operation,

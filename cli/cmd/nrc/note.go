@@ -1608,10 +1608,10 @@ var noteUpdateCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid attachments: %v", err)
 		}
-		resp = sendMutation(cmd, s, &protocol.Message{
+		resp = sendMutationAt(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   payload,
-		})
+		}, &existing.UpdatedAt)
 		if resp == nil {
 			return
 		}
@@ -1656,7 +1656,7 @@ var noteAttachCmd = &cobra.Command{
 			conn.Fatal("Invalid attachments: %v", err)
 		}
 
-		resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload})
+		resp := sendMutationAt(cmd, s, &protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload}, &existing.UpdatedAt)
 		if resp == nil {
 			return
 		}
@@ -1833,7 +1833,7 @@ func updateNoteAttachments(cmd *cobra.Command, s *conn.Session, noteID uint64, e
 	if err != nil {
 		conn.FatalInvalid("invalid attachments: %v", err)
 	}
-	resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload})
+	resp := sendMutationAt(cmd, s, &protocol.Message{Opcode: protocol.C_UpdateAsset, Data: payload}, &existing.UpdatedAt)
 	if resp == nil {
 		return false
 	}
@@ -1968,10 +1968,10 @@ var notePatchCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid attachments: %v", err)
 		}
-		resp := sendMutation(cmd, s, &protocol.Message{
+		resp := sendMutationAt(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   payload,
-		})
+		}, &existing.UpdatedAt)
 		if resp == nil {
 			return
 		}
@@ -2094,10 +2094,10 @@ var noteRevertCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid attachments: %v", err)
 		}
-		resp := sendMutation(cmd, s, &protocol.Message{
+		resp := sendMutationAt(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateAsset,
 			Data:   payload,
-		})
+		}, &current.UpdatedAt)
 		if resp == nil {
 			return
 		}

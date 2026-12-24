@@ -206,7 +206,7 @@ try {
     mountFiles();
     const list = fileSection.querySelector(".file-assets-list");
     const child = list.firstChild;
-    edgeWrites[0].at(-1).onSuccess();
+    edgeWrites[0].at(-1).onSuccess({ replayed: false });
     await Promise.resolve();
     await Promise.resolve();
     return list.firstChild === child;
@@ -214,7 +214,7 @@ try {
   await page.getByRole("button", { name: "+ LINK EXISTING", exact: true }).click();
   await page.locator(".file-assets-picker .note-link-picker-item").click();
   await page.evaluate(async () => { edgeReads.at(-1).resolve({ hasMore: false }); await Promise.resolve(); });
-  await page.evaluate(() => edgeWrites.at(-1).at(-1).onSuccess());
+  await page.evaluate(() => edgeWrites.at(-1).at(-1).onSuccess({ replayed: false }));
   assert.equal(await page.evaluate(() => NRCLinksUI.isPickerVisible()), false, "live acknowledgement completes selection");
 
   // A dynamic picker host must not become a third flex item in slice headers.

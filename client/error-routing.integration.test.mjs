@@ -267,6 +267,32 @@ test("uncached workspace asset deletion invalidates calendar summaries", () => {
   assert.equal(refreshes, 1, "non-workspace deletions do not invalidate calendar");
 });
 
+test("a missing delete revision registers no RPC and never sends an unguarded packet", () => {
+  const { assets, packets, sandbox } = loadAssetsModule();
+  const errors = [];
+  assert.equal(assets.sendDeleteAsset(0n, 42n, { ifUpdatedAt: undefined, onError: e => errors.push(e.message) }), undefined);
+  assert.match(errors[0], /revision/);
+  assert.equal(packets.length, 0);
+  assert.equal(vm.runInContext("pendingAssetRpcByCorrelation.size", sandbox), 0);
+  assets.sendDeleteAsset(0n, 42n, { ifUpdatedAt: 97n });
+  const wire = new DataView(packets[0]);
+  assert.equal(wire.getBigInt64(20), 97n);
+  assert.equal(wire.getUint16(28), 32);
+});
+
+test("a delayed reminder ACK distinguishes the committed revision from a newer cache entry", () => {
+  const { assets } = loadAssetsModule();
+  let result;
+  const id = assets.sendUpdateAsset(0n, 42n, "mine", "mine", 9, 0, { ifUpdatedAt: 4n, onSuccess: r => result = r });
+  for (const [correlation, revision] of [[0, 6n], [id, 5n]]) {
+    const frame = fullAssetPacket(correlation, "content", false, 9, 141);
+    frame.setBigInt64(32, revision);
+    assets.handleAssetUpdated(frame);
+  }
+  assert.equal(result.asset.updatedAt, 6n);
+  assert.equal(result.acknowledgedUpdatedAt, 5n);
+});
+
 test("asset success settles pending request and prevents stale error settlement", () => {
   const { assets } = loadAssetsModule();
 

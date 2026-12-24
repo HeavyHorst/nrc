@@ -169,6 +169,22 @@ fingerprint and result under the workspace, principal and operation ID.
 The result holds an entity ID, task creation details or a transaction response.
 Deleting an entity leaves its receipts intact so a retry cannot recreate it.
 
+### Revision checks on direct writes
+
+`C_Operation` (81) still accepts a nonzero 16-byte operation ID followed by
+the original request, including its opcode. For a guarded task update, delete
+or move (21, 22, 23) or asset update or delete (31, 32), insert `0xffff`
+and the original positive `updated_at` (signed 64-bit, big-endian) between
+the ID and request. The ten extra bytes count toward the frame limit.
+Upgrade the server first. Older servers reject the marker. Never resend an
+unsupported guarded request as an unconditional write.
+
+The writer checks the receipt before reading the current revision. A retry
+must keep the same revision and content, even after deletion. Correlation IDs
+and attachment upload timestamps may change. A mismatched revision on a new
+operation returns `Version conflict` without consuming the ID. Schema 44
+needs no further migration for this extension.
+
 ### Resume a browser submission
 
 After restarting the browser, open the same task or note and choose RETRY

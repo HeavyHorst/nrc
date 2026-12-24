@@ -331,6 +331,10 @@ build_request_seeds :: proc(seeds: ^[dynamic]Seed, buf: []byte) {
 	endian.put_u16(buf, .Big, u16(pr.Opcode.C_Operation))
 	copy(buf[2:18], bstr("\x00operation-id-01"))
 	add_seed(seeds, "operation_delete_task", buf[:18 + n])
+	copy(buf[28:28 + n], buf[18:18 + n])
+	endian.put_u16(buf[18:], .Big, 0xffff)
+	endian.put_u64(buf[20:], .Big, 0x0102030405060708)
+	add_seed(seeds, "guarded_operation_delete_task", buf[:28 + n])
 	move := pr.MoveTaskRequest {
 		conv_id        = 42,
 		task_id        = 7,

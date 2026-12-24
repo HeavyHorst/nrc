@@ -354,7 +354,10 @@ func atomicRoom(name string) (int64, error) {
 	return protocol.WorkspaceDataConvID, nil
 }
 
-func guardedMutation(cmd *cobra.Command, id uint64, op batchOperation) {
+func commandRevision(cmd *cobra.Command, id uint64) *int64 {
+	if !cmd.Flags().Changed("if-updated-at") {
+		return nil
+	}
 	raw, _ := cmd.Flags().GetString("if-updated-at")
 	stamp, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || stamp <= 0 {
@@ -363,8 +366,12 @@ func guardedMutation(cmd *cobra.Command, id uint64, op batchOperation) {
 	if id == 0 {
 		conn.FatalInvalid("ID must be positive")
 	}
+	return &stamp
+}
+
+func guardedMutation(cmd *cobra.Command, id uint64, op batchOperation) {
 	op.ID = json.Number(strconv.FormatUint(id, 10))
-	op.IfUpdatedAt = &stamp
+	op.IfUpdatedAt = commandRevision(cmd, id)
 	ops, _, err := compileAtomicBatch(batchDocument{Operations: []batchOperation{op}}, atomicRoom)
 	if err != nil {
 		conn.FatalInvalid("%v", err)

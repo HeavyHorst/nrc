@@ -11,6 +11,27 @@ const window = { NRCAssets: { AssetType: { Appointment: 12 } } };
 vm.runInNewContext(source, { window, document, Date, Intl, BigInt, Number, String, JSON, URL, Set, TextEncoder });
 const api = window.NRCAppointments;
 
+test("appointment deletion guards the revision shown when confirmation opened", async () => {
+  const asset = { assetId: 5n, assetType: 12, owner: "me", updatedAt: 41n, payload: "",
+    preview: JSON.stringify({ version: 1, title: "Review", start_at: "100" }) };
+  const controls = {}, panel = { querySelector: () => panel, append() {} };
+  const doc = { addEventListener() {}, createElement: () => ({}), querySelector: () => panel,
+    querySelectorAll: () => [], getElementById: id => controls[id] ??= {} };
+  let sent;
+  const client = {
+    NRCAssets: { roomAssets: new Map([[0n, new Map([[5n, asset]])]]), sendDeleteAsset(...args) { sent = args; return 1; } },
+    NRCDialog: { confirm: async () => { asset.updatedAt++; return true; } },
+    NRCDetailUI: { renderHeaderAction() {}, renderCloseControl() {}, renderMetadataLedger() {}, setSaveState() {} },
+  };
+  vm.runInNewContext(source, { window: client, document: doc, clearTimeout, myNickname: "me", serverReady: true });
+  client.NRCAppointments.showInspector({ id: 5n });
+  await controls.appointmentDelete.onclick();
+  assert.equal(sent[1], 5n);
+  assert.equal(sent[2].ifUpdatedAt, 41n);
+  sent[2].onError({ message: "Version conflict" });
+  assert.equal(controls.appointmentValidationError.textContent, "Version conflict");
+});
+
 test("empty asset payloads remain plain even when the compression codec is ready", () => {
   let compressed = false;
   const wire = assetWire.encodeAssetPayloadForWire("", { compress() { compressed = true; } });

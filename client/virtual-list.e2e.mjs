@@ -34,7 +34,7 @@ try {
       for (let i = 1; i <= count; i++) {
         const id = BigInt(i);
         notes.set(id, { assetId: id, convId: 0n, assetType: 5, preview: JSON.stringify({ title: `Note ${i}: operational checklist`, project: "NRC", tags: ["test"] }), owner: "tester", createdAt: 0n, updatedAt: id });
-        tasks.set(id, { id, convId: 0n, title: `Task ${i}: verify operational checklist`, status: 1, priority: i % 256, color: 0, createdAt: 0n, attachments: [] });
+        tasks.set(id, { id, convId: 0n, title: `Task ${i}: verify operational checklist`, status: 1, priority: i % 256, color: 0, createdAt: 0n, updatedAt: id, attachments: [] });
       }
       NRCAssets.roomAssets.set(0n, notes);
       roomTasks.set(0n, tasks);
@@ -98,6 +98,8 @@ try {
   }
   // A drag source stays mounted while the viewport moves far away.
   await page.evaluate(() => {
+    window.drops = [];
+    sendUpdateTask = (...args) => drops.push({ id: args[1], priority: args[6], revision: args.at(-1).ifUpdatedAt });
     const host = document.getElementById("taskListBody");
     const row = host.virtualList.ensure(0);
     window.dragSource = row;
@@ -124,7 +126,7 @@ try {
     dragSource.dispatchEvent(new DragEvent("dragend", { bubbles: true }));
   });
   await settle();
-  assert.equal(await page.evaluate(() => droppedTask.priority !== priorityBeforeDrop), true, "offscreen drop updates priority");
+  assert.equal(await page.evaluate(() => drops.length === 1 && drops[0].id === droppedTask.id && drops[0].revision === droppedTask.updatedAt && drops[0].priority !== priorityBeforeDrop && droppedTask.priority === priorityBeforeDrop), true, "offscreen drop submits guarded priority and waits for confirmation");
   // Native HTML drag must survive window reconciliation, not only synthetic events.
   await page.evaluate(() => document.getElementById("taskListBody").virtualList.ensure(0));
   await settle();
@@ -154,7 +156,7 @@ try {
   await page.mouse.up();
   await settle();
   assert.equal(await page.evaluate(() => draggedRow === null && !taskListDirty && document.getElementById("taskListBody").virtualList !== nativeList), true, "native dragend flushes live updates");
-  assert.equal(await page.evaluate(() => nativeTask.priority !== nativePriority), true, "native drop commits priority");
+  assert.equal(await page.evaluate(() => drops.length === 2 && drops[1].id === nativeTask.id && drops[1].revision === nativeTask.updatedAt && drops[1].priority !== nativePriority && nativeTask.priority === nativePriority), true, "native drop submits guarded priority and waits for confirmation");
   // Expanding a measured overscan row above the viewport keeps the reading anchor.
   const anchor = await page.evaluate(() => {
     const host = document.getElementById("taskListBody");

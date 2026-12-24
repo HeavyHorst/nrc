@@ -868,8 +868,10 @@ const SUPPORTED_OPCODES = Object.freeze([
 
 const replayOpcodes = new Set([21, 22, 23, 30, 31, 32, 40, 41]);
 
-function encodeOperation(packet, operationId) {
-  if (!(packet instanceof ArrayBuffer) || packet.byteLength < 2 || packet.byteLength > 131072 - 18) {
+function encodeOperation(packet, operationId, ifUpdatedAt) {
+  const guarded = ifUpdatedAt !== undefined;
+  const offset = guarded ? 28 : 18;
+  if (!(packet instanceof ArrayBuffer) || packet.byteLength < 2 || packet.byteLength > 131072 - offset) {
     throw new ProtocolError('Invalid operation packet length');
   }
   if (!(operationId instanceof Uint8Array) || operationId.length !== 16 || !operationId.some(Boolean)) {
@@ -877,10 +879,19 @@ function encodeOperation(packet, operationId) {
   }
   const op = u16(new DataView(packet), 0);
   if (op !== 27 && !replayOpcodes.has(op)) throw new ProtocolError('Invalid operation opcode');
-  const out = new Uint8Array(18 + packet.byteLength);
-  new DataView(out.buffer).setUint16(0, 81);
+  const out = new Uint8Array(offset + packet.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, 81);
   out.set(operationId, 2);
-  out.set(new Uint8Array(packet), 18);
+  if (guarded) {
+    if (![21, 22, 23, 31, 32].includes(op)) throw new ProtocolError('Unsupported guarded operation');
+    if (typeof ifUpdatedAt !== 'bigint' || ifUpdatedAt <= 0n || ifUpdatedAt > 0x7fffffffffffffffn) {
+      throw new ProtocolError('Invalid operation revision');
+    }
+    view.setUint16(18, 0xffff);
+    view.setBigInt64(20, ifUpdatedAt);
+  }
+  out.set(new Uint8Array(packet), offset);
   return out.buffer;
 }
 

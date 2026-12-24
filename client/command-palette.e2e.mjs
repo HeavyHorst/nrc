@@ -483,9 +483,10 @@ async function main() {
     await page.keyboard.press("Enter");
     await waitForBrowserLogAfter(moveLogStart, /MOVED: .*DONE/);
 
-    const deleteLogStart = browserLogs.length;
     await executePaletteCommand("Delete task", createdTaskId);
-    await waitForBrowserLogAfter(deleteLogStart, new RegExp(`TASK #${createdTaskId} DELETED`));
+    const confirmation = page.locator(".nrc-dialog-backdrop");
+    await confirmation.getByText(taskTitle, { exact: false }).waitFor();
+    await confirmation.getByRole("button", { name: "Delete Task", exact: true }).click();
     await page.waitForFunction(id => !NRCTasks.roomTasks.get(0n)?.has(BigInt(id)), createdTaskId);
 
     // Real server + authenticated upgrade + app decoder: deleted task history

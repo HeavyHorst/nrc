@@ -4,6 +4,7 @@ import pr "../protocol"
 import sql "../sqlite"
 import "core:c"
 import "core:crypto/sha2"
+import "core:encoding/endian"
 import "core:fmt"
 
 // Receipts survive deletion. Keep IDs and ACK metadata, never a copy of a
@@ -16,13 +17,30 @@ Operation_Key :: struct {
 	fingerprint:          [32]byte,
 }
 
-operation_key :: proc(workspace, subject, actor: string, id: [16]byte, opcode: pr.Opcode, body: []byte, correlation_offset := -1) -> (key: Operation_Key) {
+operation_key :: proc(
+	workspace, subject, actor: string,
+	id: [16]byte,
+	opcode: pr.Opcode,
+	body: []byte,
+	correlation_offset := -1,
+	if_updated_at: i64 = 0,
+) -> (
+	key: Operation_Key,
+) {
 	key.workspace = workspace
 	key.principal = subject != "" ? fmt.aprintf("u:%s", subject) : fmt.aprintf("s:%s", actor)
 	key.id = id
 	key.opcode = opcode
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
+	// Keep legacy receipts byte-compatible. Guarded commands are workspace
+	// scoped, so their canonical body otherwise starts with eight zero bytes.
+	if if_updated_at != 0 {
+		prefix: [10]byte
+		endian.put_u16(prefix[:], .Big, 0xffff)
+		endian.put_u64(prefix[2:], .Big, u64(if_updated_at))
+		sha2.update(&ctx, prefix[:])
+	}
 	if correlation_offset < 0 {
 		sha2.update(&ctx, body)
 	} else {

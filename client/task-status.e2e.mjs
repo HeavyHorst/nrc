@@ -102,6 +102,7 @@ try {
     // server, exactly as the real cache and the real server behave. A move
     // therefore reaches the member table through the register's confirmation and
     // not through a shared object.
+    for (const task of serverTasks.values()) task.updatedAt = stamp;
     roomTasks.set(0n, new Map([...serverTasks].map(([id, task]) => [id, { ...task }])));
     NRCAssets.roomAssets.set(0n, assets);
 
@@ -164,10 +165,10 @@ try {
     window.__move = () => {
       const frame = window.__frames.findLast(buffer => {
         const view = new DataView(buffer);
-        return view.getUint16(0) === 81 && view.getUint16(18) === 23;
+        return view.getUint16(0) === 81 && view.getUint16(18) === 0xffff && view.getUint16(28) === 23;
       });
       if (!frame) return null;
-      const view = new DataView(frame, 18);
+      const view = new DataView(frame, 28);
       return {
         taskId: view.getBigUint64(10, false).toString(),
         status: view.getUint8(18),

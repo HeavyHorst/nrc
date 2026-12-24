@@ -253,9 +253,10 @@ process_protocol_payload :: proc(c: ^NRC_Connection, payload: []byte, dm_authori
 	}
 	opcode := pr.get_opcode(frame_data)
 	operation_id: [16]byte
+	if_updated_at: i64
 	if opcode == .C_Operation {
 		err: pr.ProtocolParseError
-		operation_id, frame_data, err = pr.parseOperation(frame_data[2:])
+		operation_id, frame_data, if_updated_at, err = pr.parseOperation(frame_data[2:])
 		if err != nil {
 			send_error_response(c, opcode, "Invalid operation envelope")
 			return
@@ -395,7 +396,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, payload: []byte, dm_authori
 		attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 		req, parse_err := pr.parseUpdateTaskRequest(frame_data[2:], attachments[:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id, if_updated_at)
 		} else {
 			log.errorf("[T%d] Failed to parse UpdateTaskRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_UpdateTask, "Failed to parse request")
@@ -403,7 +404,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, payload: []byte, dm_authori
 	case .C_DeleteTask:
 		req, parse_err := pr.parseDeleteTaskRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id, if_updated_at)
 		} else {
 			log.errorf("[T%d] Failed to parse DeleteTaskRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_DeleteTask, "Failed to parse request")
@@ -411,7 +412,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, payload: []byte, dm_authori
 	case .C_MoveTask:
 		req, parse_err := pr.parseMoveTaskRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id, if_updated_at)
 		} else {
 			log.errorf("[T%d] Failed to parse MoveTaskRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_MoveTask, "Failed to parse request")
@@ -548,7 +549,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, payload: []byte, dm_authori
 		attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 		req, parse_err := pr.parseUpdateAssetRequestWithAttachments(frame_data[2:], attachments[:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id, if_updated_at)
 		} else {
 			log.errorf("[T%d] Failed to parse UpdateAssetRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_UpdateAsset, "Failed to parse request")
@@ -556,7 +557,7 @@ process_protocol_payload :: proc(c: ^NRC_Connection, payload: []byte, dm_authori
 	case .C_DeleteAsset:
 		req, parse_err := pr.parseDeleteAssetRequest(frame_data[2:])
 		if parse_err == nil {
-			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id)
+			worker_db_submit_command(c, opcode, frame_data[2:], req.correlation_id, operation_id, if_updated_at)
 		} else {
 			log.errorf("[T%d] Failed to parse DeleteAssetRequest: %v", td.thread_index, parse_err)
 			send_error_response(c, .C_DeleteAsset, "Failed to parse request")

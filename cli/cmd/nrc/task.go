@@ -251,12 +251,29 @@ var taskUpdateCmd = &cobra.Command{
 		assignee, _ := cmd.Flags().GetString("assignee")
 		blk, _ := cmd.Flags().GetString("blk")
 		attach, _ := cmd.Flags().GetString("attach")
+		paths := parseFilePaths(attach)
 
-		if cmd.Flags().Changed("if-updated-at") {
-			changed := cmd.Flags().Changed
-			if changed("attach") {
-				conn.FatalInvalid("--attach is not supported with --if-updated-at")
+		changed := cmd.Flags().Changed
+		if changed("attach") && len(paths) == 0 {
+			conn.FatalInvalid("--attach requires at least one file")
+		}
+		blockedBy := uint64(0) // no change
+		if changed("blk") {
+			blockedBy, err = parseBlockedByFlag(blk)
+			if err != nil {
+				conn.FatalInvalid("Invalid blk value: %v", err)
 			}
+			if changed("if-updated-at") || len(paths) > 0 {
+				if blockedBy == 0 {
+					conn.FatalInvalid("Invalid blk value: use a task ID or clear")
+				}
+				alias := strings.ToLower(strings.TrimSpace(blk))
+				if blockedBy == ^uint64(0) && alias != "clear" && alias != "none" {
+					conn.FatalInvalid("Reserved blocker ID; use clear to remove a blocker")
+				}
+			}
+		}
+		if changed("if-updated-at") && len(paths) == 0 {
 			op := batchOperation{Op: "task.update", Status: status}
 			if changed("status") && status == "" {
 				conn.FatalInvalid("Invalid empty status")
@@ -279,15 +296,7 @@ var taskUpdateCmd = &cobra.Command{
 				op.assignee = &assignee
 			}
 			if changed("blk") {
-				blockedBy, err := parseBlockedByFlag(blk)
-				if err != nil || blockedBy == 0 {
-					conn.FatalInvalid("Invalid blk value: use a task ID or clear")
-				}
 				if blockedBy == ^uint64(0) {
-					alias := strings.ToLower(strings.TrimSpace(blk))
-					if alias != "clear" && alias != "none" {
-						conn.FatalInvalid("Reserved blocker ID; use clear to remove a blocker")
-					}
 					blockedBy = 0
 				}
 				op.BlockedByID = json.Number(strconv.FormatUint(blockedBy, 10))
@@ -295,29 +304,6 @@ var taskUpdateCmd = &cobra.Command{
 			guardedMutation(cmd, taskID, op)
 			output.Mutation("updated", "task", taskID, "Task updated", nil, nil)
 			return
-		}
-
-		s, err := conn.Dial(roomFlag)
-		if err != nil {
-			conn.Fatal("Error: %v", err)
-		}
-		defer s.Close()
-
-		// Upload attachments if provided
-		var attachments []protocol.Attachment
-		if attach != "" {
-			if output.Human() {
-				fmt.Fprintln(cmd.ErrOrStderr(), "Uploading attachments...")
-			}
-			filePaths := parseFilePaths(attach)
-			atts, err := upload.UploadFiles(filePaths, s.Config.GetProxyURL(), s.Config.WorkspaceID)
-			if err != nil {
-				conn.Fatal("Error uploading files: %v", err)
-			}
-			attachments = atts
-			if output.Human() {
-				output.PrintSuccess("Uploaded %d file(s)", len(attachments))
-			}
 		}
 
 		statusCode := int32(255) // no change
@@ -336,17 +322,24 @@ var taskUpdateCmd = &cobra.Command{
 			priorityCode = int32(priority)
 		}
 
-		blockedBy := uint64(0) // no change
-		if cmd.Flags().Changed("blk") {
-			blockedBy, err = parseBlockedByFlag(blk)
-			if err != nil {
-				conn.Fatal("Invalid blk value: %v", err)
+		if len(paths) > 0 {
+			if changed("title") && (title == "" || len(title) > protocol.MaxTaskTitleLength) {
+				conn.FatalInvalid("Task title must be 1-%d bytes", protocol.MaxTaskTitleLength)
+			}
+			if len(desc) > protocol.MaxTaskDescriptionLength {
+				conn.FatalInvalid("Description exceeds %d bytes", protocol.MaxTaskDescriptionLength)
+			}
+			if changed("description") && desc == "" {
+				desc = "\x00" // Direct updates reserve an empty string for omission.
 			}
 		}
 
 		projectValue := ""
 		if cmd.Flags().Changed("project") {
 			projectValue = strings.TrimSpace(project)
+			if len(paths) > 0 && len(projectValue) > protocol.MaxProjectLength {
+				conn.FatalInvalid("Project exceeds %d bytes", protocol.MaxProjectLength)
+			}
 			if projectValue == "" {
 				projectValue = "\x00"
 			}
@@ -356,19 +349,29 @@ var taskUpdateCmd = &cobra.Command{
 		if cmd.Flags().Changed("assignee") {
 			assigneeValue = strings.TrimSpace(assignee)
 			if len(assigneeValue) > protocol.MaxAssigneeLength {
-				conn.Fatal("Assignee exceeds %d bytes", protocol.MaxAssigneeLength)
+				conn.FatalInvalid("Assignee exceeds %d bytes", protocol.MaxAssigneeLength)
 			}
 			if assigneeValue == "" {
 				assigneeValue = "\x00"
 			}
 		}
 
+		stamp := commandRevision(cmd, taskID)
+		s, err := conn.Dial(roomFlag)
+		if err != nil {
+			conn.Fatal("Error: %v", err)
+		}
+		defer s.Close()
+		var attachments []protocol.Attachment
+		if len(paths) > 0 {
+			attachments, stamp = appendTaskFiles(cmd, s, taskID, paths, stamp)
+		}
 		taskData := protocol.EncodeTaskUpdateFullWithProjectAndCorrelation(s.RoomID, int64(taskID), title, desc, uint8(statusCode), assigneeValue, uint8(priorityCode), protocol.TaskColorUnchanged, "", 0, blockedBy, attachments, projectValue, 0)
 
-		resp := sendMutation(cmd, s, &protocol.Message{
+		resp := sendMutationAt(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateTask,
 			Data:   taskData,
-		})
+		}, stamp)
 		if resp == nil {
 			return
 		}
@@ -392,12 +395,13 @@ var taskMoveCmd = &cobra.Command{
 		if err != nil {
 			conn.FatalInvalid("%v", err)
 		}
+		stamp := commandRevision(cmd, id)
 		s, err := conn.Dial("")
 		if err != nil {
 			conn.Fail(err)
 		}
 		defer s.Close()
-		resp := sendMutation(cmd, s, &protocol.Message{Opcode: protocol.C_MoveTask, Data: protocol.EncodeTaskMoveAppend(s.RoomID, int64(id), uint8(status))})
+		resp := sendMutationAt(cmd, s, &protocol.Message{Opcode: protocol.C_MoveTask, Data: protocol.EncodeTaskMoveAppend(s.RoomID, int64(id), uint8(status))}, stamp)
 		if resp == nil {
 			return
 		}
@@ -448,6 +452,35 @@ var taskDeleteCmd = &cobra.Command{
 	},
 }
 
+// The wire update replaces the list, so merge against a single snapshot and
+// commit only if it is still current after the upload.
+func appendTaskFiles(cmd *cobra.Command, s *conn.Session, taskID uint64, paths []string, stamp *int64) ([]protocol.Attachment, *int64) {
+	task, err := fetchTask(s, taskID)
+	if err != nil {
+		conn.Fail(err)
+	}
+	if task == nil {
+		conn.FatalNotFound("Task %d not found", taskID)
+	}
+	if task.UpdatedAt <= 0 {
+		conn.FatalUnexpected("Invalid task snapshot for attachment update")
+	}
+	if stamp != nil && *stamp != task.UpdatedAt {
+		conn.FatalServer("Version conflict")
+	}
+	if len(task.Attachments)+len(paths) > protocol.MaxAttachmentsPerTask {
+		conn.FatalInvalid("Too many task attachments: %d existing + %d new > %d", len(task.Attachments), len(paths), protocol.MaxAttachmentsPerTask)
+	}
+	if output.Human() {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Uploading %d file(s)...\n", len(paths))
+	}
+	files, err := upload.UploadFiles(paths, s.Config.GetProxyURL(), s.Config.WorkspaceID)
+	if err != nil {
+		conn.Fatal("Error uploading files: %v", err)
+	}
+	return append(task.Attachments, files...), &task.UpdatedAt
+}
+
 var taskAttachCmd = &cobra.Command{
 	Use:   "attach <id> <file1> [file2...]",
 	Short: "Attach file(s) to task",
@@ -461,30 +494,21 @@ var taskAttachCmd = &cobra.Command{
 		filePaths := args[1:]
 		roomFlag, _ := cmd.Flags().GetString("room")
 
-		// Upload files
-		if output.Human() {
-			fmt.Fprintf(cmd.ErrOrStderr(), "Uploading %d file(s)...\n", len(filePaths))
-		}
+		stamp := commandRevision(cmd, taskID)
 		s, err := conn.Dial(roomFlag)
 		if err != nil {
 			conn.Fatal("Error: %v", err)
 		}
 		defer s.Close()
 
-		attachments, err := upload.UploadFiles(filePaths, s.Config.GetProxyURL(), s.Config.WorkspaceID)
-		if err != nil {
-			conn.Fatal("Error uploading files: %v", err)
-		}
-		if output.Human() {
-			output.PrintSuccess("Uploaded %d file(s)", len(attachments))
-		}
+		attachments, stamp := appendTaskFiles(cmd, s, taskID, filePaths, stamp)
 
 		// Update task with attachments (keep existing fields empty)
 		taskData := protocol.EncodeTaskUpdateWithAttachments(s.RoomID, int64(taskID), "", "", 255, 255, 0, attachments)
-		resp := sendMutation(cmd, s, &protocol.Message{
+		resp := sendMutationAt(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateTask,
 			Data:   taskData,
-		})
+		}, stamp)
 		if resp == nil {
 			return
 		}
@@ -493,7 +517,7 @@ var taskAttachCmd = &cobra.Command{
 			output.PrintError("Unexpected response: %d", resp.Opcode)
 		}
 
-		output.Mutation("attached", "task", taskID, fmt.Sprintf("Attached %d file(s) to task #%d", len(attachments), taskID), nil, map[string]any{"attachment_count": len(attachments)})
+		output.Mutation("attached", "task", taskID, fmt.Sprintf("Attached %d file(s) to task #%d", len(filePaths), taskID), nil, map[string]any{"attachment_count": len(filePaths)})
 	},
 }
 
@@ -571,6 +595,9 @@ func fetchTask(s *conn.Session, taskID uint64) (*protocol.Task, error) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("parsing task: %w", err)
+	}
+	if full.ConvID != uint64(s.RoomID) || full.CorrelationID != 0 || full.Task != nil && (full.Task.ID != taskID || full.Task.ConvID != s.RoomID) {
+		return nil, fmt.Errorf("task response mismatch")
 	}
 	return full.Task, nil
 }

@@ -83,6 +83,7 @@ func TestRequestRoleParity(t *testing.T) {
 		}
 		var encodedJS struct {
 			Frames       map[uint16]string
+			Guarded      map[uint16]string
 			GroupedSlice string
 			TaskCreates  [2]string
 		}
@@ -237,6 +238,15 @@ func TestRequestRoleParity(t *testing.T) {
 		}
 		// Semantic oracle for the generated variant, independent of both the wire
 		// bytes and the parser. JSON tuples keep uint64s exact across the process boundary.
+		operationFields := func(inner uint16, guard int64) []any {
+			// Odin returns the entire inner frame. Marshal it as numbers, not base64.
+			packet := wire(inner, expected[inner])
+			values := make([]int, len(packet))
+			for i, octet := range packet {
+				values[i] = int(octet)
+			}
+			return []any{mid, guard, values}
+		}
 		fields := map[uint16][]any{
 			1: {a, c, 1, s}, 2: {[]uint64{a, b}}, 3: {[]uint64{a, b}, c}, 8: {v, false, 0},
 			16: {s, c}, 17: {c}, 18: {a | p.DMConvFlag, c}, 19: {v},
@@ -260,7 +270,7 @@ func TestRequestRoleParity(t *testing.T) {
 			68: {c, a, v, b, true, 0}, 69: {c, a, v, b, 2}, 70: {c, a, v, 1, s}, 71: {c, a, 1, 6, 0, 0, ""},
 			72: {c, a, false, 0, 0, 0, 0}, 73: {c, a, 0, 0, 0, 16, true, 0, ""}, 74: {"status", c},
 			75: {1, a, 0, 0, 0, false}, 76: {c, b, n}, 77: {"get", id, c}, 78: {"list", id, c}, 80: {"task_update", id, other, rev, s, c},
-			81: {mid, 22, 0, a, c},
+			81: operationFields(22, 0),
 		}
 		var codes []int
 		for op := range frames {
@@ -417,6 +427,35 @@ func TestRequestRoleParity(t *testing.T) {
 			case 74, 77, 78, 80:
 				bad[2] = '!' // keep JSON length and correlation unchanged
 			case 81:
+				const marker = uint16(0xffff)
+				for _, inner := range []uint16{21, 22, 23, 31, 32} {
+					body := must(p.EncodeGuardedOperation(inner, frames[inner][2:], mid, v+1))
+					browser := must(hex.DecodeString(encodedJS.Guarded[inner]))
+					want := wire(op, a, b, marker, v+1, inner, expected[inner])
+					if !bytes.Equal(wire(op, body), want) || !bytes.Equal(browser, want) {
+						ht.Fatalf("guarded %d: Go=%x JS=%x want=%x", inner, wire(op, body), browser, want)
+					}
+					values := operationFields(inner, v+1)
+					queue(op, "Go guarded", wire(op, body), values)
+					queue(op, "JS guarded", browser, values)
+				}
+				for _, inner := range []uint16{20, 27, 30, 40, 41, 81} {
+					if _, err := p.EncodeGuardedOperation(inner, frames[inner][2:], mid, v); err == nil {
+						ht.Fatalf("Go accepted guarded opcode %d", inner)
+					}
+					queue(op, fmt.Sprintf("invalid guarded opcode %d", inner), wire(op, mid, marker, v, frames[inner]), nil)
+				}
+				for _, guard := range []int64{0, -1, math.MinInt64} {
+					if _, err := p.EncodeGuardedOperation(22, frames[22][2:], mid, guard); err == nil {
+						ht.Fatalf("Go accepted guard %d", guard)
+					}
+					queue(op, "nonpositive guard", wire(op, mid, marker, guard, frames[22]), nil)
+				}
+				prefix := wire(op, mid, marker, v, byte(0))
+				for size := 19; size <= len(prefix); size++ {
+					queue(op, "truncated guard or opcode", prefix[:size], nil)
+				}
+				queue(op, "zero guarded ID", wire(op, [16]byte{}, marker, v, frames[22]), nil)
 				queue(op, "wrapped create task", wire(op, a, b, frames[20]), nil)
 				queue(op, "nested operation", wire(op, a, b, g), nil)
 				clear(bad[2:18])

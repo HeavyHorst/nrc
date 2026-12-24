@@ -216,6 +216,22 @@ try {
   await page.keyboard.press("Escape");
   await checkResourceActions();
 
+  const attachments = page.locator('[data-attachment-editor]');
+  await page.getByRole("button", { name: "Edit ATTACHMENTS: empty" }).click();
+  await page.getByRole("button", { name: "DIRECT ATTACHMENT", exact: true }).click();
+  const openingTaskRevision = await page.evaluate(() => {
+    const task = roomTasks.get(0n).get(41n);
+    roomTasks.get(0n).set(41n, { ...task, updatedAt: task.updatedAt + 1n });
+    return task.updatedAt;
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await attachments.getByRole("button", { name: "SAVE ATTACHMENTS" }).click();
+    assert.equal(await page.evaluate(() => taskWrites.at(-1).at(-1).ifUpdatedAt), openingTaskRevision);
+    await page.evaluate(() => ackTask("Version conflict"));
+    assert.match(await attachments.textContent(), /Version conflict/);
+  }
+  await attachments.getByRole("button", { name: "CANCEL", exact: true }).click();
+
   await page.evaluate(async () => {
     await NRCInspector.close();
     const state = getNotesPaginationState(0n);
@@ -259,7 +275,6 @@ try {
   await page.locator('[data-resource="attachments"] [data-resource-toggle]').click();
   await page.getByRole("button", { name: "Edit ATTACHMENTS: empty" }).click();
   await page.getByRole("button", { name: "DIRECT ATTACHMENT", exact: true }).click();
-  const attachments = page.locator('[data-attachment-editor]');
   assert.equal(await attachments.locator('input[type="file"]').evaluate(input => input.multiple), false, "picker matches the single-file upload handler");
   await attachments.getByRole("button", { name: "SAVE ATTACHMENTS", exact: true }).click();
   assert.deepEqual(await page.evaluate(() => [attachmentWrites.at(-1)[3], attachmentWrites.at(-1)[7]]), ["# Handover\n\nDocument the verification steps.", []], "attachment save never includes an unsaved content draft");
@@ -282,6 +297,7 @@ try {
   await attachments.getByRole("button", { name: "SAVE ATTACHMENTS", exact: true }).click();
   assert.match(await attachments.textContent(), /NOTE SAVE IN PROGRESS/);
   assert.equal(await page.evaluate(() => attachmentWrites.length), 2, "pending content blocks full attachment writes");
+  const openingNoteRevision = await page.evaluate(() => serverNote.updatedAt);
   await page.evaluate(() => { holdNoteReads = true; });
   await page.evaluate(() => ackNote());
   await page.waitForFunction(() => noteReads.length === 1);
@@ -292,6 +308,14 @@ try {
   await page.waitForFunction(() => document.querySelector('[data-save-state]')?.dataset.saveState === "SAVED");
   await attachments.getByRole("button", { name: "SAVE ATTACHMENTS", exact: true }).click();
   assert.equal(await page.evaluate(() => attachmentWrites.at(-1)[3]), "A content draft\n", "attachment retry reads committed content");
+  assert.equal(await page.evaluate(() => attachmentWrites.at(-1)[6].ifUpdatedAt), openingNoteRevision);
+  await page.evaluate(() => attachmentWrites.at(-1)[6].onError({ message: "Version conflict" }));
+  assert.match(await attachments.textContent(), /Version conflict/);
+  await attachments.getByRole("button", { name: "CANCEL", exact: true }).click();
+  await page.getByRole("button", { name: "Edit ATTACHMENTS: empty" }).click();
+  await page.getByRole("button", { name: "DIRECT ATTACHMENT", exact: true }).click();
+  await attachments.getByRole("button", { name: "SAVE ATTACHMENTS" }).click();
+  assert.equal(await page.evaluate(() => attachmentWrites.at(-1)[6].ifUpdatedAt), openingNoteRevision + 1n);
   await page.evaluate(() => attachmentWrites.at(-1)[6].onSuccess({}));
   await attachments.waitFor({ state: "detached" });
   await page.locator("#noteDetailToggleView").click();

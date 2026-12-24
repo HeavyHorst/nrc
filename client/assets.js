@@ -424,11 +424,13 @@ function sendUpdateAsset(
 
   const packet = window.NRCAssetWire.encodeUpdateAsset(convId, assetId, preview, payloadEncoding, payloadRawLen, payloadBytes, attachments, correlationId);
   const buffer = window.NRCDBRetry.operation(packet, requestOptions);
+  if (!buffer) return;
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
     kind: "update",
     originOpcode: AssetOriginOpcode.Update,
+    guarded: requestOptions?.ifUpdatedAt !== undefined,
     convId: BigInt(convId),
     assetId: BigInt(assetId),
     assetType: assetTypeHint,
@@ -450,11 +452,13 @@ function sendDeleteAsset(convId, assetId, requestOptions = null) {
 
   const packet = window.NRCAssetWire.encodeDeleteAsset(convId, assetId, correlationId);
   const buffer = window.NRCDBRetry.operation(packet, requestOptions);
+  if (!buffer) return;
 
   const opts = normalizeAssetRequestOptions(requestOptions);
   registerPendingAssetRpc(correlationId, {
     kind: "delete",
     originOpcode: AssetOriginOpcode.Delete,
+    guarded: requestOptions?.ifUpdatedAt !== undefined,
     convId: BigInt(convId),
     assetId: BigInt(assetId),
     assetType: null,
@@ -1237,7 +1241,9 @@ function acceptAssetMutation(asset, correlationId, kind) {
   }
   const current = roomAssets.get(convId)?.get(assetId);
   if (current?.updatedAt > asset.updatedAt) {
-    const pending = settlePendingAssetRpc(correlationId, true, { kind, asset: current, correlationId });
+    const pending = settlePendingAssetRpc(correlationId, true, {
+      kind, asset: current, acknowledgedUpdatedAt: asset.updatedAt, correlationId,
+    });
     if (kind === "create" && pending) {
       document.dispatchEvent(new CustomEvent("nrc:asset-created", { detail: { asset: current, correlationId } }));
     }
@@ -1772,7 +1778,8 @@ function sendSetAgendaViaAsset(convId, content, requestOptions = null) {
 
   if (existing) {
     // Update existing agenda asset
-    return sendUpdateAsset(convId, existing.assetId, content, content, AssetType.Agenda, 0, requestOptions);
+    return sendUpdateAsset(convId, existing.assetId, content, content, AssetType.Agenda, 0,
+      { ifUpdatedAt: existing.updatedAt, ...requestOptions });
   } else {
     // Create new agenda asset
     return sendCreateAsset(

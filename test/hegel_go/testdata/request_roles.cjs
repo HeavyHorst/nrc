@@ -75,4 +75,17 @@ const groupedSlice = graph.listSlices(room, n, c,
   {closed:true, sortAt:-v, sliceId:a | (1n << 63n)}, {owner:s, project:'project', group:BigInt(n)}, true);
 const taskCreates = ['', 'project'].map(project => Buffer.from(
   tasks.encodeCreateTask(room, s, 'desc', 1, 0, '', 0n, [], 0, c, project, mid)).toString('hex'));
-process.stdout.write(JSON.stringify({frames:Object.fromEntries(frames), groupedSlice:Buffer.from(groupedSlice).toString('hex'), taskCreates}));
+const packet = code => Uint8Array.from(Buffer.from(frames.get(code), 'hex')).buffer;
+const guarded = {};
+for (const code of [21, 22, 23, 31, 32]) {
+  guarded[code] = Buffer.from(codec.encodeOperation(packet(code), mid, v + 1n)).toString('hex');
+}
+const assert = require('node:assert/strict');
+for (const code of [20, 27, 30, 40, 41, 81]) {
+  const inner = packet(code);
+  assert.throws(() => codec.encodeOperation(inner, mid, v), `guarded opcode ${code}`);
+}
+for (const guard of [0n, -1n, 1n << 63n, 1]) {
+  assert.throws(() => codec.encodeOperation(packet(22), mid, guard), `invalid guard ${guard}`);
+}
+process.stdout.write(JSON.stringify({frames:Object.fromEntries(frames), groupedSlice:Buffer.from(groupedSlice).toString('hex'), taskCreates, guarded}));

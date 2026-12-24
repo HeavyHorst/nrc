@@ -153,7 +153,7 @@ function task(id, status, orderIndex = 0) {
   return {
     id, convId: 0n, title: `Task ${id}`, description: "", status, orderIndex,
     assignee: "", priority: 128, color: 0, externalRef: "", dueAt: 0n,
-    blockedBy: 0n, attachments: [], project: "", createdAt: 0n,
+    blockedBy: 0n, attachments: [], project: "", createdAt: 0n, updatedAt: 17n,
   };
 }
 
@@ -161,7 +161,9 @@ function task(id, status, orderIndex = 0) {
 // flags(1) + order_index(2) + correlation_id(4), mirroring protocol/tasks.odin.
 function readMove(buffer) {
   assert.equal(new DataView(buffer).getUint16(0), 81);
-  const view = new DataView(buffer, 18);
+  assert.equal(new DataView(buffer).getUint16(18), 0xffff);
+  assert.equal(new DataView(buffer).getBigInt64(20), 17n);
+  const view = new DataView(buffer, 28);
   return {
     opcode: view.getUint16(0, false),
     convId: view.getBigUint64(2, false),
@@ -385,6 +387,24 @@ test("choosing a status sends the move the board sends for a drag", () => {
   sameToken.listeners.get("click")({ target: sameToken, preventDefault() {}, stopPropagation() {} });
   harness.pickers[1].config.onSelect({ value: 1, label: "TODO" });
   assert.equal(harness.sent.length, 1, "an unchanged status is not written");
+});
+
+test("a same-status reorder refreshes the missing revision without changing an open control's base", () => {
+  const { window, document, sandbox, sent } = makeHarness();
+  sandbox.CustomEvent = CustomEvent;
+  document.dispatchEvent = () => {};
+  const api = window.NRCTasks, opening = task(7n, 1);
+  api.roomTasks.set(0n, new Map([[7n, opening]]));
+  vm.runInContext("getTaskPageState(0n, ALL_TASK_MASK).loaded = true", sandbox);
+  window.NRCFrames.decodeServerFrame = frame => frame;
+  api.handleTaskMoved({ taskId: 7n, convId: 0n, status: 1, orderIndex: 9, correlationId: 0 });
+  assert.equal(opening.orderIndex, 0);
+  const read = new DataView(sent[0]);
+  assert.equal(read.getUint16(0), 26);
+  api.handleTaskFull({ convId: 0n, success: true, hasTask: true, correlationId: read.getUint32(18),
+    task: { ...opening, orderIndex: 9, updatedAt: 18n } });
+  vm.runInContext("markTaskDoneFromPalette('7')", sandbox);
+  assert.equal(new DataView(sent[1]).getBigInt64(20), 18n);
 });
 
 test("an outside click and Escape close the menu without a move", () => {

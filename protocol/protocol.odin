@@ -182,15 +182,29 @@ operation_replay_opcode :: proc(opcode: Opcode) -> bool {
 }
 
 // The inner frame borrows data. Its normal request parser validates the body.
-parseOperation :: proc(data: []byte) -> (operation_id: [16]byte, inner: []byte, err: ProtocolParseError) {
-	if len(data) < 18 do return {}, nil, .TooShort
-	if len(data) > MAX_PROTOCOL_PAYLOAD_SIZE - 2 do return {}, nil, .ContentLengthExceedsMax
+parseOperation :: proc(data: []byte) -> (operation_id: [16]byte, inner: []byte, if_updated_at: i64, err: ProtocolParseError) {
+	if len(data) < 18 do return {}, nil, 0, .TooShort
+	if len(data) > MAX_PROTOCOL_PAYLOAD_SIZE - 2 do return {}, nil, 0, .ContentLengthExceedsMax
 	copy(operation_id[:], data[:16])
-	if operation_id == ([16]byte{}) do return {}, nil, .InvalidValue
+	if operation_id == ([16]byte{}) do return {}, nil, 0, .InvalidValue
 	inner = data[16:]
+	// A legacy peer rejects this reserved opcode before dispatching the write.
+	marker, _ := endian.get_u16(inner, .Big)
+	if marker == 0xffff {
+		if len(inner) < 12 do return {}, nil, 0, .TooShort
+		stamp, _ := endian.get_u64(inner[2:], .Big)
+		if i64(stamp) <= 0 do return {}, nil, 0, .InvalidValue
+		inner = inner[10:]
+		#partial switch get_opcode(inner) {
+		case .C_UpdateTask, .C_DeleteTask, .C_MoveTask, .C_UpdateAsset, .C_DeleteAsset:
+			return operation_id, inner, i64(stamp), nil
+		case:
+			return {}, nil, 0, .InvalidOpcode
+		}
+	}
 	op := get_opcode(inner)
-	if op != .C_ApplyTransaction && !operation_replay_opcode(op) do return {}, nil, .InvalidOpcode
-	return operation_id, inner, nil
+	if op != .C_ApplyTransaction && !operation_replay_opcode(op) do return {}, nil, 0, .InvalidOpcode
+	return operation_id, inner, 0, nil
 }
 
 serializeOperationReplay :: proc(opcode: Opcode, id: u64, correlation: u32, buf: []byte) -> int {

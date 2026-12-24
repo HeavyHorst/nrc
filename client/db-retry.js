@@ -5,7 +5,16 @@ window.NRCDBRetry = {
   // pending callback, and retries must copy the whole envelope unchanged.
   operation(packet, options) {
     const id = options?.operationId ?? crypto.getRandomValues(new Uint8Array(16));
-    return window.NRCFrames.encodeOperation(packet, id);
+    const revision = options?.ifUpdatedAt;
+    // A form that asked for a guard must not turn a missing revision into
+    // the legacy, unconditional operation.
+    if (Object.hasOwn(options ?? {}, "ifUpdatedAt") && !revision) {
+      const message = "Missing record revision — reload before saving";
+      if (!options.onError) throw new Error(message);
+      options.onError({ message });
+      return null;
+    }
+    return window.NRCFrames.encodeOperation(packet, id, revision);
   },
   create({ getSocket, send, dispatch, decode }) {
     const pending = new Map();
@@ -31,7 +40,11 @@ window.NRCDBRetry = {
       if (pending.size >= 128 || packet.byteLength > 8 * 1024 * 1024 - bytes) return;
       const wire = window.NRCFrames;
       const outer = wire.opcode(new DataView(packet));
-      const requestOpcode = outer === 81 ? wire.opcode(new DataView(packet, 18)) : outer;
+      let requestOpcode = outer;
+      if (outer === 81) {
+        const inner = new DataView(packet, 18);
+        requestOpcode = inner.getUint16(0) === 0xffff ? inner.getUint16(10) : wire.opcode(inner);
+      }
       const entry = { packet: packet.slice(0), requestOpcode, socket: getSocket(), attempts: 0,
         deadline: performance.now() + 2000, retry: null, expiry: null, refusal: null };
       pending.set(id, entry);
@@ -86,7 +99,7 @@ window.NRCDBRetry = {
       }, delay);
       return true;
     }
-    return { track, receive, clear };
+    return { track, receive, clear, remove };
   },
 };
 

@@ -20,22 +20,45 @@ test_operation_envelope :: proc(t: ^testing.T) {
 	buf[1] = 81
 	testing.expect_value(t, get_opcode(buf), .C_Operation)
 	buf[19] = 22
-	_, _, zero := parseOperation(buf[2:20])
+	_, _, _, zero := parseOperation(buf[2:20])
 	testing.expect_value(t, zero, .InvalidValue)
 	buf[17] = 1
-	_, _, short := parseOperation(buf[2:19])
+	_, _, _, short := parseOperation(buf[2:19])
 	testing.expect_value(t, short, .TooShort)
-	_, _, large := parseOperation(buf[2:])
+	_, _, _, large := parseOperation(buf[2:])
 	testing.expect_value(t, large, .ContentLengthExceedsMax)
 	for op in 0 ..= 255 {
 		buf[19] = byte(op)
-		id, inner, err := parseOperation(buf[2:MAX_PROTOCOL_PAYLOAD_SIZE])
+		id, inner, guard, err := parseOperation(buf[2:MAX_PROTOCOL_PAYLOAD_SIZE])
+		testing.expect_value(t, guard, 0)
 		allowed := op >= 21 && op <= 23 || op == 27 || op >= 30 && op <= 32 || op == 40 || op == 41
 		testing.expect_value(t, err == nil, allowed)
 		if allowed {
 			testing.expect_value(t, id[15], 1)
 			testing.expect_value(t, len(inner), MAX_PROTOCOL_PAYLOAD_SIZE - 18)
 			testing.expect_value(t, raw_data(inner), &buf[18])
+		}
+	}
+	endian.put_u16(buf[18:], .Big, 0xffff)
+	buf[29] = 22
+	for n in 20 ..< 30 {
+		_, _, _, err := parseOperation(buf[2:n])
+		testing.expect_value(t, err, .TooShort)
+	}
+	for stamp in ([4]u64{0, u64(max(i64)), 1 << 63, 0x0123456789abcdef}) {
+		endian.put_u64(buf[20:], .Big, stamp)
+		_, _, _, err := parseOperation(buf[2:30])
+		testing.expect_value(t, err == nil, stamp > 0 && stamp <= u64(max(i64)))
+	}
+	for op in 0 ..= 255 {
+		buf[29] = byte(op)
+		id, inner, guard, err := parseOperation(buf[2:MAX_PROTOCOL_PAYLOAD_SIZE])
+		allowed := op >= 21 && op <= 23 || op == 31 || op == 32
+		testing.expect_value(t, err == nil, allowed)
+		if allowed {
+			testing.expect_value(t, id[15], 1)
+			testing.expect_value(t, guard, 0x0123456789abcdef)
+			testing.expect_value(t, raw_data(inner), &buf[28])
 		}
 	}
 	testing.expect(t, serializeOperationReplay(.C_DeleteTask, 1, 2, buf[:15]) < 0)

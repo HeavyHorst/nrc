@@ -17,7 +17,7 @@ from run_mutation_audit import mutate
 def build_cli(work, binary):
     path = work / 'cli/cmd/nrc/root.go'
     source = path.read_text().replace('"fmt"', '"fmt"\n\t"os"', 1)
-    anchor = 'resp, err := s.SendWithOperationID(msg, commandOperationID(cmd))'
+    anchor = 'resp, err = s.SendWithOperationID(msg, id)'
     path.write_text(mutate(source, dict(name='send barrier', old=anchor, new='''if os.Getenv("NRC_TEST_GATE") == "1" {
         fmt.Fprintln(os.Stderr, "ready")
         var b [1]byte
@@ -209,7 +209,7 @@ def main():
                 raise RuntimeError('Expected stale ACK: see client-mutant.log')
             report['client_mutant'] = 'late ACK regressed cache'
             client.write_text(mutate(original, dict(name='resurrection',
-                old='if (reconcileTaskAck(task.convId, task.id, correlationId, Opcode.C_UpdateTask)) return;', new='')))
+                old='if (reconcileTaskAck(task.convId, task.id, correlationId, Opcode.C_UpdateTask, task)) return;', new='')))
             result = subprocess.run(['node', suite / 'mutations.mjs'], env=env, capture_output=True, text=True, timeout=180)
             (output / 'resurrection.log').write_text(result.stdout + result.stderr)
             if result.returncode != 1 or 'AssertionError [ERR_ASSERTION]: late ACK resurrected deleted task' not in result.stderr:

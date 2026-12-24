@@ -19,7 +19,7 @@ function harness() {
   const packet = new ArrayBuffer(16);
   new DataView(packet).setUint16(0, 21);
   retry.track(packet, 7);
-  return { retry, packet, sent, dispatched, timers,
+  return { retry, packet, sent, dispatched, timers, operation: window.NRCDBRetry.operation,
     disconnect() { socket = { readyState: 1 }; },
     refusal(code = "db_connection_overloaded", originOpcode = 21, correlationId = 7) {
       response = { errorMsg: code, originOpcode, correlationId };
@@ -82,6 +82,23 @@ test("CreateTask keeps the operation ID on refusal and explicit repeat, not a se
   assert.deepEqual(id(packets[1]), id(packets[0]));
   assert.equal(create(), 9);
   assert.deepEqual(id(packets[2]), new Uint8Array(16).fill(2));
+});
+
+test("a version guard survives refusal and cannot silently become an unconditional write", () => {
+  for (const opcode of [21, 23, 31]) {
+    const h = harness(), operationId = new Uint8Array(16).fill(9);
+    new DataView(h.packet).setUint16(0, opcode);
+    const wrapped = h.operation(h.packet, { operationId, ifUpdatedAt: 1234567890123456789n });
+    assert.equal(new DataView(wrapped).getBigInt64(20), 1234567890123456789n);
+    h.retry.track(wrapped, 7);
+    assert.equal(h.refusal(undefined, opcode), true);
+    h.advance(50);
+    assert.deepEqual(h.sent, [wrapped]);
+    assert.equal(h.refusal("Version conflict", opcode), false);
+    assert.equal(h.timers.size, 0);
+    assert.throws(() => h.operation(h.packet, { operationId, ifUpdatedAt: undefined }), /revision/);
+    assert.equal(new DataView(h.operation(h.packet, { operationId })).getUint16(18), opcode);
+  }
 });
 
 test("wrapped writes retry identical bytes by inner opcode and stop on replay or transaction result", () => {

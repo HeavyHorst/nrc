@@ -42,8 +42,9 @@ exercise :: proc(input: []byte) -> pr.ProtocolParseError {
 	attachments: [pr.MAX_ATTACHMENTS_PER_TASK]pr.Attachment
 	#partial switch pr.get_opcode(input) {
 	case .C_Operation:
-		_, inner, err := pr.parseOperation(data)
+		_, inner, if_updated_at, err := pr.parseOperation(data)
 		if err != nil do return err
+		assert(if_updated_at >= 0)
 		check_bytes(input, inner)
 		return exercise(inner)
 	case .C_ListIncidents:

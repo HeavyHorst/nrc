@@ -48,7 +48,8 @@ try {
       const sent = await page.evaluate(() => __sends.at(-1));
       // C_UpdateTask: opcode, conv_id, task_id, empty title, description length.
       assert.deepEqual(sent.slice(0, 2), [0, 81]);
-      const bytes = Uint8Array.from(sent.slice(18));
+      assert.equal(new DataView(Uint8Array.from(sent).buffer).getBigInt64(20), 1n);
+      const bytes = Uint8Array.from(sent.slice(28));
       assert.equal(new DataView(bytes.buffer).getUint16(0), 21);
       assert.equal(new DataView(bytes.buffer).getUint16(20), size);
       assert.equal(new TextDecoder().decode(bytes.slice(22, 22 + size)), description);
@@ -82,6 +83,26 @@ try {
       }
     }
   }
+  // A checkbox conflict leaves the checked Markdown in the editor, still
+  // guarded against the revision displayed before the peer's broadcast.
+  await page.evaluate(() => {
+    const task = { ...roomTasks.get(0n).get(469n), description: "- [ ] original", updatedAt: 10n };
+    roomTasks.get(0n).set(task.id, task);
+    showTaskDetailPanel(task);
+    document.querySelector(".task-detail-doc-body input[data-nrc-markdown-checkbox]").click();
+    const bytes = Uint8Array.from(__sends.findLast(bytes => bytes[1] === 81));
+    const correlationId = new DataView(bytes.buffer).getUint32(bytes.length - 6);
+    const decode = NRCFrames.decodeServerFrame;
+    NRCFrames.decodeServerFrame = () => ({ task: { ...task, updatedAt: 11n, description: "peer" }, correlationId: 0 });
+    try { NRCTasks.handleTaskUpdated(new DataView(new ArrayBuffer(0))); }
+    finally { NRCFrames.decodeServerFrame = decode; }
+    if (!handleTaskErrorResponse(21, correlationId, "Version conflict")) throw Error(`No checkbox RPC ${correlationId}`);
+    if (!document.getElementById("taskDetailDesc")) throw Error(`Missing editor ${selectedTaskId} ${descriptionFocusMode}`);
+  });
+  assert.equal(await editor.inputValue(), "- [x] original");
+  assert.equal(await page.evaluate(() => taskDetailDirty), true);
+  await page.locator("#taskDetailSave").click();
+  assert.equal(await page.evaluate(() => new DataView(Uint8Array.from(__sends.at(-1)).buffer).getBigInt64(20)), 10n);
   assert.deepEqual(errors, []);
   console.log("PASS: task descriptions accept 2049/4096 UTF-8 bytes, reject 4097, and preserve request bytes");
 } finally {

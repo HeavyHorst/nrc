@@ -323,6 +323,7 @@
   }
 
   function openAttachments(spec) {
+    const opening = { ...spec.current() };
     let pending = false;
     const modal = window.NRCModal.create({ title: "ATTACHMENTS", closeButton: true });
     modal.root.dataset.attachmentEditor = "true";
@@ -347,7 +348,7 @@
       body.querySelector(".task-detail-attachments-list").inert = true;
       state.textContent = "SAVING";
       try {
-        await spec.save(draft.uploaded);
+        await spec.save(draft.uploaded, opening);
         modal.close();
       } catch (error) {
         state.textContent = error.message || "SAVE FAILED";
@@ -356,7 +357,7 @@
         body.querySelector(".task-detail-attachments-list").inert = false;
       } finally { pending = false; }
     };
-    initAttachmentsForTask(spec.current());
+    initAttachmentsForTask(opening);
     body.querySelector("input").onchange = handleAttachmentFileSelect;
     modal.show();
   }

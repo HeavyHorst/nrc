@@ -52,8 +52,27 @@ const operationIDHelp = "32 hex digits (not all zero); reuse only for an identic
 
 // sendMutation returns nil when the command has already printed its receipt.
 func sendMutation(cmd *cobra.Command, s *conn.Session, msg *protocol.Message) *protocol.Message {
-	resp, err := s.SendWithOperationID(msg, commandOperationID(cmd))
+	return sendMutationAt(cmd, s, msg, nil)
+}
+
+func sendMutationAt(cmd *cobra.Command, s *conn.Session, msg *protocol.Message, stamp *int64) *protocol.Message {
+	id := commandOperationID(cmd)
+	var resp *protocol.Message
+	var err error
+	if stamp == nil {
+		resp, err = s.SendWithOperationID(msg, id)
+	} else {
+		resp, err = s.SendGuardedOperation(msg, id, *stamp)
+	}
 	if err != nil {
+		// A new invocation would rebuild these writes from a different snapshot
+		// or upload new files. Only a byte-identical retry can recover a receipt.
+		if stamp != nil && (msg.Opcode == protocol.C_UpdateTask || cmd.Parent().Name() == "note") {
+			failure := conn.Classify(err)
+			if failure.Code == "connection_failed" || failure.Code == "unexpected_response" {
+				output.Error(failure.Code, fmt.Sprintf("Write unconfirmed. Inspect the record and attachments before retrying: %v", err), false)
+			}
+		}
 		conn.Fatal("Error: %v", err)
 	}
 	if reportReplay(resp, cmd.Parent().Name()) {
@@ -127,8 +146,9 @@ func init() {
 	rootCmd.PersistentFlags().String("fields", "", "Comma-separated resource fields to select")
 	rootCmd.AddCommand(versionCmd, capabilitiesCmd)
 	batchApplyCmd.Flags().String("operation-id", "", operationIDHelp+" (--atomic only)")
-	for _, command := range []*cobra.Command{taskUpdateCmd, taskDeleteCmd, assetUpdateCmd, assetDeleteCmd} {
-		command.Flags().String("if-updated-at", "", "Require this exact updated_at (positive decimal int64); incompatible with --attach")
+	assetUpdateCmd.Flags().Bool("replace", false, "With --if-updated-at, replace instead of patching; clears attachments and any omitted payload")
+	for _, command := range []*cobra.Command{taskUpdateCmd, taskMoveCmd, taskAttachCmd, taskDeleteCmd, assetUpdateCmd, assetDeleteCmd} {
+		command.Flags().String("if-updated-at", "", "Require this exact updated_at (positive decimal int64)")
 	}
 	for _, command := range []*cobra.Command{
 		taskCreateCmd, taskUpdateCmd, taskMoveCmd, taskDeleteCmd, taskAttachCmd,

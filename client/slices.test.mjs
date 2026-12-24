@@ -301,15 +301,18 @@ test("a wide viewport keeps register and record side by side", () => {
 function deletableSlices({ confirmed = true, members = 1 } = {}) {
   const deleted = [];
   const dialogs = [];
+  const asset = { assetId: 5n, updatedAt: 32n };
   const slices = loadSlices({
     window: {
       NRCDialog: {
         confirm: (message, options) => {
           dialogs.push({ message, options });
+          asset.updatedAt++;
           return Promise.resolve(confirmed);
         },
       },
       NRCAssets: {
+        roomAssets: new Map([[0n, new Map([[5n, asset]])]]),
         sendDeleteAsset: (convId, assetId, requestOptions) => {
           deleted.push({ convId, assetId, requestOptions });
           requestOptions?.onSuccess?.();
@@ -337,7 +340,26 @@ test("deleting a slice names what it releases before anything is sent", async ()
   assert.equal(deleted.length, 1, "one delete is sent");
   assert.equal(deleted[0].convId, 0n, "a slice lives in the workspace scope");
   assert.equal(deleted[0].assetId, 5n);
+  assert.equal(deleted[0].requestOptions.ifUpdatedAt, 32n);
   assert.equal(slices.getState().selected, null, "the deleted record closes");
+});
+
+test("dissolving a group keeps the revision from before confirmation", async () => {
+  let click, sent;
+  const view = { dataset: {}, querySelector: () => null, addEventListener(type, fn) { if (type === "click") click = fn; } };
+  const group = { assetType: 20, assetId: 4n, convId: 0n, preview: "Group", updatedAt: 12n };
+  const slices = loadSlices({
+    document: { getElementById: id => id === "sliceView" ? view : null, addEventListener() {}, querySelectorAll: () => [] },
+    window: {
+      NRCDialog: { confirm: async () => { group.updatedAt++; return true; } },
+      NRCAssets: { sendDeleteAsset(...args) { sent = args; return 1; } },
+    },
+  });
+  slices.onAssetChanged(group, "mutation", 0);
+  click({ target: { closest: selector => selector === "[data-slice-action]" ? { dataset: { sliceAction: "dissolve-group", groupId: "4" } } : null } });
+  await settleMicrotasks();
+  assert.equal(sent[1], 4n);
+  assert.equal(sent[2].ifUpdatedAt, 12n);
 });
 
 test("a declined delete sends nothing and keeps the record", async () => {
@@ -1047,8 +1069,9 @@ test("a selection change asks before it discards unsaved record edits", async ()
 // have to survive it — and a field the reader has not touched still follows the
 // record, so an update from elsewhere stays visible.
 test("a refresh keeps text the record's fields hold unsaved", async () => {
+  const revisions = [];
   const roomAssets = new Map([[0n, new Map([
-    [5n, { assetId: 5n, assetType: 11, preview: JSON.stringify({ version: 1, name: "Alpha", owner: "rene", outcome: "Ship the register." }) }],
+    [5n, { assetId: 5n, assetType: 11, updatedAt: 42n, preview: JSON.stringify({ version: 1, name: "Alpha", owner: "rene", outcome: "Ship the register." }) }],
   ])]]);
   // The fake fields follow what a render painted, and the text put into them by
   // the reader is what a re-render would replace.
@@ -1087,6 +1110,12 @@ test("a refresh keeps text the record's fields hold unsaved", async () => {
       NRCAssets: {
         generateCorrelationId: () => 7,
         roomAssets,
+        sendUpdateAsset(...args) {
+          const options = args.at(-1);
+          revisions.push(options.ifUpdatedAt);
+          options.onError({ message: "Version conflict" });
+          return 1;
+        },
         requestAsset: (convId, assetId, { onSuccess } = {}) => {
           onSuccess?.({ asset: roomAssets.get(0n).get(assetId) });
           return 1;
@@ -1117,6 +1146,7 @@ test("a refresh keeps text the record's fields hold unsaved", async () => {
   // reader is still typing in does not lose its text.
   const asset = roomAssets.get(0n).get(5n);
   asset.convId = 0n;
+  asset.updatedAt = 43n;
   asset.preview = JSON.stringify({ version: 1, name: "Renamed", owner: "anke", outcome: "Remote." });
   slices.onAssetChanged(asset, "mutation", 0);
   assert.equal(slices.getState().selected, 5n, "the broadcast keeps the selected ID before the listing refresh");
@@ -1132,6 +1162,10 @@ test("a refresh keeps text the record's fields hold unsaved", async () => {
     { owner: "anke", outcome: "Typed but unsaved." },
     "a remote change shows where the reader has not typed",
   );
+  slices.saveRecord();
+  slices.closeSlice(slices.selectedSlice());
+  assert.deepEqual(revisions, [42n, 42n]);
+  assert.equal(fields.sliceOutcome.value, "Typed but unsaved.");
   asset.preview = JSON.stringify({ version: 1, name: "Renamed again", owner: "anke", outcome: "Remote." });
   slices.requestList({ force: true });
   slices.handleSliceList(encodeSliceList({ slices: [

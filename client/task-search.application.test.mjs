@@ -467,12 +467,14 @@ test("server priority pages remain draggable and use query neighbors, not unrela
   rows[1].getBoundingClientRect = () => ({ top: 0, height: 20 });
   sandbox.__sourceRow = rows[0]; sandbox.__targetRow = rows[1];
   vm.runInContext(`
-    sendUpdateTask = (...args) => { window.__update = args; };
-    draggedRow = { element: __sourceRow, taskId: 1n, convId: 0n };
+    sendUpdateTask = (...args) => { window.__update = args; return 1; };
+    draggedRow = { element: __sourceRow, taskId: 1n, convId: 0n, updatedAt: 8n };
     handleRowDrop({ preventDefault() {}, currentTarget: __targetRow, clientY: 25 });
     draggedRow = null;
   `, sandbox);
-  assert.deepEqual(Array.from(window.__update), [0n, 1n, "", "", 255, "", 150, 255, "", 0n, 0n, null, ""]);
+  assert.deepEqual(Array.from(window.__update).slice(0, -1), [0n, 1n, "", "", 255, "", 150, 255, "", 0n, 0n, null, ""]);
+  assert.equal(window.__update.at(-1).ifUpdatedAt, 8n);
+  assert.equal(tasks[0].priority, 240, "a pending drop does not change the cache");
   assert.equal(vm.runInContext('calculateListPriority([{priority: 250}], 0, true)', sandbox), 254);
   assert.equal(vm.runInContext('calculateListPriority([{priority: 255}, {priority: 255}], 1, true)', sandbox), 254);
   window.__TaskViewState.sortDirection = "asc";
