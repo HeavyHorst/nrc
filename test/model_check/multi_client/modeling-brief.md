@@ -67,3 +67,15 @@ Check the document, history and receipt at the cut and after publication.
 Let B edit before, after or concurrently with A's explicit retry. A changed
 payload under the same key must fail. If the first packet never arrived,
 the retry is a new write and can replace B's edit.
+
+## Which version does the note editor protect?
+
+Two browsers read one note. If both patch that version, only the first
+commit should change the note. Retry the stale patch, then read the winner
+and submit an explicit merge under a fresh ID. Replay the original winning
+operation and check that the merge survives.
+
+At the editor, distinguish a peer changing the title from a peer changing
+the text or its format. The former should survive a local save. The latter
+should stop the save and leave the draft available for comparison. Also
+let the peer commit after the editor has already encoded its patch.

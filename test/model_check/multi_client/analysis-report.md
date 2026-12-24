@@ -209,3 +209,30 @@ and the merged callback at delivery. The race starts both sends without
 a barrier inside SQLite. The model covers one document, two browsers, one
 successful group commit for the accepted first attempt and one explicit
 retry. It excludes crashes, failed commits and retries before publication.
+
+## Optimistic note updates
+
+`writeNote` reads the current note before sending a patch. Before the fix,
+this read could silently give an old draft a new version. In two Chromium
+contexts, saving `Local draft` replaced `Peer text` and reported `SAVED`.
+Changing just the format on the peer also let the draft reset it to Markdown.
+The editor now compares the original text and format with the preflight
+read, while taking the latest title, tags and project from that read.
+
+`optimistic.mjs` drives the editor and separately submits two transaction
+patches with the same `updatedAt`. It forces both orders and also starts
+both calls without ordering them. In the late editor case it holds A's
+encoded write until B's update reaches A. `sqlite_transaction_prepare_records`
+rejects the old guard in that window. The batch rolls back before recording
+a receipt. `sqlite_execute_operation` checks for a receipt before validating
+the version, so repeating the winning operation after an explicit merge
+returns the original ID without publishing another change.
+
+`Optimistic.tla` ranks the observed SQLite timestamps. The matcher checks
+exact 64-bit guards, transaction IDs, result bytes, history, subscriber
+updates and final reads before projecting them to ranks. One model step
+represents one serialized patch. The race does not require overlapping
+SQLite calls. The client mutant removes the body comparison in a temporary
+checkout and must reproduce the original overwrite. These checks cover
+the note content editor and guarded AssetPatch requests, not unguarded
+UpdateAsset calls or automatic text merging.

@@ -26,8 +26,7 @@ let noteMessagesController = null;
 // note body keeps the panel.
 let noteResourceOpen = {};
 let pendingNoteCommentFocusAssetId = null;
-let noteEditOriginalPreview = "";
-let noteEditOriginalPayload = "";
+let noteEditBase = null;
 // Dirty-state tracking for the note edit panel: true once any field is
 // modified. Closing/switching while dirty prompts a discard confirmation.
 let noteDetailDirty = false;
@@ -2428,8 +2427,7 @@ function showNoteEditPanel(note) {
   currentDetailNote = note;
   noteEditMode = true;
   notePreviewMode = false;
-  noteEditOriginalPreview = note.preview;
-  noteEditOriginalPayload = note.payload || "";
+  noteEditBase = { payload: note.payload || "", format };
   setNoteDetailDirty(false);
 
   const agendaPanel = document.querySelector(".agenda-panel");
@@ -2635,15 +2633,33 @@ function saveNoteFromPanel() {
     return;
   }
   const generation = ++noteDetailSaveGeneration;
+  const base = noteEditBase;
+  const changed = current => current.payload !== base.payload || parseNotePreview(current.preview).format !== base.format;
+  const conflict = "Note content changed. Copy your draft, then reopen the note to compare changes.";
   window.NRCDetailUI.setSaveState("SAVING", document);
-  writeNote(editingNote, (current, callbacks) => window.NRCTransactions.sendAssetMetadataPatch(
-    current, patchNotePreview(current.preview, { teaser: generateTeaser(content, format), format }), content, callbacks,
-  )).then(saved => {
+  writeNote(editingNote, (current, callbacks) => {
+    // Rebase metadata only. The transaction guard covers writes after this read.
+    if (changed(current)) throw new Error(conflict);
+    return window.NRCTransactions.sendAssetMetadataPatch(
+      current, patchNotePreview(current.preview, { teaser: generateTeaser(content, format), format }), content, {
+        onSuccess(detail) {
+          // The commit is confirmed even if the following refresh fails.
+          base.payload = content;
+          base.format = format;
+          callbacks.onSuccess(detail);
+        },
+        onError(detail) {
+          const latest = getCanonicalNote(editingNote);
+          callbacks.onError(detail?.failedOperation === 0 && latest.payload != null && changed(latest)
+            ? { message: conflict } : detail);
+        },
+      },
+    );
+  }).then(saved => {
+    if (changed(saved)) throw new Error(conflict);
     if (generation !== noteDetailSaveGeneration || currentDetailNote?.assetId !== editingNote.assetId || currentDetailNote?.convId !== editingNote.convId) return;
     setNoteDetailDirty(false);
     window.NRCDetailUI.setSaveState("SAVED", document);
-    noteEditOriginalPreview = saved.preview;
-    noteEditOriginalPayload = content;
   }).catch(error => {
     if (generation !== noteDetailSaveGeneration || currentDetailNote?.assetId !== editingNote.assetId || currentDetailNote?.convId !== editingNote.convId) return;
     noteDetailDirty = true;
@@ -2885,7 +2901,10 @@ function handleNoteChanged(asset, eventType, previousAsset = null) {
     // live content textarea (which may contain an unsaved draft).
     currentDetailNote = asset;
     const metadata = document.querySelector(".note-inline-metadata");
-    if (metadata) metadata.innerHTML = noteFieldControl(asset, "project") + noteFieldControl(asset, "tags");
+    if (metadata) {
+      for (const field of metadata.querySelectorAll(":scope > nrc-inline-field")) field.remove();
+      metadata.insertAdjacentHTML("afterbegin", noteFieldControl(asset, "project") + noteFieldControl(asset, "tags"));
+    }
     const title = document.querySelector(".note-preview-title");
     if (title) title.innerHTML = `<span class="note-preview-title-text">${escapeHtml(parseNotePreview(asset.preview).title)}</span>${noteFieldControl(asset, "title", { label: "", rename: true })}`;
   }

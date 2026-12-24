@@ -1,0 +1,203 @@
+"""Replay two writers editing the same note against the SQLite version guard."""
+import argparse
+from contextlib import chdir
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+from browser_fixture import local_server
+from campaign_report import campaign_report
+from model_hunts import bfs
+from run_browser_recovery import CFG, ROOT, vector
+from run_mutation_audit import mutate
+
+
+def require(ok, field):
+    if not ok:
+        raise ValueError(field)
+
+
+def receipt(packet, asset):
+    wire = bytes(packet['bytes'])
+    cid = packet['cid'].to_bytes(4, 'big')
+    require(wire[:2] == b'\x00Q' and any(wire[2:18]) and wire[18:24] == bytes([0,27,1,0,0,1]) and
+            wire[24:28] == cid and wire[28] == 4 and int.from_bytes(wire[46:54], 'big') == asset and
+            int.from_bytes(wire[54:62], 'big') == int(packet['guard']) > 0, 'guarded asset patch')
+    result = bytes([0,137,1,0])+cid+bytes([255,255,0,1,4,0])+asset.to_bytes(8, 'big')
+    return dict(op=wire[2:18].hex().upper(), result=result.hex().upper())
+
+
+def response(packet, saved, success):
+    if success:
+        return list(bytes.fromhex(saved['result']))
+    return list(bytes([0,137,1,1])+packet['cid'].to_bytes(4,'big')+bytes(4))
+
+
+def history(asset, *actors):
+    return [['asset',str(asset),'created','writer1']]+[
+        ['asset',str(asset),'updated',f'writer{i}'] for i in actors]
+
+
+def editor(row):
+    mode = 1 if row['mode']=='delayed' else ['body','format','metadata','late'].index(row['mode'])+1
+    seed, peer, db, result = (row[k] for k in ('seed','peer','db','result'))
+    asset = seed['id']
+    require(peer['id'] == db['id'] == asset and peer['history'] == history(asset,2) and
+            len(peer['receipts']) == 1 and int(peer['stamp']) > int(seed['stamp']), 'peer commit')
+    patch, = row['peerPackets']['patches']
+    saved = receipt(patch,asset)
+    require(patch['guard']==seed['stamp'] and peer['receipts']==[saved] and
+            row['peerPackets']['results']==[response(patch,saved,True)], 'peer operation')
+    require(peer['fields']==[['preview','payload'] if mode in (1,4) else ['preview']], 'peer fields')
+    for state in (peer,db):
+        preview = state['preview']
+        require(preview['title']=='Peer title' and preview['project']=='Research' and
+                preview['tags']==['shared'] and preview['format'] in ('markdown','html'), 'peer metadata')
+    require(result['draft'] == 'Local draft' and result['format'] == ('html' if mode==3 else 'markdown'), 'draft')
+    sent = 0
+    if result['patches']:
+        packet, = result['patches']
+        sent = [seed['stamp'],peer['stamp']].index(packet['guard'])+1
+        expected = receipt(packet,asset)
+        require(result['results']==[response(packet,expected,db!=peer)], 'editor result')
+    else:
+        require(not result['results'], 'unsolicited result')
+    if result['status']=='FAILED':
+        require(result.get('toast')=='Note content changed. Copy your draft, then reopen the note to compare changes.', 'conflict notice')
+    if db != peer:
+        require(sent and db['history'] == history(asset,2,1) and int(db['stamp']) > int(peer['stamp']) and
+                db['fields']==peer['fields']+[['preview','payload']] and
+                db['receipts'] == sorted(peer['receipts']+[expected],key=lambda r:r['op']), 'editor commit')
+    body = ['Original','Peer text','Local draft']
+    return [[1,mode,body.index(peer['body']),int(peer['preview']['format']=='html')],
+            [2,sent,['FAILED','SAVED'].index(result['status']),int(result['dirty'])],
+            [len(db['history']),body.index(db['body']),int(db['preview']['format']=='html'),int(db!=peer),1,0]]
+
+
+def competition(row):
+    seed, first, merged, db = (row[k] for k in ('seed','first','merged','db'))
+    asset = seed['id']
+    replies = row['replies']
+    w = ['Draft 1','Draft 2'].index(first['body'])
+    require(row['order'] in ('race',['first','second'][w]), 'forced order')
+    require(first == row['refused'] and merged == db and int(seed['stamp']) < int(first['stamp']) < int(db['stamp']),
+            'stale retry or receipt replay changed SQLite')
+    require(first['history'] == history(asset,w+1) and merged['history'] == history(asset,w+1,2-w) and
+            first['id'] == merged['id'] == asset and first['preview'] == seed['preview'] == merged['preview'], 'history')
+    require(first['fields']==[['payload']] and merged['fields']==[['payload']]*2, 'patch fields')
+    require(len(row['clients'])==2 and len(replies)==5 and len(row['streams'])==4, 'schedule length')
+    receipts = []
+    for i, client in enumerate(row['clients']):
+        require(client['cid'] and client['frames']==[[client['cid'],asset,db['stamp'],db['body']]], 'final GET frame')
+        require(client['stamp'] == db['stamp'] and client['body'] == db['body'], 'final read')
+        event = merged if i == w else first
+        require(client['events'] == [[asset,event['stamp'],event['body'],0]], 'subscriber stream')
+        require([stream[i] for stream in row['streams']] ==
+                ([[],[]] if i==w else [])+[client['events']]*(2 if i==w else 4), 'publication order')
+        packets = client['patches']
+        slots = [i,4] if i == w else [i,2,3]
+        require(len({p['cid'] for p in packets}) == len(slots), 'correlation reuse')
+        for p, slot, raw in zip(packets,slots,client['results'],strict=True):
+            saved = receipt(p,asset)
+            require(saved['op'] == f'{3 if slot==3 else i+1:02X}'*16 and
+                    p['guard'] == (first if slot==3 else seed)['stamp'], 'operation identity')
+            cid = p['cid']
+            success = slot in (w,3,4)
+            require(raw==response(p,saved,success) and replies[slot]==(
+                [cid,1,asset] if success else [cid,0,0,'Transaction rejected at operation 0']), 'result')
+            if slot in (w,3):
+                receipts.append(saved)
+        a,b = [bytes(p['bytes']) for p in packets[:2]]
+        require(a[:24]+a[28:] == b[:24]+b[28:], 'retry payload')
+    receipts.sort(key=lambda r:r['op'])
+    require(first['receipts'] == receipts[:1] and db['receipts'] == receipts, 'receipt identity')
+    versions = ['Original','Draft 1','Draft 2','Draft 1 + merged','Draft 2 + merged']
+    def event(n, slot, state):
+        return [n,replies[slot][1],len(state['history']),versions.index(state['body'])]
+    return [[3,w+1,replies[w][1]],event(4,1-w,first),event(5,2,row['refused']),event(6,3,merged),event(7,4,db),
+            [len(db['history']),versions.index(db['body']),0,int(w==0),int(w==1),1]]
+
+
+def check(runner, spec, output, report):
+    rows = json.loads((output/'baseline.json').read_text())
+    require([r.get('mode',r.get('order')) for r in rows] ==
+            ['body','format','metadata','late','first','second','race','delayed','typing','refresh','afterAck'], 'schedules')
+    rows, controls = rows[:-3], rows[-3:]
+    report['editor_controls'] = {r['mode']:r['state'] for r in controls}
+    for control in controls:
+        first, db = control['first'], control['db']
+        writer = 2 if control['mode']=='afterAck' else 1
+        require(first['history']==history(first['id'],1) and db['history']==history(first['id'],1,writer) and
+                len(first['receipts'])==1 and len(db['receipts'])==2 and first['receipts'][0] in db['receipts'] and
+                int(first['stamp'])<int(db['stamp']), 'second save')
+    for row in rows:
+        seed = row['seed']
+        require(seed['body']=='Original' and seed['preview']=={'title':'Plan','format':'markdown'} and
+                seed['history']==history(seed['id']) and not seed['receipts'], 'initial note')
+    logs = [editor(r) if 'mode' in r else competition(r) for r in rows]
+    trace = spec/'OptimisticTrace.tla'
+
+    def replay(name, cases, reject=False):
+        values = ',\n'.join('<<'+','.join(map(vector,log))+'>>' for log in cases)
+        trace.write_text(rf'''---- MODULE OptimisticTrace ----
+EXTENDS Optimistic
+VARIABLE i,j
+Log == <<{values}>>
+Start == Init /\ i=1 /\ j=1
+Match == Done /\ j=Len(Log[i]) /\ Final=Log[i][j]
+Step == \/ Action /\ UNCHANGED i /\ j<Len(Log[i]) /\ Observation'=Log[i][j] /\ j'=j+1
+        \/ Match /\ i<Len(Log) /\ s'=Initial /\ i'=i+1 /\ j'=1
+        \/ UNCHANGED <<s,i,j>>
+Missing == ~(i=Len(Log) /\ Match)
+====
+''')
+        (output/(name+'.tla')).write_text(trace.read_text())
+        return bfs(runner,trace,'INIT Start\nNEXT Step\nINVARIANT Missing\n',output,name,None if reject else 'Missing')
+
+    report['histories'] = len(logs)
+    report['replay'] = replay('optimistic',logs)
+    bad, = json.loads((output/'mutant.json').read_text())
+    wrong = editor(bad)
+    require(wrong == [logs[0][0],[2,2,1,0],[3,2,0,1,1,0]], 'expected stale draft overwrite')
+    report['client_mutant'] = replay('overwrite',[wrong],True)
+    report['negative'] = {}
+    for name,case,step,col in [('draft',0,1,3),('format',1,2,2),('saved',2,1,2),('late',3,1,2),
+                               ('stale',4,1,1),('retry',5,2,1),('receipt',6,-1,-1),('replay',5,4,1)]:
+        wrong = [v.copy() for v in logs[case]]
+        wrong[step][col] ^= 1
+        report['negative'][name] = replay(name,[wrong],True)
+    model = spec/'Optimistic.tla'
+    report['search'] = bfs(runner,model,CFG+'INVARIANTS Draft Metadata Single Idempotent\n',output,'search')
+    for inv in ('NoLate','NoMerge','NoReplay'):
+        report[inv] = bfs(runner,model,CFG+f'INVARIANT {inv}\n',output,inv,inv)
+    source = model.read_text()
+    report['mutants'] = {}
+    for inv,old,new in [('Draft','s.body=0','TRUE'),('Metadata','ELSE s.rev','ELSE 1'),
+                        ('Single','guard=v.rev','TRUE'),('Idempotent',r'key \in v.receipts','FALSE')]:
+        model.write_text(mutate(source,dict(name=inv,old=old,new=new)))
+        report['mutants'][inv] = bfs(runner,model,CFG+f'INVARIANT {inv}\n',output,inv,inv)
+    model.write_text(source)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output',type=Path,required=True)
+    with campaign_report(ROOT,'optimistic',parser.parse_args()) as (work,output,report), chdir(work):
+        suite = work/'test/model_check/multi_client'
+        runner = subprocess.check_output(['bash','test/fetch_specular_lite.sh'],text=True).strip()
+        (work/'node_modules').symlink_to(ROOT/'node_modules',target_is_directory=True)
+        with tempfile.TemporaryDirectory() as tmp, local_server(tmp,output/'fixture.log') as (_,env):
+            for name in ('baseline','mutant'):
+                if name == 'mutant':
+                    path = work/'client/notes.js'
+                    path.write_text(mutate(path.read_text(),dict(name=name,old='current.payload !== base.payload',new='false')))
+                    env['NRC_MUTANT'] = name
+                env['NRC_BROWSER_TRACE'] = str(output/(name+'.json'))
+                subprocess.run(['node',suite/'cascade.mjs','optimistic'],env=env,check=True,timeout=120)
+        check(runner,suite/'spec',output,report)
+        report['status']='passed'
+
+
+if __name__ == '__main__':
+    main()

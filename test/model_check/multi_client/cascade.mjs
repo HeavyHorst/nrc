@@ -222,7 +222,14 @@ async function run(mode, cut = 0) {
   return row;
 }
 
-if (process.argv[2] === 'boundary') {
+if (process.argv[2] === 'optimistic') {
+  try {
+    const { optimistic } = await import('./optimistic.mjs');
+    const rows = await optimistic(open,mutant);
+    assert.deepEqual(errors,[]);
+    await writeFile(trace,JSON.stringify(rows)+'\n');
+  } finally { await browser.close(); }
+} else if (process.argv[2] === 'boundary') {
   try {
     const { boundaries } = await import('./boundary.mjs');
     const rows = await boundaries(open,mutant);
