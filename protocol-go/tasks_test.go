@@ -169,7 +169,10 @@ func TestEncodeTaskUpdateWireFormat(t *testing.T) {
 	if priority != 5 {
 		t.Errorf("priority = %d, want 5", priority)
 	}
-	// color(1) + ext_ref_len(2)
+	// The short encoder exposes no color argument. Zero clears an existing color.
+	if data[off] != 255 {
+		t.Errorf("update color = %d, want no change (255)", data[off])
+	}
 	off += 1 + 2
 
 	// due_at(8)

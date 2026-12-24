@@ -88,3 +88,12 @@ and also launch the processes together. Exactly one write should commit.
 Repeat the loser alone and after a task creation in an atomic batch. Neither
 attempt should change the database. If the target survived, delete its new
 revision. Replay the winner and check that the record stays absent.
+
+## Which unversioned writes overwrite unrelated edits?
+
+Hold a browser packet before transmission. Commit a CLI operation on the
+same record, then release the packet. Reverse the order as a control.
+A title update should leave color alone. A priority drop should leave the
+title alone. Distinguish those accidental writes from two commands that
+both specify the same field. What happens when a full Document replacement
+follows a preview patch, or when an edit crosses a delete?

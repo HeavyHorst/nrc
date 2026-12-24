@@ -472,7 +472,11 @@ test("server priority pages remain draggable and use query neighbors, not unrela
     handleRowDrop({ preventDefault() {}, currentTarget: __targetRow, clientY: 25 });
     draggedRow = null;
   `, sandbox);
-  assert.equal(window.__update[6], 150);
+  assert.deepEqual(Array.from(window.__update), [0n, 1n, "", "", 255, "", 150, 255, "", 0n, 0n, null, ""]);
+  assert.equal(vm.runInContext('calculateListPriority([{priority: 250}], 0, true)', sandbox), 254);
+  assert.equal(vm.runInContext('calculateListPriority([{priority: 255}, {priority: 255}], 1, true)', sandbox), 254);
+  window.__TaskViewState.sortDirection = "asc";
+  assert.equal(vm.runInContext('calculateListPriority([{priority: 250}], 0, false)', sandbox), 254);
   window.__TaskViewState.sortColumn = "title";
   window.__renderTaskList();
   assert.ok(elements.get("taskListBody").children.every(row => !row.draggable));

@@ -317,7 +317,7 @@ var taskUpdateCmd = &cobra.Command{
 			}
 		}
 
-		taskData := protocol.EncodeTaskUpdateFullWithProjectAndCorrelation(s.RoomID, int64(taskID), title, desc, uint8(statusCode), assigneeValue, uint8(priorityCode), protocol.TaskColorNone, "", 0, blockedBy, attachments, projectValue, 0)
+		taskData := protocol.EncodeTaskUpdateFullWithProjectAndCorrelation(s.RoomID, int64(taskID), title, desc, uint8(statusCode), assigneeValue, uint8(priorityCode), protocol.TaskColorUnchanged, "", 0, blockedBy, attachments, projectValue, 0)
 
 		resp := sendMutation(cmd, s, &protocol.Message{
 			Opcode: protocol.C_UpdateTask,

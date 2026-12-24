@@ -222,7 +222,14 @@ async function run(mode, cut = 0) {
   return row;
 }
 
-if (process.argv[2] === 'optimistic') {
+if (process.argv[2] === 'unversioned') {
+  try {
+    const { unversioned } = await import('./unversioned.mjs');
+    const rows = await unversioned(open,mutant);
+    assert.deepEqual(errors,[]);
+    await writeFile(trace,JSON.stringify(rows)+'\n');
+  } finally { await browser.close(); }
+} else if (process.argv[2] === 'optimistic') {
   try {
     const { optimistic } = await import('./optimistic.mjs');
     const rows = await optimistic(open,mutant);

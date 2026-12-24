@@ -129,6 +129,9 @@ func EncodeTaskCreateWithOperationID(convID int64, title, description string, pr
 	return append(body, operationID[:]...), nil
 }
 
+// TaskColorUnchanged is an update sentinel. TaskColorNone explicitly clears the color.
+const TaskColorUnchanged uint8 = 255
+
 // EncodeTaskUpdate encodes a task update for C_UpdateTask.
 // Wire format: conv_id(8) + task_id(8) + title_len(2) + title + desc_len(2) + desc +
 // status(1) + assignee_len(2) + assignee + priority(1) + color(1) + ext_ref_len(2) +
@@ -149,7 +152,7 @@ func EncodeTaskUpdateWithAttachments(convID, taskID int64, title, description st
 
 // EncodeTaskUpdateWithAttachmentsAndCorrelation encodes a task update with attachments and trailing correlation_id.
 func EncodeTaskUpdateWithAttachmentsAndCorrelation(convID, taskID int64, title, description string, status, priority int32, blockedBy uint64, attachments []Attachment, correlationID uint32) []byte {
-	return EncodeTaskUpdateFullWithCorrelation(convID, taskID, title, description, uint8(status), "", uint8(priority), TaskColorNone, "", 0, blockedBy, attachments, correlationID)
+	return EncodeTaskUpdateFullWithCorrelation(convID, taskID, title, description, uint8(status), "", uint8(priority), TaskColorUnchanged, "", 0, blockedBy, attachments, correlationID)
 }
 
 // EncodeTaskUpdateFullWithCorrelation encodes C_UpdateTask with all mutable fields and trailing correlation_id.

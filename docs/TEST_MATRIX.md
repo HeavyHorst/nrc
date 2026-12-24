@@ -111,6 +111,11 @@ run `python3 -B test/run_guarded_model.py --output /tmp/nrc-guarded` with a
 new directory. Compare `baseline.json` with `unguarded.json` from the
 disposable server mutant. The campaign builds the Go CLI and Odin server.
 
+For [unversioned browser and CLI writes](../test/model_check/multi_client/analysis-report.md#unversioned-writes),
+run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`
+with Node 24, Playwright Chromium and a new output directory. Compare
+`baseline.json` with `color.json` and `priority.json` from disposable builds.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then

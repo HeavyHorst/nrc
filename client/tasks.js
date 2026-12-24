@@ -3277,22 +3277,8 @@ function handleRowDrop(e) {
   draggedTaskData.priority = newPriority;
   renderTaskList();
 
-  // Send to server
-  sendUpdateTask(
-    draggedRow.convId,
-    draggedRow.taskId,
-    draggedTaskData.title,
-    draggedTaskData.description,
-    draggedTaskData.status,
-    draggedTaskData.assignee,
-    newPriority,
-    draggedTaskData.color,
-    draggedTaskData.externalRef,
-    draggedTaskData.dueAt || 0n,
-    draggedTaskData.blockedBy || 0n,
-    draggedTaskData.attachments || [],
-    draggedTaskData.project || "",
-  );
+  // A drop changes only priority. Repeating cached fields can undo a peer's edit.
+  sendUpdateTask(draggedRow.convId, draggedRow.taskId, "", "", 255, "", newPriority, 255, "", 0n, 0n, null, "");
 }
 
 function calculateListPriority(sortedTasks, targetIndex, isAbove) {
@@ -3308,20 +3294,12 @@ function calculateListPriority(sortedTasks, targetIndex, isAbove) {
     insertIndex < sortedTasks.length ? sortedTasks[insertIndex] : null;
   const step = TaskViewState.sortColumn === "priority" && TaskViewState.sortDirection === "asc" ? -10 : 10;
 
-  if (!aboveTask && belowTask) {
-    // Inserting at top
-    return Math.max(0, Math.min(255, belowTask.priority + step));
-  }
-  if (aboveTask && !belowTask) {
-    // Inserting at bottom
-    return Math.max(0, Math.min(255, aboveTask.priority - step));
-  }
-  if (aboveTask && belowTask) {
-    // Inserting between two tasks
-    return Math.floor((aboveTask.priority + belowTask.priority) / 2);
-  }
-
-  return 128;
+  let priority = 128;
+  if (aboveTask && belowTask) priority = Math.floor((aboveTask.priority + belowTask.priority) / 2);
+  else if (belowTask) priority = belowTask.priority + step;
+  else if (aboveTask) priority = aboveTask.priority - step;
+  // An update with priority 255 means “keep the current priority”.
+  return Math.max(0, Math.min(254, priority));
 }
 
 // =============================================================================

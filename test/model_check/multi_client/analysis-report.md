@@ -261,3 +261,35 @@ covers task titles and Document previews. It excludes unguarded writes,
 browser caches, special asset types and child records. A disposable server
 build omits the version comparisons to test whether the matcher detects two
 commits against one version. The ordinary build keeps those checks intact.
+
+## Unversioned writes
+
+`sqlite_update_or_move_task` reads the current task. It keeps a color or
+priority when the request carries 255. Zero is an explicit color reset.
+Two CLI title commands sent zero and cleared a peer's color. The browser's
+priority drop sent the cached task and restored `Original` after the CLI
+renamed it to `CLI`. The corrected commands omit unrelated fields using the
+existing sentinels. The short Go encoder used by `task attach` follows the
+same rule. The campaign does not upload files.
+
+`unversioned.mjs` uses the real drop handlers, browser senders and CLI.
+It holds the encoded browser packet before `ws.send`, then takes a SQLite
+snapshot after each writer. The matcher checks the target, correlation,
+actor, changed fields, timestamps and new operation receipts. Values come
+from SQLite, not from response payloads or the rendered browser cache. The TLA+
+model chooses either serialization. Browser deletes in modes 6 and 8 run
+only after a CLI edit. Modes 9 and 10 test both orders with CLI deletes.
+The campaign does not measure concurrent execution inside SQLite.
+
+The policy probes deliberately seek counterexamples. Both title writers
+and both movers can succeed. A delayed full `C_UpdateAsset` replaces the
+preview and payload. Sequential `asset.update` only patches supplied fields,
+while standalone `asset update` writes an empty payload when omitted, as
+documented in the CLI guide. An unversioned delete can remove a newer edit.
+Operation IDs deduplicate retries but do not compare revisions. Use the
+guarded transaction path when a stale write must fail.
+
+The Document scenarios exercise the shared sender, not each consumer.
+Appointments, reminders, slice editors and note attachment replacement
+also use full writes. Their form state, attachment sets and domain rules
+are outside this model.

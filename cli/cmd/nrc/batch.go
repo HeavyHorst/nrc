@@ -882,7 +882,7 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 						p = int32(*o.Priority)
 					}
 					title, description, project := batchUpdateString(o.Title), batchUpdateString(o.Description), batchUpdateString(o.Project)
-					msg = &protocol.Message{Opcode: protocol.C_UpdateTask, Data: protocol.EncodeTaskUpdateFullWithProjectAndCorrelation(roomID, int64(id), title, description, uint8(status), "", uint8(p), protocol.TaskColorNone, "", 0, 0, nil, project, uint32(i+1))}
+					msg = &protocol.Message{Opcode: protocol.C_UpdateTask, Data: protocol.EncodeTaskUpdateFullWithProjectAndCorrelation(roomID, int64(id), title, description, uint8(status), "", uint8(p), protocol.TaskColorUnchanged, "", 0, 0, nil, project, uint32(i+1))}
 					expected = protocol.S_TaskUpdated
 				}
 			case "task.delete":
