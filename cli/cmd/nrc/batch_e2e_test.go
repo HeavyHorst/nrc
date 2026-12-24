@@ -15,8 +15,87 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/heavyhorst/nrc/cli/pkg/output"
 	protocol "github.com/heavyhorst/nrc/protocol-go"
 )
+
+func TestGuardedMutationsCLI(t *testing.T) {
+	const stamp = "9223372036854775807"
+	cases := []struct {
+		args   []string
+		op     byte
+		fields []byte
+	}{
+		{[]string{"task", "update", "42", "--title", "x", "--description=", "--status", "todo", "--priority", "0", "--assignee", " a ", "--project="}, protocol.TransactionOpTaskPatch, []byte{2, 143, 0, 1, 'x', 0, 0, 1, 0, 0, 1, 'a', 0, 0}},
+		{[]string{"task", "delete", "42"}, protocol.TransactionOpTaskDelete, nil},
+		{[]string{"asset", "update", "42", "p"}, protocol.TransactionOpAssetPatch, []byte{1, 0, 1, 'p'}},
+		{[]string{"asset", "update", "42", "p", ""}, protocol.TransactionOpAssetPatch, []byte{3, 0, 1, 'p', 0, 0, 0, 0, 0, 0, 0}},
+		{[]string{"asset", "delete", "42"}, protocol.TransactionOpAssetDelete, nil},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer ws.Close()
+		_, data, err := ws.ReadMessage()
+		if err != nil || len(data) < 62 || binary.BigEndian.Uint16(data) != protocol.C_Operation || binary.BigEndian.Uint16(data[18:]) != protocol.C_ApplyTransaction || binary.BigEndian.Uint64(data[2:]) != 0 {
+			t.Errorf("unexpected write: %x (%v)", data, err)
+			return
+		}
+		key := binary.BigEndian.Uint64(data[10:])
+		if key == 0 || key > uint64(2*len(cases)) {
+			t.Errorf("wrong operation ID: %d", key)
+			return
+		}
+		c := cases[(key-1)/2]
+		body := data[20:]
+		if binary.BigEndian.Uint16(body[2:]) != 1 || binary.BigEndian.Uint32(body[4:]) != 1 || body[8] != c.op || binary.BigEndian.Uint64(body[26:]) != 42 || binary.BigEndian.Uint64(body[34:]) != 9223372036854775807 || !bytes.Equal(body[42:], c.fields) {
+			t.Errorf("wrong transaction: %x", body)
+			return
+		}
+		reply := binary.BigEndian.AppendUint16(nil, protocol.S_TransactionResult)
+		if key%2 == 0 {
+			reply = append(reply, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0)
+		} else {
+			reply = append(reply, 1, 0, 0, 0, 0, 1, 255, 255, 0, 1, c.op, 0)
+			reply = binary.BigEndian.AppendUint64(reply, 42)
+		}
+		if err := ws.WriteMessage(websocket.BinaryMessage, reply); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	dir, task := commandCLI(t, "task", "ws"+strings.TrimPrefix(server.URL, "http"))
+	for _, value := range []string{"", "0", "-1", "9223372036854775808", "bad"} {
+		task("", "invalid_argument", "delete", "42", "--if-updated-at="+value)
+	}
+	task("", "invalid_argument", "move", "42", "done", "--if-updated-at", stamp)
+	task("", "invalid_argument", "update", "42", "--blk", "18446744073709551615", "--if-updated-at", stamp)
+	if out := task("", "invalid_argument", "update", "42", "--attach", "file", "--if-updated-at", stamp); !bytes.Contains(out, []byte("--attach")) {
+		t.Fatalf("attachment diagnostic: %s", out)
+	}
+	for i, c := range cases {
+		for j := 0; j < 2; j++ {
+			args := append(c.args, "--if-updated-at", stamp, "--operation-id", fmt.Sprintf("%032x", 2*i+j+1))
+			cmd := exec.Command(filepath.Join(dir, "nrc"), args...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if j == 1 {
+				if err == nil || len(out) != 0 || !strings.Contains(stderr.String(), `"code":"transaction_rejected"`) {
+					t.Fatalf("%v: expected rejection, got %v %s %s", args, err, out, &stderr)
+				}
+				continue
+			}
+			var got output.MutationResult
+			if err != nil || json.Unmarshal(out, &got) != nil || got.ID != 42 || got.Operation != args[1]+"d" || got.ResourceType != args[0] {
+				t.Fatalf("%v: %v %s %s", args, err, out, &stderr)
+			}
+		}
+	}
+}
 
 func TestAssetBatchAcknowledgements(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

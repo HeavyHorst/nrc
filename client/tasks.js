@@ -3017,27 +3017,26 @@ async function selectAdjacentTaskGuarded(direction) {
   return selectAdjacentTask(direction);
 }
 
-async function confirmDeleteSelectedTask() {
-  if (!selectedTaskId) return false;
-  const task = currentDetailTask || roomTasks.get(selectedTaskConvId)?.get(selectedTaskId);
-  if (!task) return false;
-
-  const confirmed = await window.NRCDialog.confirm(
-    `Delete task #${task.id} “${task.title || "(untitled)"}”?`,
-    {
-      title: "DELETE TASK",
-      confirmLabel: "Delete Task",
+function confirmTaskDeletion({ convId, id, updatedAt, title }) {
+  if (taskMarkdownUpdates.has(getTaskMarkdownUpdateKey({ convId, id }))) {
+    showToast("Wait for the checkbox update to finish before deleting this task.");
+    return true;
+  }
+  return window.NRCTransactions.confirmGuardedDelete(
+    TransactionOperation.TaskDelete, id, updatedAt, title, () => {
+      taskMutationVersions.set(id, { version: ++taskMutationSequence, deleted: true });
+      window.NRCAssets.applyDeleteCascade(convId, window.NRCAssets.ParentType.Task, id);
+      evictDeletedTask(convId, id);
     },
   );
-  if (!confirmed) return true;
+}
 
-  const convId = task.convId;
-  const taskId = task.id;
-  setTaskDetailDirty(false);
-  if (window.NRCInspector) await window.NRCInspector.close();
-  else clearTaskSelection({ fromInspector: true });
-  sendDeleteTask(convId, taskId);
-  return true;
+async function confirmDeleteSelectedTask() {
+  if (!selectedTaskId) return false;
+  // A live update may refresh metadata without replacing the open document.
+  const task = taskDetailSnapshot?.id === selectedTaskId ? taskDetailSnapshot
+    : currentDetailTask?.id === selectedTaskId ? currentDetailTask : roomTasks.get(selectedTaskConvId)?.get(selectedTaskId);
+  return task ? confirmTaskDeletion(task) : false;
 }
 
 function handleTaskListKeyboardNavigation(e) {
@@ -3342,11 +3341,16 @@ function deleteTaskFromPalette(taskIdValue) {
     logMessage("Error", "Task ID required");
     return;
   }
-  try {
-    sendDeleteTask(0n, BigInt(taskIdStr));
-  } catch {
-    logMessage("Error", "Invalid task ID");
+  if (!/^\d+$/.test(taskIdStr) || !BigInt(taskIdStr) || BigInt(taskIdStr) > 0xffffffffffffffffn) {
+    showToast("Invalid task ID");
+    return;
   }
+  const id = BigInt(taskIdStr);
+  if (selectedTaskId === id) return confirmDeleteSelectedTask();
+  requestTask(0n, id, {
+    onSuccess: ({ task }) => confirmTaskDeletion(task),
+    onError: detail => showToast(`Task #${id}: ${detail.message}`),
+  });
 }
 
 function refreshTasksFromPalette() {
@@ -3465,6 +3469,9 @@ async function confirmDiscardTaskEditsIfDirty() {
 // Snapshot the task's editable fields for revert + dirty baseline.
 function snapshotTaskDetail(task) {
   taskDetailSnapshot = {
+    id: task.id,
+    convId: task.convId,
+    updatedAt: task.updatedAt,
     title: task.title ?? "",
     description: task.description ?? "",
     externalRef: task.externalRef ?? "",
@@ -3931,25 +3938,7 @@ function showTaskDetailPanel(task, { view = true } = {}) {
 
   // Wire up action buttons
   document.getElementById("taskDetailSave").onclick = saveTaskFromDetailPanel;
-  document.getElementById("taskDetailDelete").onclick = async () => {
-    if (currentDetailTask) {
-      const confirmed = await window.NRCDialog.confirm(
-        `Delete task #${currentDetailTask.id} “${currentDetailTask.title || "(untitled)"}”?`,
-        {
-          title: "DELETE TASK",
-          confirmLabel: "Delete Task",
-        },
-      );
-      if (confirmed) {
-        const convId = currentDetailTask.convId;
-        const taskId = currentDetailTask.id;
-        setTaskDetailDirty(false);
-        if (window.NRCInspector) await window.NRCInspector.close();
-        else clearTaskSelection({ fromInspector: true });
-        sendDeleteTask(convId, taskId);
-      }
-    }
-  };
+  document.getElementById("taskDetailDelete").onclick = confirmDeleteSelectedTask;
 
   // Panel-level handlers (dirty tracking, dropdown dismissal, keyboard
   // shortcuts) are bound once on the container; see the helper.

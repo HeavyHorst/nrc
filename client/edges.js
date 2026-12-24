@@ -972,6 +972,13 @@ window.NRCEdges = {
   getEdge,
   getEdgesForRoom,
   getEdgesForEntity,
+  async refreshAfterCascade(convId) {
+    // A link can be cached without either endpoint. Only the server knows
+    // whether an uncached endpoint belonged to the deleted subtree.
+    if (!roomEdges.get(convId)?.size) return;
+    const socket = ws;
+    await requestAllEdges(convId, { isCancelled: () => socket !== ws });
+  },
   removeAssetLinks: (convId, id) => removeEndpoint(convId, TargetType.Asset, id),
   removeTaskLinks: (convId, id) => removeEndpoint(convId, TargetType.Task, id),
   roomEdges,

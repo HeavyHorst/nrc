@@ -255,11 +255,131 @@ async function compete(open,order) {
   return {order,seed,first,refused,merged,db,replies,clients,streams};
 }
 
+async function deleteControl(open, kind, stale) {
+  const workspace = `delete-${kind}-${Number(stale)}`;
+  const [a,b] = await Promise.all(['writer1','writer2'].map(actor => open(workspace,actor)));
+  const task = kind === 'task';
+  const id = await a.evaluate(async taskKind => {
+    const record = taskKind ? (await task('Original')).task : (await rpc(o => NRCAssets.sendCreateAsset(
+      0n,5,0,0n,JSON.stringify({title:'Plan',format:'markdown'}),'Original',0,o))).asset;
+    return record.id ?? record.assetId;
+  },task);
+  for (const p of [a,b]) {
+    await p.waitForFunction(({task,id}) => (task ? getTaskRow(id) : asset(id))?.updatedAt,{task,id});
+  }
+  const stamp = await a.evaluate(async ({kind,id}) => {
+    const revision = (kind==='task' ? getTaskRow(id) : asset(id)).updatedAt;
+    if (kind==='task') NRCTasks.showKanban(); else NRCNotes.showNotesView();
+    await NRCInspector.openEntity({type:kind,id});
+    ws.addEventListener('message',e => {
+      const view = new DataView(e.data);
+      if (view.getUint16(0)===137) window.outcome = NRCFrames.decodeTransactionResult(view);
+    });
+    return revision;
+  },{kind,id});
+  await a.locator(task?'#taskDetailToggleFocus':'#noteDetailEdit').click();
+  const input = a.locator(task?'#taskDetailDesc':'#noteDetailContent');
+  await input.fill('Local draft');
+  await a.locator(`#${kind}DetailDelete`).click();
+  const confirm = a.getByRole('button',{name:task?'Delete Task':'Delete Note',exact:true});
+  await confirm.waitFor();
+  if (!stale && task) {
+    await a.evaluate(async id => {
+      const parent = (await rpc(o => NRCAssets.sendCreateComment(0n,id,'Parent',o))).asset.assetId;
+      window.child = (await rpc(o => NRCAssets.sendCreateAssetComment(0n,parent,'Child',o))).asset.assetId;
+      window.peer = (await rpc(o => NRCAssets.sendCreateAsset(0n,5,0,0n,'{"title":"Keep"}','Keep',0,o))).asset.assetId;
+      window.deep = (await rpc(o => NRCEdges.sendCreateEdge(0n,1,peer,1,parent,2,o))).edge.edgeId;
+      NRCAssets.roomAssets.get(0n).delete(parent);
+    },id);
+    assert.equal(await a.evaluate(() => !!asset(child) && !!NRCEdges.getEdge(0n,deep)),true);
+  } else if (!stale) {
+    await a.evaluate(id => {
+      getNotesPaginationState(0n).totalCount = 3;
+      NRCAssets.roomAssets.get(0n).delete(id);
+    },id);
+  }
+  if (stale) {
+    await b.evaluate(({task,id}) => task ? rpc(o => NRCTasks.sendUpdateTask(0n,id,'Peer','',255,'',255,255,'',0n,0n,null,'',o))
+      : rpc(o => NRCTransactions.sendAssetMetadataPatch(asset(id),null,'Peer',o)),{task,id});
+    await a.waitForFunction(({task,id,stamp}) => (task ? getTaskRow(id) : asset(id))?.updatedAt > stamp,{task,id,stamp});
+  }
+  await confirm.click();
+  await a.waitForFunction(() => !!window.outcome);
+  const result = await a.evaluate(() => outcome);
+  assert.equal(result.status,Number(stale));
+  if (stale) {
+    assert.equal(result.failedOperation,0);
+    assert.equal(await input.inputValue(),'Local draft');
+    await a.getByText(/Delete rejected/).waitFor();
+    await a.waitForFunction(() => getComputedStyle(document.querySelector('.toast')).opacity==='1');
+    await a.screenshot({path:`${trace}-${kind}-conflict.png`});
+  } else {
+    assert.deepEqual(result.operations,[{type:task?6:7,entityId:id}]);
+    await input.waitFor({state:'detached'});
+    if (task) await a.waitForFunction(() => asset(peer) && !asset(child) && !NRCEdges.getEdge(0n,deep));
+    else assert.equal(await a.evaluate(() => getNotesPaginationState(0n).totalCount),2);
+    for (const p of [a,b]) await p.waitForFunction(({task,id}) => !(task ? getTaskRow(id) : asset(id)),{task,id});
+  }
+  for (const p of [a,b]) await p.context().close();
+  return {kind,stale,status:result.status};
+}
+
+async function checkbox(open, stale) {
+  const workspace = `checkbox-${Number(stale)}`;
+  const [a,b] = await fixture(open,workspace);
+  const seed = snapshot(workspace);
+  await a.evaluate(() => {
+    window.holdPatch = true;
+    queueNoteMarkdownUpdate(baseNote,'- [x] Done');
+  });
+  await a.waitForFunction(() => !!window.releasePatch);
+  if (stale) {
+    await b.evaluate(() => rpc(o => NRCTransactions.sendAssetMetadataPatch(baseNote,null,'Peer text',o)));
+    await a.waitForFunction(() => asset(noteId)?.payload==='Peer text');
+    await a.evaluate(() => {
+      selectedNoteId = noteId;
+      selectedNoteConvId = 0n;
+      currentDetailNote = asset(noteId);
+      return confirmDeleteSelectedNote();
+    });
+    await a.getByText(/Wait for the checkbox update/).waitFor();
+  }
+  const before = snapshot(workspace);
+  await a.evaluate(() => releasePatch());
+  await a.waitForFunction(() => results.length && !noteMarkdownUpdates.size);
+  await a.waitForFunction(text => asset(noteId)?.payload === text,stale ? 'Peer text' : '- [x] Done');
+  const result = await a.evaluate(() => ({patches,results}));
+  const db = snapshot(workspace);
+  for (const p of [a,b]) await p.context().close();
+  return {mode:stale?'staleCheckbox':'checkbox',seed,before,result,db};
+}
+
+async function evictedInspector(open) {
+  const page = await open('guard-evicted','writer1');
+  await page.evaluate(async () => {
+    window.root = (await task('Parent')).task.id;
+    window.noteId = (await rpc(o => NRCAssets.sendCreateAsset(0n,5,1,root,'{"title":"Child"}','Text',0,o))).asset.assetId;
+    NRCNotes.showNotesView();
+    await NRCInspector.openEntity({type:'note',id:noteId});
+  });
+  await page.locator('#noteDetailEdit').waitFor();
+  await page.evaluate(() => deleteTaskFromPalette(String(root)));
+  const confirm = page.getByRole('button',{name:'Delete Task',exact:true});
+  await confirm.waitFor();
+  await page.evaluate(() => NRCAssets.roomAssets.get(0n).delete(noteId));
+  await confirm.click();
+  await page.waitForFunction(() => !getTaskRow(root) && !NRCInspector.hasEntity());
+  await page.context().close();
+}
+
 export async function optimistic(open,mutant) {
   if (mutant) return [await editor(open,'body',mutant)];
+  await evictedInspector(open);
   const rows = [];
   for (const mode of ['body','format','metadata','late']) rows.push(await editor(open,mode));
   for (const order of ['first','second','race']) rows.push(await compete(open,order));
   for (const mode of ['delayed','typing','refresh','afterAck']) rows.push(await editor(open,mode));
+  for (const stale of [false,true]) rows.push(await checkbox(open,stale));
+  for (const kind of ['task','note']) for (const stale of [false,true]) rows.push(await deleteControl(open,kind,stale));
   return rows;
 }

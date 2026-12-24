@@ -234,9 +234,11 @@ func TestFilterReadyTasks(t *testing.T) {
 	}
 }
 
-func TestToOutputTasksIncludesAttachmentURLs(t *testing.T) {
+func TestToOutputTasksIncludesRevisionAndAttachmentURLs(t *testing.T) {
 	tasks := []*protocol.Task{{
-		ID: 7,
+		ID:        7,
+		CreatedAt: 123,
+		UpdatedAt: 1789290000000000001,
 		Attachments: []protocol.Attachment{{
 			FileId:     "att_one",
 			Filename:   "report 1.pdf",
@@ -249,6 +251,9 @@ func TestToOutputTasksIncludesAttachmentURLs(t *testing.T) {
 	got := toOutputTasks(tasks, "https://files.example/")
 	if len(got) != 1 || len(got[0].Attachments) != 1 {
 		t.Fatalf("toOutputTasks attachments = %#v, want one", got)
+	}
+	if got[0].Timestamp != 123 || got[0].UpdatedAt != tasks[0].UpdatedAt {
+		t.Fatalf("wrong creation or update timestamp: %#v", got[0])
 	}
 	attachment := got[0].Attachments[0]
 	if attachment.FileID != "att_one" || attachment.URL != "https://files.example/files/att_one?filename=report+1.pdf" {

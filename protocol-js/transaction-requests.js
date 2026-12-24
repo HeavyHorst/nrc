@@ -18,6 +18,8 @@
     AssetCreate: 3,
     AssetPatch: 4,
     EdgeCreate: 5,
+    TaskDelete: 6,
+    AssetDelete: 7,
   };
 
   const TransactionEntity = {
@@ -157,6 +159,30 @@
     return buffer;
   }
 
+  function guardedDelete(type, id, updatedAt, correlationId) {
+    if (type !== TransactionOperation.TaskDelete && type !== TransactionOperation.AssetDelete) {
+      throw new TypeError("Expected TaskDelete or AssetDelete");
+    }
+    if (typeof id !== "bigint" || id <= 0n || id > 0xffffffffffffffffn) throw new RangeError("Invalid record ID");
+    // Zero disables the server's guard. Never coerce a missing or rounded revision.
+    if (typeof updatedAt !== "bigint" || updatedAt <= 0n || updatedAt > 0x7fffffffffffffffn) {
+      throw new RangeError("Record version unavailable. Refresh before deleting.");
+    }
+    const buffer = new ArrayBuffer(44);
+    const view = new DataView(buffer);
+    view.setUint16(0, TransactionOpcode.Apply);
+    view.setUint8(2, TRANSACTION_WIRE_VERSION);
+    view.setUint16(4, 1);
+    view.setUint32(6, correlationId);
+    view.setUint8(10, type);
+    view.setUint32(12, 28);
+    // Workspace scope (zero), followed by the existing entity and if_updated_at.
+    writeTransactionReference(view, 24, TransactionReference.Existing, id,
+      type === TransactionOperation.TaskDelete ? TransactionEntity.Task : TransactionEntity.Asset);
+    view.setBigInt64(36, updatedAt);
+    return buffer;
+  }
+
   function prepareAssetPatch(preview, payload) {
     if (preview === null && payload === null) {
       throw new TypeError("preview or payload must be provided");
@@ -204,5 +230,5 @@
   }
 
   return { TransactionOpcode, TransactionOperation, TRANSACTION_FAILED_NONE, prepareLinkedAsset, createLinkedAsset,
-    prepareSliceTask, createSliceTask, prepareAssetPatch, assetMetadataPatch };
+    prepareSliceTask, createSliceTask, prepareAssetPatch, assetMetadataPatch, guardedDelete };
 });

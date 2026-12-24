@@ -237,10 +237,22 @@ checkout and must reproduce the original overwrite. These checks cover
 the note content editor and guarded AssetPatch requests, not unguarded
 UpdateAsset calls or automatic text merging.
 
+The browser probe also runs seven delete and checkbox controls outside the TLA+ replay. Hold a
+checkbox patch while a peer edits the note, then check the rejected ACK,
+the saved text and the receipt set. Without the peer edit the patch commits.
+For both tasks and notes, change the record while the delete dialog is open.
+The rejection must leave the draft visible. The successful cases evict an
+intermediate parent or the selected note before confirmation. The requester
+must remove the detached child and its parent's link, or count the deleted
+note once, even though the transaction result only names the root. Deleting
+a task from the palette must also close an open child note that a filter
+has removed from the cache.
+
 ## Guarded updates and deletes
 
-`run_guarded_model.py` reads a version from SQLite and passes it as a JSON
-integer to `nrc batch apply --atomic`. `compileAtomicBatch` encodes that
+`run_guarded_model.py` reads a version from SQLite. It runs each schedule
+twice: once with a JSON integer in `nrc batch apply --atomic`, then with
+`--if-updated-at` on the direct CLI commands. `compileAtomicBatch` encodes that
 version for TaskPatch, AssetPatch, TaskDelete and AssetDelete. The task planner
 in `sqlite_transactions.odin` and the asset planner in `sqlite_transaction_records.odin`
 reject missing records and mismatched nonzero versions. The outer operation

@@ -83,6 +83,9 @@ let the peer commit after the editor has already encoded its patch.
 ## Can a stale transaction delete a newer record?
 
 Give two CLI processes the same nonzero `updated_at` for a task or a Document.
+Compare the direct update and delete commands with atomic batches. Can a
+guarded preview change preserve the existing body and can the winner replay
+through the same command after deletion?
 Try two updates, an update against a delete, and two deletes. Force each order
 and also launch the processes together. Exactly one write should commit.
 Repeat the loser alone and after a task creation in an atomic batch. Neither

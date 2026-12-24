@@ -60,6 +60,7 @@ type batchOperation struct {
 	Title        *string          `json:"title,omitempty"`
 	Description  *string          `json:"description,omitempty"`
 	Project      *string          `json:"project,omitempty"`
+	assignee     *string          // Standalone guarded task update only.
 	Status       string           `json:"status,omitempty"`
 	Priority     *int             `json:"priority,omitempty"`
 	SourceType   string           `json:"source_type,omitempty"`
@@ -346,6 +347,54 @@ func decodeTransactionResult(data []byte, correlation uint32, ops []protocol.Tra
 	return result, nil
 }
 
+func atomicRoom(name string) (int64, error) {
+	if name != "" {
+		return 0, fmt.Errorf("room is only supported for chat")
+	}
+	return protocol.WorkspaceDataConvID, nil
+}
+
+func guardedMutation(cmd *cobra.Command, id uint64, op batchOperation) {
+	raw, _ := cmd.Flags().GetString("if-updated-at")
+	stamp, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || stamp <= 0 {
+		conn.FatalInvalid("--if-updated-at must be a positive signed 64-bit integer")
+	}
+	if id == 0 {
+		conn.FatalInvalid("ID must be positive")
+	}
+	op.ID = json.Number(strconv.FormatUint(id, 10))
+	op.IfUpdatedAt = &stamp
+	ops, _, err := compileAtomicBatch(batchDocument{Operations: []batchOperation{op}}, atomicRoom)
+	if err != nil {
+		conn.FatalInvalid("%v", err)
+	}
+	const correlation = 1
+	payload, err := protocol.EncodeApplyTransaction(correlation, ops)
+	if err != nil {
+		conn.FatalInvalid("%v", err)
+	}
+	s, err := conn.Dial("")
+	if err != nil {
+		conn.Fail(err)
+	}
+	defer s.Close()
+	resp, err := s.SendWithOperationID(&protocol.Message{Opcode: protocol.C_ApplyTransaction, Data: payload}, commandOperationID(cmd))
+	if err != nil {
+		conn.Fail(err)
+	}
+	if resp.Opcode != protocol.S_TransactionResult {
+		conn.FatalUnexpected("Unexpected transaction response: %d", resp.Opcode)
+	}
+	result, err := decodeTransactionResult(resp.Data, correlation, ops)
+	if err != nil {
+		conn.FatalUnexpected("%v", err)
+	}
+	if result.Status != protocol.TransactionStatusCommitted {
+		output.Error("transaction_rejected", "Transaction rejected; no changes committed (record may have changed)", false)
+	}
+}
+
 func compileAtomicBatch(d batchDocument, room func(string) (int64, error)) ([]protocol.TransactionOperation, map[string]atomicRefDefinition, error) {
 	if len(d.Operations) > protocol.MaxTransactionOperations {
 		return nil, nil, fmt.Errorf("operations exceeds maximum %d", protocol.MaxTransactionOperations)
@@ -473,6 +522,10 @@ func compileAtomicBatch(d batchDocument, room func(string) (int64, error)) ([]pr
 			if o.Project != nil {
 				v.Present |= protocol.TransactionTaskPatchProject
 				v.Project = *o.Project
+			}
+			if o.assignee != nil {
+				v.Present |= protocol.TransactionTaskPatchAssignee
+				v.Assignee = *o.assignee
 			}
 			if o.Status != "" {
 				s, er := parseTaskStatusFlag(o.Status)
@@ -692,16 +745,10 @@ var batchApplyCmd = &cobra.Command{Use: "apply", Short: "Apply operations from a
 	}
 	defer s.Close()
 	if atomic {
-		resolveRoom := func(name string) (int64, error) {
-			if name != "" {
-				return 0, fmt.Errorf("room is only supported for chat")
-			}
-			return protocol.WorkspaceDataConvID, nil
-		}
-		if hydrateErr := hydrateAtomicNoteMetadata(s, &doc, resolveRoom); hydrateErr != nil {
+		if hydrateErr := hydrateAtomicNoteMetadata(s, &doc, atomicRoom); hydrateErr != nil {
 			conn.FatalInvalid("Invalid atomic batch input: %v", hydrateErr)
 		}
-		ops, defs, compileErr := compileAtomicBatch(doc, resolveRoom)
+		ops, defs, compileErr := compileAtomicBatch(doc, atomicRoom)
 		if compileErr != nil {
 			conn.FatalInvalid("Invalid atomic batch input: %v", compileErr)
 		}

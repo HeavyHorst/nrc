@@ -45,8 +45,8 @@ def key(n):
     return f'{n:02X}'*16
 
 
-def probe(cli, env, kind, pair, order):
-    workspace = f'guard-{kind}-{pair}-{order}'
+def probe(cli, env, kind, pair, order, direct=False):
+    workspace = f'guard-{kind}-{pair}-{order}-{int(direct)}'
     tmp = env['TMPDIR']
     isolated = dict(env, HOME=tmp, XDG_CONFIG_HOME=tmp+'/.config')
     for name,value in [('server',"ws://127.0.0.1:"+env['NRC_TEST_HTTP_PORT']+'/'),('workspace',workspace)]:
@@ -61,6 +61,20 @@ def probe(cli, env, kind, pair, order):
         reply = json.loads(run.stdout)
         require(reply.get('atomic') and run.returncode==int(not reply['committed']), (doc,reply,run.stderr))
         return dict(request=doc, reply=reply)
+
+    def write(n, op):
+        if not direct:
+            return apply(n,op)
+        args = [kind, op['op'].split('.')[1], str(entity)]
+        if field in op:
+            if kind=='task':
+                args.append('--title')
+            args.append(op[field])
+        args.extend(['--if-updated-at',str(op['if_updated_at']),'--operation-id',key(n)])
+        run = subprocess.run([cli,*args],env=isolated,text=True,capture_output=True,timeout=20)
+        require(run.returncode in (0,1) and bool(run.stdout)==(run.returncode==0), (args,run.stderr))
+        return dict(request=dict(operation_id=key(n),operations=[op]),argv=args,
+                    exit=run.returncode,reply=json.loads(run.stdout or run.stderr))
 
     field = 'title' if kind=='task' else 'preview'
     create = dict(op=kind+'.create', **{field:'Original'})
@@ -77,7 +91,7 @@ def probe(cli, env, kind, pair, order):
             return dict(op=kind+'.delete',id=entity,if_updated_at=guard)
         return dict(op=kind+'.update',id=entity,if_updated_at=guard,**{field:f'Edit {i}'})
     def send(i):
-        return apply(2+i,operation(i))
+        return write(2+i,operation(i))
     between = None
     if order=='race':
         with ThreadPoolExecutor(2) as pool:
@@ -89,8 +103,8 @@ def probe(cli, env, kind, pair, order):
         between = read()
         writes[1-i] = send(1-i)
     first = read()
-    row = dict(kind=kind,pair=pair,order=order,seed=seed,start=start,writes=writes,between=between,first=first,steps=[])
-    wins = [i for i,w in enumerate(writes) if w['reply']['committed']]
+    row = dict(kind=kind,pair=pair,order=order,direct=direct,seed=seed,start=start,writes=writes,between=between,first=first,steps=[])
+    wins = [i for i,w in enumerate(writes) if committed(w)]
     if len(wins)!=1:
         return row
     winner, = wins
@@ -99,9 +113,13 @@ def probe(cli, env, kind, pair, order):
     record(send(1-winner))
     record(apply(4,dict(op='task.create',title='Must roll back'),operation(1-winner)))
     if first['records']:
-        record(apply(5,dict(op=kind+'.delete',id=entity,if_updated_at=first['records'][0][2])))
+        record(write(5,dict(op=kind+'.delete',id=entity,if_updated_at=first['records'][0][2])))
     record(send(winner))
     return row
+
+
+def committed(call):
+    return call['exit']==0 if 'argv' in call else call['reply']['committed']
 
 
 def project(row):
@@ -117,8 +135,16 @@ def project(row):
 
     def result(call):
         reply = call['reply']
-        ok = reply['committed']
+        ok = committed(call)
         ops = call['request']['operations']
+        if 'argv' in call:
+            op, = ops
+            if ok:
+                require(reply['resource_type']==kind and reply['id']==entity and
+                        reply['operation']==op['op'].split('.')[1]+'d', ('direct ACK',call))
+            else:
+                require(reply['error']['code']=='transaction_rejected' and not reply['error']['retryable'],call)
+            return int(ok)
         if not ok:
             require(reply['failed_operation']==len(ops)-1, 'rejection index')
         for i,(op,r) in enumerate(zip(ops,reply['results'],strict=True)):
@@ -140,6 +166,7 @@ def project(row):
     require(set(start['floors'])=={'task','asset'} and start['floors'][kind]==entity, 'seed sequence')
     field = 'title' if kind=='task' else 'preview'
     for i,call in enumerate(writes):
+        require(('argv' in call)==row['direct'], 'sender')
         op = dict(id=entity,if_updated_at=guard,op=kind+('.delete' if pair[i]=='D' else '.update'))
         if pair[i]=='U':
             op[field] = f'Edit {i}'
@@ -190,13 +217,13 @@ def project(row):
 
 def check(runner, spec, output, report):
     rows = json.loads((output/'baseline.json').read_text())
-    require([(r['kind'],r['pair'],r['order']) for r in rows]==
-            list(product(['task','asset'],['UU','UD','DD'],['0','1','race'])), 'schedule coverage')
+    require([(r['kind'],r['pair'],r['order'],r['direct']) for r in rows]==
+            list(product(['task','asset'],['UU','UD','DD'],['0','1','race'],[False,True])), 'schedule coverage')
     logs = [project(r) for r in rows]
     report['histories'] = len(logs)
     report['snapshot_controls'] = []
     for fault in ('prefix','floor'):
-        bad = deepcopy(rows[4])  # Task delete won, so even one task is a leak.
+        bad = deepcopy(rows[9])  # Task delete won, so even one task is a leak.
         state = bad['steps'][1][1]
         require(not state['records'], 'deleted target')
         if fault=='prefix':
@@ -232,8 +259,8 @@ Missing == ~(i=Len(Log) /\ Match)
 
     report['replay'] = replay('guarded',logs)
     report['negative'] = {}
-    for name,case,index,col in [('double',0,1,4),('resurrection',4,2,5),('prefix',12,3,10),
-                                ('receipt',9,-1,9),('duplicate',15,-1,6),('missingAck',1,-1,4)]:
+    for name,case,index,col in [('double',1,1,4),('resurrection',9,2,5),('prefix',24,3,10),
+                                ('receipt',19,-1,9),('duplicate',30,-1,6),('missingAck',3,-1,4)]:
         bad = [step.copy() for step in logs[case]]
         bad[index][col] ^= 1
         report['negative'][name] = replay(name,[bad],True)
@@ -263,7 +290,7 @@ def main():
                 rows = [probe(cli,env,*case) for case in cases]
                 (output/(name+'.json')).write_text(json.dumps(rows)+'\n')
             return rows
-        collect('baseline',product(['task','asset'],['UU','UD','DD'],['0','1','race']))
+        collect('baseline',product(['task','asset'],['UU','UD','DD'],['0','1','race'],[False,True]))
         check(runner,work/'test/model_check/multi_client/spec',output,report)
         for file,old in [('sqlite_transactions.odin','guard != 0 && before.updated_at != guard'),
                          ('sqlite_transaction_records.odin','r.if_updated_at != 0 && a.updated_at != r.if_updated_at')]:
@@ -271,9 +298,9 @@ def main():
             source = path.read_text()
             require(source.count(old)==(1 if file=='sqlite_transactions.odin' else 2),file)
             path.write_text(source.replace(old,'false'))
-        mutants = collect('unguarded',product(['task','asset'],['UU','UD'],['0']))
+        mutants = collect('unguarded',product(['task','asset'],['UU','UD'],['0'],[False,True]))
         for row in mutants:
-            require(all(w['reply']['committed'] for w in row['writes']) and len(row['first']['history'])==3 and
+            require(all(committed(w) for w in row['writes']) and len(row['first']['history'])==3 and
                     set(row['first']['receipts'])=={key(1),key(2),key(3)}, 'mutant did not double commit')
             try:
                 project(row)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -251,6 +252,51 @@ var taskUpdateCmd = &cobra.Command{
 		blk, _ := cmd.Flags().GetString("blk")
 		attach, _ := cmd.Flags().GetString("attach")
 
+		if cmd.Flags().Changed("if-updated-at") {
+			changed := cmd.Flags().Changed
+			if changed("attach") {
+				conn.FatalInvalid("--attach is not supported with --if-updated-at")
+			}
+			op := batchOperation{Op: "task.update", Status: status}
+			if changed("status") && status == "" {
+				conn.FatalInvalid("Invalid empty status")
+			}
+			if changed("title") {
+				op.Title = &title
+			}
+			if changed("description") {
+				op.Description = &desc
+			}
+			if changed("priority") {
+				op.Priority = &priority
+			}
+			if changed("project") {
+				project = strings.TrimSpace(project)
+				op.Project = &project
+			}
+			if changed("assignee") {
+				assignee = strings.TrimSpace(assignee)
+				op.assignee = &assignee
+			}
+			if changed("blk") {
+				blockedBy, err := parseBlockedByFlag(blk)
+				if err != nil || blockedBy == 0 {
+					conn.FatalInvalid("Invalid blk value: use a task ID or clear")
+				}
+				if blockedBy == ^uint64(0) {
+					alias := strings.ToLower(strings.TrimSpace(blk))
+					if alias != "clear" && alias != "none" {
+						conn.FatalInvalid("Reserved blocker ID; use clear to remove a blocker")
+					}
+					blockedBy = 0
+				}
+				op.BlockedByID = json.Number(strconv.FormatUint(blockedBy, 10))
+			}
+			guardedMutation(cmd, taskID, op)
+			output.Mutation("updated", "task", taskID, "Task updated", nil, nil)
+			return
+		}
+
 		s, err := conn.Dial(roomFlag)
 		if err != nil {
 			conn.Fatal("Error: %v", err)
@@ -371,6 +417,11 @@ var taskDeleteCmd = &cobra.Command{
 		taskID, err := strconv.ParseUint(args[0], 10, 64)
 		if err != nil {
 			conn.Fatal("Invalid task ID: %v", err)
+		}
+		if cmd.Flags().Changed("if-updated-at") {
+			guardedMutation(cmd, taskID, batchOperation{Op: "task.delete"})
+			output.Mutation("deleted", "task", taskID, "Task deleted", nil, nil)
+			return
 		}
 
 		roomFlag, _ := cmd.Flags().GetString("room")
@@ -627,6 +678,7 @@ func toOutputTasks(tasks []*protocol.Task, proxyURL string) []output.Task {
 			BlockedBy:   task.BlockedBy,
 			CreatedBy:   task.CreatedBy,
 			Timestamp:   task.CreatedAt,
+			UpdatedAt:   task.UpdatedAt,
 			Attachments: toOutputAttachments(task.Attachments, proxyURL),
 		})
 	}

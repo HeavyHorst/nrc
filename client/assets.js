@@ -508,6 +508,16 @@ const pendingAssetBatchReads = new Map();
 const legacySlicePreviews = new WeakSet();
 
 // Previews are sufficient for relationship lists; exact editors request full content.
+function sendAssetIdBatch(ids, fullContent, onSuccess, onError) {
+  const correlationId = generateCorrelationId();
+  const buffer = window.NRCAssetWire.encodeGetAssetsByIds(ids, fullContent, correlationId);
+  registerPendingAssetRpc(correlationId, {
+    kind: "ids", originOpcode: AssetOriginOpcode.GetByIDs, convId: 0n,
+    records: [], snapshotStartVersion: assetMutationSequence, onSuccess, onError,
+  });
+  sendPacket(buffer, correlationId);
+}
+
 async function requestAssetsByIds(convId, ids, { fullContent = false, force = false } = {}) {
   const unique = [...new Set(ids.map(BigInt))];
   const reads = new Map();
@@ -552,14 +562,7 @@ async function requestAssetsByIds(convId, ids, { fullContent = false, force = fa
       settle([], new Error("Asset transport unavailable"));
       continue;
     }
-    const correlationId = generateCorrelationId();
-    const buffer = window.NRCAssetWire.encodeGetAssetsByIds(batch.map(entry => entry.id), fullContent, correlationId);
-    registerPendingAssetRpc(correlationId, {
-      kind: "ids", originOpcode: AssetOriginOpcode.GetByIDs, convId: 0n,
-      records: [], snapshotStartVersion: assetMutationSequence,
-      onSuccess: records => settle(records), onError: error => settle([], error),
-    });
-    sendPacket(buffer, correlationId);
+    sendAssetIdBatch(batch.map(entry => entry.id), fullContent, records => settle(records), error => settle([], error));
   }
   const results = await Promise.allSettled(unique.map(id => reads.get(id)));
   for (const result of results) if (result.status === "rejected") throw result.reason;
@@ -1322,6 +1325,56 @@ function handleAssetDeleted(dataView) {
   applyAssetDeletion({ kind: "delete", convId, assetId, correlationId });
 }
 
+// SQLite sends transaction cascades only to other subscribers. Walk the
+// cached parent links and apply child deletions before the root, as on wire.
+function applyDeleteCascade(convId, rootType, rootId) {
+  const children = new Map();
+  const cache = roomAssets.get(convId);
+  const detached = [];
+  function indexChild(asset) {
+    if (!asset.parentType) return;
+    if (asset.parentType === ParentType.Asset && !cache?.has(asset.parentId)) detached.push(asset.assetId);
+    const key = `${asset.parentType}:${asset.parentId}`;
+    if (!children.has(key)) children.set(key, []);
+    children.get(key).push(asset.assetId);
+  }
+  cache?.forEach(indexChild);
+  // A filter reset can remove a note from the list while its inspector stays open.
+  const selected = window.NRCNotes?.getCurrentNote?.();
+  if (selected?.convId === convId && !cache?.has(selected.assetId)) indexChild(selected);
+  function evict(roots) {
+    const ids = new Set(roots);
+    for (const id of ids) {
+      for (const child of children.get(`${ParentType.Asset}:${id}`) || []) ids.add(child);
+    }
+    for (const assetId of [...ids].reverse()) {
+      if (!assetMutationVersions.get(assetMutationKey(convId, assetId))?.deleted) {
+        applyAssetDeletion({ kind: "delete", convId, assetId, correlationId: 0 });
+      }
+    }
+  }
+  evict(rootType === ParentType.Asset ? [rootId] : children.get(`${rootType}:${rootId}`));
+
+  // Filtered pages can omit an intermediate parent. Read the heads of these
+  // subtrees after the ACK, without joining an older in-flight read.
+  const socket = ws;
+  const failed = () => {
+    if (socket === ws) showToast("Deleted. Refresh to reload related records.");
+  };
+  async function reconcileDetached() {
+    for (let i = 0; i < detached.length; i += 64) {
+      const batch = detached.slice(i, i + 64).filter(id => !assetMutationVersions.get(assetMutationKey(convId, id))?.deleted);
+      if (!batch.length) continue;
+      const rows = await new Promise((resolve, reject) => sendAssetIdBatch(batch, false, resolve, reject));
+      if (socket !== ws) return;
+      const found = new Set(rows.map(row => row.assetId));
+      evict(batch.filter(id => !found.has(id)));
+    }
+  }
+  reconcileDetached().catch(failed);
+  window.NRCEdges?.refreshAfterCascade?.(convId).catch(failed);
+}
+
 function applyAssetDeletion(detail) {
   const { convId, assetId, correlationId } = detail;
   markAssetMutation(convId, assetId, true);
@@ -1886,6 +1939,7 @@ window.NRCAssets = {
   handleAssetCreated,
   handleAssetUpdated,
   handleAssetDeleted,
+  applyDeleteCascade,
   handleAssetFull,
   handleAssetList,
   handleAssetListPage,

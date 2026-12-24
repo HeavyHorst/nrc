@@ -417,46 +417,39 @@ function renderSelectedNoteMarkdown(note) {
   }
 }
 
-function sendPendingNoteMarkdown(state, authoritativeNote) {
+async function sendPendingNoteMarkdown(state, note) {
   const sentMarkdown = state.draft;
-  const { title, project, tags } = parseNotePreview(authoritativeNote.preview);
   state.inFlight = true;
-
-  const correlationId = sendUpdateNote(
-    authoritativeNote.convId,
-    authoritativeNote.assetId,
-    title,
-    sentMarkdown,
-    project,
-    tags,
-    authoritativeNote.attachments || [],
-    {
-      context: `update note #${authoritativeNote.assetId} checkbox`,
-      onSuccess: (detail) => {
-        if (noteMarkdownUpdates.get(state.key) !== state) return;
-        state.inFlight = false;
-        if (state.draft !== sentMarkdown) {
-          sendPendingNoteMarkdown(state, detail.asset);
-        } else {
-          noteMarkdownUpdates.delete(state.key);
-          renderSelectedNoteMarkdown(detail.asset);
-        }
-      },
-      onError: () => {
-        if (noteMarkdownUpdates.get(state.key) !== state) return;
-        noteMarkdownUpdates.delete(state.key);
-        const canonical = getCanonicalNote(authoritativeNote);
-        renderSelectedNoteMarkdown(canonical);
-        notifyNoteSaveError("NOTE CHECKBOX UPDATE FAILED; REFRESHING NOTE");
-        window.NRCAssets.sendGetAsset(authoritativeNote.convId, authoritativeNote.assetId);
-      },
-    },
-  );
-
-  if (!correlationId) {
+  try {
+    if (!note.updatedAt) throw new Error("Missing note revision");
+    const preview = patchNotePreview(note.preview, { teaser: generateTeaser(sentMarkdown) });
+    await new Promise((resolve, reject) => {
+      const sent = window.NRCTransactions.sendAssetMetadataPatch(note, preview, sentMarkdown, {
+        onSuccess: resolve, onError: reject,
+      });
+      if (!sent) reject(new Error("Not connected"));
+    });
+    if (noteMarkdownUpdates.get(state.key) !== state) return;
+    const saved = await readNoteForWrite(note);
+    if (noteMarkdownUpdates.get(state.key) !== state) return;
+    handleNoteChanged(saved, "updated", note);
+    window.NRCSlices?.onAssetChanged(saved, "mutation", 0);
+    if (state.draft !== sentMarkdown) {
+      // A peer can commit between the ACK and GET. Never apply the queued
+      // checkbox draft to a different document just because we read its version.
+      if (saved.payload !== sentMarkdown || parseNotePreview(saved.preview).format !== "markdown") {
+        throw new Error("Note changed");
+      }
+      return sendPendingNoteMarkdown(state, saved);
+    }
     noteMarkdownUpdates.delete(state.key);
-    renderSelectedNoteMarkdown(getCanonicalNote(authoritativeNote));
-    notifyNoteSaveError("NOT CONNECTED; NOTE CHECKBOX WAS NOT UPDATED");
+    renderSelectedNoteMarkdown(saved);
+  } catch {
+    if (noteMarkdownUpdates.get(state.key) !== state) return;
+    noteMarkdownUpdates.delete(state.key);
+    renderSelectedNoteMarkdown(getCanonicalNote(note));
+    notifyNoteSaveError("NOTE CHECKBOX UPDATE FAILED; REFRESHING NOTE");
+    window.NRCAssets.sendGetAsset(note.convId, note.assetId);
   }
 }
 
@@ -474,7 +467,7 @@ function queueNoteMarkdownUpdate(note, markdown) {
   }
   state.draft = markdown;
   renderSelectedNoteMarkdown(getCanonicalNote(note));
-  if (!state.inFlight) sendPendingNoteMarkdown(state, getCanonicalNote(note));
+  if (!state.inFlight) sendPendingNoteMarkdown(state, note);
 }
 
 function sendDeleteNote(convId, assetId) {
@@ -2161,28 +2154,21 @@ async function selectAdjacentNoteGuarded(direction) {
 
 async function confirmDeleteSelectedNote() {
   if (!selectedNoteId) return false;
-  const note = window.NRCAssets?.roomAssets?.get(selectedNoteConvId)?.get(selectedNoteId) ||
-    (currentDetailNote && isSelectedNote(currentDetailNote.convId, currentDetailNote.assetId)
-      ? currentDetailNote
-      : null);
+  const displayed = currentDetailNote && isSelectedNote(currentDetailNote.convId, currentDetailNote.assetId);
+  const note = displayed ? currentDetailNote : window.NRCAssets.roomAssets.get(selectedNoteConvId)?.get(selectedNoteId);
   if (!note) return false;
 
-  const confirmed = await window.NRCDialog.confirm(
-    `Delete note #${note.assetId} “${parseNotePreview(note.preview).title || "(untitled)"}”?`,
-    {
-      title: "DELETE NOTE",
-      confirmLabel: "Delete Note",
+  const { convId, assetId } = note;
+  if (noteMarkdownUpdates.has(getNoteMarkdownUpdateKey(note))) {
+    showToast("Wait for the checkbox update to finish before deleting this note.");
+    return true;
+  }
+  const updatedAt = displayed && noteEditMode ? noteEditBase?.updatedAt : note.updatedAt;
+  return window.NRCTransactions.confirmGuardedDelete(
+    TransactionOperation.AssetDelete, assetId, updatedAt, parseNotePreview(note.preview).title, () => {
+      window.NRCAssets.applyDeleteCascade(convId, window.NRCAssets.ParentType.Asset, assetId);
     },
   );
-  if (!confirmed) return true;
-
-  const convId = note.convId;
-  const assetId = note.assetId;
-  setNoteDetailDirty(false);
-  if (window.NRCInspector) await window.NRCInspector.close();
-  else clearNoteSelection({ fromInspector: true });
-  sendDeleteNote(convId, assetId);
-  return true;
 }
 
 function handleNotesKeyboardNavigation(e) {
@@ -2324,7 +2310,7 @@ function showNotePreviewPanel(note) {
   if (editBtn) {
     editBtn.addEventListener("click", switchToEditPanel);
   }
-  document.getElementById("noteDetailDelete").addEventListener("click", deleteNoteFromPanel);
+  document.getElementById("noteDetailDelete").addEventListener("click", confirmDeleteSelectedNote);
 
   const shareBtn = document.getElementById("noteShareLink");
   if (shareBtn) {
@@ -2427,7 +2413,7 @@ function showNoteEditPanel(note) {
   currentDetailNote = note;
   noteEditMode = true;
   notePreviewMode = false;
-  noteEditBase = { payload: note.payload || "", format };
+  noteEditBase = { payload: note.payload || "", format, updatedAt: note.updatedAt };
   setNoteDetailDirty(false);
 
   const agendaPanel = document.querySelector(".agenda-panel");
@@ -2496,21 +2482,6 @@ function showNoteEditPanel(note) {
   }
 }
 
-async function deleteNoteFromPanel() {
-  const note = currentDetailNote;
-  if (!note) return;
-  const confirmed = await window.NRCDialog.confirm(
-    `Delete note #${note.assetId} “${parseNotePreview(note.preview).title || "(untitled)"}”?`,
-    { title: "DELETE NOTE", confirmLabel: "Delete Note" },
-  );
-  if (confirmed) {
-    setNoteDetailDirty(false);
-    if (window.NRCInspector) await window.NRCInspector.close();
-    else clearNoteSelection({ fromInspector: true });
-    sendDeleteNote(note.convId, note.assetId);
-  }
-}
-
 function initNoteEditEventHandlers() {
   // VIEW toggle: return to read-only preview. If the form is dirty, prompt to
   // discard first (mirrors the task panel's VIEW button). On discard we revert
@@ -2553,7 +2524,7 @@ function initNoteEditEventHandlers() {
 
   const deleteBtn = document.getElementById("noteDetailDelete");
   if (deleteBtn) {
-    deleteBtn.addEventListener("click", deleteNoteFromPanel);
+    deleteBtn.addEventListener("click", confirmDeleteSelectedNote);
   }
 
   const formatInput = document.getElementById("noteDetailFormat");
@@ -2658,6 +2629,7 @@ function saveNoteFromPanel() {
   }).then(saved => {
     if (changed(saved)) throw new Error(conflict);
     if (generation !== noteDetailSaveGeneration || currentDetailNote?.assetId !== editingNote.assetId || currentDetailNote?.convId !== editingNote.convId) return;
+    base.updatedAt = saved.updatedAt;
     setNoteDetailDirty(false);
     window.NRCDetailUI.setSaveState("SAVED", document);
   }).catch(error => {

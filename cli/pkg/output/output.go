@@ -23,6 +23,7 @@ type Task struct {
 	BlockedBy   uint64       `json:"blocked_by"`
 	CreatedBy   string       `json:"created_by"`
 	Timestamp   int64        `json:"timestamp"`
+	UpdatedAt   int64        `json:"updated_at"`
 	Attachments []Attachment `json:"attachments"`
 }
 

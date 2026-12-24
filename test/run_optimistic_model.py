@@ -121,8 +121,25 @@ def competition(row):
 
 def check(runner, spec, output, report):
     rows = json.loads((output/'baseline.json').read_text())
+    rows, deletes = rows[:-4], rows[-4:]
+    require(deletes==[dict(kind=k,stale=s,status=int(s)) for k in ('task','note') for s in (False,True)], 'delete controls')
+    report['delete_controls'] = deletes
     require([r.get('mode',r.get('order')) for r in rows] ==
-            ['body','format','metadata','late','first','second','race','delayed','typing','refresh','afterAck'], 'schedules')
+            ['body','format','metadata','late','first','second','race','delayed','typing','refresh','afterAck',
+             'checkbox','staleCheckbox'], 'schedules')
+    rows, checkboxes = rows[:-2], rows[-2:]
+    for row in checkboxes:
+        seed, before, db, result = (row[k] for k in ('seed','before','db','result'))
+        stale = row['mode']=='staleCheckbox'
+        packet, = result['patches']
+        saved = receipt(packet,seed['id'])
+        require(packet['guard']==seed['stamp'] and result['results']==[response(packet,saved,not stale)], 'checkbox ACK')
+        require(db['history']==history(seed['id'],2 if stale else 1) and int(db['stamp'])>int(seed['stamp']), 'checkbox history')
+        if stale:
+            require(db==before and db['body']=='Peer text' and len(db['receipts'])==1 and saved not in db['receipts'], 'lost edit')
+        else:
+            require(before==seed and db['body']=='- [x] Done' and db['receipts']==[saved], 'checkbox write')
+    report['checkbox_controls'] = [r['mode'] for r in checkboxes]
     rows, controls = rows[:-3], rows[-3:]
     report['editor_controls'] = {r['mode']:r['state'] for r in controls}
     for control in controls:

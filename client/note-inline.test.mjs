@@ -133,12 +133,37 @@ test("checkbox and inline note writes exclude each other in both directions", as
   await pending;
 
   let checkboxCallbacks;
-  f.window.NRCAssets.AssetType = { Note: 5 };
-  f.window.NRCAssets.sendUpdateAsset = (...args) => { checkboxCallbacks = args[6]; return 1; };
+  const patch = f.window.NRCTransactions.sendAssetMetadataPatch;
+  f.window.NRCTransactions.sendAssetMetadataPatch = (...args) => { checkboxCallbacks = args[3]; return 1; };
   vm.runInContext('queueNoteMarkdownUpdate(note, "- [x] done");', f.context);
   assert.equal(vm.runInContext("noteMarkdownUpdates.size", f.context), 1);
   await assert.rejects(f.inline().save("Overlap"), /IN PROGRESS/);
-  checkboxCallbacks.onSuccess({ asset: f.note });
+  checkboxCallbacks.onSuccess({ assetId: 12n });
+  await new Promise(setImmediate);
   assert.equal(vm.runInContext("noteMarkdownUpdates.size", f.context), 0);
+  f.window.NRCTransactions.sendAssetMetadataPatch = patch;
   await f.inline().save("After checkbox");
+});
+
+test("a queued checkbox uses the confirmed revision only if the saved text survived", async () => {
+  for (const peer of [false, true]) {
+    const f = fixture();
+    f.context.note = f.note;
+    f.note.preview = JSON.stringify({ title: "Checklist", format: "markdown", future: 9 });
+    const calls = [];
+    f.window.NRCTransactions.sendAssetMetadataPatch = (asset, preview, payload, callbacks) => {
+      calls.push([asset.updatedAt, JSON.parse(preview).future, payload]);
+      queueMicrotask(() => callbacks.onSuccess({ assetId: 12n }));
+      return 7;
+    };
+    f.window.NRCAssets.roomAssets.get(0n).set(12n, { ...f.note, updatedAt: 100n, payload: peer ? "Peer" : "First" });
+    f.window.NRCAssets.sendGetAsset = (_room, _id, options) => {
+      options?.onSuccess({ asset: f.window.NRCAssets.roomAssets.get(0n).get(12n) });
+      return 6;
+    };
+    vm.runInContext('notifyNoteSaveError = () => {}; queueNoteMarkdownUpdate(note,"First"); queueNoteMarkdownUpdate(note,"Second");', f.context);
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, peer ? [[99n,9,"First"]] : [[99n,9,"First"],[100n,9,"Second"]]);
+    assert.equal(vm.runInContext("noteMarkdownUpdates.size", f.context), 0);
+  }
 });

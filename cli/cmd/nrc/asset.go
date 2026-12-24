@@ -355,6 +355,15 @@ var assetUpdateCmd = &cobra.Command{
 		if err != nil {
 			conn.Fatal("Invalid asset ID: %v", err)
 		}
+		if cmd.Flags().Changed("if-updated-at") {
+			op := batchOperation{Op: "asset.update", Preview: &args[1]}
+			if len(args) == 3 {
+				op.Content = &args[2]
+			}
+			guardedMutation(cmd, assetID, op)
+			output.Mutation("updated", "asset", assetID, "Asset updated", nil, nil)
+			return
+		}
 
 		roomFlag, _ := cmd.Flags().GetString("room")
 
@@ -394,6 +403,11 @@ var assetDeleteCmd = &cobra.Command{
 		assetID, err := strconv.ParseUint(args[0], 10, 64)
 		if err != nil {
 			conn.Fatal("Invalid asset ID: %v", err)
+		}
+		if cmd.Flags().Changed("if-updated-at") {
+			guardedMutation(cmd, assetID, batchOperation{Op: "asset.delete"})
+			output.Mutation("deleted", "asset", assetID, "Asset deleted", nil, nil)
+			return
 		}
 
 		roomFlag, _ := cmd.Flags().GetString("room")

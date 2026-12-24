@@ -66,6 +66,40 @@ function sendAssetMetadataPatch(asset, preview, payload, options = {}) {
   return correlationId;
 }
 
+function sendGuardedDelete(type, id, updatedAt, options = {}) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const correlationId = window.NRCAssets.generateCorrelationId();
+  const packet = window.NRCTransactionRequests.guardedDelete(type, id, updatedAt, correlationId);
+  const buffer = window.NRCDBRetry.operation(packet, options);
+  pendingTransactionRpc.set(correlationId, {
+    kind: "delete", type, id, onSuccess: options.onSuccess, onError: options.onError,
+  });
+  sendPacket(buffer, correlationId);
+  return correlationId;
+}
+
+// Take scalar values before opening the dialog: broadcasts may replace the
+// selected record, or mutate a cached object while the question is visible.
+async function confirmGuardedDelete(type, id, updatedAt, title, onSuccess) {
+  const label = type === TransactionOperation.TaskDelete ? "Task" : "Note";
+  const socket = ws;
+  const confirmed = await window.NRCDialog.confirm(
+    `Delete ${label.toLowerCase()} #${id} “${title || "(untitled)"}”?`,
+    { title: `DELETE ${label.toUpperCase()}`, confirmLabel: `Delete ${label}` },
+  );
+  if (!confirmed) return true;
+  const onError = detail => showToast(`${label} #${id}: ${detail.failedOperation !== undefined
+    ? "Delete rejected. Refresh and review the record before retrying." : detail.message}`);
+  try {
+    if (socket !== ws || !sendGuardedDelete(type, id, updatedAt, { onSuccess, onError })) {
+      onError({ message: "Delete not sent. Check the connection and refresh." });
+    }
+  } catch (error) {
+    onError(error);
+  }
+  return true;
+}
+
 function handleTransactionApplied(dataView) {
   let result;
   try {
@@ -88,6 +122,12 @@ function handleTransactionApplied(dataView) {
     return true;
   }
   if (failedOperation !== TRANSACTION_FAILED_NONE) return false;
+  const pending = pendingTransactionRpc.get(correlationId);
+  if (pending?.kind === "delete") {
+    if (count !== 1 || operations[0].type !== pending.type || operations[0].entityId !== pending.id) return false;
+    settleTransaction(correlationId, true, { correlationId, entityId: pending.id });
+    return true;
+  }
   if (pendingTransactionRpc.get(correlationId)?.kind === "asset_patch") {
     if (count !== 1 || operations[0].type !== TransactionOperation.AssetPatch) return false;
     settleTransaction(correlationId, true, { correlationId, assetId: operations[0].entityId });
@@ -135,6 +175,8 @@ window.NRCTransactions = {
   sendCreateLinkedAsset,
   sendCreateSliceTask,
   sendAssetMetadataPatch,
+  sendGuardedDelete,
+  confirmGuardedDelete,
   handleTransactionApplied,
   handleTransactionErrorResponse,
   clearPendingTransactionRpc,

@@ -127,6 +127,9 @@ func init() {
 	rootCmd.PersistentFlags().String("fields", "", "Comma-separated resource fields to select")
 	rootCmd.AddCommand(versionCmd, capabilitiesCmd)
 	batchApplyCmd.Flags().String("operation-id", "", operationIDHelp+" (--atomic only)")
+	for _, command := range []*cobra.Command{taskUpdateCmd, taskDeleteCmd, assetUpdateCmd, assetDeleteCmd} {
+		command.Flags().String("if-updated-at", "", "Require this exact updated_at (positive decimal int64); incompatible with --attach")
+	}
 	for _, command := range []*cobra.Command{
 		taskCreateCmd, taskUpdateCmd, taskMoveCmd, taskDeleteCmd, taskAttachCmd,
 		assetCreateCmd, assetUpdateCmd, assetDeleteCmd, edgeCreateCmd, edgeDeleteCmd,

@@ -73,9 +73,29 @@ you may repeat. Keep their order unchanged. A `parent_ref`, `source_ref` or
 
 Sequential `asset.update` patches `preview`, `content` or both in a single-operation
 transaction. It preserves omitted fields and attachments and accepts `if_updated_at`.
-Use this batch operation to edit an attached record. The standalone `nrc asset update`
-command replaces the full record content, clears its attachments and writes an
-empty payload if you omit it.
+Without `--if-updated-at`, standalone `nrc asset update` replaces the full record
+content, clears its attachments and writes an empty payload if you omit it.
+
+To reject a stale write, pass the exact `updated_at` from `task get` or `asset get`.
+Read it as an integer, not a floating-point number. The flag accepts decimal values
+from 1 to 9223372036854775807. Each example below is a separate write; read the
+record again before making another change.
+
+```sh
+nrc task get 42 --fields id,updated_at
+nrc task update 42 --status done --if-updated-at "$task_stamp" --operation-id "$id"
+nrc task delete 42 --if-updated-at "$task_stamp"
+nrc asset get 17 --fields id,updated_at
+nrc asset update 17 'Reviewed' --if-updated-at "$asset_stamp"
+nrc asset delete 17 --if-updated-at "$asset_stamp"
+```
+
+Guarded writes use one atomic transaction and keep the usual success output.
+On rejection, the CLI exits 1 with `transaction_rejected` on stderr. It never
+retries without the guard. A guarded asset update keeps attachments and preserves
+the payload when omitted. Pass `''` as the payload to clear it. Guarded task
+updates cannot upload files with `--attach`. `task move` does not support the
+guard: changing `--status` does not append the task to the destination column.
 
 Omit `operation_id` to generate a fresh ID; `null` is invalid at either level.
 Sequential `task.move` takes `id` and

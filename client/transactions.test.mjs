@@ -34,7 +34,7 @@ function fixture() {
     console,
   });
   vm.runInContext(source, context);
-  return { api: window.NRCTransactions, packets, ids };
+  return { api: window.NRCTransactions, packets, ids, context };
 }
 
 test("explicit transaction repeat uses a fresh correlation and the original key", () => {
@@ -114,6 +114,91 @@ function transactionResult(correlationId, status, failed, entries) {
     view.setBigUint64(14 + index * 10, id, false);
   });
   return view;
+}
+
+test("guarded deletes reject unavailable guards and unrelated commit receipts", () => {
+  const { api, packets } = fixture();
+  for (const revision of [undefined, 0n, -1n, 2 ** 53, 1n << 63n]) {
+    assert.throws(() => api.sendGuardedDelete(6, 8n, revision), /version unavailable/);
+  }
+  assert.equal(packets.length, 0);
+  const saved = [];
+  const id = api.sendGuardedDelete(7, 8n, 9n, { onSuccess: result => saved.push(result.entityId) });
+  for (const entries of [[[6, 8n]], [[7, 9n]], [[3, 8n], [5, 9n]]]) {
+    assert.equal(api.handleTransactionApplied(transactionResult(id, 0, 0xffff, entries)), false);
+  }
+  assert.deepEqual(saved, []);
+  api.handleTransactionApplied(transactionResult(id, 0, 0xffff, [[7, 8n]]));
+  assert.deepEqual(saved, [8n]);
+});
+
+for (const [kind, type, parentType] of [["task", 6, 1], ["note", 7, 2]]) {
+  test(`${kind} deletion guards the displayed draft, retains it on rejection and reconciles a commit without broadcasts`, async () => {
+    const { api, packets, context } = fixture();
+    const messages = [], closed = [], links = [];
+    Object.assign(context, {
+      document: { addEventListener() {}, dispatchEvent() {}, querySelector() { return null; } },
+      CustomEvent: class {}, showToast: message => messages.push(message),
+      localStorage: { getItem: () => null },
+    });
+    Object.assign(context.window, {
+      NRCAssetWire: {}, NRCDialog: { confirm: () => true },
+      NRCInspector: { entityDeleted(ref) { closed.push(ref.id); return true; } },
+      NRCEdges: { removeAssetLinks: (_, id) => links.push(id), removeTaskLinks: (_, id) => links.push(id) },
+    });
+    for (const script of ["loading-indicator", "task-state", "assets", `${kind}s`]) {
+      vm.runInContext(await readFile(new URL(`./${script}.js`, import.meta.url), "utf8"), context, { filename: script });
+    }
+    const assets = context.window.NRCAssets;
+    const rows = new Map();
+    assets.roomAssets.set(0n, rows);
+    rows.set(11n, { assetId: 11n, convId: 0n, parentType, parentId: 7n });
+    rows.set(12n, { assetId: 12n, convId: 0n, parentType: 2, parentId: 11n });
+    rows.set(13n, { assetId: 13n, convId: 0n, parentType: 3 - parentType, parentId: 7n });
+    const task = kind === "task";
+    const records = task ? new Map() : rows;
+    if (task) context.window.NRCTasks.roomTasks.set(0n, records);
+    else {
+      assets.sendListNoteProjects = assets.sendListNoteTags = () => {};
+      assets.setOnNoteChanged(context.handleNoteChanged);
+    }
+    context.record = { convId: 0n, id: 7n, assetId: 7n, assetType: 5, title: "Draft", preview: "Draft", updatedAt: 42n };
+    records.set(7n, context.record);
+    vm.runInContext(task ? `
+      selectedTaskId = 7n; selectedTaskConvId = 0n; currentDetailTask = record;
+      taskDetailSnapshot = { ...record, updatedAt: 9007199254740993n }; taskDetailDirty = true;
+    ` : `
+      selectedNoteId = 7n; selectedNoteConvId = 0n; currentDetailNote = record;
+      noteEditMode = noteDetailDirty = true; noteEditBase = { updatedAt: 9007199254740993n };
+    `, context);
+    const remove = task ? context.confirmDeleteSelectedTask : context.confirmDeleteSelectedNote;
+    const pending = remove();
+    vm.runInContext(`${kind === "task" ? "taskDetailSnapshot" : "noteEditBase"}.updatedAt = 43n`, context);
+    await pending;
+    const packet = new DataView(packets[0]);
+    const correlation = packet.getUint32(6);
+    assert.equal(packet.byteLength, 44);
+    assert.equal(packet.getUint16(0), 27);
+    assert.equal(packet.getUint16(4), 1);
+    assert.equal(packet.getUint8(10), type);
+    assert.equal(packet.getUint32(12), 28);
+    assert.equal(packet.getBigUint64(16), 0n);
+    assert.equal(packet.getUint16(24), parentType);
+    assert.equal(packet.getBigUint64(28), 7n);
+    assert.equal(packet.getBigInt64(36), 9007199254740993n);
+    api.handleTransactionApplied(transactionResult(correlation, 1, 0, []));
+    assert.match(messages[0], /rejected/i);
+    assert.equal(vm.runInContext(`${kind}DetailDirty`, context), true);
+    assert.equal(records.has(7n), true);
+    assert.deepEqual(closed, []);
+    assert.deepEqual(links, []);
+    await remove();
+    api.handleTransactionApplied(transactionResult(new DataView(packets[1]).getUint32(6), 0, 0xffff, [[type, 7n]]));
+    assert.deepEqual(closed, [7n]);
+    assert.equal(records.has(7n), false);
+    assert.deepEqual([...rows.keys()], [13n]);
+    assert.deepEqual(links, [12n, 11n, 7n]);
+  });
 }
 
 test("full committed result settles matching request with created asset ID", () => {
