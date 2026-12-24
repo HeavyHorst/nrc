@@ -236,3 +236,28 @@ SQLite calls. The client mutant removes the body comparison in a temporary
 checkout and must reproduce the original overwrite. These checks cover
 the note content editor and guarded AssetPatch requests, not unguarded
 UpdateAsset calls or automatic text merging.
+
+## Guarded updates and deletes
+
+`run_guarded_model.py` reads a version from SQLite and passes it as a JSON
+integer to `nrc batch apply --atomic`. `compileAtomicBatch` encodes that
+version for TaskPatch, AssetPatch, TaskDelete and AssetDelete. The task planner
+in `sqlite_transactions.odin` and the asset planner in `sqlite_transaction_records.odin`
+reject missing records and mismatched nonzero versions. The outer operation
+receipt lookup runs first, so a committed retry can succeed after deletion.
+
+`Guarded.tla` explores both serialization orders. The first observation uses
+the winning CLI result. In forced orders the matcher compares SQLite before
+and after the losing request. In races it first samples after both replies.
+Later snapshots follow each retry, batch and fresh delete. The matcher checks
+history, receipt bytes, target IDs and the untouched description or payload.
+The task planner can advance the task ID counter before rejecting a stale
+second operation. Both ID counters must return to their initial values.
+The campaign does not require the prefix task to have reached insertion.
+
+The two CLI processes use one fixture identity and separate connections.
+Concurrent launch does not establish overlapping SQLite calls. This campaign
+covers task titles and Document previews. It excludes unguarded writes,
+browser caches, special asset types and child records. A disposable server
+build omits the version comparisons to test whether the matcher detects two
+commits against one version. The ordinary build keeps those checks intact.

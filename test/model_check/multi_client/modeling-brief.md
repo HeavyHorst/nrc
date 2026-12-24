@@ -79,3 +79,12 @@ At the editor, distinguish a peer changing the title from a peer changing
 the text or its format. The former should survive a local save. The latter
 should stop the save and leave the draft available for comparison. Also
 let the peer commit after the editor has already encoded its patch.
+
+## Can a stale transaction delete a newer record?
+
+Give two CLI processes the same nonzero `updated_at` for a task or a Document.
+Try two updates, an update against a delete, and two deletes. Force each order
+and also launch the processes together. Exactly one write should commit.
+Repeat the loser alone and after a task creation in an atomic batch. Neither
+attempt should change the database. If the target survived, delete its new
+revision. Replay the winner and check that the record stays absent.

@@ -106,6 +106,11 @@ run `python3 -B test/run_optimistic_model.py --output /tmp/nrc-optimistic`
 with Node 24, Playwright Chromium and a new output directory. Compare the
 editor state and SQLite snapshots in `baseline.json` and `mutant.json`.
 
+For [guarded updates and deletes](../test/model_check/multi_client/analysis-report.md#guarded-updates-and-deletes),
+run `python3 -B test/run_guarded_model.py --output /tmp/nrc-guarded` with a
+new directory. Compare `baseline.json` with `unguarded.json` from the
+disposable server mutant. The campaign builds the Go CLI and Odin server.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then
