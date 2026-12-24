@@ -86,6 +86,21 @@ For [notes, comments and links](../test/model_check/multi_client/analysis-report
 run `python3 -B test/run_graph_model.py --output /tmp/nrc-graph` with a new
 directory. Two Chromium clients edit or delete a note while replies are pending.
 
+For [recursive deletes and reconnects](../test/model_check/multi_client/analysis-report.md#reconnect-after-a-partial-cascade),
+run `python3 -B test/run_cascade_model.py --output /tmp/nrc-cascade` with a new
+directory. The fixture builds the Go CLI and injects one transaction failure
+in a disposable server build. `observed.json` includes both clients and SQLite.
+
+For [two writers across repeated reconnects](../test/model_check/multi_client/analysis-report.md#two-reconnects-during-competing-writes),
+run `python3 -B test/run_repeat_model.py --output /tmp/nrc-repeat` with a new
+directory. Compare `observed.json` with `forget-observed.json` to see what
+happens when the client forgets a document ID during the first reconnect.
+
+For [disconnects around SQLite commit](../test/model_check/multi_client/analysis-report.md#disconnect-around-sqlite-commit),
+run `python3 -B test/run_boundary_model.py --output /tmp/nrc-boundary` with a
+new directory. Compare `baseline.json` and `mutant.json` for the effect of
+changing the operation ID on retry. Only the disposable build pauses commits.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then

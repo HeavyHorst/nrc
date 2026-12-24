@@ -31,3 +31,39 @@ The second browser edits or deletes the first note after zero, one, two or
 three replies have reached the first browser's handlers. Check each callback,
 the comment count and both link indexes. The second note must survive.
 Compare both caches with SQLite and check the first note's history.
+
+## What if a client sees only part of a task deletion?
+
+Follow a task through two levels of comments to a document. Link a surviving
+note to the task and to the nested comment in opposite directions. Stop one
+socket at each interior boundary of the six deletion frames. Check its offline
+cache, the new session before reads and the result after explicit reload.
+
+Race a comment edit and a new reply against deletion. Force each serialization
+as a control and delay both successful replies past deletion. In an atomic CLI
+batch, rename another task before deleting the root. Check both commit and
+failure after the delete, including every history row and both client caches.
+
+## Can a second reconnect finish an interrupted read?
+
+Two browsers edit the same child document twice. In each round A also posts
+a comment. Let B edit before, between or after A's writes, then run without
+ordering the two senders. Stop A's dispatch at different points in both rounds.
+Each outstanding request must report the disconnect once. Check the actual
+commit order independently in SQLite, even when A saw no acknowledgment.
+
+Interrupt the first document refresh, write again and reconnect. A must reload
+the latest document and both comments without a manual read of those records.
+If B deletes the parent instead, neither browser should retain descendants.
+
+## What did a disconnected writer commit?
+
+A sends an update to a child document. Drop the packet before forwarding it,
+or detach A while the executor holds the transaction open or has just committed.
+Compare each case with a normal acknowledgment. Can A retry the identical
+operation without rewriting B's later edit or notifying B twice?
+
+Check the document, history and receipt at the cut and after publication.
+Let B edit before, after or concurrently with A's explicit retry. A changed
+payload under the same key must fail. If the first packet never arrived,
+the retry is a new write and can replace B's edit.

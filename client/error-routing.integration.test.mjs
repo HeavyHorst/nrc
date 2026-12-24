@@ -497,23 +497,21 @@ test("asset list callbacks receive the exact decoded snapshot after the cache is
   assert.equal(result.assets[0].assetType, 8);
 });
 
-test("bulk comment ingestion notifies task comment-count consumers", () => {
+test("bulk comment ingestion notifies task comment-count consumers", async () => {
   const { assets, packets } = loadAssetsModule();
   let event = null;
   assets.setOnCommentChanged((asset, action) => { event = { asset, action }; });
-  assets.sendListComments(7n);
-  const correlationId = new DataView(packets[0]).getUint32(14, false);
-  const packet = new DataView(new ArrayBuffer(17));
-  packet.setUint16(0, 144, false);
-  packet.setBigUint64(2, 7n, false);
+  const load = assets.sendListComments(0n);
+  const correlationId = new DataView(packets[0]).getUint32(16, false);
+  const packet = new DataView(new ArrayBuffer(38));
+  packet.setUint16(0, 145, false);
   packet.setUint8(10, 1);
-  packet.setUint16(11, 0, false);
-  packet.setUint32(13, correlationId, false);
-
-  assets.handleAssetList(packet);
+  packet.setUint32(34, correlationId, false);
+  assets.handleAssetListPage(packet);
+  await load;
 
   assert.equal(event.action, "list");
-  assert.equal(event.asset.convId, 7n);
+  assert.equal(event.asset.convId, 0n);
 });
 
 test("comment replay refreshes once with the original correlation and no simulated create", () => {

@@ -423,6 +423,26 @@ test("exact, list and streamed asset reads do not return a concurrently deleted 
   }
 });
 
+test("reconnect invalidates descendants and both edge indexes only after offline reads", async () => {
+  const { api: assets, packets } = load('assets.js');
+  const { api: edges } = load('edges.js');
+  const room = new Map([[1n, { parentType: 0 }], [2n, { parentType: 1 }], [3n, { parentType: 2 }]]);
+  assets.roomAssets.set(0n, room);
+  edges.handleEdgeCreated(edgeEvent(150, 0, { id: 4n, sourceId: 1n, targetId: 3n }));
+  assets.clearPendingAssetRpc();
+  edges.clearPendingEdgeRpc();
+  assert.equal(room.size, 3);
+  assert.equal(edges.getEdgesForRoom(0n).length, 1);
+  const refresh = assets.refreshChildAssets();
+  edges.resetEdgeCache();
+  assert.deepEqual([...room.keys()], [1n]);
+  assert.equal(edges.roomEdges.size, 0);
+  assert.equal(edges.roomEdgesByEntity.size, 0);
+  assets.handleAssetListPage(assetPage(new DataView(packets[0]).getUint32(10), [{ id: 3n }]));
+  await refresh;
+  assert.deepEqual([...room.keys()], [1n, 3n]);
+});
+
 test("late asset mutations and unsolicited reads respect deletion until disconnect", () => {
   const { api } = load('assets.js');
   const row = { type: 5, id: 8n, updated: 2n, payload: '' };

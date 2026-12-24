@@ -1460,6 +1460,16 @@ function sendPacket(data, correlationId = 0) {
 async function initializeSession() {
   // Scope 0 delivers durable workspace events, independently of chat rooms.
   subscribeToConversations([0n, ...subscribedRooms]);
+  // Keep offline reads until the new session can replace missed cascade events.
+  window.NRCAssets.refreshChildAssets().catch(error => console.warn("Child refresh failed", error));
+  window.NRCEdges.resetEdgeCache();
+  const ref = window.NRCInspector?.current();
+  if (ref?.type === "note" || ref?.type === "task") {
+    const socket = ws;
+    const cancelled = () => ws !== socket || window.NRCInspector.current() !== ref;
+    window.NRCLinksUI.loadLinks(ref.roomId, ref.type === "task" ? 2 : 1, ref.id, cancelled)
+      .catch(error => { if (!cancelled()) console.warn("Link refresh failed", error); });
+  }
   window.NRCAssets.sendGetAllAssets(0n);
   window.NRCTasks.loadActiveTasks(0n);
   window.NRCTickets?.sessionStarted();

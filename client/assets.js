@@ -709,7 +709,7 @@ function sendListAssetsPaged(
   return correlationId;
 }
 
-// Load a complete preview snapshot. Pages are byte bounded, so hasMore rather
+// Load a complete snapshot. Pages are byte bounded, so hasMore rather
 // than page length is authoritative. Mutations received while loading win over
 // page data and are not removed by snapshot reconciliation.
 function requestAllAssets(convId, assetType, options = {}) {
@@ -1099,7 +1099,14 @@ function sendDeleteComment(convId, assetId, options = null) {
 }
 
 function sendListComments(convId) {
-  sendListAssets(convId, AssetType.Comment, true);
+  const socket = ws;
+  return requestAllAssets(convId, AssetType.Comment, { fullContent: true })
+    .then(() => {
+      if (ws === socket && serverReady) notifyCommentChanged({ convId: 0n }, "list");
+    })
+    .catch(error => {
+      if (ws === socket && serverReady) console.warn("Comment refresh failed", error);
+    });
 }
 
 function sortCommentsByCreatedAt(comments) {
@@ -1818,6 +1825,37 @@ function retryPendingAssetRequests() {
 // ROOM SWITCHING
 // =============================================================================
 
+// A missing row in an ID batch does not evict its previous cache entry.
+// Keep the IDs across interrupted refreshes, never the old records.
+const childRefreshIds = new Set();
+async function refreshChildAssets() {
+  for (const assets of roomAssets.values()) {
+    for (const [id, asset] of assets) {
+      if (asset.parentType === ParentType.None) continue;
+      assets.delete(id);
+      // sendGetAllAssets already requests every comment.
+      if (asset.assetType !== AssetType.Comment) childRefreshIds.add(id);
+    }
+  }
+  if (!childRefreshIds.size) return;
+  const socket = ws;
+  const ids = [...childRefreshIds];
+  try {
+    for (let i = 0; i < ids.length; i += 64) {
+      const batch = ids.slice(i, i + 64);
+      await requestAssetsByIds(0n, batch, { force: true });
+      if (ws !== socket) return;
+      for (const id of batch) childRefreshIds.delete(id);
+      const selected = window.NRCNotes?.getCurrentNote?.();
+      if (selected && batch.includes(selected.assetId) && !roomAssets.get(0n)?.has(selected.assetId)) {
+        onNoteChanged?.(selected, "deleted");
+      }
+    }
+  } finally {
+    if (ws === socket) onNoteChanged?.({ convId: 0n }, "cache");
+  }
+}
+
 function onAssetRoomSwitch() {
   // Fetch all assets with full content
   sendGetAllAssets(0n);
@@ -1909,6 +1947,7 @@ window.NRCAssets = {
   // Lifecycle
   initAssets,
   onAssetRoomSwitch,
+  refreshChildAssets,
   retryPendingAssetRequests,
   clearPendingAssetRpc,
 

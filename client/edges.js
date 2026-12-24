@@ -911,6 +911,12 @@ function getLinkedTasksForAsset(convId, assetId) {
 // ROOM SWITCHING
 // =============================================================================
 
+function resetEdgeCache() {
+  roomEdges.clear();
+  roomEdgesByEntity.clear();
+  edgeMutationVersions.clear();
+}
+
 function onEdgeRoomSwitch() {
   // Could fetch edges for entities in the new room if needed
   // For now, edges are fetched on-demand per entity
@@ -978,6 +984,7 @@ window.NRCEdges = {
   // Lifecycle
   initEdges,
   onEdgeRoomSwitch,
+  resetEdgeCache,
   clearPendingEdgeRpc,
 
   // Centralized Error Routing

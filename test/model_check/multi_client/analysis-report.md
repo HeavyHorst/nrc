@@ -103,3 +103,109 @@ It checks that late edits and deletes are reachable and tests each invariant
 against a changed model. Separate browser runs remove the deletion guard or
 skip target index cleanup in a temporary source copy. The bounds exclude reconnects, nested comments,
 other asset types and partial delivery within a cascade.
+
+## Reconnect after a partial cascade
+
+`sqlite_delete_record` removes links and then descendants before the task.
+The deleting browser removes the direct link in its task handler. Other
+subscribers receive a separate link deletion. `cascade.mjs` checks membership
+at both endpoints of each link, comment counts and records after each handler. It closes the
+socket at a dispatch boundary and ignores the rest of that socket's frames.
+
+The first cut exposed a stale document. Startup refreshed comments, but an ID
+lookup merged only returned rows. A deleted document therefore survived even
+a forced lookup. The client now drops child records and link indexes at
+`ServerReady`, reloads cached child IDs and refreshes links for the open task
+or note. A separate browser control leaves the Notes register and a note
+inspector open without a hash route. After another client deletes one of two
+tasks, the surviving child note and link must appear without probe reads.
+The browser then opens that child note. A second disconnect and deletion of
+its parent must remove the note from both the register and the inspector.
+The probe skips document eviction in a disposable client and requires the
+first cut to reproduce just the stale document. After rollback, explicit reads
+must recover the intact graph.
+
+`run_cascade_model.py` checks the ordered history, persisted records and RPC
+outcomes before matching each socket separately against `Cascade.tla`. The
+model uses the successful prefix of the two writes. It does not infer their
+physical overlap from concurrent dispatch. It stages a fixed deletion order
+and explores delivery cuts, delayed acknowledgments and transaction outcomes.
+The injected constraint error follows the real batch delete in
+`sqlite_transactions.odin`. It exercises rollback and discarded broadcasts,
+not disk failure. The model excludes intermediate database visibility,
+cross-socket timing, arbitrary graph shapes, repeated reconnects and cuts
+combined with successful competing writes.
+
+## Two reconnects during competing writes
+
+`repeat.mjs` uses two Chromium contexts and the normal server. Both writers
+edit one task's document. A also creates a distinct comment in each round.
+The probe pairs each acknowledgment with the other browser's broadcast by
+stream position, opcode, ID and preview. It checks request IDs separately
+per socket. The same numeric correlation can belong to different writers.
+Each of A's callbacks records its own round and operation independently of
+the reply. Swapping those labels while keeping reply IDs intact must fail.
+
+After a chosen prefix, A records incoming frames without dispatching them.
+The socket closes after the server has answered. `clearPendingAssetRpc`
+reports the unresolved requests as disconnected. That result says nothing
+about whether the writes committed. The runner checks the ordered history
+and final SQLite rows, including comment identity and parentage.
+
+On the first reconnect, `refreshChildAssets` can lose the response while
+the next pair of writes commits. The probe records the withheld document
+page. The second reconnect must recover the document preview using
+`childRefreshIds`. The model does not check the full document body.
+An unrelated note read fences startup requests without loading the document
+or its comments. In a disposable client, clearing the IDs before the read
+finishes leaves both comments present but the document missing.
+
+`Repeat.tla` explores both rounds, all three writer orders, delivery prefixes,
+interrupted startup and optional parent deletion before or after the second
+close. The replay joins both socket observations in a single transition per
+write. It checks application dispatch, not relative network timing or physical
+overlap of SQLite calls. The bounds exclude uncommitted sends, write retries,
+browser restarts and more than two reconnects.
+
+### Large comments require multiple pages
+
+The separate browser control creates five 48,000-byte comments on one task
+and a sixth on another. While A is offline, B deletes the second task. The
+former unpaged full-content request exceeded the 128 KiB response limit.
+The activity preview read restored all five IDs but none of the five bodies.
+`sendListComments` now uses the existing paged snapshot reader. The control
+compares each surviving body with its original text and checks the deleted ID.
+
+## Disconnect around SQLite commit
+
+`boundary.mjs` routes A's WebSocket through Playwright. The lost case records
+the encoded update but never forwards it. In the other disconnect cases the
+disposable build pauses `workspace_db.execute_group` just before or just after
+`commit`. SQLite's autocommit flag distinguishes the two stops. The worker
+continues until `connection_close` detaches A. An independent reader takes a
+snapshot before the probe releases the executor. The worker then calls the
+completion with no requester and B receives the update. The probe checks
+the order of release, callback and `send_shared_to_subscriber_entries`.
+
+`sqlite_execute_operation` looks up the receipt before dispatch. A retries
+with the same operation ID, identical inner bytes apart from correlation,
+and the same login. On a hit, `handleAssetReplay` requests the current asset.
+The probe checks the preview and body in frames, callbacks, both caches and
+SQLite. A third submission changes the content under the same ID and must
+produce a conflict. In the client mutant the retry uses a new ID. B sees
+values 2, 3, 2 and history records three updates instead of two.
+
+The middle case holds the outgoing GetAsset until A sees B's edit. The
+stale case holds the response instead. The raw responses carry 3 and 2
+respectively, but both callbacks must return 3. The latter deliberately
+changes delivery order in Playwright. It does not imply TCP reordering.
+The matcher folds a repeated packet into one attempt only after observing
+a matching overload refusal and identical bytes on the next send.
+
+`Boundary.tla` groups the first attempt into a cut and a completion. It
+orders the peer write and retry by worker callback order. `Sample` lets TLC
+place the snapshot before or after the edit. `Read` checks the raw result
+and the merged callback at delivery. The race starts both sends without
+a barrier inside SQLite. The model covers one document, two browsers, one
+successful group commit for the accepted first attempt and one explicit
+retry. It excludes crashes, failed commits and retries before publication.
