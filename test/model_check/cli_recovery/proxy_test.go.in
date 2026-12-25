@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -13,6 +14,15 @@ import (
 var publishers sync.WaitGroup
 
 func publicationBarrier(stage string) {
+	if os.Getenv("CUT") == "hold-reply" && stage == "grant" {
+		if err := os.WriteFile("reply-ready", nil, 0600); err != nil {
+			panic(err)
+		}
+		var release [1]byte
+		if _, err := os.Stdin.Read(release[:]); err != nil {
+			panic(err)
+		}
+	}
 	if os.Getenv("CUT") == "race" && stage == "temp" {
 		publishers.Done()
 		publishers.Wait()
@@ -48,6 +58,11 @@ func TestPublicationProxy(t *testing.T) {
 	}
 	publishers.Add(2)
 	t.Fatal(http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if root := os.Getenv("BROWSER_CLIENT"); root != "" && r.Method == http.MethodGet && r.Header.Get("Upgrade") == "" &&
+			!strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/files/") {
+			http.FileServer(http.Dir(root)).ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == "/upload" && r.Method == http.MethodPost {
 			f, err := os.OpenFile("posts", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 			if err != nil {

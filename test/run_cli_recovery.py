@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
+import browser_storage_contract
 import durable_upload
 import gc_crashes
 import storage_retry
@@ -26,6 +27,8 @@ def check(runner, spec, output, report, family):
                      ('Isolation', 'IF other THEN', 'IF FALSE THEN'),
                      ('Available', 's.blob=1 \\/ s.rev#1', 'TRUE'),
                      ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
+    elif family == 'BrowserStorage':
+        expected, fields, invariants, mutations = browser_storage_contract.contract()
     elif family == 'DurableUpload':
         expected, fields, invariants, mutations = durable_upload.contract()
     elif family == 'GCCrashes':

@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261224guard4";
+const CACHE_NAME = "nrc-terminal-20261225storage1";
 
 const APP_SHELL = [
   "./",
@@ -40,7 +40,7 @@ const APP_SHELL = [
   "./assets.js?v=20261224guard3",
   "./transactions.js?v=20261224guard1",
   "./edges.js?v=20261224guard1",
-  "./files.js?v=20261223graph1",
+  "./files.js?v=20261225storage1",
   "./links-ui.js?v=20261216monnotes1",
   "./inspector.js?v=20261212escape1",
   "./view-manager.js?v=20261208projects1",

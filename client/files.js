@@ -408,6 +408,7 @@
         } else if (!createdId) {
           transfer = new AbortController();
           const response = await fetch(attachmentFileURL(pending.attachment.fileId), { method: "HEAD", cache: "no-store",
+            headers: { "X-NRC-Confirm-Upload": "1" },
             signal: AbortSignal.any([transfer.signal, AbortSignal.timeout(15000)]) });
           if (!response.ok) return fail("CANNOT VERIFY UPLOADED FILE. CHECK THE CONNECTION AND FILE STORAGE.");
         }

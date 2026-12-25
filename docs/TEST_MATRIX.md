@@ -73,6 +73,11 @@ This requires Playwright and Chromium. It checks the upload handler under
 Go's race detector and replays six browser restarts against a disposable
 NRC server before exploring up to two restarts per submission.
 
+For [browser recovery through the storage proxy](../test/model_check/browser_recovery/analysis-report.md#browser-and-cli-share-one-blob), run
+`python3 -B test/run_browser_storage.py --output /tmp/nrc-browser-storage` on Linux
+with Node 22.17+ and Playwright Chromium. Use a fresh output directory. The probe
+kills disposable processes and runs offline GC only on the fixture volumes.
+
 For [two tabs sharing a journal](../test/model_check/multi_tab/modeling-brief.md), run
 `python3 -B test/run_multi_tab.py --output /tmp/nrc-multi-tab` with a new output
 directory. This uses the same Chromium fixture, including real NRC and SQLite.
