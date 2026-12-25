@@ -159,6 +159,11 @@ For [retained rooms and DMs](../test/model_check/retained/modeling-brief.md), ru
 io_uring, Odin, Go and the Specular Lite prerequisites. Choose a new directory.
 The Go fixture builds the root server. Run it separately from other root builds.
 
+For [monitoring](../test/model_check/monitoring/modeling-brief.md), run
+`python3 -B test/run_monitor_model.py --output /tmp/nrc-monitoring` with the same
+prerequisites and a fresh directory. The probe kills and restarts disposable
+servers. It exercises the webhook queue without sending HTTP requests.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then
