@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -55,8 +56,10 @@ def running(tools, directory, env, log):
                 if proc.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError(f'{command} unavailable; see processes.log')
                 try:
-                    with socket.create_connection(('127.0.0.1', int(port)), timeout=1):
-                        break
+                    with socket.create_connection(('127.0.0.1', int(port)), timeout=1) as sock:
+                        sock.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+                        if sock.recv(5, socket.MSG_WAITALL) == b'HTTP/':
+                            break
                 except OSError:
                     time.sleep(.05)
         yield
@@ -179,10 +182,12 @@ exec /usr/bin/mv "$@"
             fixture.script.write_text(mutate(fixture.script.read_text(), dict(name='clobber', old='mv -nT', new='mv -T')))
         elif mutant:
             anchor = 'running_services=$(docker compose "${COMPOSE_ARGS[@]}" ps --services --filter status=running)'
-            fixture.script.write_text(mutate(fixture.script.read_text(), dict(name='ignore discovery failure',
-                                             old=anchor, new=anchor+' || true')))
+            ignored = mutate(fixture.script.read_text(), dict(name='ignore discovery failure',
+                             old=anchor, new=anchor+' || true'))
+            fixture.script.write_text(mutate(ignored, dict(name='omit stop list check',
+                                      old='if service not in sys.argv[1].splitlines():', new='if False:')))
         result = fixture.run_backup(BACKUP_TEST_FAILURE={2:'partial-services',5:'late-copy'}.get(cut,''),
-                                    LATE_EMPTY=str(int(cut == 8)), BACKUP_TEST_PAIR='1', LC_ALL='C')
+                                    LATE_EMPTY=str(int(cut == 8)), LC_ALL='C')
         if not mutant and cut in (2,5):
             assert result.returncode == {2:13,5:9}[cut], result
         if cut == 6:
@@ -206,6 +211,87 @@ exec /usr/bin/mv "$@"
                 int(preserved), len(list(final.rglob('*.tar.gz'))), int(result.returncode == 0)]
     finally:
         fixture.doCleanups()
+
+
+def check_staged(work, output, backups, originals, keys, journal, cli, addr, env, log):
+    rows, scopes = [], set()
+    tools = work.parent
+    saved = journal.read_bytes()
+    for cut, original in enumerate(backups, 1):
+        for fault in range(1, 8):
+            print('Stage', cut, fault, flush=True)
+            with tempfile.TemporaryDirectory(dir=tools) as tmp:
+                backup = Path(tmp)/original.name
+                shutil.copytree(original, backup)
+                target = Path(tmp)/'validated'
+                pair = json.loads((backup/'pair.json').read_text())
+                assert {k: pair[k]['volume'] for k in VOLUMES} == VOLUMES
+                if fault in (2, 3):
+                    name = ('active-sqlite' if fault == 2 else 'shared')+'.tar.gz'
+                    shutil.copyfile(backups[2-cut]/name, backup/name)
+                elif fault == 4:
+                    shutil.copyfile(backups[2-cut]/'pair.json', backup/'pair.json')
+                elif fault in (5, 6):
+                    # A self-consistent archive can already be broken at backup time.
+                    files = Path(tmp)/'broken'
+                    files.mkdir()
+                    archive = backup/'shared.tar.gz'
+                    subprocess.run(['tar', '-xzf', archive, '-C', files], check=True)
+                    if fault == 5:
+                        grant, = (files/'.workspace-access'/BLOBS[0]).iterdir()
+                        grant.write_bytes(b'wrong')
+                    else:
+                        (files/BLOBS[0]).write_bytes(b'X'*len(CONTENT[0]))
+                    subprocess.run(['tar', '-czf', archive, '-C', files, '.'], check=True)
+                    sums = backup/'SHA256SUMS'
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    sums.write_text(sums.read_text().replace(pair['files']['sha256'], digest))
+                    pair['files']['sha256'] = digest
+                    (backup/'pair.json').write_text(json.dumps(pair))
+                command = ['python3', '-B', work/'docker/restore.py', backup, target, '--server', tools/'server']
+                result = subprocess.run(command, env=env, text=True, stdout=log, stderr=subprocess.PIPE)
+                log.write(result.stderr)
+                if fault not in (1, 7):
+                    reason = {2:'archive mismatch: data', 3:'archive mismatch: files', 4:'invalid backup generation',
+                              5:'wrong workspace grant', 6:'wrong contents'}[fault]
+                    assert result.returncode == 1 and reason in result.stderr, result
+                    assert not target.exists() and not list(Path(tmp).glob('.restore-*'))
+                    rows.append([cut, fault, int(target.exists()), 0, 0, 0, int(journal.exists()), 0, 0])
+                    continue
+                assert result.returncode == 0, result
+                assert snapshot(target, keys) == originals[cut-1]
+                epoch = (target/'files/.nrc-restore-epoch').read_text()
+                assert len(epoch) == 33 and epoch.endswith('\n')
+                again = subprocess.run(command, env=env, text=True, stdout=log, stderr=subprocess.PIPE)
+                assert again.returncode == 1 and 'already exists' in again.stderr
+                prior = None
+                for restart in range(2):
+                    with running(tools, target, env, log):
+                        with urllib.request.urlopen(f'http://{addr}/api/features', timeout=5) as response:
+                            scope = response.headers['X-NRC-Recovery-Scope']
+                        assert re.fullmatch('[0-9a-f]{64}', scope) and scope != hashlib.sha256(b'writer@example.com').hexdigest()
+                        if not restart:
+                            assert scope not in scopes
+                            scopes.add(scope)
+                            prior = scope
+                        # Check where the CLI actually locked its journal using the
+                        # independently observed browser header, including after restart.
+                        identity = json.dumps([f'ws://{addr}/', WORKSPACE, f'http://{addr}', scope], separators=(',', ':'))
+                        lock = journal.parent.parent/hashlib.sha256(identity.encode()).hexdigest()/'lock'
+                        assert not lock.exists()
+                        result = cli('recovery', 'retry', keys[1])
+                        assert result.returncode and 'no pending operation in this recovery scope' in result.stderr, result
+                        matched = int(lock.is_file())
+                        assert matched, list(journal.parent.parent.glob('*/lock'))
+                        lock.unlink()
+                        assert journal.read_bytes() == saved and not (target/'posts').exists()
+                        assert snapshot(target, keys) == originals[cut-1]
+                        for blob, body in zip(BLOBS[:cut], CONTENT):
+                            with urllib.request.urlopen(f'http://{addr}/files/{blob}', timeout=5) as response:
+                                assert response.read() == body
+                rows.append([cut, fault, int(target.exists()), int(scope == prior), matched, int(result.returncode != 0),
+                             int(journal.exists()), len(snapshot(target, keys)), int((target/'posts').exists())])
+    (output/'RestoreGate.json').write_text(json.dumps(rows))
 
 
 def collect(work, output):
@@ -256,13 +342,14 @@ def collect(work, output):
                     if not i:
                         shutil.rmtree(mount)
                         mount.symlink_to(live/name)
-                result = fixture.run_backup(BACKUP_TEST_PAIR='1')
+                result = fixture.run_backup()
                 assert result.returncode == 0, result
                 backup, = set(fixture.backups.iterdir()) - set(backups)
                 assert not backup.name.endswith('.partial')
                 backups.append(backup)
             journal, = config.glob('recovery-v1/*/*.pending')
             saved = journal.read_bytes()
+            check_staged(work, output, backups, originals, keys, journal, cli, addr, env, log)
             for cut, backup in enumerate(backups, 1):
                 verify_pair(backup, backups[2-cut], log)
                 for order in (1, 2, 3):
@@ -328,7 +415,7 @@ if __name__ == '__main__':
         runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
         subprocess.run(['python3', '-B', '-c', 'import sys, run_backup_model as m; m.collect(m.ROOT, m.Path(sys.argv[1]))',
                         output], cwd=work/'test', check=True)
-        for family in ('BackupPublish', 'BackupRestore'):
+        for family in ('BackupPublish', 'BackupRestore', 'RestoreGate'):
             report[family] = {}
             check(runner, work/'test/model_check/backup/spec', output, report[family], family)
         report['status'] = 'passed'

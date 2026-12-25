@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261225storage1";
+const CACHE_NAME = "nrc-terminal-20261225scope1";
 
 const APP_SHELL = [
   "./",
@@ -36,11 +36,11 @@ const APP_SHELL = [
   "./protocol-js/transaction-requests.js?v=20261224guard1",
   "./protocol-js/workspace-requests.js?v=20261211codec2",
   "./protocol-js/frames.js?v=20261224guard2",
-  "./db-retry.js?v=20261224guard2",
+  "./db-retry.js?v=20261225scope1",
   "./assets.js?v=20261224guard3",
   "./transactions.js?v=20261224guard1",
   "./edges.js?v=20261224guard1",
-  "./files.js?v=20261225storage1",
+  "./files.js?v=20261225scope1",
   "./links-ui.js?v=20261216monnotes1",
   "./inspector.js?v=20261212escape1",
   "./view-manager.js?v=20261208projects1",
@@ -73,7 +73,7 @@ const APP_SHELL = [
   "./ai.js?v=20261108memory9",
   "./voice.js?v=20261130approval1",
   "./chat.js?v=20261020composer1",
-  "./app.js?v=20261224guard2",
+  "./app.js?v=20261225scope1",
   "./monitoring.js?v=20261216monnotes1",
   "./calls.js?v=20261124personlabels1",
   "./newsletter.js?v=20261022cancel1",

@@ -435,7 +435,7 @@ test("app lifecycle callbacks show loaded-only fallback, retry, and suppress the
   window.NRCTasks.roomTasks.set(0n, new Map([[1n, { id: 1n, convId: 0n, title: "Loaded task", status: 0, attachments: [] }]]));
   window.__TaskViewState.filters.search = "task";
   window.NRCTaskSearch.update();
-  window.NRCTaskSearch.onDisconnect(); // app.js ws.onclose seam
+  window.NRCTaskSearch.onDisconnect(); // app.js socket.onclose seam
   assert.match(elements.get("taskListBody").children[0].innerHTML, /LOADED TASKS ONLY/);
   assert.ok(elements.get("taskListBody").children.some((row) => row.dataset.taskId === "1"));
 
@@ -448,8 +448,8 @@ test("app lifecycle callbacks show loaded-only fallback, retry, and suppress the
   assert.equal(elements.get("taskListBody").children.some((row) => row.dataset.taskId === "88"), false);
 
   const app = read("app.js");
-  assert.match(app, /initializeSession\(\);\s*window\.NRCTaskSearch\?\.onReconnect\?\.\(\)/);
-  assert.match(app, /ws\.onclose[\s\S]*?window\.NRCTaskSearch\?\.onDisconnect\?\.\(\)/);
+  assert.match(app, /initializeSession\(\);\s*if \(!isCurrent\(\)\) return;\s*window\.NRCTaskSearch\?\.onReconnect\?\.\(\)/);
+  assert.match(app, /socket\.onclose[\s\S]*?window\.NRCTaskSearch\?\.onDisconnect\?\.\(\)/);
 });
 
 test("server priority pages remain draggable and use query neighbors, not unrelated cached tasks", () => {

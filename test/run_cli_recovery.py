@@ -29,6 +29,16 @@ def check(runner, spec, output, report, family):
                      ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
     elif family == 'BrowserStorage':
         expected, fields, invariants, mutations = browser_storage_contract.contract()
+    elif family == 'RestoreGate':
+        expected = {(cut, fault) for cut in (1, 2) for fault in range(1, 8)}
+        fields = 'ready stable matched denied pending rows posts'
+        invariants = 'Generation Pair Content Journal Stable Channels'
+        mutations = [('Generation', 'IF s.peer=4', 'IF FALSE'),
+                     ('Pair', 'IF s.peer \\in {2,3}', 'IF FALSE'),
+                     ('Content', 'IF s.peer \\in {5,6}', 'IF FALSE'),
+                     ('Channels', '!.matched=s.epoch', '!.matched=IF s.pc=7 THEN 0 ELSE s.epoch'),
+                     ('Journal', '!.epoch=1', '!.epoch=0'),
+                     ('Stable', '!.stable=s.epoch', '!.stable=0')]
     elif family == 'BackupRestore':
         expected = {(a,b) for a in (1,2) for b in (1,2,3)}
         fields = 'partialData partialFiles initialRows initialBlobs blocked posts replay finalRows pending downloads'

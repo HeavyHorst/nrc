@@ -76,6 +76,9 @@ const recoveryScopeHeader = "X-NRC-Recovery-Scope"
 type recoveryScopeKey struct{}
 
 func recoveryScope(fullLogin string) string {
+	if restoreEpoch != "" {
+		fullLogin = "nrc-recovery-v2\x00" + restoreEpoch + "\x00" + fullLogin
+	}
 	sum := sha256.Sum256([]byte(fullLogin))
 	return hex.EncodeToString(sum[:])
 }
@@ -190,7 +193,35 @@ var (
 	maxFileSize     = int64(100 * 1024 * 1024) // 100 MB
 	maxFilesPerTask = 10
 	fileStorageLock *os.File
+	restoreEpoch    string // Loaded once under the storage lock before serving requests.
 )
+
+func readRestoreEpoch() (string, error) {
+	path := filepath.Join(fileStoragePath, ".nrc-restore-epoch")
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s must be a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 34))
+	if err != nil {
+		return "", err
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{32}\n$`).Match(data) {
+		return "", fmt.Errorf("%s must contain 32 lowercase hex digits followed by a newline", path)
+	}
+	return string(data[:32]), nil
+}
 
 func acquireFileStorageProcessLock() error {
 	lock, err := os.Open(fileStoragePath)
@@ -201,6 +232,12 @@ func acquireFileStorageProcessLock() error {
 		lock.Close()
 		return fmt.Errorf("lock attachment storage: %w", err)
 	}
+	epoch, err := readRestoreEpoch()
+	if err != nil {
+		lock.Close()
+		return fmt.Errorf("read attachment restore epoch: %w", err)
+	}
+	restoreEpoch = epoch
 	fileStorageLock = lock
 	return nil
 }

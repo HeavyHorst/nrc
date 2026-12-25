@@ -145,7 +145,7 @@ combined restarts. Allow time for the server to reopen its shards on each restar
 
 For [paired backup and restore](../test/model_check/backup/analysis-report.md), run
 `python3 -B test/run_backup_model.py --output /tmp/nrc-backup-check` with a fresh
-output directory on Linux. Use the Specular Lite prerequisites, Odin, Go, curl,
+output directory on Linux. Use Python 3.12+, the Specular Lite prerequisites, Odin, Go, curl,
 GNU coreutils, tar and gzip. The Docker fixture needs no daemon. Allow at least
 2 GiB of temporary space for the checkout, archives and disposable installations.
 

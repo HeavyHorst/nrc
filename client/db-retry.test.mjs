@@ -184,10 +184,65 @@ test("task mutation refusals use the legacy task-list error envelope", () => {
   } finally { retry.clear(); }
 });
 
+test("only the current open socket can acquire recovery scope and initialize after a delayed feature reply", async () => {
+  const replies = [], initialized = [], timers = [];
+  const noop = () => {};
+  const context = {
+    window: {}, currentWorkspaceId: "blue", myNickname: "alex", AbortSignal,
+    WebSocket: class { static OPEN = 1; readyState = 0; open() { this.readyState = 1; this.onopen(); } },
+    fetch: () => new Promise(resolve => replies.push(scope => resolve({ ok: true, headers: { get: () => scope } }))),
+    reconnectTimer: null, reconnectAttempts: 0, maxReconnectAttempts: 5, baseReconnectDelay: 100, maxReconnectDelay: 500,
+    setTimeout: fn => timers.push(fn), initialConnection: true, totalReconnects: 0, reconnectHistory: [],
+    getWsUrl: noop, logSystem: noop, updateConnectionStatus: noop, updateConnectionStatsDisplay: noop,
+    startUptimeTimer: noop, startRetransmissionLoop: noop, stopUptimeTimer: noop, stopPresenceReconciliation: noop,
+    stopPingInterval: noop, clearPendingOptimisticDMs: noop, dbRetries: { clear: noop }, pendingMessages: new Map(),
+    retainedRoomStates: new Map(), retainedSubscriptionRequests: new Map(), retainedHistoryRequests: new Map(),
+    retainedHistoryStarted: new Set(), retainedOperations: new Map(), initializeSession: () => initialized.push(context.ws),
+    parseNoteShareRouteFromHash: noop, parseSullivanShareRouteFromHash: noop, parseInspectorRouteFromHash: noop,
+    document: { querySelectorAll: () => [] }, resolveMarkdownReference: noop,
+  };
+  const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  vm.runInNewContext(fs.readFileSync(new URL("./db-retry.js", import.meta.url), "utf8"), context);
+  vm.runInNewContext(app.slice(app.indexOf("async function connectWebSocket("), app.indexOf("const dbRetries =")) +
+    app.slice(app.indexOf("function attemptReconnection("), app.indexOf("function resetReconnection(")), context);
+  const journal = context.window.NRCRecovery;
+  const connecting = context.connectWebSocket();
+  assert.equal(replies.length, 0, "no pre-handshake lookup");
+  await connecting;
+  const first = context.ws;
+  first.open();
+  const earlyReady = context.pendingInitialization();
+  assert.equal(journal.unavailable(), true);
+  assert.equal(await journal.save(journal.key("comment"), {}), false);
+  first.readyState = 3;
+  first.onclose({ target: first, wasClean: false });
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  const second = context.ws;
+  assert.notEqual(second, first);
+  assert.equal(replies.length, 1);
+  second.open();
+  const ready = context.pendingInitialization();
+  assert.equal(journal.key("comment"), null);
+  replies[1]("b".repeat(64));
+  await ready;
+  replies[0]("a".repeat(64));
+  await earlyReady;
+  first.onclose({ target: first, wasClean: false });
+  assert.deepEqual(initialized, [second]);
+  assert.ok(journal.key("comment").includes("b".repeat(64)));
+  second.readyState = 3;
+  second.onclose({ target: second, wasClean: true });
+  assert.equal(journal.unavailable(), true);
+  assert.equal(journal.key("comment"), null);
+  assert.equal(timers.length, 0);
+});
+
 test("pending submissions stay with the full login and target, and late cleanup cannot erase a replacement", async () => {
   const data = new Map();
   let scope = "a".repeat(64);
   const context = { window: {}, currentWorkspaceId: "blue", myNickname: "alex", AbortSignal,
+    ws: { readyState: 1 }, WebSocket: { OPEN: 1 },
     navigator: { locks: { request: async (_, apply) => apply() } },
     fetch: async () => ({ ok: true, headers: { get: () => scope } }),
     localStorage: { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) } };

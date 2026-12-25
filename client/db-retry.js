@@ -106,10 +106,17 @@ window.NRCDBRetry = {
 // Unlike admission retries, this journal never sends anything. A user must
 // reopen the same record and explicitly resume the outstanding operation.
 window.NRCRecovery = (() => {
-  let scope = "";
+  let scope = null;
+  let owner = null;
   let generation = 0;
+  function unavailable() {
+    return scope === null || owner !== ws || owner.readyState !== WebSocket.OPEN;
+  }
   async function identify() {
+    const socket = ws;
+    if (socket?.readyState !== WebSocket.OPEN) return false;
     const request = ++generation;
+    scope = null;
     let identity = null;
     try {
       const response = await fetch("/api/features", { cache: "no-store", signal: AbortSignal.timeout(3000) });
@@ -120,27 +127,29 @@ window.NRCRecovery = (() => {
       else if ((response.ok || response.status === 404) && !value &&
                !Object.keys(localStorage).some(k => k.startsWith("nrc:pending:v1:"))) identity = "";
     } catch { /* Keep reading available while recovery identity is unknown. */ }
-    if (request !== generation) return false;
+    if (request !== generation || socket !== ws || socket.readyState !== WebSocket.OPEN) return false;
+    owner = socket;
     scope = identity;
     return true;
   }
   function key(...parts) {
-    if (!scope || !myNickname || !currentWorkspaceId) return null;
+    if (unavailable() || !scope || !myNickname || !currentWorkspaceId) return null;
     return "nrc:pending:v1:" + JSON.stringify([scope, currentWorkspaceId, myNickname, ...parts]);
   }
   function read(name) {
-    if (!name) return null;
+    if (!name || unavailable()) return null;
     try { return JSON.parse(localStorage.getItem(name)); }
     catch { return null; }
   }
   // All tabs compare and change one slot under the same origin lock. Never
   // hold it across a network wait. A retry must still own a nonempty slot.
   async function save(name, record, replaces = null, current = () => true) {
+    if (unavailable()) return false;
     if (!name) return current();
     const value = JSON.stringify(record);
     try {
       return await navigator.locks.request(name, () => {
-        if (!current()) return false;
+        if (unavailable() || !current()) return false;
         const prior = localStorage.getItem(name);
         if (prior !== (replaces ? JSON.stringify(replaces) : null)) throw new Error();
         if (prior !== value) localStorage.setItem(name, value);
@@ -150,11 +159,11 @@ window.NRCRecovery = (() => {
       throw new Error("Cannot save retry. Check browser storage or reopen the pending operation.");
     }
   }
-  async function clear(name, record) {
+  async function clear(name, record, current = () => true) {
     if (!name) return true;
     try {
       return await navigator.locks.request(name, () => {
-        if (localStorage.getItem(name) !== JSON.stringify(record)) return false;
+        if (!current() || localStorage.getItem(name) !== JSON.stringify(record)) return false;
         localStorage.removeItem(name);
         return true;
       });
@@ -164,5 +173,5 @@ window.NRCRecovery = (() => {
     return Array.isArray(id) && id.length === 16 && id.some(Boolean) &&
       id.every(n => Number.isInteger(n) && n >= 0 && n <= 255);
   }
-  return { identify, key, read, save, clear, validId, unavailable: () => scope === null };
+  return { identify, key, read, save, clear, validId, unavailable };
 })();

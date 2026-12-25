@@ -349,7 +349,8 @@
     const discard = button("FORGET RETRY", async () => {
       if (writing) return;
       writing = true; update();
-      if (saved && !await recovery.clear(key, saved)) return fail("RETRY CHANGED OR UNAVAILABLE. REOPEN THE UPLOAD.");
+      const current = () => !recovery.unavailable() && key === journalKey();
+      if (!current() || (saved && !await recovery.clear(key, saved, current))) return fail("RETRY CHANGED OR UNAVAILABLE. REOPEN THE UPLOAD.");
       closeModal(view.root);
       notify("RETRY REMOVED. CHECK LINK EXISTING FOR A FILE ALREADY CREATED.");
     }, "btn btn--ghost");

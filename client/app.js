@@ -1284,11 +1284,16 @@ async function connectWebSocket() {
       : "";
   logSystem(`CONNECTING TO WORKSPACE ${currentWorkspaceId}${attemptText}`, "websocket");
 
-  if (!await window.NRCRecovery.identify()) return;
-  ws = new WebSocket(getWsUrl());
-  ws.binaryType = "arraybuffer"; // Crucial for binary data
+  const socket = new WebSocket(getWsUrl());
+  ws = socket;
+  socket.binaryType = "arraybuffer"; // Crucial for binary data
+  const isCurrent = () => ws === socket && socket.readyState === WebSocket.OPEN;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (!isCurrent()) return;
+    // A restore can rotate the journal scope while a tab is waiting to connect.
+    // Register the ready handler synchronously even if the lookup is slow.
+    const identified = window.NRCRecovery.identify();
     updateConnectionStatus(true);
     serverReady = false; // Reset server ready flag
     window.NRCCalendar?.disconnect();
@@ -1316,8 +1321,10 @@ async function connectWebSocket() {
 
     // Store the initialization logic to run when server is ready
     pendingInitialization = async () => {
+      if (!await identified || !isCurrent()) return;
       logSystem("SERVER READY; INITIALIZING SESSION", "websocket");
       await initializeSession();
+      if (!isCurrent()) return;
       window.NRCTaskSearch?.onReconnect?.();
       window.NRCWorkspaceSearch?.onReconnect();
       window.NRCTaskQuery?.update({ force: true });
@@ -1335,7 +1342,8 @@ async function connectWebSocket() {
     };
   };
 
-  ws.onclose = (event) => {
+  socket.onclose = (event) => {
+    if (ws !== socket) return;
     dbRetries.clear();
     updateConnectionStatus(false);
     serverReady = false; // Reset server ready flag
@@ -1406,7 +1414,8 @@ async function connectWebSocket() {
     }
   };
 
-  ws.onerror = (error) => {
+  socket.onerror = (error) => {
+    if (ws !== socket) return;
     updateConnectionStatus(false);
     logSystem(
       `WEBSOCKET TRANSPORT ERROR; endpoint=${error.target.url}; readyState=${["CONNECTING", "OPEN", "CLOSING", "CLOSED"][error.target.readyState]}; browser provides no failure cause; close event will report code and retry status`,
@@ -1416,7 +1425,8 @@ async function connectWebSocket() {
     console.error("WebSocket Error:", error);
   };
 
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (ws !== socket) return;
     localPacketsIn++;
     scheduleLocalStatsUpdate();
     if (event.data instanceof ArrayBuffer) {

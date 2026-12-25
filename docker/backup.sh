@@ -32,6 +32,9 @@ if (($#)); then
 fi
 cd "$COMPOSE_DIR"
 
+# Match the project label used for container and volume discovery, including
+# when the invoking shell or an env file supplies another Compose project.
+export COMPOSE_PROJECT_NAME=docker
 COMPOSE_ARGS=(--env-file .env -f "$COMPOSE_FILE")
 if [[ -f publish.env ]]; then
   COMPOSE_ARGS=(--env-file .env --env-file publish.env -f "$COMPOSE_FILE" -f docker/compose.publish.yml)
@@ -73,13 +76,14 @@ mapfile -t RUNNING_SERVICES <<< "$running_services"
 # Migrated/external data volumes need not have Compose labels. Include mounts
 # from stopped containers too, without dropping existing labelled backups.
 project_containers=$(docker ps -aq --filter label=com.docker.compose.project=docker)
-mounted_volumes=""
-if [[ -n $project_containers ]]; then
-  mapfile -t container_ids <<< "$project_containers"
-  mounted_volumes=$(docker inspect \
-    --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' \
-    "${container_ids[@]}")
+if [[ -z $project_containers ]]; then
+  echo "no NRC containers found for backup pair" >&2
+  exit 1
 fi
+mapfile -t container_ids <<< "$project_containers"
+mounted_volumes=$(docker inspect \
+  --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' \
+  "${container_ids[@]}")
 labelled_volumes=$(docker volume ls \
   --filter label=com.docker.compose.project=docker \
   --format "{{.Name}}")
@@ -90,6 +94,34 @@ if [[ -z $volumes ]]; then
   exit 1
 fi
 mapfile -t VOLUMES <<< "$volumes"
+
+# Select the pair from running containers before any image switch. Stopped
+# containers and labelled volumes remain in the archive inventory only.
+pair=$(docker inspect "${container_ids[@]}" | python3 -c '
+import json, re, sys
+containers = json.load(sys.stdin)
+def volume(service, target):
+    if service not in sys.argv[1].splitlines():
+        raise SystemExit(f"Missing {service} in Compose stop list")
+    current = [c for c in containers if c["State"]["Running"]
+               and c["Config"]["Labels"].get("com.docker.compose.oneoff", "False").lower() == "false"
+               and c["Config"]["Labels"].get("com.docker.compose.service") == service]
+    if len(current) != 1:
+        raise SystemExit(f"Expected one running {service} container")
+    mounts = [m for m in current[0]["Mounts"] if m["Destination"] == target]
+    if len(mounts) != 1 or mounts[0]["Type"] != "volume":
+        raise SystemExit(f"Expected one named volume at {service}:{target}")
+    name = mounts[0].get("Name", "")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) or name not in sys.argv[2:]:
+        raise SystemExit(f"Missing backup volume for {service}:{target}")
+    return name
+data = volume("websocket-server", "/app/data")
+files = volume("tailscale-proxy", "/data/files")
+if data == files:
+    raise SystemExit("Data and files must use distinct volumes")
+print(data, files)
+' "$running_services" "${VOLUMES[@]}")
+read -r DATA_VOLUME FILES_VOLUME <<< "$pair"
 
 if [[ $MODE == prepare-deploy ]]; then
   # Render before source sync. Pin actual running image IDs, not mutable tags.
@@ -235,6 +267,18 @@ docker image inspect alpine >/dev/null 2>&1 || docker pull alpine
 STACK_STOPPED=1
 echo "Stopping NRC services for the consistent volume copy: $(date -u +%FT%TZ)"
 docker compose "${COMPOSE_ARGS[@]}" stop "${RUNNING_SERVICES[@]}"
+states=$(docker inspect --format '{{.State.Running}}' "${container_ids[@]}")
+mapfile -t stopped_states <<< "$states"
+if ((${#stopped_states[@]} != ${#container_ids[@]})); then
+  echo "Could not verify every captured container" >&2
+  exit 1
+fi
+for state in "${stopped_states[@]}"; do
+  if [[ $state != false ]]; then
+    echo "A captured container is still running; refusing volume copy" >&2
+    exit 1
+  fi
+done
 
 for volume in "${VOLUMES[@]}"; do
   echo "Backing up $volume"
@@ -272,6 +316,19 @@ sha256sum -c SHA256SUMS
 for archive in ./*.tar.gz; do
   tar -tzf "$archive" >/dev/null
 done
+
+# Reuse the verified compressed archive hashes without changing SHA256SUMS.
+python3 - "$TS" "$DATA_VOLUME" "$FILES_VOLUME" <<'PY'
+import json, sys
+with open("SHA256SUMS") as sums:
+    hashes = {path: digest for digest, path in map(str.split, sums)}
+pair = {"version": 1, "timestamp": sys.argv[1]}
+for role, volume in zip(("data", "files"), sys.argv[2:]):
+    pair[role] = {"volume": volume, "sha256": hashes[f"./{volume}.tar.gz"]}
+with open("pair.json", "x") as out:
+    json.dump(pair, out)
+    out.write("\n")
+PY
 
 cd "$COMPOSE_DIR"
 mv -nT "$PARTIAL" "$FINAL"

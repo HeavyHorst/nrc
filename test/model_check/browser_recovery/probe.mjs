@@ -21,7 +21,12 @@ async function exercise(cut, events) {
       viewport: { width: 1440, height: 1100 }, deviceScaleFactor: 2, serviceWorkers: "block",
     });
     const page = context.pages()[0];
-    if (failScope) await page.route("**/api/features", route => failScope ? route.fulfill({ status: 503 }) : route.continue());
+    if (failScope) await page.route("**/api/features", async route => {
+      const response = await route.fetch();
+      const headers = response.headers();
+      delete headers["x-nrc-recovery-scope"];
+      await route.fulfill({ response, headers });
+    });
     page.on("pageerror", error => errors.push(error.message));
     page.on("request", request => {
       const target = new URL(request.url());
@@ -31,7 +36,6 @@ async function exercise(cut, events) {
       }
     });
     page.on("websocket", socket => {
-      failScope = false;
       const pending = new Map(); // Correlation IDs are scoped to a socket, unlike operation IDs.
       socket.on("framesent", ({ payload }) => {
         if (!Buffer.isBuffer(payload)) return;
@@ -227,6 +231,7 @@ async function exercise(cut, events) {
         const blocked = await openUpload(page, company);
         assert.match(await blocked.locator('[role="status"]').textContent(), /RELOAD/);
         assert.ok(await blocked.locator('[type="submit"]').isDisabled());
+        await page.unroute("**/api/features");
         await page.reload();
         await page.waitForFunction(() => serverReady && NRCCustomers.isEnabled());
       }
@@ -244,6 +249,27 @@ async function exercise(cut, events) {
       }
       before = await page.evaluate(() => journal());
       assert.deepEqual(before, saved);
+      if (cut === 2) {
+        // Rotate the scope while FORGET is queued behind a different lock holder.
+        const key = saved[0][0];
+        await page.evaluate(key => new Promise(ready => {
+          navigator.locks.request(key, () => new Promise(resolve => {
+            window.releaseJournal = resolve;
+            ready();
+          }));
+        }), key);
+        await dialog.getByRole("button", { name: "FORGET RETRY" }).click();
+        await page.waitForFunction(async key => (await navigator.locks.query()).pending.some(lock => lock.name === key), key);
+        await page.route("**/api/features", route => route.fulfill({
+          json: { customers: true }, headers: { "X-NRC-Recovery-Scope": "b".repeat(64) },
+        }));
+        assert.ok(await page.evaluate(() => NRCRecovery.identify()));
+        await page.evaluate(() => releaseJournal());
+        await dialog.getByText(/RETRY CHANGED OR UNAVAILABLE/).waitFor();
+        assert.deepEqual(await page.evaluate(() => journal()), saved);
+        await page.unroute("**/api/features");
+        assert.ok(await page.evaluate(() => NRCRecovery.identify()));
+      }
       assert.deepEqual(uploads, [workspace]);
       assert.deepEqual(creates.map(s => s.reply), cut >= 2 ? [140] : [], "no automatic create");
       assert.deepEqual(links.map(s => s.reply), cut === 3 ? [150] : [], "no automatic link");

@@ -308,6 +308,9 @@ func runPending(s *conn.Session, id [16]byte, fresh *pendingWrite, discard bool)
 		p.Scope = filepath.Base(dir)
 	} else {
 		p, err = readPending(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, "", fmt.Errorf("no pending operation in this recovery scope; check the account, workspace and whether a restore occurred")
+		}
 		if err != nil {
 			return nil, 0, "", err
 		}

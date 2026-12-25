@@ -1062,6 +1062,75 @@ func TestSharedContentAddressedStorage(t *testing.T) {
 	}
 }
 
+func TestFileStorageRestoreEpoch(t *testing.T) {
+	oldPath, oldLock, oldEpoch := fileStoragePath, fileStorageLock, restoreEpoch
+	defer func() { fileStoragePath, fileStorageLock, restoreEpoch = oldPath, oldLock, oldEpoch }()
+	fileStoragePath = t.TempDir()
+	path := filepath.Join(fileStoragePath, ".nrc-restore-epoch")
+	const login = "alice@one.example"
+	load := func() string {
+		t.Helper()
+		if err := acquireFileStorageProcessLock(); err != nil {
+			t.Fatal(err)
+		}
+		defer fileStorageLock.Close()
+		return recoveryScope(login)
+	}
+	legacy := load()
+	if legacy != fmt.Sprintf("%x", sha256.Sum256([]byte(login))) {
+		t.Fatal("missing marker changed the legacy scope")
+	}
+	previous := legacy
+	for _, epoch := range []string{"0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdee"} {
+		if err := os.WriteFile(path, []byte(epoch+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if recoveryScope(login) != previous {
+			t.Fatal("scope changed before lock acquisition")
+		}
+		current := load()
+		if current == previous || current == legacy || current == recoveryScope("alice@two.example") || current != load() {
+			t.Fatal("scope must be stable and distinct per epoch and full login")
+		}
+		previous = current
+	}
+}
+
+func TestFileStorageRejectsInvalidRestoreEpoch(t *testing.T) {
+	oldPath, oldLock, oldEpoch := fileStoragePath, fileStorageLock, restoreEpoch
+	defer func() { fileStoragePath, fileStorageLock, restoreEpoch = oldPath, oldLock, oldEpoch }()
+	fileStoragePath = t.TempDir()
+	path := filepath.Join(fileStoragePath, ".nrc-restore-epoch")
+	const epoch = "0123456789abcdef0123456789abcdef"
+	for _, data := range []string{"", epoch, epoch[:31] + "\n", strings.ToUpper(epoch) + "\n", "g" + epoch[1:] + "\n", epoch + "\r\n", epoch + "\n\n"} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := acquireFileStorageProcessLock(); err == nil {
+			fileStorageLock.Close()
+			t.Errorf("accepted invalid marker %q", data)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := acquireFileStorageProcessLock(); err == nil {
+		fileStorageLock.Close()
+		t.Error("treated unreadable marker as absent")
+	}
+	dir, err := os.Open(fileStoragePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("failed startup retained the storage lock: %v", err)
+	}
+}
+
 func TestFileStorageProcessLockRefusesExclusiveGC(t *testing.T) {
 	tmpDir := t.TempDir()
 	oldStoragePath := fileStoragePath

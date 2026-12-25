@@ -178,12 +178,13 @@ the distinction between checks, incidents, uptime and coverage.
 
 ## Backups and upgrades
 
-- Stop the server and proxy before you back up the database and files.
-  Back up the **complete** `task-data` and `attachments` volumes together,
-  including manifests, `.workspace-access` grants and quarantine state.
-  Record the physical Docker volume names mounted at `websocket-server:/app/data`
-  and `tailscale-proxy:/data/files` with each backup. The manifest also lists
-  volumes from stopped containers and does not identify the active pair.
+- Run `docker/backup.sh` with both services running. It records the physical
+  volumes mounted at `websocket-server:/app/data` and `tailscale-proxy:/data/files`
+  in `pair.json` with the timestamp and archive hashes. It targets the managed
+  `docker` project and verifies the captured containers stopped before copying.
+  If either mount is ambiguous or absent, it refuses the backup
+  before downtime. For manual backups, stop both writers yourself and copy
+  **both complete volumes**, including grants, hidden files and quarantine.
 - Back up `tailscale-state` and configuration securely. You can rebuild Search's
   `search-data` index. AI sessions exist only in memory.
 - If you run Publish, stop it and back up its `publish-data` volume separately.
@@ -194,16 +195,33 @@ the distinction between checks, incidents, uptime and coverage.
   `docker/backup.sh` includes this volume and preserves the monitoring overlay
   when restarting the captured service set. Protect `monitoring.env` with the
   other private deployment configuration.
-- Keep the services stopped while you restore the database and attachments.
-  For `docker/backup.sh`, choose one completed directory. If you cannot match
-  both mounts to their physical names at backup time, stop rather than guess.
-  Check that `SHA256SUMS` lists both exact `<volume>.tar.gz` names and run
-  `sha256sum -c SHA256SUMS` there. Restore both into empty
-  volumes from this one backup. After an interruption, start again with empty
-  volumes. Test on a separate installation before starting shared services.
-  A CLI journal can be newer than the backup. A retry may create a record
-  again if its receipt was lost. If the proxy returns 403, check the workspace
-  and the restored file grants before taking any further action.
+- Keep services stopped during restore. For a trusted, completed backup run
+  `python3 docker/restore.py BACKUP_DIRECTORY NEW_DIRECTORY --server /path/to/server`
+  on Linux with Python 3.12+, GNU coreutils and the matching NRC binary. Use a
+  private, empty staging location outside the backup. The command checks the
+  pair, runs the server's offline attachment-GC dry run and verifies SQLite
+  attachment references, bytes and workspace grants before publishing the
+  directory. It does not replace volumes or start services. Ignore interrupted
+  `.restore-*` staging directories and repeat from the original backup.
+- Rehearse before relying on this procedure. The check covers task, asset
+  and customer project attachment rows. Retained chat text can contain arbitrary
+  pasted URLs: the offline scan validates the logs, not the availability of
+  those links. Open and legacy installations may lack workspace grants even
+  for valid files. The tool refuses those rows. Review the [grant migration
+  procedure](../services/auth/tailscale-proxy/README.md#existing-files-in-any-workspace)
+  before taking a new backup. Never infer ownership from file contents.
+- Test on a separate installation. Copy the complete `data/` and `files/`
+  contents into empty volumes, including `files/.nrc-restore-epoch`. Set
+  ownership for the destination service accounts. Start the updated proxy
+  and server only after both copies finish. The new epoch separates pre-restore
+  browser and CLI journals on reconnect. The entries remain local. Reconcile
+  them against restored records before submitting anything again. Never move
+  old journal entries into the new scope or drop the marker on restart.
+- Older backups without `pair.json` require manual recovery. Check both
+  physical mount names from backup time and run `sha256sum -c SHA256SUMS` in
+  the completed directory. Do not guess from the inventory of legacy volumes.
+  Manual extraction bypasses validation and epoch rotation. A retry can
+  create a record again if the restore lost its original receipt.
 - Keep `.partial` directories from failed deployments for separate emergency
   recovery. Treat those copies as unverified until you validate them independently.
 - Back up before you upgrade. Upgrade the server, web client, CLI and bots

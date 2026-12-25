@@ -1,5 +1,6 @@
 """Run backup/deploy fixtures with real Compose rendering, without a Docker daemon."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,12 +45,14 @@ args = sys.argv[1:]
 old_image = "sha256:" + "1" * 64
 new_image = "sha256:" + "2" * 64
 images_path = root / "images.json"
-images = json.loads(images_path.read_text()) if images_path.exists() else {"websocket-server": old_image}
+images = json.loads(images_path.read_text()) if images_path.exists() else {
+    "websocket-server": old_image, "tailscale-proxy": old_image}
 def resumed():
     (root / "stopped").unlink(missing_ok=True)
     for payload in (root / "volumes").glob("*/payload"):
         payload.write_text("changed after restart")
 if args[0] == "compose":
+    assert os.environ.get("COMPOSE_PROJECT_NAME") == "docker"
     if os.environ.get("BACKUP_TEST_MAINTENANCE"):
         assert "docker/docker-compose.cutover.yml" in args, "maintenance overlay was lost"
     if "ps" in args:
@@ -58,12 +61,15 @@ if args[0] == "compose":
         print("websocket-server" if "--services" in args else "fixture service")
         if "--services" in args and os.environ.get("BACKUP_TEST_FAILURE") == "partial-services":
             sys.exit(13)
-        if "--services" in args and os.environ.get("BACKUP_TEST_PAIR"):
+        if "--services" in args and os.environ.get("BACKUP_TEST_FAILURE") == "missing-stop":
+            sys.exit(0)
+        if "--services" in args:
             print("tailscale-proxy")
     elif "config" in args and "json" in args:
         print(json.dumps({"name": "docker", "services": {"websocket-server": {
             "image": "mutable:latest", "build": {"context": str(root)},
-            "environment": {"SECRET": os.environ.get("CURRENT_CONFIG_SECRET", "literal$$VALUE")}}}}))
+            "environment": {"SECRET": os.environ.get("CURRENT_CONFIG_SECRET", "literal$$VALUE")}},
+            "tailscale-proxy": {"image": "proxy:latest"}}}))
     elif "stop" in args:
         (root / "stop-called").write_text(" ".join(args[args.index("stop")+1:]))
         (root / "stopped").touch()
@@ -82,7 +88,7 @@ if args[0] == "compose":
         else:
             assert (root / "stopped").exists(), "switch must happen while stopped"
             (root / "switched").touch()
-            images = {"websocket-server": new_image, "new-sidecar": new_image}
+            images.update({"websocket-server": new_image, "new-sidecar": new_image})
         images_path.write_text(json.dumps(images))
         resumed()
         if "/dev/null" not in args and os.environ.get("BACKUP_TEST_FAILURE") in ("switch", "rollback"):
@@ -93,16 +99,21 @@ elif args[0] == "ps":
     if os.environ.get("BACKUP_TEST_FAILURE") == "overlay" and "label=com.docker.compose.service=newsletter" in args:
         sys.exit(14)
     if "label=com.docker.compose.service=tailscale-proxy" in args:
-        if os.environ.get("BACKUP_TEST_MAINTENANCE"):
-            print("proxy-container")
+        print("proxy-container")
     elif not {"label=com.docker.compose.service=" + name for name in ("newsletter", "tickets", "ticket-bot-tls")}.intersection(args):
         print("running-container")
         if "--all" in args or any(a.startswith("-") and not a.startswith("--") and "a" in a for a in args):
+            print("proxy-container")
             print("stopped-container")
 elif args[0] == "inspect":
     if os.environ.get("BACKUP_TEST_FAILURE") == "inspect":
         sys.exit(7)
-    if any(".State.Running" in arg for arg in args):
+    if "{{.State.Running}}" in args:
+        assert set(args[3:]) == {"running-container", "proxy-container", "stopped-container"}
+        for container in args[3:]:
+            running = os.environ.get("BACKUP_TEST_FAILURE") == "different-container" and container == "proxy-container"
+            print("true" if running else "false")
+    elif any(".State.Running" in arg for arg in args):
         probe_path = root / "health-probes"
         probes = int(probe_path.read_text()) if probe_path.exists() else 0
         probe_path.write_text(str(probes + 1))
@@ -110,12 +121,35 @@ elif args[0] == "inspect":
         unhealthy = (failure == "unhealthy" and images["websocket-server"] == new_image) or (failure == "transient-health" and probes == 0)
         print("true unhealthy" if unhealthy else "true healthy")
     elif "--format" not in args:
-        print(json.dumps([{"State": {"Running": True}, "Image": image,
+        data = {"Type": "volume", "Destination": "/app/data", "Name": "active-sqlite"}
+        files = {"Type": "volume", "Destination": "/data/files", "Name": "shared"}
+        mounts = {"websocket-server": [dict(files, Name="legacy"), data],
+                  "tailscale-proxy": [dict(data, Name="legacy"), files]}
+        failure = os.environ.get("BACKUP_TEST_FAILURE")
+        if failure == "wrong-target":
+            data["Destination"] = "/app/data-old"
+        elif failure == "bind":
+            files["Type"] = "bind"
+        elif failure == "unnamed":
+            del data["Name"]
+        elif failure == "unknown-volume":
+            files["Name"] = "not-in-inventory"
+        elif failure == "same-volume":
+            files["Name"] = data["Name"]
+        elif failure == "ambiguous-mount":
+            mounts["tailscale-proxy"].append(dict(files, Name="legacy"))
+        containers = [{"State": {"Running": True}, "Image": image, "Mounts": mounts.get(name, []),
             "Config": {"Labels": {"com.docker.compose.service": name,
                 "com.docker.compose.project.config_files":
                 (root / "running-config").read_text() if (root / "running-config").exists() else ""}}}
-            for name, image in images.items()]))
-    elif "proxy-container" in args:
+            for name, image in images.items()]
+        if failure == "missing-service":
+            containers[0]["State"]["Running"] = False
+        containers.append({"State": {"Running": failure == "ambiguous-service"},
+                           "Config": {"Labels": {"com.docker.compose.service": "websocket-server"}},
+                           "Mounts": [dict(data, Name="stopped-sqlite")]})
+        print(json.dumps(containers))
+    elif any("/run/nrc-maintenance" in arg for arg in args) and os.environ.get("BACKUP_TEST_MAINTENANCE"):
         print("/private/maintenance")
     elif "running-container" in args:
         print("active-sqlite\\nshared")
@@ -182,9 +216,11 @@ exec /usr/bin/gzip "$@"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads((self.root / "images.json").read_text()),
                          {"websocket-server": "sha256:" + "2" * 64,
+                          "tailscale-proxy": "sha256:" + "1" * 64,
                           "new-sidecar": "sha256:" + "2" * 64})
         self.assertFalse((self.root / "stopped").exists())
         self.assertEqual(len(list(self.backups.glob("*/*.tar.gz"))), len(self.volumes))
+        self.assertEqual(len(list(self.backups.glob("*/pair.json"))), 1)
 
     def test_backup_preserves_migrated_host_overlay(self):
         result = self.run_backup(BACKUP_TEST_MAINTENANCE="1")
@@ -198,7 +234,8 @@ exec /usr/bin/gzip "$@"
                                  BACKUP_TEST_FAILURE="switch")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads((self.root / "images.json").read_text()),
-                         {"websocket-server": "sha256:" + "1" * 64})
+                         {"websocket-server": "sha256:" + "1" * 64,
+                          "tailscale-proxy": "sha256:" + "1" * 64})
         self.assertFalse((self.root / "stopped").exists())
         self.assertEqual(len(list(self.backups.glob("*.partial/*.tar"))), len(self.volumes))
         # A second attempt must capture the restored config, not failed source.
@@ -211,7 +248,8 @@ exec /usr/bin/gzip "$@"
     def test_changed_running_images_refuse_deployment_before_stop(self):
         config = self.prepare_deploy()
         images = self.root / "images.json"
-        images.write_text(json.dumps({"websocket-server": "sha256:" + "3" * 64}))
+        images.write_text(json.dumps({"websocket-server": "sha256:" + "3" * 64,
+                                      "tailscale-proxy": "sha256:" + "1" * 64}))
         result = self.run_backup("--deploy", config, "websocket-server")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "stopped").exists())
@@ -233,7 +271,8 @@ exec /usr/bin/gzip "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("did not become ready", result.stderr)
         self.assertEqual(json.loads((self.root / "images.json").read_text()),
-                         {"websocket-server": "sha256:" + "1" * 64})
+                         {"websocket-server": "sha256:" + "1" * 64,
+                          "tailscale-proxy": "sha256:" + "1" * 64})
         self.assertFalse((self.root / "stopped").exists())
 
     def test_failed_rollback_reports_failure_and_keeps_recovery_copies(self):
@@ -263,7 +302,7 @@ exec /usr/bin/gzip "$@"
         self.assertEqual(len(list(self.backups.glob("*.partial/*.tar"))), len(self.volumes))
 
     def test_archives_labelled_and_unlabelled_running_and_stopped_volumes_once(self):
-        result = self.run_backup()
+        result = self.run_backup(COMPOSE_PROJECT_NAME="other")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         completed, = [p for p in self.backups.iterdir() if not p.name.endswith(".partial")]
         self.assertEqual({p.name for p in completed.glob("*.tar.gz")},
@@ -274,22 +313,61 @@ exec /usr/bin/gzip "$@"
         verified = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=completed,
                                   capture_output=True, text=True)
         self.assertEqual(verified.returncode, 0, verified.stderr)
+        hashes = {name: hashlib.sha256((completed / (name + ".tar.gz")).read_bytes()).hexdigest()
+                  for name in self.volumes}
+        self.assertCountEqual((completed / "SHA256SUMS").read_text().splitlines(),
+                              [f"{digest}  ./{name}.tar.gz" for name, digest in hashes.items()])
+        self.assertEqual(json.loads((completed / "pair.json").read_text()), {
+            "version": 1, "timestamp": completed.name,
+            "data": {"volume": "active-sqlite", "sha256": hashes["active-sqlite"]},
+            "files": {"volume": "shared", "sha256": hashes["shared"]},
+        })
         manifest = dict(line.split("=", 1) for line in (completed / "manifest.txt").read_text().splitlines())
         self.assertEqual(manifest["volumes"].split(), sorted(self.volumes))
         self.assertFalse((self.root / "stopped").exists())
         self.assertEqual((self.root / "volumes/active-sqlite/payload").read_text(),
                          "changed after restart")
 
+    def test_restore_refuses_incomplete_or_mismatched_metadata_before_server_scan(self):
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = next(self.backups.glob('*/pair.json')).parent
+        descriptor = backup / 'pair.json'
+        pair = json.loads(descriptor.read_text())
+        target = self.root / 'restored'
+        for field, value, reason in [('files', None, 'files'), ('timestamp', 'wrong', 'generation'),
+                                     ('files', pair['data'], 'roles'),
+                                     ('data', dict(pair['data'], sha256='0' * 64), 'archive mismatch')]:
+            with self.subTest(field=field, reason=reason):
+                modified = pair.copy()
+                if value is None:
+                    del modified[field]
+                else:
+                    modified[field] = value
+                descriptor.write_text(json.dumps(modified))
+                result = subprocess.run(['python3', ROOT / 'docker/restore.py', backup, target,
+                                         '--server', '/bin/false'], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Restore refused:', result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(target.exists())
+                self.assertFalse(list(self.root.glob('.restore-*')))
+
     def test_copy_and_compression_failures_leave_services_running_and_no_backup(self):
-        for failure in ("copy", "compression"):
+        for failure in ("copy", "compression", "different-container"):
             with self.subTest(failure=failure):
                 result = self.run_backup(BACKUP_TEST_FAILURE=failure)
                 self.assertNotEqual(result.returncode, 0)
+                if failure == "different-container":
+                    self.assertIn("still running", result.stderr)
+                    self.assertNotIn("Backing up", result.stdout)
                 self.assertFalse((self.root / "stopped").exists())
                 self.assertEqual(list(self.backups.iterdir()), [])
 
     def test_discovery_failure_cannot_produce_a_successful_incomplete_backup(self):
-        for failure in ("inspect", "catalog", "empty-services", "partial-services", "overlay"):
+        for failure in ("inspect", "catalog", "empty-services", "partial-services", "overlay",
+                        "wrong-target", "bind", "unnamed", "unknown-volume", "same-volume",
+                        "ambiguous-mount", "missing-service", "ambiguous-service", "missing-stop"):
             with self.subTest(failure=failure):
                 result = self.run_backup(BACKUP_TEST_FAILURE=failure)
                 self.assertNotEqual(result.returncode, 0, result.stdout)

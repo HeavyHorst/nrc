@@ -14,11 +14,11 @@ archive with matching checksums, and both empty and populated directories
 created immediately before `mv`. Each row records the case, a fixed
 fixture ID, stop and restart markers, preservation of existing contents, the
 published archive count and exit success. The modified script in
-`ignored-discovery.json` suppresses the discovery error. It publishes four
+`ignored-discovery.json` suppresses the discovery error and stop-list check. It publishes four
 archives after stopping only the server. `clobber.json` records a second
 script mutation that replaces an empty destination. Both must fail replay.
 
-`BackupRestore.json` crosses two generations with three extraction schedules:
+`BackupRestore.json` crosses two generations with three manual extraction schedules:
 uninterrupted, database first then SIGKILL, or files first then SIGKILL. Each
 row records the generation and schedule, partial directories, restored row
 and blob counts, refusals, POSTs, replay flag, final rows, pending journal
@@ -33,6 +33,21 @@ With the older one, the proxy rejects both attempts with HTTP 403, even when
 the local file returns. The probe explicitly uploads the original bytes to
 the workspace before retrying the pending write. That retry creates a File.
 There is no guarantee of exactly-once effects across a rollback of receipts.
+
+## Managed restores isolate old retries
+
+`RestoreGate.json` tests `docker/restore.py` with each of the two snapshots.
+The probe substitutes each archive and the pair descriptor separately. It also
+recomputes archive checksums around a wrong grant or a same-size damaged blob
+to exercise validation after extraction. Rejected restores must publish no
+directory. Cases 1 and 7 restore the same snapshot to separate destinations.
+Each gets a different scope. On both initial start and restart the probe
+derives the expected CLI journal path from the browser header and checks the
+lock created there by an old retry. It removes the test lock between starts.
+Rows record the generation, case, published directory, stable scope, CLI match, refusal,
+retained journal, visible File count and upload activity. When staging fails,
+no services run and their observations are zero. The header check does not
+exercise a live browser. Manual extraction remains a control without rotation.
 
 ## Limits
 
