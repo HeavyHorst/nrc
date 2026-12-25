@@ -154,6 +154,11 @@ run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`
 with Node 24, Playwright Chromium and a new output directory. Compare
 `baseline.json` with `color.json` and `priority.json` from disposable builds.
 
+For [retained rooms and DMs](../test/model_check/retained/modeling-brief.md), run
+`python3 -B test/run_retained_model.py --output /tmp/nrc-retained` on Linux with
+io_uring, Odin, Go and the Specular Lite prerequisites. Choose a new directory.
+The Go fixture builds the root server. Run it separately from other root builds.
+
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.
 This records which rows the writer sees before and after each savepoint, then
