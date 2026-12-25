@@ -63,3 +63,25 @@ TLC checks those snapshots. The model uses receipts as a stand-in for live refer
 `Staging.json` reuses cut 1 and adds a proxy stop before the workspace grant rename. Each row starts with the scope (1 for blob, 2 for grant), whether the blob was published at the cut, and the source mask after recovery. Bit 1 denotes the proxy file and bit 2 a partial file added by the harness. The model permits either directory order.
 
 Five pairs of source and quarantine masks follow: dry run, SIGKILL after the first rename before directory sync, restart under default retention, zero-day expiry and another zero-day sweep. The probe checks file contents and the first quarantine name across restart. It also checks the live blob, grant and an unrelated file at every checkpoint. The Odin test checks the one-day boundary to the nanosecond. These tests cover process death, not power loss or disk failure.
+
+## Durable publication and I/O faults
+
+Before the fix, Linux recorded two writes and two renames but no sync before the proxy returned HTTP 200. `DurableUpload.json` records what the production handler does in a fresh process and what a second process does with the same bytes. `strace` observes writes, file syncs, renames and directory syncs up to the first response body write. The first four bits describe the blob, the next four the grant. Bits 9 and 10 represent the syncs of `.workspace-access` and the storage root after grant publication. Reuse skips writes and renames. The probe checks the returned ID, exact bytes, final paths and absence of temporary files.
+
+Each row gives the failed operation (0 for success), fault class (0 for none, 1 for ENOSPC, 2 for EIO, 3 for a short write), successful operation mask, HTTP success, visible names (blob 1, grant 2), partial byte count, then the retry mask, success and names. The harness injects both errors at each of ten syscall positions. A three-byte file limit makes the kernel write part of the 15-byte body before failing with EFBIG. A separate build omits directory syncs: both names remain visible, but its trace must not replay.
+
+Classes 4 and 5 inject ENOSPC and EIO at each of the six syncs when both files already exist. The probe matches each sync to the exact staging or reused path and matches the rename source to the file written. The injected errors suppress the syscall. They do not reproduce a real writeback error that a later file descriptor might no longer report.
+
+TLC explores loss of unsynced state at operation boundaries, including after acknowledgement. Before the first reply it also retries with the retained names. It assumes a durable storage root, working sync semantics and identical content for concurrent publishers of the same name. The child tests use a local filesystem and a recorder for the HTTP response. Neither a real power cut nor physical media corruption is part of this experiment.
+
+## Batch interruptions
+
+`GCCrashes.json` uses the production sweep with two sorted candidates and a fixed clock. The second key marks whether the first blob becomes live. Cuts 1–4 stop after the manifest, the first move, both moves and the completion marker. Cuts 5–7 interrupt a live restore after the first 64 KiB, after file sync and after publication. Cuts 8–10 stop before deletion, during deletion and after batch removal. Each row records active names, batch entry count and temporary file state, then refusal, active names and entry count at normal and zero retention, followed by the last repeat's refusal. The harness compares file contents independently of the model.
+
+The previous restore wrote directly to the active path. Killing it after 65,536 of 65,540 bytes left a short active file and a complete backup. A retry refused the mismatch. The new restore publishes only a synced copy. Incomplete quarantine or purge batches still require operator inspection. The model treats refusal without further changes as the correct outcome there.
+
+## Repeated storage recovery
+
+`StorageRetry.json` crosses three proxy stops (temporary file, named blob, published grant) with two second-transaction outcomes. The first retry always stops before SQLite COMMIT so a second real transaction is possible. After offline collection the next retry republishes the missing blob. The harness kills the proxy after rename but before directory sync. On separate HEAD requests it injects a file sync failure and a storage directory sync failure. Each must return HTTP 500 without another POST or changes to SQLite or the journal. The trace counts both refusals. The model clears the sync flag when GC removes the blob and requires a fresh sync on republication.
+
+The next confirmation succeeds. The test interrupts the second transaction before or after COMMIT and restarts again without the source. An uncommitted operation must wait for the source. A committed one must replay without another upload. The test checks journal bytes, both storage locks, SQLite rows, POST counts and the final download. These process stops do not simulate SQLite power loss.

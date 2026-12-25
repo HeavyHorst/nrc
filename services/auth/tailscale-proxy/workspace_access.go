@@ -216,7 +216,14 @@ func recordFileWorkspace(fileID, workspace string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	return publishUploadFile(path, []byte(workspace), 0600)
+	if err := publishUploadFile(path, []byte(workspace), 0600); err != nil {
+		return err
+	}
+	// MkdirAll may have created both the per-file and workspace directories.
+	if err := syncUploadDirectory(filepath.Join(fileStoragePath, ".workspace-access")); err != nil {
+		return err
+	}
+	return syncUploadDirectory(fileStoragePath)
 }
 
 // Explicit offline migration for installations whose old blobs all belong to
@@ -242,9 +249,36 @@ func assignLegacyFiles(workspace string) (int, error) {
 		if !entry.Type().IsRegular() || !exportFileIDPattern.MatchString(entry.Name()) {
 			continue
 		}
-		_, err := os.Stat(filepath.Dir(fileWorkspaceMarker(entry.Name(), workspace)))
+		marker := fileWorkspaceMarker(entry.Name(), workspace)
+		grants, err := os.ReadDir(filepath.Dir(marker))
 		if err == nil {
-			continue // Never reclassify already-scoped files, including private ones.
+			// A failed migration may have created only the directory, or
+			// published the marker without syncing its parents. Never guess
+			// ownership from an empty directory or overwrite another grant.
+			scoped := false
+			for _, grant := range grants {
+				if !grant.Type().IsRegular() || strings.HasPrefix(grant.Name(), ".upload-") {
+					continue
+				}
+				data, err := os.ReadFile(filepath.Join(filepath.Dir(marker), grant.Name()))
+				if err != nil {
+					return count, err
+				}
+				if filepath.Base(fileWorkspaceMarker(entry.Name(), string(data))) != grant.Name() {
+					continue
+				}
+				scoped = true
+				if string(data) == workspace {
+					if err := recordFileWorkspace(entry.Name(), workspace); err != nil {
+						return count, err
+					}
+					break
+				}
+			}
+			if !scoped {
+				return count, fmt.Errorf("inspect incomplete workspace grants for %s before retrying migration", entry.Name())
+			}
+			continue
 		}
 		if !os.IsNotExist(err) {
 			return count, err

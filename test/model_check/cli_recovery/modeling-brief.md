@@ -27,3 +27,9 @@ Interrupt the real proxy before blob rename, between blob and grant, and after g
 ## Staging residue
 
 Kill the proxy before renaming a blob or its workspace grant. After recovery, can an interrupted offline sweep resume without overwriting a quarantined file? Check dry run, interruption after rename, a repeated sweep inside retention, expiry and another sweep. Keep the published blob and grant readable and leave unrelated files untouched.
+
+## Durable publication and I/O faults
+
+Can HTTP success precede durable file contents or any directory entry needed to find them? Observe Linux writes, file syncs, renames and directory syncs for a fresh upload and a retry in a new process. Include reuse after a failed directory sync. Inject ENOSPC and EIO and force a real partial write. Reject partial named files, false success and lost acknowledgements after a modeled loss of volatile state. Assume the attachment volume is provisioned and directory fsync works.
+
+Interrupt ordinary quarantine, restore and final deletion. Distinguish incomplete batches that require intervention from resumable work. Repeat proxy and client restarts around SQLite receipt commits and compare the recovered File, journal and download with the committed operation.

@@ -1,0 +1,66 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log"
+	"mime/multipart"
+	"net/http/httptest"
+	"os"
+	"os/signal"
+	"runtime"
+	"syscall"
+	"testing"
+)
+
+type observedReply struct{ *httptest.ResponseRecorder }
+
+func (w observedReply) Write(p []byte) (int, error) {
+	if w.Body.Len() == 0 {
+		if _, err := os.Stdout.WriteString("reply\n"); err != nil {
+			panic(err)
+		}
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w observedReply) WriteString(p string) (int, error) { return w.Write([]byte(p)) }
+
+// Run once per child so syscall fault ordinals and the file limit are local.
+func TestDurablePublication(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	fileStoragePath = "files"
+	log.SetOutput(io.Discard)
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "fixture.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("durable fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("SHORT_WRITE") == "1" {
+		signal.Ignore(syscall.SIGXFSZ)
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 3, Max: 3}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := httptest.NewRequest("POST", "/upload?workspace=storage", &body)
+	r.Header.Set("Content-Type", form.FormDataContentType())
+	r.Header.Set("X-Tailscale-Login", "writer")
+	w := observedReply{httptest.NewRecorder()}
+	handleUpload(w, r)
+	var reply UploadResponse
+	if w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+		t.Fatal("invalid reply")
+	}
+	if err := json.NewEncoder(os.Stdout).Encode([]any{w.Code, reply.FileID}); err != nil {
+		t.Fatal(err)
+	}
+}

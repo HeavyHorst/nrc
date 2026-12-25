@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 
+import durable_upload
+import gc_crashes
+import storage_retry
 from campaign_report import campaign_report
 from model_hunts import bfs
 from run_browser_recovery import CFG, ROOT, vector
@@ -23,6 +26,12 @@ def check(runner, spec, output, report, family):
                      ('Isolation', 'IF other THEN', 'IF FALSE THEN'),
                      ('Available', 's.blob=1 \\/ s.rev#1', 'TRUE'),
                      ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
+    elif family == 'DurableUpload':
+        expected, fields, invariants, mutations = durable_upload.contract()
+    elif family == 'GCCrashes':
+        expected, fields, invariants, mutations = gc_crashes.contract()
+    elif family == 'StorageRetry':
+        expected, fields, invariants, mutations = storage_retry.contract()
     elif family == 'Staging':
         expected = {(1, 0), (2, 1)}
         fields = 'initial dry dryQ stopped stoppedQ retry retryQ expired expiredQ repeat repeatQ'
@@ -125,6 +134,11 @@ Missing == i#Len(Log)
                    output, name, None if reject else 'Missing')
 
     report['replay'] = replay('baseline', rows)
+    if family == 'DurableUpload':
+        mutant = json.loads((output.parent/'missing-directory-sync.json').read_text())
+        if mutant != [[0, 0, 119, 1, 3, 0, 34, 1, 3]]:
+            raise ValueError('expected only the four directory syncs to be missing from each attempt')
+        report['implementation_mutant'] = replay('missing-directory-sync', mutant, True)
     report['negative'] = {}
     for col, name in enumerate(fields.split(), width):
         bad = [row.copy() for row in rows]

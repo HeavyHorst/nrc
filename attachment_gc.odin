@@ -4,6 +4,7 @@ import "core:c"
 import "core:crypto/sha2"
 import "core:fmt"
 import "core:log"
+import "core:math/rand"
 import "core:os"
 import "core:slice"
 import "core:strconv"
@@ -431,13 +432,16 @@ attachment_gc_batch_is_safe :: proc(batch_dir: string, batch_started: i64) -> (f
 	return file_count, bytes, file_count == len(expected)
 }
 
-attachment_gc_copy_file :: proc(source_path, destination_path: string, expected_size: i64) -> bool {
+attachment_gc_copy_file :: proc(source_path, attachments_dir, destination_path: string, expected_size: i64) -> bool {
 	source, source_err := os.open(source_path, {.Read})
 	if source_err != nil do return false
-	destination, destination_err := os.open(destination_path, {.Write, .Create, .Excl}, os.perm(0o644))
+	// A killed restore leaves ordinary upload staging, never a partial active blob.
+	staging := fmt.caprintf("%s/.upload-%d", attachments_dir, rand.uint32())
+	defer delete(staging)
+	destination, destination_err := os.open(string(staging), {.Write, .Create, .Excl}, os.perm(0o644))
 	if destination_err != nil {os.close(source); return false}
 	success := false
-	defer if !success do _ = os.remove(destination_path)
+	defer if !success do _ = os.remove(string(staging))
 	total: i64
 	buffer: [64 * 1024]byte
 	for {
@@ -455,7 +459,10 @@ attachment_gc_copy_file :: proc(source_path, destination_path: string, expected_
 	synced := total == expected_size && os.sync(destination) == nil
 	source_close_err := os.close(source)
 	destination_close_err := os.close(destination)
-	success = synced && source_close_err == nil && destination_close_err == nil
+	if !synced || source_close_err != nil || destination_close_err != nil do return false
+	active := strings.clone_to_cstring(destination_path)
+	defer delete(active)
+	success = linux.renameat2(linux.AT_FDCWD, staging, linux.AT_FDCWD, active, {.NOREPLACE}) == .NONE
 	return success
 }
 
@@ -548,7 +555,7 @@ attachment_gc_restore_and_purge :: proc(
 			} else {
 				contains_unrestored_live = true
 				if apply {
-					restored := attachment_gc_copy_file(quarantined_path, active_path, entry.size)
+					restored := attachment_gc_copy_file(quarantined_path, attachments_dir, active_path, entry.size)
 					if !restored {delete(quarantined_path); delete(active_path); os.file_info_slice_delete(entries, context.allocator); delete(batch_dir); return false}
 					stats.restored_files += 1
 					contains_unrestored_live = false

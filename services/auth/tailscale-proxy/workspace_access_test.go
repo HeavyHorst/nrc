@@ -353,6 +353,16 @@ func TestWorkspaceFilesAndLegacyMigration(t *testing.T) {
 	if err != nil || count != 0 {
 		t.Fatalf("migration not idempotent: %d %v", count, err)
 	}
+	marker := fileWorkspaceMarker(legacyID, "workspace1")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assignLegacyFiles("workspace1"); err == nil {
+		t.Fatal("migration silently skipped an incomplete grant directory")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("ambiguous grant was assigned")
+	}
 	// Removing a member takes effect even though the file marker still exists.
 	delete(policy, "team")
 	policy["alice-private"] = workspaceMembers{Owner: "charlie@example.com"}

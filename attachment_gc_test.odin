@@ -57,7 +57,10 @@ test_attachment_gc_sqlite_references_and_fail_closed :: proc(t: ^testing.T) {
 	}
 	assert(sqlite_put_asset(&store, "gc", &company) == sql.OK)
 	assert(sqlite_chronicle_execute(&store, `INSERT INTO customer_projects VALUES(?1,?2,?3,'Pilot')`, "gc", {u64(1), u64(2)}) == sql.OK)
-	assert(sqlite_chronicle_execute(&store, `INSERT INTO customer_project_tasks VALUES(?1,?2,?2,1,'Task','',0,0,'[]','','',zeroblob(8))`, "gc", {u64(1)}) == sql.OK)
+	assert(
+		sqlite_chronicle_execute(&store, `INSERT INTO customer_project_tasks VALUES(?1,?2,?2,1,'Task','',0,0,'[]','','',zeroblob(8))`, "gc", {u64(1)}) ==
+		sql.OK,
+	)
 	assert(
 		sqlite_chronicle_execute(
 			&store,
@@ -345,6 +348,30 @@ test_attachment_gc_keeps_blob_when_active_path_is_directory :: proc(t: ^testing.
 	blob_path := storage_layout_path(batch_dir, ATTACHMENT_GC_TEST_ORPHAN_ID)
 	defer delete(blob_path)
 	testing.expect(t, os.exists(blob_path))
+}
+
+@(test)
+test_attachment_gc_restore_publication_never_replaces_existing_blob :: proc(t: ^testing.T) {
+	dir := attachment_gc_test_directory("restore-publication")
+	testing.expect(t, os.make_directory(dir) == nil)
+	if !os.exists(dir) do return
+	defer os.remove_all(dir)
+	testing.expect(t, attachment_gc_test_write(dir, "source", "blob"))
+	testing.expect(t, attachment_gc_test_write(dir, ATTACHMENT_GC_TEST_TASK_ID, "peer"))
+	source := storage_layout_path(dir, "source")
+	defer delete(source)
+	active := storage_layout_path(dir, ATTACHMENT_GC_TEST_TASK_ID)
+	defer delete(active)
+	testing.expect(t, !attachment_gc_copy_file(source, dir, active, 4))
+	contents, err := os.read_entire_file(active, context.allocator)
+	defer delete(contents)
+	testing.expect(t, err == nil && string(contents) == "peer")
+	testing.expect(t, os.remove(active) == nil)
+	testing.expect(t, !attachment_gc_copy_file(source, dir, active, 5) && !os.exists(active))
+	testing.expect(t, attachment_gc_copy_file(source, dir, active, 4) && attachment_gc_files_equal(source, active, 4))
+	entries, read_err := os.read_all_directory_by_path(dir, context.allocator)
+	defer os.file_info_slice_delete(entries, context.allocator)
+	testing.expect(t, read_err == nil && len(entries) == 2)
 }
 
 @(test)

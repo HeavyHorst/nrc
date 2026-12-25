@@ -1,0 +1,22 @@
+package main
+
+import "core:os"
+import "core:sys/linux"
+
+gc_cut :: proc(point: string) {
+	if os.args[1] == point do _ = linux.kill(linux.getpid(), .SIGKILL)
+}
+
+main :: proc() {
+	live := make(map[string]struct{})
+	defer delete(live)
+	if os.args[2] != "-" do live[os.args[2]] = {}
+	options := Attachment_GC_Options {
+		attachments_dir = ".",
+		retention_days  = os.args[3] == "expired" ? 0 : 30,
+		apply           = true,
+	}
+	stats, ok := attachment_gc_sweep(options, live, 1_800_000_000_000_000_000, ".")
+	if stats.unsafe_batches == 1 && !ok do os.exit(2)
+	if !ok do os.exit(1)
+}

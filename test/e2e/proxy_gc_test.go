@@ -40,7 +40,7 @@ func TestProxyGC(t *testing.T) {
 			if stage == "grant-temp" {
 				cut = 2
 			} // Blob published, grant not yet visible.
-			row, sweep := publicationHistory(t, cli, lib, stage, cut)
+			row, sweep := publicationHistory(t, cli, lib, stage, cut, "")
 			if stage != "grant-temp" {
 				rows = append(rows, row)
 			}
@@ -51,9 +51,19 @@ func TestProxyGC(t *testing.T) {
 	}
 	writeOperationTrace(t, "ProxyGC", rows)
 	writeOperationTrace(t, "Staging", staging)
+	var retries [][]int
+	for i, barrier := range []string{"temp", "blob", "grant"} {
+		for j, phase := range []string{"before", "after"} {
+			t.Run("storage-retry/"+barrier+"/before/"+phase, func(t *testing.T) {
+				row, _ := publicationHistory(t, cli, lib, phase, 5+j, barrier)
+				retries = append(retries, append([]int{i + 1, j + 1}, row...))
+			})
+		}
+	}
+	writeOperationTrace(t, "StorageRetry", retries)
 }
 
-func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, []int) {
+func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier string) ([]int, []int) {
 	dir := t.TempDir()
 	files, source, db := filepath.Join(dir, "files"), filepath.Join(dir, "fixture.bin"), operationDB(dir)
 	if err := os.Mkdir(files, 0700); err != nil {
@@ -104,7 +114,7 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, [
 	sendOperation(t, c, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(0, "seed", "", 1, 1), 0)
 	mustReadUntilOpcode(t, c, protocol.S_TaskCreated, 12)
 	seed := readOperationState(t, db, "1")
-	if cut >= 5 {
+	if cut >= 5 && barrier == "" {
 		write(arm, []byte("1"+stage))
 	}
 	port, err := allocateServerPort()
@@ -154,7 +164,11 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, [
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	proxy := launch(stage)
+	initial := stage
+	if barrier != "" {
+		initial = barrier
+	}
+	proxy := launch(initial)
 	collector := func(args ...string) *exec.Cmd {
 		cmd := exec.Command(buildServerBinaryOnce(t), append([]string{"attachment-gc", "--attachments-dir", files}, args...)...)
 		cmd.Dir = dir
@@ -192,7 +206,108 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, [
 	}
 	home := clients[0].Dir
 	journal := func(home string) []string { return glob(home, ".config/nrc/recovery-v1/*/*.pending") }
+	checkpoint := func() (int, []byte) {
+		paths := journal(home)
+		if len(paths) != 1 || filepath.Base(paths[0]) != recoveryID+".pending" {
+			t.Fatal(paths)
+		}
+		data := read(paths[0])
+		var entry struct{ Confirmed, Uploads []json.RawMessage }
+		if len(data) <= 32 || sha256.Sum256(data[32:]) != [32]byte(data[:32]) || json.Unmarshal(data[32:], &entry) != nil || len(entry.Confirmed)+len(entry.Uploads) != 1 {
+			t.Fatal("bad pending journal")
+		}
+		return len(entry.Confirmed), data
+	}
+	retry := func() *exec.Cmd { return command(home, "recovery", "retry", recoveryID) }
+	posts := func() int { return len(read(filepath.Join(dir, "posts"))) }
 	locks, blocked, replayed, confirmed := 0, 0, 0, 0
+	crashCommit := func(client *exec.Cmd, phase string) {
+		waitForCommitBoundary(t, reached, phase)
+		waitRecoveryStop(t, server.cmd)
+		kill(client)
+		gc("requires exclusive storage access")
+		locks++
+		server.killAndWait(t)
+		if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatal("server not killed")
+		}
+		gc("Attachment store is in use")
+		locks++
+		kill(proxy)
+	}
+	var prefix []int
+	var saved []byte
+	client := clients[0]
+	if barrier != "" {
+		// Lose the HTTP acknowledgement, then lose the first recovery inside
+		// the receipt transaction. Only a rollback guarantees another COMMIT.
+		waitRecoveryStop(t, proxy)
+		kill(client)
+		kill(proxy)
+		server.killAndWait(t)
+		temps := glob(files, ".upload-*")
+		for _, path := range temps {
+			present(path, body)
+		}
+		active, marked := present(blob, body), present(grant, []byte(operationWorkspace))
+		initialSaved, _ := checkpoint()
+		if (barrier == "temp") != (len(temps) == 1) || (barrier != "temp") != (active == 1) || (barrier == "grant") != (marked == 1) || initialSaved != 0 || posts() != 1 {
+			t.Fatalf("wrong publication cut: %s", barrier)
+		}
+		prefix = []int{len(temps), active, marked, initialSaved}
+		server = startServerInWorkDirWithEnv(t, dir, env)
+		if readOperationState(t, db, "1") != seed {
+			t.Fatal("write before upload acknowledgement")
+		}
+		proxy = launch("")
+		write(arm, []byte("1before"))
+		client = retry()
+		start(client)
+		crashCommit(client, "before")
+		confirmed, saved = checkpoint()
+		if confirmed != 1 || posts() != 2 || present(blob, body) != 1 || present(grant, []byte(operationWorkspace)) != 1 {
+			t.Fatal("first recovery did not checkpoint publication")
+		}
+		gc("")
+		server = startServerInWorkDirWithEnv(t, dir, env)
+		first := readOperationState(t, db, "1")
+		copies := glob(files, ".quarantine/batch-*", fileID)
+		if first != seed || present(blob, body) != 0 || len(copies) != 1 || present(copies[0], body) != 1 {
+			t.Fatal("first rollback or quarantine failed")
+		}
+		prefix = append(prefix, confirmed, posts(), first.Receipts, len(copies))
+		if err := os.Remove(reached); err != nil {
+			t.Fatal(err)
+		}
+		// Lose the replacement after rename, while only its name is visible.
+		proxy = launch("renamed")
+		client = retry()
+		start(client)
+		waitRecoveryStop(t, proxy)
+		kill(client)
+		kill(proxy)
+		visible := present(blob, body)
+		refusals := 0
+		for _, fault := range []string{"confirm-file", "confirm-directory"} {
+			proxy = launch(fault)
+			out, err := retry().CombinedOutput()
+			if err == nil || !bytes.Contains(out, []byte("checking saved upload: 500")) || readOperationState(t, db, "1") != seed {
+				t.Fatalf("%s: unsynced replacement accepted: %v %s", fault, err, out)
+			}
+			kill(proxy)
+			count, data := checkpoint()
+			if count != 1 || !bytes.Equal(data, saved) || posts() != 3 {
+				t.Fatalf("%s: failed durability check changed the journal or republished", fault)
+			}
+			confirmed = count
+			refusals++
+		}
+		prefix = append(prefix, visible, posts(), confirmed, refusals)
+		proxy = launch("")
+		write(arm, []byte("1"+stage))
+		client = retry()
+		start(client)
+	}
 	var entities []uint64
 	if stage == "race" {
 		for i, cmd := range clients {
@@ -213,32 +328,16 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, [
 				t.Fatalf("lost HTTP response: %v %s", err, logs[0])
 			}
 		} else {
-			waitForCommitBoundary(t, reached, stage)
-			waitRecoveryStop(t, server.cmd)
-			kill(clients[0])
-			gc("requires exclusive storage access")
-			locks++
-			server.killAndWait(t)
-			if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-				t.Fatal("server not killed")
-			}
-			gc("Attachment store is in use")
-			locks++
-			kill(proxy)
+			crashCommit(client, stage)
 		}
-		paths := journal(home)
-		if len(paths) != 1 {
-			t.Fatal(paths)
+		var data []byte
+		confirmed, data = checkpoint()
+		if barrier != "" && (!bytes.Equal(data, saved) || posts() != 3) {
+			t.Fatal("second recovery changed the checkpoint or failed to republish")
 		}
-		data := read(paths[0])
-		var entry struct{ Confirmed, Uploads []json.RawMessage }
-		if len(data) <= 32 || sha256.Sum256(data[32:]) != [32]byte(data[:32]) || json.Unmarshal(data[32:], &entry) != nil || len(entry.Confirmed)+len(entry.Uploads) != 1 {
-			t.Fatal("bad pending journal")
-		}
-		confirmed = len(entry.Confirmed)
 	}
 	active, marked := present(blob, body), present(grant, []byte(operationWorkspace))
-	temps := glob(files, ".upload-*")
+	temps := glob(files, ".upload-[0-9]*") // Exclude the staging GC directory .upload-quarantine.
 	markers := glob(filepath.Dir(grant), ".upload-*")
 	if (stage == "grant-temp" && len(markers) != 1) || (stage != "grant-temp" && len(markers) != 0) {
 		t.Fatal(markers)
@@ -266,15 +365,17 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, [
 	}
 	if stage != "race" {
 		proxy = launch("")
-		retry := func() *exec.Cmd { return command(home, "recovery", "retry", recoveryID) }
 		if cut >= 5 {
 			if err := os.Remove(source); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if stage == "before" {
+			_, prior := checkpoint()
+			attempts := posts()
 			out, err := retry().CombinedOutput()
-			if err == nil || !bytes.Contains(out, []byte("saved upload missing")) || len(journal(home)) != 1 || readOperationState(t, db, "1") != seed {
+			count, data := checkpoint()
+			if err == nil || !bytes.Contains(out, []byte("saved upload missing")) || count != 1 || !bytes.Equal(prior, data) || posts() != attempts || readOperationState(t, db, "1") != seed {
 				t.Fatalf("missing source: %v %s", err, out)
 			}
 			blocked++
@@ -390,5 +491,11 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, [
 		t.Fatalf("download after GC: %v %s", err, resp.Status)
 	}
 	kill(proxy)
-	return []int{cut, len(ids), len(temps), active, marked, confirmed, locks, remaining, len(quarantine), before.Receipts, blocked, len(read(filepath.Join(dir, "posts"))), replayed, state.Receipts, pending, present(blob, body)}, sweep
+	if barrier != "" {
+		if remaining != cut-5 || len(quarantine) != 2-remaining || before.Receipts != remaining || replayed != remaining || posts() != 4-remaining || present(grant, []byte(operationWorkspace)) != 1 {
+			t.Fatal("unexpected repeated recovery outcome")
+		}
+		return append(prefix, confirmed, locks, remaining, len(quarantine), before.Receipts, blocked, posts(), replayed, state.Receipts, pending, present(blob, body)), nil
+	}
+	return []int{cut, len(ids), len(temps), active, marked, confirmed, locks, remaining, len(quarantine), before.Receipts, blocked, posts(), replayed, state.Receipts, pending, present(blob, body)}, sweep
 }

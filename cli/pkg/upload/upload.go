@@ -93,6 +93,8 @@ func (p Pending) Available(proxyURL string) (bool, error) {
 		return false, err
 	}
 	req.Header.Set("Cache-Control", "no-cache")
+	// A prior republication can die between rename and directory sync.
+	req.Header.Set("X-NRC-Confirm-Upload", "1")
 	client := http.Client{Timeout: RequestTimeout, CheckRedirect: noRedirect}
 	resp, err := client.Do(req)
 	if err != nil {

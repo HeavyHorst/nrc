@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import durable_upload
+import gc_crashes
 from campaign_report import campaign_report
 from run_browser_recovery import ROOT
 from run_cli_recovery import check
@@ -20,8 +22,16 @@ def instrument(work):
         moved = true''')))
     proxy = work / 'services/auth/tailscale-proxy'
     source = proxy / 'main.go'
-    text = source.read_text()
-    for stage, anchor in [('temp', 'return os.Rename(f.Name(), path)'),
+    text = mutate(source.read_text(), dict(name='confirm-directory', old='return dir.Sync()',
+                  new='if os.Getenv("CUT") == "confirm-directory" && dir.Name() == fileStoragePath { return syscall.EIO }; return dir.Sync()'))
+    text = mutate(text, dict(name='confirm-file', old='if file.Sync() != nil ||', new='''if func() error {
+        if os.Getenv("CUT") == "confirm-file" && file.Name() == filepath.Join(fileStoragePath, fileID) {
+            return syscall.EIO
+        }
+        return file.Sync()
+    }() != nil ||'''))
+    for stage, anchor in [('temp', 'if err := os.Rename(f.Name(), path); err != nil {'),
+                          ('renamed', 'return syncUploadDirectory(dir)\n}'),
                           ('blob', 'if err := recordFileWorkspace(fileID, workspace); err != nil {'),
                           ('grant', '// Log upload')]:
         hook = f'publicationBarrier("{stage}")'
@@ -39,12 +49,16 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     with campaign_report(ROOT, 'proxy-gc', parser.parse_args()) as (work, output, report):
-        binary = instrument(work)
         runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
-        subprocess.run(['go', 'test', '-race', '-count=1', '-run', '^TestProxyGC$', '-v', '.'],
+        spec = work/'test/model_check/cli_recovery/spec'
+        durable_upload.collect(work, output)
+        gc_crashes.collect(work, output)
+        binary = instrument(work)
+        subprocess.run(['go', 'test', '-race', '-timeout=20m', '-count=1', '-run', '^TestProxyGC$', '-v', '.'],
                        cwd=work/'test/e2e', check=True, env=dict(os.environ,
                        NRC_OPERATION_TRACE_DIR=str(output), NRC_PUBLICATION_PROXY=str(binary)))
-        report['staging'] = {}
-        check(runner, work/'test/model_check/cli_recovery/spec', output, report['staging'], 'Staging')
-        check(runner, work/'test/model_check/cli_recovery/spec', output, report, 'ProxyGC')
+        for family in ('DurableUpload', 'GCCrashes', 'StorageRetry', 'Staging'):
+            results = report['staging' if family == 'Staging' else family] = {}
+            check(runner, spec, output, results, family)
+        check(runner, spec, output, report, 'ProxyGC')
         report['status'] = 'passed'

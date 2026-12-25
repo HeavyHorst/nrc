@@ -55,12 +55,19 @@ moves newly found unreferenced blobs into a quarantine batch with a manifest.
 A dry run does not change database records or move, restore or delete blobs.
 It may create the database's standard lock file if that file is missing.
 
-Quarantine lives at `/data/files/.quarantine`. Incomplete or structurally unexpected batches are
-never purged automatically.
+Quarantine lives at `/data/files/.quarantine`. An interruption during a move or
+purge can leave an incomplete batch. GC refuses further sweeps in that case.
+Keep both volumes and the batch intact for inspection against the backup.
+
+When a complete batch contains a live blob missing from the attachment root,
+GC copies it to a temporary file, checks the length, syncs it and renames it
+without replacing an existing file. A retry after an interrupted copy starts
+from the intact batch. GC checks an existing active copy against the batch
+before it permits deletion.
 
 ## Interrupted uploads
 
-The proxy reserves `.upload-` followed by a decimal uint32 without leading zeros
+The proxy and GC reserve `.upload-` followed by a decimal uint32 without leading zeros
 in the attachment root and in `.workspace-access/att_<32 lowercase hex>/`.
 Do not store other files under these names. The `upload staging` line reports
 regular files that GC would quarantine, their total size and the number due to expire.

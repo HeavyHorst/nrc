@@ -464,16 +464,30 @@ func uploadMatches(path string, data []byte) (bool, error) {
 		}
 		data = data[len(chunk):]
 	}
-	return true, nil
+	// Matching bytes can come from an older proxy that never synced them.
+	return true, f.Sync()
+}
+
+func syncUploadDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // Concurrent publishers for the same name have identical bytes. Rename in
 // the destination directory so readers never see an in-progress write.
 func publishUploadFile(path string, data []byte, mode os.FileMode) error {
-	if match, err := uploadMatches(path, data); err != nil || match {
+	dir := filepath.Dir(path)
+	if match, err := uploadMatches(path, data); err != nil {
 		return err
+	} else if match {
+		// A previous rename may have succeeded but its directory sync failed.
+		return syncUploadDirectory(dir)
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".upload-*")
+	f, err := os.CreateTemp(dir, ".upload-*")
 	if err != nil {
 		return err
 	}
@@ -481,13 +495,19 @@ func publishUploadFile(path string, data []byte, mode os.FileMode) error {
 	if _, err = f.Write(data); err == nil {
 		err = f.Chmod(mode)
 	}
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncUploadDirectory(dir)
 }
 
 // storeUpload shares bounded multipart parsing and storage between authenticated endpoints.
@@ -656,6 +676,14 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	// Offline GC keeps the confirmed workspace grant, but a replacement blob
+	// may be visible before its publisher has completed the directory sync.
+	if r.Method == http.MethodHead && r.Header.Get("X-NRC-Confirm-Upload") == "1" {
+		if file.Sync() != nil || syncUploadDirectory(fileStoragePath) != nil {
+			http.Error(w, "failed to confirm stored file", http.StatusInternalServerError)
+			return
+		}
+	}
 	// Support byte ranges for native media seeking and PDF readers, plus HEAD.
 	http.ServeContent(w, r, downloadFilename, info.ModTime(), file)
 

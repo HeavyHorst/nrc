@@ -133,6 +133,10 @@ It builds the proxy test binary in a disposable tree and runs the CLI, NRC and
 publication cuts, two simultaneous publishers and two SQLite commit cuts.
 `Staging.json` follows a temporary blob and a temporary workspace grant through
 an interrupted sweep, restart, expiry and a second sweep after expiry.
+The [storage campaigns](../test/model_check/cli_recovery/analysis-report.md#durable-publication-and-io-faults)
+require Linux `strace` with syscall injection and permission to trace child processes.
+They cover 34 publication and retry histories, 17 GC interruptions and six
+combined restarts. Allow time for the server to reopen its shards on each restart.
 
 For [unversioned browser and CLI writes](../test/model_check/multi_client/analysis-report.md#unversioned-writes),
 run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`

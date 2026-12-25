@@ -72,6 +72,17 @@ together. Without workspace restrictions, authenticated users share file access.
 With restrictions, a file is readable through any one of its authorized workspaces.
 Unreferenced blobs are handled by [offline attachment GC](../../../docs/ATTACHMENT_GC.md).
 
+Provision the storage volume before starting the proxy. It must support file and
+directory `fsync` and atomic rename. Uploads sync both file contents and the
+directories that publish the blob and workspace grant before returning success.
+A sync error can leave a complete file visible even though the request failed.
+Retrying the same upload checks the bytes and repeats the syncs. Upload success
+alone does not create a database reference that protects a blob from offline GC.
+Update the proxy and CLI together. Recovery HEAD requests with
+`X-NRC-Confirm-Upload: 1` sync the visible blob and storage root before success.
+An older proxy ignores this header. Investigate underlying storage errors before
+retrying: another successful sync cannot rule out earlier writeback damage.
+
 ### Private bot uploads and downloads
 
 `NRC_SEARCH_FILES_ADDR` enables a separate HTTP listener (Compose uses `:8094`).
@@ -115,6 +126,9 @@ docker compose --env-file .env -f docker/docker-compose.yml run --rm --no-deps t
 
 The command takes an exclusive storage lock. It assigns only active blobs that
 have no workspace grant. You can run it again; it does not change existing grants.
+It repeats the syncs for an existing matching grant. If a grant directory exists
+but has no valid marker, inspect it against the backup before retrying. The
+command stops rather than guessing who owns the blob.
 
 After the command succeeds, restart services with the required membership policy.
 If the target workspace is not listed in the policy, it remains tailnet-open.
