@@ -118,10 +118,11 @@ new directory. `envelope.json` records WebSocket replies and SQLite counts.
 For [CLI recovery](../test/model_check/cli_recovery/analysis-report.md), run
 `python3 -B test/run_cli_recovery.py --output /tmp/nrc-cli-recovery` on Linux
 with a new directory. The regular E2E suite keeps a stale edit and a late replay
-after deletion. The campaign checks five projections against separate TLC models:
+after deletion. The campaign checks six projections against separate TLC models:
 `cli-recovery.json` (18 task interruptions), `Assets.json` (10 note and File cases),
 `Tickets.json` (14 ticket and entry cases), `MultiFile.json` (10 two-file
-interruptions) and `Retries.json` (16 repeated crashes and competing retries).
+interruptions), `Retries.json` (16 repeated crashes and competing retries) and
+`Combined.json` (eight paired CLI and server crashes with two final retries).
 It also rebuilds a CLI without workspace isolation. The proxy
 suite separately exercises authenticated HTTP upgrades.
 

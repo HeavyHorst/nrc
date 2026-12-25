@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,6 +37,25 @@ func (g *retryGate) hold(at int, data []byte) bool {
 	}
 	<-g.release
 	return g.drop
+}
+
+func waitRecoveryStop(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	path := fmt.Sprintf("/proc/%d/status", cmd.Process.Pid)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(status, []byte("\nState:\tT (stopped)")) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d did not stop", cmd.Process.Pid)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func checkRetries(t *testing.T, p recoveryProbe) [][]int {
@@ -70,9 +90,10 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 	var original []byte
 	var entity uint64
 	var committed operationState
+	order := 0
 	checkDB := func() int {
 		t.Helper()
-		if entity == 0 {
+		if entity == 0 && committed == (operationState{}) {
 			if readOperationState(t, p.db, "1") != seed {
 				t.Fatal("write before forwarding")
 			}
@@ -81,8 +102,8 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 		predicate := fmt.Sprintf(`EXISTS(SELECT 1 FROM operation_receipts r JOIN assets a ON a.id=r.result
 			JOIN asset_attachments f ON f.asset_id=a.id WHERE r.operation_id=x'%s' AND r.opcode=%d
 			AND EXISTS(SELECT 1 FROM history WHERE entity_kind=2 AND entity_id=a.id)
-			AND a.id=x'%016x' AND a.asset_type=%d AND f.ordinal=0 AND f.file_id=CAST('%s' AS BLOB)
-			AND f.filename=CAST('fixture.bin' AS BLOB) AND f.size=x'%016x')`, id, protocol.C_CreateAsset, entity, protocol.AssetTypeFile, fileID, len(body))
+			AND (%d=0 OR a.id=x'%016x') AND a.asset_type=%d AND f.ordinal=0 AND f.file_id=CAST('%s' AS BLOB)
+			AND f.filename=CAST('fixture.bin' AS BLOB) AND f.size=x'%016x')`, id, protocol.C_CreateAsset, entity, entity, protocol.AssetTypeFile, fileID, len(body))
 		state := readOperationState(t, p.db, predicate)
 		if state.Assets != seed.Assets+1 || state.Files != seed.Files+1 || state.History != seed.History+1 || state.Receipts != seed.Receipts+1 {
 			t.Fatal("expected a single File commit")
@@ -163,21 +184,44 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 			}
 		}()
 		var response []byte
-		select {
-		case response = <-g.arrived:
-		case err := <-done:
-			t.Fatalf("exited before cut %d: %v %s", at, err, log.String())
-		}
-		if cmd != create {
-			checkLocked(cmd, false)
+		if at >= 4 {
+			p.crash.wait()
+			if p.crash.serverFirst {
+				// The CLI must not consume EOF and exit normally before its kill.
+				if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+					t.Fatal(err)
+				}
+				waitRecoveryStop(t, cmd)
+				p.crash.kill()
+				order = 1
+			}
+		} else {
+			select {
+			case response = <-g.arrived:
+			case err := <-done:
+				t.Fatalf("exited before cut %d: %v %s", at, err, log.String())
+			}
+			if cmd != create {
+				checkLocked(cmd, false)
+			}
 		}
 		if err := cmd.Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-done; err == nil || cmd.ProcessState.ExitCode() != -1 {
+		if err := <-done; err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			t.Fatal("CLI was not killed")
 		}
 		_, saved := journal(cmd.Dir)
+		if at >= 4 {
+			if order == 0 {
+				p.crash.kill()
+			}
+			p.crash.restart()
+			state := readOperationState(t, p.db, "1")
+			if state != seed {
+				committed = state
+			}
+		}
 		if at >= 2 && (len(p.writes) != 1 || !bytes.Equal(original, <-p.writes)) || len(p.writes) != 0 {
 			t.Fatal("unexpected recovery frame")
 		}
@@ -210,6 +254,9 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 		removed = 1
 	}
 	saved2, receipt2 := interrupt(retry(), second)
+	if p.crash != nil && (receipt2 != second-4 || saved2 != 1) {
+		t.Fatalf("cut %d: reopened receipts=%d, confirmed uploads=%d", second, receipt2, saved2)
+	}
 	posts2 := int(p.posts.Load() - startPosts)
 	// Independent homes cannot coordinate via flock. Neither frame may reach
 	// SQLite until both processes have submitted the same operation.
@@ -302,6 +349,9 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 	}
 	if data, err := os.ReadFile(blob); err != nil || !bytes.Equal(data, body) || len(p.writes) != 0 {
 		t.Fatal("bad final upload or extra write")
+	}
+	if p.crash != nil {
+		return []int{second, order, first, saved1, posts1, saved2, receipt2, posts2, busy, int(p.posts.Load() - startPosts), fresh, replays, pending, checkDB()}
 	}
 	return []int{first, copies, second, saved1, receipt1, posts1, saved2, receipt2, posts2, removed, busy, int(p.posts.Load() - startPosts), fresh, replays, pending, checkDB()}
 }

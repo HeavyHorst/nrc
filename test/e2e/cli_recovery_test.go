@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,6 +36,12 @@ type recoveryProbe struct {
 	posts      *atomic.Int32
 	attempts   *atomic.Int32
 	gate       *atomic.Pointer[retryGate]
+	crash      *commitCrash
+}
+
+type commitCrash struct {
+	wait, kill, restart func()
+	serverFirst         bool
 }
 
 func TestCLIRecovery(t *testing.T) {
@@ -47,6 +54,21 @@ func TestCLIRecovery(t *testing.T) {
 	lib := buildCommitFault(t)
 	t.Run("other-writes", func(t *testing.T) { checkCLIRecovery(t, cli, lib, 0, 0, nil) })
 	if os.Getenv("NRC_OPERATION_TRACE_DIR") != "" {
+		t.Run("Combined", func(t *testing.T) {
+			var rows [][]int
+			for _, cut := range []int{4, 5} {
+				for order := 0; order <= 1; order++ {
+					for first := 1; first <= 2; first++ {
+						t.Run(fmt.Sprintf("cut%d/order%d/first%d", cut, order, first), func(t *testing.T) {
+							checkCLIRecovery(t, cli, lib, cut, order, func(p recoveryProbe) {
+								rows = append(rows, retryHistory(t, p, first, cut, 1))
+							})
+						})
+					}
+				}
+			}
+			writeOperationTrace(t, "Combined", rows)
+		})
 		for _, family := range []string{"Assets", "Tickets", "MultiFile", "Retries"} {
 			t.Run(family, func(t *testing.T) {
 				checkCLIRecovery(t, cli, lib, 0, 0, func(p recoveryProbe) {
@@ -271,7 +293,24 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		return cmd
 	}
 	if probe != nil {
-		probe(recoveryProbe{command, db, source, writes, &dropAck, dropped, &posts, &attempts, &gate})
+		p := recoveryProbe{command, db, source, writes, &dropAck, dropped, &posts, &attempts, &gate, nil}
+		if phase != "" {
+			p.crash = &commitCrash{
+				serverFirst: peer == 1,
+				wait: func() {
+					waitForCommitBoundary(t, reached, phase)
+					waitRecoveryStop(t, server.cmd)
+				},
+				kill: func() {
+					server.killAndWait(t)
+					if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+						t.Fatal("server was not killed")
+					}
+				},
+				restart: func() { server = startServerInWorkDirWithEnv(t, dir, nil) },
+			}
+		}
+		probe(p)
 		return nil
 	}
 	if cut == 0 {

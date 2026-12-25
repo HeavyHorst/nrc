@@ -15,3 +15,7 @@ The bounded check concerns process death, not power loss, long-term blob retenti
 ## Repeated recovery and competing retries
 
 Kill a File upload after HTTP publication, then kill two successive retries. Can a second process acquire the same journal before the owner dies? Can it recover after the kernel releases the lock? Compare that local exclusion with two independent copies of the same pending entry. Hold both requests before forwarding, then release them together. Require one durable File, one attachment, one history event and one receipt even if the first commit predates both contenders. Include a second interruption while restoring a missing confirmed upload.
+
+## Combined process death
+
+After losing the initial upload reply, interrupt the first retry before or after its upload checkpoint. On the next retry kill both the CLI and the server on either side of the receipt COMMIT, in both kill orders. Does the reopened database agree with the phase before either final request reaches it? Can two independent journal copies then recover the same File without repeating a confirmed upload or changing an already committed row?

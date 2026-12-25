@@ -65,7 +65,8 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute('BEGIN')
     tables = ('tasks', 'assets', 'edges', 'history', 'operation_receipts', 'task_attachments', 'asset_attachments')
     rows = [db.execute('SELECT * FROM ' + table + ' ORDER BY 1,2,3').fetchall() for table in tables]
-    assert db.execute('SELECT ' + sys.argv[2]).fetchone() == (1,), (sys.argv[2], rows)
+    if db.execute('SELECT ' + sys.argv[2]).fetchone() != (1,):
+        raise AssertionError((sys.argv[2], rows))
     rev = lambda table: db.execute('SELECT coalesce(max(updated_at),0) FROM '+table).fetchone()[0]
     print(json.dumps(dict(zip(('Tasks','Assets','Edges','History','Receipts'), map(len, rows)), Rows=repr(rows),
                           TaskRev=rev('tasks'), AssetRev=rev('assets'), Files=len(rows[5])+len(rows[6]))))

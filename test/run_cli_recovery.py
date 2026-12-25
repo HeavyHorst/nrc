@@ -23,6 +23,16 @@ def check(runner, spec, output, report, family):
                      ('Isolation', 'IF other THEN', 'IF FALSE THEN'),
                      ('Available', 's.blob=1 \\/ s.rev#1', 'TRUE'),
                      ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
+    elif family == 'Combined':
+        expected = {(cut, order, first) for cut in (4, 5) for order in (0, 1) for first in (1, 2)}
+        fields = 'saved1 posts1 saved2 reopened posts2 busy posts fresh replay pending receipt'
+        invariants = 'Boundary Once Checkpoint Responses Journal CleanupOrder'
+        mutations = [('Boundary', 'restored == s.receipt', 'restored == 0'),
+                     ('Once', '!.writes=@+(1-s.receipt)', '!.writes=@+1'),
+                     ('Checkpoint', '!.posts=@+(1-s.saved)', '!.posts=@+1'),
+                     ('Responses', '!.replay=@+s.receipt', '!.replay=@'),
+                     ('Journal', '!.pending=Clients', '!.pending={0}'),
+                     ('CleanupOrder', '!.pending=@ \\ {i}', '!.pending={}')]
     elif family == 'Retries':
         expected = {(a, n, b) for a in range(1, 4) for n in (0, 1) for b in range(1, 4)
                     if (a, b) != (3, 1)}
@@ -156,7 +166,7 @@ if __name__ == '__main__':
                        env=dict(os.environ, NRC_OPERATION_TRACE_DIR=str(output)), check=True)
         spec = work/'test/model_check/cli_recovery/spec'
         check(runner, spec, output, report, 'Recovery')
-        for family in ('Assets', 'Tickets', 'MultiFile', 'Retries'):
+        for family in ('Assets', 'Tickets', 'MultiFile', 'Retries', 'Combined'):
             report[family] = {}
             check(runner, spec, output, report[family], family)
         report['client_control'] = client_control(work, output)
