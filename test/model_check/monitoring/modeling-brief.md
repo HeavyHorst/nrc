@@ -27,4 +27,13 @@ also changes the Monitor revision. An old run must fail, while two new failures
 reactivate the same instance and open a distinct incident. Replaying the old
 retirement must leave the new incident open and both incident revisions intact.
 
+## Four additional boundaries
+
+| Model | Probe | What must survive |
+|---|---|---|
+| [Lease](spec/MonitorLease.tla) | [SQLite writer](../../../sqlite_monitoring_test.odin) | Two subjects compete for one event. At the exact expiry instant, either order of claim and stale ACK must leave the new owner in control. |
+| [Overflow](spec/MonitorOverflow.tla) | [SQLite commands](../../../sqlite_monitoring_overflow_test.odin) | Fill the 10,000-row budget twice. A recovery after paging invalidates each snapshot. Settling an obsolete token must preserve the newer loss marker. |
+| [Race](spec/MonitorRace.tla) | [Concurrent sockets](../../e2e/monitor_race_test.go) | Two evaluators submit identical or conflicting measurements at the same sequence. An operator changes the threshold while a run is outstanding. Only current-revision failures count toward the new threshold. |
+| [Commit](spec/MonitorCommit.tla) | [Process kills](../../e2e/monitor_commit_test.go) | Kill the server just before SQLite COMMIT and just after it returns, before the reply. An exact retry must leave one copy of all six effects. |
+
 The [analysis notes](analysis-report.md) describe the observations and bounds.

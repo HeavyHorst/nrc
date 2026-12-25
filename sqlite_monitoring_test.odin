@@ -13,6 +13,102 @@ import pr "protocol"
 import sql "sqlite"
 import db "workspace_db"
 
+// The SQLite writer serializes both dispatchers. Exercise both orders at the
+// exact expiry instant, with the same evaluator but different subjects.
+@(test)
+test_monitor_lease_boundary :: proc(t: ^testing.T) {
+	out := os.get_env_alloc("NRC_MONITOR_TRACE", context.allocator)
+	defer delete(out)
+	for order in 1 ..= 2 {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
+		defer virtual.arena_destroy(&arena)
+		context.allocator = virtual.arena_allocator(&arena)
+		dir, err := os.make_directory_temp("", "nrc-lease-*", context.allocator)
+		if !testing.expect(t, err == nil) do return
+		defer os.remove_all(dir)
+		store, rc := db.open(strings.clone_to_cstring(fmt.aprintf("%s/db", dir)), true)
+		if !testing.expect_value(t, rc, sql.OK) do return
+		defer db.close(&store)
+		preview := `{"version":1,"name":"Disk","evaluator":"checker","enabled":true,"interval_ns":60,"timeout_ns":10,"failures":2,"recoveries":2,"missing":3,"webhooks":["ops"]}`
+		wire: [4096]byte
+		payload := `{"kind":"tcp"}`
+		n := pr.serializeCreateAssetRequest(
+			{asset_type = .Monitor, preview = transmute([]byte)preview, payload = transmute([]byte)payload, payload_raw_len = u32(len(payload))},
+			wire[:],
+		)
+		if !testing.expect(t, n > 2) do return
+		request := db.Request{opcode = .C_CreateAsset, workspace = "w", actor = "checker", timestamp = 1, body = wire[2:n]}
+		output := db.Command_Output{limit = 1024 * 1024}
+		defer db.destroy_command_output(&output)
+		testing.expect_value(t, db.begin(&store), sql.OK)
+		if !testing.expect_value(t, sqlite_execute_command(&store, &request, &output), sql.OK) do return
+		for body in ([2]string{"firing", "recovery"}) {
+			testing.expect_value(t, db.enqueue_monitor_delivery(&store, "w", 1, 1, "ops", 1, transmute([]byte)body), sql.OK)
+		}
+		testing.expect_value(t, db.commit(&store), sql.OK)
+		Call :: struct {
+			subject, action, generation, at: i64,
+		}
+		EXPIRY :: 60_000_000_100
+		calls := [?]Call {
+			{1, 1, 0, 100},
+			{2, 1, 0, EXPIRY - 1},
+			{1, 1, 0, EXPIRY - 1},
+			{1, 2, 1, EXPIRY},
+			{2, 1, 0, EXPIRY},
+			{1, 2, 1, EXPIRY + 1},
+			{1, 2, 2, EXPIRY + 2},
+			{2, 2, 1, EXPIRY + 3},
+			{2, 2, 2, EXPIRY + 4},
+			{2, 2, 2, EXPIRY + 5},
+			{1, 1, 0, EXPIRY + 6},
+		}
+		if order == 2 do calls[3], calls[4] = calls[4], calls[3]
+		subjects := [3]string{"", "a", "b"}
+		events: [len(calls)][7]i64
+		for call, i in calls {
+			if !testing.expect_value(t, db.begin(&store), sql.OK) do return
+			row, state, code := db.act_on_monitor_delivery(
+				&store,
+				"w",
+				1,
+				1,
+				"ops",
+				"checker",
+				subjects[call.subject],
+				u8(call.action),
+				call.action == 1 ? 0 : 1,
+				call.generation,
+				call.at,
+			)
+			if code == sql.CONSTRAINT {
+				db.rollback(&store)
+				state = 9
+			} else {
+				if !testing.expect_value(t, code, sql.OK) do return
+				testing.expect_value(t, db.commit(&store), sql.OK)
+			}
+			head, found, status := db.monitor_delivery_head(&store, "w", 1, 1, "ops")
+			if !testing.expect(t, status == sql.OK && found) do return
+			testing.expect(t, head.id == 1 && head.body == "firing" || head.id == 2 && head.body == "recovery")
+			testing.expect_value(t, head.attempts, head.generation)
+			owner := head.subject == "a" ? 1 : head.subject == "b" ? 2 : 0
+			if state == 2 do testing.expect(t, row.id == head.id && row.generation == head.generation && row.lease_until == head.lease_until && owner == int(call.subject))
+			if state == 4 do testing.expect(t, row.id == 1 && row.generation == call.generation)
+			events[i] = {call.subject, call.action, call.generation, i64(state), i64(head.id), head.generation, i64(owner)}
+			if i < 3 do testing.expect_value(t, head.lease_until, i64(EXPIRY))
+			if i >= 4 && i < 8 do testing.expect_value(t, head.lease_until, i64(EXPIRY + 60_000_000_000))
+			testing.expect_value(t, state, ([11]u8{2, 1, 2, order == 1 ? 9 : 2, order == 1 ? 2 : 9, 9, 9, 9, 4, 4, 2})[i])
+		}
+		if out != "" {
+			data, err := json.marshal(events)
+			if !testing.expect(t, err == nil) do return
+			testing.expect_value(t, os.write_entire_file_from_bytes(fmt.aprintf("%s/lease%d.json", out, order), data), nil)
+		}
+	}
+}
+
 @(test)
 test_webhook_route_immutable :: proc(t: ^testing.T) {
 	dir, err := os.make_directory_temp("", "nrc-route-*", context.allocator)

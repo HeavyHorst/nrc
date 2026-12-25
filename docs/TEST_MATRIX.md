@@ -161,8 +161,9 @@ The Go fixture builds the root server. Run it separately from other root builds.
 
 For [monitoring](../test/model_check/monitoring/modeling-brief.md), run
 `python3 -B test/run_monitor_model.py --output /tmp/nrc-monitoring` with the same
-prerequisites and a fresh directory. The probe kills and restarts disposable
-servers. It exercises the webhook queue without sending HTTP requests.
+prerequisites plus a C compiler and SQLite development headers. Use a fresh
+directory. The runner tests lease expiry and overflow in SQLite, races evaluator
+sockets and kills disposable servers at commit boundaries. It sends no HTTP webhooks.
 
 For [group commit](../test/model_check/group_commit/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model group_commit --output /tmp/nrc-group-check`.

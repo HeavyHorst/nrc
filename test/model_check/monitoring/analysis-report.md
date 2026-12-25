@@ -1,8 +1,10 @@
 # Reading the monitoring campaign
 
-The [runner](../../run_monitor_model.py) freezes the checkout and records four
-WebSocket histories in `monitorN.json`. The model must reach `Done` while
-consuming the entire history. A timeout or a TLC error fails the campaign.
+The [runner](../../run_monitor_model.py) freezes the checkout and records thirteen
+histories. Each model must reach `Done` while consuming its entire history
+before free exploration. A timeout or a TLC error fails the campaign.
+
+## Incident lifecycle (`monitor1` through `monitor4`)
 
 | Tag | Remaining fields |
 |---|---|
@@ -28,7 +30,17 @@ negative traces change replies or the log length. The server control rebuilds
 the command handler with the run replay flag cleared. The runner requires
 exactly that difference before it accepts a rejected trace as evidence.
 
-The bound is one instance, one route, two episodes and two process kills
+This model covers one instance, one route, two episodes and two process kills
 after replies. The probe checks the 60-second lease before reclaim and settlement.
-It does not cover power loss, in-flight commits, lease
-expiry, overflow, HTTP delivery, DuckDB history or simultaneous socket writes.
+
+## Additional observations
+
+Each additional model has a safety invariant, a reachable scenario (`Hunt`)
+and a deliberately faulty transition that must violate safety.
+
+- `lease1/2`: subject, action, requested generation, result (9 for constraint), then persisted head ID, generation and owner. The probe supplies nanosecond timestamps to the production SQLite routine. It runs both serial orders at expiry, not a wall-clock thread race. The model compresses idle time. The probe checks exact deadlines and attempt counts.
+- `overflow1`: action, state, sync-version flag, loss count, item count and cursor. Action 0 records measured queue occupancy in place of state. On rejection the state is the SQLite code and item count is the frame count. Synthetic rows on another route fill the budget. The probe compares the original firing ID and body, exact page and settlement versions, and incident IDs across a 32+1 page split and a replacement set of 32. Each cycle includes one recovery. The model varies its position relative to paging and counts missed transitions rather than allocating global IDs.
+- `race1` through `race4`: tag 0 selects the scenario. Tag 1 gives both outcomes in socket order, tag 2 the sequence, value, failure count and open flag, tag 3 the run outcome against a confirmed edit, and tag 4 a restart. Cases 1 and 2 race identical and conflicting inputs respectively, then race a run against an edit. Both writes finish before either read. Cases 3 and 4 retain the conflicting inputs but order the edit after and before the run respectively. The model requires witnesses for both orders in case 2.
+- `commit1/2`: tag 0 selects the cut. Tags 1 and 3 count run receipts, instances, episodes, incident assets, webhooks and snapshot pages before and after retry. Tag 2 records sequence and replay flag. The probe also compares full rows on replay. The gate stops the process on either side of SQLite COMMIT, not inside a filesystem write.
+
+These runs do not simulate power loss or exercise HTTP receivers or DuckDB history.

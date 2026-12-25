@@ -60,20 +60,22 @@ test_sqlite_monitor_overflow_and_resync :: proc(t: ^testing.T) {
 	}
 	n = pr.serializeApplyMonitorRunRequest(run, wire[:])
 	testing.expect_value(t, execute(&store, &output, wire[:n], 101), sql.OK)
+	original, present, head_rc := db.monitor_delivery_head(&store, "w", 1, 1, "ops-v1")
+	if !testing.expect(t, head_rc == sql.OK && present && len(original.body) > 0) do return
 	// Saturate the webhook budget without evicting the original firing.
-	testing.expect_value(
-		t,
-		sql.exec(
+	fill_queue :: proc(store: ^db.Store) -> c.int {
+		return sql.exec(
 			store.db,
-			`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+			`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
  INSERT INTO monitor_deliveries(workspace,monitor_id,stream,route,id,body,created_at,available_at)
- SELECT x'77',x'0000000000000001',1,x'62757379',CAST(printf('%08d',i) AS BLOB),x'31',1,1 FROM n;`,
+ SELECT x'77',x'0000000000000001',1,x'62757379',CAST(printf('%08d',i) AS BLOB),x'31',1,1 FROM n
+ LIMIT 10000 - (SELECT count(*) FROM monitor_deliveries WHERE stream=1);`,
 			nil,
 			nil,
 			nil,
-		),
-		sql.OK,
-	)
+		)
+	}
+	testing.expect_value(t, fill_queue(&store), sql.OK)
 	for sequence in u64(2) ..= 3 {
 		rows[0].condition = sequence == 2 ? 0 : 1
 		run.sequence = sequence; n = pr.serializeApplyMonitorRunRequest(run, wire[:])
@@ -84,11 +86,25 @@ test_sqlite_monitor_overflow_and_resync :: proc(t: ^testing.T) {
 	testing.expect(t, instance_rc == sql.OK && found && instance.state.incident_open && instance.state.episode == 2)
 	webhook_loss, webhook_rc := db.monitor_delivery_loss(&store, "w", 1, 1, "ops-v1")
 	testing.expect(t, webhook_rc == sql.OK && webhook_loss.lost == 2 && webhook_loss.first_at == 102 && webhook_loss.last_at == 103)
-	// Overflow does not consume extra queue entries.
-	testing.expect_value(t, db.begin(&store), sql.OK)
-	fits, capacity_rc := db.monitor_delivery_capacity(&store, "w", 1, 1, 1)
-	testing.expect(t, capacity_rc == sql.OK && !fits)
-	testing.expect_value(t, db.commit(&store), sql.OK)
+	Trace :: [dynamic][6]i64
+	trace: Trace
+	// Event 0 observes actual queue occupancy and loss after the overflowing runs.
+	observe_full :: proc(t: ^testing.T, store: ^db.Store, trace: ^Trace) {
+		testing.expect_value(t, db.begin(store), sql.OK)
+		fits, capacity_rc := db.monitor_delivery_capacity(store, "w", 1, 1, 1)
+		testing.expect(t, capacity_rc == sql.OK && !fits)
+		s: ^sql.Statement
+		if !testing.expect_value(t, sql.prepare_v2(store.db, "SELECT count(*) FROM monitor_deliveries WHERE stream=1", -1, &s, nil), sql.OK) do return
+		defer sql.finalize(s)
+		if !testing.expect_value(t, sql.step(s), sql.ROW) do return
+		entries := sql.column_int64(s, 0)
+		testing.expect_value(t, entries, 10000)
+		loss, rc := db.monitor_delivery_loss(store, "w", 1, 1, "ops-v1")
+		testing.expect_value(t, rc, sql.OK)
+		append(trace, [6]i64{0, entries, 0, loss.lost, 0, 0})
+		testing.expect_value(t, db.commit(store), sql.OK)
+	}
+	observe_full(t, &store, &trace)
 	// Manual lifecycle actions also succeed despite the backlog.
 	control := pr.ControlMonitorInstanceRequest {
 		monitor_id  = 1,
@@ -109,12 +125,30 @@ test_sqlite_monitor_overflow_and_resync :: proc(t: ^testing.T) {
 		id, generation, sync_version, payload, next_id, lost: string,
 		incident_ids, routes:                                 []string,
 	}
-	deliver := proc(store: ^db.Store, output: ^db.Command_Output, request: pr.MonitorDeliveryRequest, at: i64) -> (reply: Reply, status: c.int) {
+	deliver := proc(
+		store: ^db.Store,
+		output: ^db.Command_Output,
+		request: pr.MonitorDeliveryRequest,
+		at: i64,
+		trace: ^Trace,
+	) -> (
+		reply: Reply,
+		status: c.int,
+	) {
 		buf: [256]byte
 		size := pr.serializeMonitorDeliveryRequest(request, buf[:])
 		if size < 2 do return {}, sql.MISUSE
-		if status = execute(store, output, buf[:size], at); status != sql.OK do return
+		if status = execute(store, output, buf[:size], at); status != sql.OK {
+			append(trace, [6]i64{i64(request.action), i64(status), 0, 0, i64(output.count), 0})
+			return
+		}
 		if json.unmarshal(output.frames[0].payload[6:], &reply) != nil do return {}, sql.CORRUPT
+		lost, lost_ok := json_metadata_integer(reply.lost)
+		cursor, cursor_ok := json_metadata_integer(reply.next_id)
+		version, version_ok := json_metadata_integer(reply.sync_version)
+		if !lost_ok || !cursor_ok || !version_ok do return {}, sql.CORRUPT
+		if request.action == 7 && version != request.generation do return {}, sql.CORRUPT
+		append(trace, [6]i64{i64(request.action), i64(reply.state), version > 0 ? 1 : 0, lost, i64(len(reply.incident_ids) + len(reply.routes)), cursor})
 		return
 	}
 	request := pr.MonitorDeliveryRequest {
@@ -123,75 +157,115 @@ test_sqlite_monitor_overflow_and_resync :: proc(t: ^testing.T) {
 		route      = "ops-v1",
 		action     = 1,
 	}
-	old, old_rc := deliver(&store, &output, request, 106)
+	old, old_rc := deliver(&store, &output, request, 106, &trace)
 	testing.expect(t, old_rc == sql.OK && old.state == 2 && old.sync_version == "0") // Original firing retained, not evicted.
 	id, _ := json_metadata_integer(old.id); lease, _ := json_metadata_integer(old.generation)
+	testing.expect(t, u64(id) == original.id && old.payload == original.body)
 	request.action = 2; request.id = u64(id); request.generation = lease
-	_, old_rc = deliver(&store, &output, request, 107); testing.expect_value(t, old_rc, sql.OK)
+	_, old_rc = deliver(&store, &output, request, 107, &trace); testing.expect_value(t, old_rc, sql.OK)
 	request.action = 1; request.id = 0; request.generation = 0
-	token, token_rc := deliver(&store, &output, request, 108)
+	token, token_rc := deliver(&store, &output, request, 108, &trace)
 	testing.expect(t, token_rc == sql.OK && token.state == 2 && token.sync_version != "0")
 	snapshot_version, _ := json_metadata_integer(token.sync_version)
 	id, _ = json_metadata_integer(token.id); lease, _ = json_metadata_integer(token.generation)
 	request.action = 7; request.generation = snapshot_version
-	page, page_rc := deliver(&store, &output, request, 109)
+	page, page_rc := deliver(&store, &output, request, 109, &trace)
 	testing.expect(t, page_rc == sql.OK && page.state == 6 && len(page.incident_ids) == 1 && page.incident_ids[0] == "3" && page.next_id == "0")
 	// A recovery during the snapshot invalidates it and must survive the old token's ACK.
 	rows[0].condition = 0; run.sequence = 4; n = pr.serializeApplyMonitorRunRequest(run, wire[:])
 	testing.expect_value(t, execute(&store, &output, wire[:n], 110), sql.OK)
-	page, page_rc = deliver(&store, &output, request, 111)
+	page, page_rc = deliver(&store, &output, request, 111, &trace)
 	testing.expect(t, page_rc == sql.OK && page.state == 7)
 	request.action = 2; request.id = u64(id); request.generation = lease
-	_, token_rc = deliver(&store, &output, request, 112); testing.expect_value(t, token_rc, sql.OK)
+	ack, ack_rc := deliver(&store, &output, request, 112, &trace)
+	testing.expect(t, ack_rc == sql.OK && ack.sync_version == token.sync_version)
 	webhook_loss, webhook_rc = db.monitor_delivery_loss(&store, "w", 1, 1, "ops-v1")
 	testing.expect(t, webhook_rc == sql.OK && webhook_loss.lost == 3 && webhook_loss.version != snapshot_version)
 	request.action = 1; request.id = 0; request.generation = 0
-	token, token_rc = deliver(&store, &output, request, 113)
+	token, token_rc = deliver(&store, &output, request, 113, &trace)
 	testing.expect(t, token_rc == sql.OK && token.state == 2)
 	// A delayed page for T1 must not return T2's settlement credentials as stale.
 	request.action = 7; request.generation = snapshot_version
-	_, delayed_rc := deliver(&store, &output, request, 113)
+	_, delayed_rc := deliver(&store, &output, request, 113, &trace)
 	testing.expect_value(t, delayed_rc, sql.CONSTRAINT)
 	testing.expect_value(t, output.count, 0)
 	snapshot_version, _ = json_metadata_integer(token.sync_version)
 	id, _ = json_metadata_integer(token.id); lease, _ = json_metadata_integer(token.generation)
 	request.action = 7; request.generation = snapshot_version
-	page, page_rc = deliver(&store, &output, request, 114)
+	page, page_rc = deliver(&store, &output, request, 114, &trace)
 	testing.expect(t, page_rc == sql.OK && page.state == 6 && len(page.incident_ids) == 0 && page.next_id == "0")
 	request.action = 2; request.id = u64(id); request.generation = lease
-	_, token_rc = deliver(&store, &output, request, 115); testing.expect_value(t, token_rc, sql.OK)
+	ack, ack_rc = deliver(&store, &output, request, 115, &trace)
+	testing.expect(t, ack_rc == sql.OK && ack.sync_version == token.sync_version)
 	webhook_loss, webhook_rc = db.monitor_delivery_loss(&store, "w", 1, 1, "ops-v1")
 	testing.expect(t, webhook_rc == sql.OK && webhook_loss.lost == 0)
-	// A dirty lane with no queued rows remains discoverable and snapshots page
-	// across the 32-row boundary without skipping or repeating an Incident.
-	testing.expect_value(t, db.begin(&store), sql.OK)
-	testing.expect_value(t, db.mark_monitor_delivery_loss(&store, "w", 1, 1, "ops-v1", 116), sql.OK)
-	testing.expect_value(t, db.commit(&store), sql.OK)
+	// Fill the queue again after a clean ACK. Only real firings dirty the lane.
+	testing.expect_value(t, fill_queue(&store), sql.OK)
 	many: [33]pr.Monitor_Observation
 	for &row, i in many {row = {fmt.aprintf("host-%02d", i), 1, f64(i)}}
 	run.observations = many[:]; run.sequence = 5
 	n = pr.serializeApplyMonitorRunRequest(run, wire[:])
 	testing.expect_value(t, execute(&store, &output, wire[:n], 117), sql.OK)
+	observe_full(t, &store, &trace)
+	webhook_loss, webhook_rc = db.monitor_delivery_loss(&store, "w", 1, 1, "ops-v1")
+	testing.expect(t, webhook_rc == sql.OK && webhook_loss.lost == 33 && webhook_loss.version > snapshot_version)
+	// A dirty lane with no queued rows remains discoverable and snapshots page
+	// across the 32-row boundary without skipping or repeating an Incident.
+	testing.expect_value(t, sql.exec(store.db, "DELETE FROM monitor_deliveries WHERE route=x'62757379'", nil, nil, nil), sql.OK)
 	request = {
 		monitor_id = 1,
 		stream     = 1,
 		action     = 6,
 	}
-	page, page_rc = deliver(&store, &output, request, 118)
+	page, page_rc = deliver(&store, &output, request, 118, &trace)
 	testing.expect(t, page_rc == sql.OK && page.state == 5 && len(page.routes) == 1 && page.routes[0] == "ops-v1")
 	request.route = "ops-v1"; request.action = 1
-	token, token_rc = deliver(&store, &output, request, 119)
+	token, token_rc = deliver(&store, &output, request, 119, &trace)
 	testing.expect(t, token_rc == sql.OK && token.state == 2)
 	snapshot_version, _ = json_metadata_integer(token.sync_version)
+	testing.expect_value(t, snapshot_version, webhook_loss.version)
+	id, _ = json_metadata_integer(token.id); lease, _ = json_metadata_integer(token.generation)
 	request.action = 7; request.generation = snapshot_version
-	page, page_rc = deliver(&store, &output, request, 120)
+	page, page_rc = deliver(&store, &output, request, 120, &trace)
 	if !testing.expect(t, page_rc == sql.OK && page.state == 6 && len(page.incident_ids) == 32 && page.next_id == "35") do return
 	for value, i in page.incident_ids {testing.expect_value(t, value, fmt.aprintf("%d", i + 4))}
 	request.id = 35
-	page, page_rc = deliver(&store, &output, request, 121)
+	page, page_rc = deliver(&store, &output, request, 121, &trace)
 	testing.expect(t, page_rc == sql.OK && page.state == 6 && len(page.incident_ids) == 1 && page.incident_ids[0] == "36" && page.next_id == "0")
+	// Recover the first host before settlement. Retrying the tail must fail stale;
+	// the replacement must start at zero and omit the recovered host.
+	many[0].condition = 0; run.sequence = 6
+	n = pr.serializeApplyMonitorRunRequest(run, wire[:])
+	testing.expect_value(t, execute(&store, &output, wire[:n], 122), sql.OK)
+	page, page_rc = deliver(&store, &output, request, 123, &trace)
+	testing.expect(t, page_rc == sql.OK && page.state == 7 && len(page.incident_ids) == 0)
+	request.action = 2; request.id = u64(id); request.generation = lease
+	ack, ack_rc = deliver(&store, &output, request, 124, &trace)
+	testing.expect(t, ack_rc == sql.OK && ack.state == 4 && ack.lost == "34" && ack.sync_version == token.sync_version)
+	request.action = 1; request.id = 0; request.generation = 0
+	token, token_rc = deliver(&store, &output, request, 125, &trace)
+	replacement, _ := json_metadata_integer(token.sync_version)
+	testing.expect(t, token_rc == sql.OK && token.state == 2 && replacement > snapshot_version)
+	id, _ = json_metadata_integer(token.id); lease, _ = json_metadata_integer(token.generation)
+	request.action = 7; request.generation = replacement
+	page, page_rc = deliver(&store, &output, request, 126, &trace)
+	testing.expect(t, page_rc == sql.OK && page.state == 6 && len(page.incident_ids) == 32 && page.next_id == "0")
+	for value, i in page.incident_ids {testing.expect_value(t, value, fmt.aprintf("%d", i + 5))}
+	request.action = 2; request.id = u64(id); request.generation = lease
+	ack, ack_rc = deliver(&store, &output, request, 127, &trace)
+	testing.expect(t, ack_rc == sql.OK && ack.state == 4 && ack.lost == "0" && ack.sync_version == token.sync_version)
+	webhook_loss, webhook_rc = db.monitor_delivery_loss(&store, "w", 1, 1, "ops-v1")
+	testing.expect(t, webhook_rc == sql.OK && webhook_loss.lost == 0)
+	if trace_dir := os.get_env_alloc("NRC_MONITOR_TRACE", context.allocator); trace_dir != "" {
+		body, json_err := json.marshal(trace[:])
+		if !testing.expect(t, json_err == nil) do return
+		testing.expect_value(t, os.write_entire_file(fmt.aprintf("%s/overflow1.json", trace_dir), body), nil)
+	}
 	// Repeated route rotation must reclaim receipts too, while retaining the
 	// dirty ops-v1 lane and its latest settlement receipt.
+	testing.expect_value(t, db.begin(&store), sql.OK)
+	testing.expect_value(t, db.mark_monitor_delivery_loss(&store, "w", 1, 1, "ops-v1", 128), sql.OK)
+	testing.expect_value(t, db.commit(&store), sql.OK)
 	previous: db.Monitor_Delivery
 	for i in 0 ..< 260 {
 		route := fmt.aprintf("rotation-%d", i)
@@ -242,8 +316,8 @@ test_sqlite_monitor_overflow_and_resync :: proc(t: ^testing.T) {
 		testing.expect_value(t, db.enqueue_monitor_delivery(&store, "w", 1, 1, route, 500, transmute([]byte)string("{}")), sql.OK)
 		claimed, state, claim_rc := db.act_on_monitor_delivery(&store, "w", 1, 1, route, "checker", "worker", 1, 0, 0, 501)
 		testing.expect(t, claim_rc == sql.OK && state == 2)
-		_, _, ack_rc := db.act_on_monitor_delivery(&store, "w", 1, 1, route, "checker", "worker", 2, claimed.id, claimed.generation, 502)
-		testing.expect_value(t, ack_rc, sql.OK)
+		_, _, rotation_rc := db.act_on_monitor_delivery(&store, "w", 1, 1, route, "checker", "worker", 2, claimed.id, claimed.generation, 502)
+		testing.expect_value(t, rotation_rc, sql.OK)
 		previous = claimed
 		testing.expect_value(t, db.commit(&store), sql.OK)
 	}
