@@ -181,6 +181,9 @@ the distinction between checks, incidents, uptime and coverage.
 - Stop the server and proxy before you back up the database and files.
   Back up the **complete** `task-data` and `attachments` volumes together,
   including manifests, `.workspace-access` grants and quarantine state.
+  Record the physical Docker volume names mounted at `websocket-server:/app/data`
+  and `tailscale-proxy:/data/files` with each backup. The manifest also lists
+  volumes from stopped containers and does not identify the active pair.
 - Back up `tailscale-state` and configuration securely. You can rebuild Search's
   `search-data` index. AI sessions exist only in memory.
 - If you run Publish, stop it and back up its `publish-data` volume separately.
@@ -192,8 +195,17 @@ the distinction between checks, incidents, uptime and coverage.
   when restarting the captured service set. Protect `monitoring.env` with the
   other private deployment configuration.
 - Keep the services stopped while you restore the database and attachments.
-  Restore both from the same backup. Test the restore on a separate installation.
-  Do not test it on a running shared installation.
+  For `docker/backup.sh`, choose one completed directory. If you cannot match
+  both mounts to their physical names at backup time, stop rather than guess.
+  Check that `SHA256SUMS` lists both exact `<volume>.tar.gz` names and run
+  `sha256sum -c SHA256SUMS` there. Restore both into empty
+  volumes from this one backup. After an interruption, start again with empty
+  volumes. Test on a separate installation before starting shared services.
+  A CLI journal can be newer than the backup. A retry may create a record
+  again if its receipt was lost. If the proxy returns 403, check the workspace
+  and the restored file grants before taking any further action.
+- Keep `.partial` directories from failed deployments for separate emergency
+  recovery. Treat those copies as unverified until you validate them independently.
 - Back up before you upgrade. Upgrade the server, web client, CLI and bots
   together. Older binaries may not read newer protocol or manifest formats.
   To return to an older version, you may need to restore the pre-upgrade backup.

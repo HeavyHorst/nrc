@@ -29,6 +29,26 @@ def check(runner, spec, output, report, family):
                      ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
     elif family == 'BrowserStorage':
         expected, fields, invariants, mutations = browser_storage_contract.contract()
+    elif family == 'BackupRestore':
+        expected = {(a,b) for a in (1,2) for b in (1,2,3)}
+        fields = 'partialData partialFiles initialRows initialBlobs blocked posts replay finalRows pending downloads'
+        invariants = 'Offline Paired Source Once Replay Cleanup Available'
+        mutations = [('Offline', '!.partial= <<d,f>>', '!.partial= <<d,f>>, !.online=TRUE'),
+                     ('Paired', '!.files=s.cut', '!.files=1'),
+                     ('Source', 'IF s.blocked=0 THEN 4 ELSE 5', '5'),
+                     ('Once', '!.rows=@+(2-s.rows)', '!.rows=@+1'),
+                     ('Replay', '!.replay=s.rows-1', '!.replay=0'),
+                     ('Cleanup', '!.pending=0', '!.pending=1'),
+                     ('Available', '!.downloads=s.files', '!.downloads=1')]
+    elif family == 'BackupPublish':
+        expected = {(a,1) for a in range(1,9)}
+        fields = 'stop resumed preserved archives success'
+        invariants = 'Discovery Exclusive Restart Verified Published'
+        mutations = [('Discovery', 'IF s.cut=2', 'IF FALSE'),
+                     ('Exclusive', 'IF s.cut \\in {3,4}', 'IF FALSE'),
+                     ('Restart', '!.resumed=1', '!.resumed=0'),
+                     ('Verified', 's.cut=6', 'FALSE'),
+                     ('Published', 'IF s.cut>=7', 'IF s.cut=7')]
     elif family == 'DurableUpload':
         expected, fields, invariants, mutations = durable_upload.contract()
     elif family == 'GCCrashes':
@@ -137,6 +157,13 @@ Missing == i#Len(Log)
                    output, name, None if reject else 'Missing')
 
     report['replay'] = replay('baseline', rows)
+    if family == 'BackupPublish':
+        report['implementation_mutants'] = {}
+        for name, row in [('ignored-discovery', [2,1,1,1,1,4,1]), ('clobber', [8,1,1,1,0,4,1])]:
+            mutant = json.loads((output.parent/(name+'.json')).read_text())
+            if mutant != [row]:
+                raise ValueError(f'{name}: unexpected publication outcome: {mutant}')
+            report['implementation_mutants'][name] = replay(name, mutant, True)
     if family == 'DurableUpload':
         mutant = json.loads((output.parent/'missing-directory-sync.json').read_text())
         if mutant != [[0, 0, 119, 1, 3, 0, 34, 1, 3]]:

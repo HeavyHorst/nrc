@@ -36,7 +36,8 @@ COMPOSE_ARGS=(--env-file .env -f "$COMPOSE_FILE")
 if [[ -f publish.env ]]; then
   COMPOSE_ARGS=(--env-file .env --env-file publish.env -f "$COMPOSE_FILE" -f docker/compose.publish.yml)
 fi
-if [[ -n $(docker ps --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=newsletter --format '{{.ID}}') ]]; then
+newsletter=$(docker ps --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=newsletter --format '{{.ID}}')
+if [[ -n $newsletter ]]; then
   COMPOSE_ARGS+=(-f docker/compose.newsletter.yml)
 fi
 if [[ -f monitoring.env ]]; then
@@ -45,9 +46,11 @@ fi
 if [[ -f chronicle.env ]]; then
   COMPOSE_ARGS+=(--env-file chronicle.env -f docker/compose.chronicle.yml)
 fi
-if [[ -n $(docker ps -aq --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=tickets) ]]; then
+tickets=$(docker ps -aq --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=tickets)
+if [[ -n $tickets ]]; then
   COMPOSE_ARGS+=(-f docker/compose.tickets.yml)
-  if [[ -n $(docker ps -aq --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=ticket-bot-tls) ]]; then
+  ticket_tls=$(docker ps -aq --filter label=com.docker.compose.project=docker --filter label=com.docker.compose.service=ticket-bot-tls)
+  if [[ -n $ticket_tls ]]; then
     COMPOSE_ARGS+=(-f docker/compose.ticket-bot-tls.yml)
   fi
 fi
@@ -61,7 +64,12 @@ fi
 # Model every running profiled service, but restart only the captured set below.
 COMPOSE_ARGS+=(--profile '*')
 docker compose "${COMPOSE_ARGS[@]}" config -q
-mapfile -t RUNNING_SERVICES < <(docker compose "${COMPOSE_ARGS[@]}" ps --services --filter status=running)
+running_services=$(docker compose "${COMPOSE_ARGS[@]}" ps --services --filter status=running)
+if [[ -z $running_services ]]; then
+  echo "no running NRC services found" >&2
+  exit 1
+fi
+mapfile -t RUNNING_SERVICES <<< "$running_services"
 # Migrated/external data volumes need not have Compose labels. Include mounts
 # from stopped containers too, without dropping existing labelled backups.
 project_containers=$(docker ps -aq --filter label=com.docker.compose.project=docker)
@@ -75,16 +83,13 @@ fi
 labelled_volumes=$(docker volume ls \
   --filter label=com.docker.compose.project=docker \
   --format "{{.Name}}")
-mapfile -t VOLUMES < <(printf '%s\n' "$labelled_volumes" "$mounted_volumes" | sed '/^$/d' | sort -u)
+volumes=$(printf '%s\n' "$labelled_volumes" "$mounted_volumes" | sed '/^$/d' | sort -u)
 
-if ((${#RUNNING_SERVICES[@]} == 0)); then
-  echo "no running NRC services found" >&2
-  exit 1
-fi
-if ((${#VOLUMES[@]} == 0)); then
+if [[ -z $volumes ]]; then
   echo "no NRC Docker volumes found" >&2
   exit 1
 fi
+mapfile -t VOLUMES <<< "$volumes"
 
 if [[ $MODE == prepare-deploy ]]; then
   # Render before source sync. Pin actual running image IDs, not mutable tags.
@@ -139,8 +144,14 @@ subprocess.run(["docker", "image", "inspect", *set(expected.values())],
 ' "$ROLLBACK_CONFIG"
 fi
 
-mkdir -p "$BACKUP_ROOT" "$PARTIAL"
-chmod 700 "$BACKUP_ROOT" "$PARTIAL"
+mkdir -p "$BACKUP_ROOT"
+chmod 700 "$BACKUP_ROOT"
+if [[ -e $FINAL || -L $FINAL ]]; then
+  echo "Backup already exists: $FINAL" >&2
+  exit 1
+fi
+# Only install the cleanup trap after exclusively creating our own staging directory.
+mkdir -m 700 "$PARTIAL"
 
 wait_for_services() {
   local deadline=$((SECONDS + 120)) all_ready service ids states state unready
@@ -263,7 +274,12 @@ for archive in ./*.tar.gz; do
 done
 
 cd "$COMPOSE_DIR"
-mv "$PARTIAL" "$FINAL"
+mv -nT "$PARTIAL" "$FINAL"
+# Some versions of mv -n report success when they skip an existing destination.
+if [[ -d $PARTIAL ]]; then
+  echo "Backup already exists: $FINAL" >&2
+  exit 1
+fi
 find "$BACKUP_ROOT" \
   -mindepth 1 -maxdepth 1 -type d \
   -name "20??????T??????Z" -mtime +6 \

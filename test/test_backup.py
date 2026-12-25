@@ -53,15 +53,23 @@ if args[0] == "compose":
     if os.environ.get("BACKUP_TEST_MAINTENANCE"):
         assert "docker/docker-compose.cutover.yml" in args, "maintenance overlay was lost"
     if "ps" in args:
+        if "--services" in args and os.environ.get("BACKUP_TEST_FAILURE") == "empty-services":
+            sys.exit(0)
         print("websocket-server" if "--services" in args else "fixture service")
+        if "--services" in args and os.environ.get("BACKUP_TEST_FAILURE") == "partial-services":
+            sys.exit(13)
+        if "--services" in args and os.environ.get("BACKUP_TEST_PAIR"):
+            print("tailscale-proxy")
     elif "config" in args and "json" in args:
         print(json.dumps({"name": "docker", "services": {"websocket-server": {
             "image": "mutable:latest", "build": {"context": str(root)},
             "environment": {"SECRET": os.environ.get("CURRENT_CONFIG_SECRET", "literal$$VALUE")}}}}))
     elif "stop" in args:
+        (root / "stop-called").write_text(" ".join(args[args.index("stop")+1:]))
         (root / "stopped").touch()
     elif "start" in args:
         assert not (root / "switched").exists(), "old containers must not start before switch"
+        (root / "start-called").write_text(" ".join(args[args.index("start")+1:]))
         resumed()
     elif "up" in args:
         assert "--no-build" in args and "never" in args
@@ -82,6 +90,8 @@ if args[0] == "compose":
 elif args[:2] == ["image", "inspect"]:
     pass
 elif args[0] == "ps":
+    if os.environ.get("BACKUP_TEST_FAILURE") == "overlay" and "label=com.docker.compose.service=newsletter" in args:
+        sys.exit(14)
     if "label=com.docker.compose.service=tailscale-proxy" in args:
         if os.environ.get("BACKUP_TEST_MAINTENANCE"):
             print("proxy-container")
@@ -123,6 +133,9 @@ elif args[0] == "run":
         sys.exit(9)
     volume = next(x.removesuffix(":/volume:ro") for x in args if x.endswith(":/volume:ro"))
     backup = next(x.removesuffix(":/backup") for x in args if x.endswith(":/backup"))
+    if os.environ.get("BACKUP_TEST_FAILURE") == "late-copy" and volume == "shared":
+        assert (pathlib.Path(backup) / "active-sqlite.tar").stat().st_size > 0
+        sys.exit(9)
     assert "tar -cf " in args[-1], "volume copies must be uncompressed"
     subprocess.run(["tar", "-cf", str(pathlib.Path(backup) / (volume + ".tar")),
                     "-C", str(root / "volumes" / volume), "."], check=True)
@@ -276,11 +289,31 @@ exec /usr/bin/gzip "$@"
                 self.assertEqual(list(self.backups.iterdir()), [])
 
     def test_discovery_failure_cannot_produce_a_successful_incomplete_backup(self):
-        for failure in ("inspect", "catalog"):
+        for failure in ("inspect", "catalog", "empty-services", "partial-services", "overlay"):
             with self.subTest(failure=failure):
                 result = self.run_backup(BACKUP_TEST_FAILURE=failure)
-                self.assertNotEqual(result.returncode, 0)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse((self.root / "stop-called").exists())
                 self.assertFalse(list(self.backups.rglob("*.tar.gz")))
+
+    def test_timestamp_collision_preserves_existing_backup_before_stop(self):
+        for timestamp, suffix, failure in (("20260101T000000Z", ".partial", "copy"),
+                                           ("20260102T000000Z", "", "")):
+            with self.subTest(suffix=suffix):
+                date = self.root / "bin/date"
+                date.write_text(f"#!/bin/sh\necho {timestamp}\n")
+                date.chmod(0o755)
+                existing = self.backups / (timestamp + suffix)
+                existing.mkdir(parents=True)
+                manifest = existing / "manifest.txt"
+                manifest.write_text("previous backup")
+                result = self.run_backup(BACKUP_TEST_FAILURE=failure)
+                self.assertTrue(manifest.exists())
+                self.assertEqual(manifest.read_text(), "previous backup")
+                self.assertEqual(list(existing.iterdir()), [manifest])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "stop-called").exists())
+                self.assertEqual(list(self.backups.glob(timestamp + "*")), [existing])
 
 
 if __name__ == "__main__":

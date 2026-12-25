@@ -143,6 +143,12 @@ require Linux `strace` with syscall injection and permission to trace child proc
 They cover 34 publication and retry histories, 17 GC interruptions and six
 combined restarts. Allow time for the server to reopen its shards on each restart.
 
+For [paired backup and restore](../test/model_check/backup/analysis-report.md), run
+`python3 -B test/run_backup_model.py --output /tmp/nrc-backup-check` with a fresh
+output directory on Linux. Use the Specular Lite prerequisites, Odin, Go, curl,
+GNU coreutils, tar and gzip. The Docker fixture needs no daemon. Allow at least
+2 GiB of temporary space for the checkout, archives and disposable installations.
+
 For [unversioned browser and CLI writes](../test/model_check/multi_client/analysis-report.md#unversioned-writes),
 run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`
 with Node 24, Playwright Chromium and a new output directory. Compare
