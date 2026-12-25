@@ -113,12 +113,46 @@ the guard. Read the record again before deciding whether to submit a new write.
 Omit `operation_id` to generate a fresh ID; `null` is invalid at either level.
 Sequential `task.move` takes `id` and
 `status`. Successful replay results contain the original `id` but no `resource`.
-Only repeat identical requests. If you lose the acknowledgement, commands that
+Only repeat identical requests. Without `--recoverable`, commands that
 rebuild a snapshot or upload files again cannot reliably replay the write on a
 later CLI invocation, even with the same `--operation-id`. A fresh read may see
-a different revision, and each upload can create a new file ID. Relative dates
+a different revision, and changed files have different IDs. Relative dates
 can also change the request. Inspect the record and its attachments before
 retrying. Never switch to a new ID just because a write's outcome is unknown.
+
+### Resume after a CLI interruption
+
+Use `--recoverable` on the **first attempt** to keep a local copy of the request
+until the CLI receives a matching confirmation. Nothing resumes automatically.
+
+```sh
+id=$(openssl rand -hex 16)
+nrc task attach 42 ./report.pdf --recoverable --operation-id "$id"
+# After interruption, use the original ID, or find the generated ID in the list.
+nrc recovery list
+nrc recovery retry "$id"
+```
+
+This works for `task create`, `task attach`, `task update --attach`, `file upload`,
+`note create`, `note update`, `note patch`, `note revert`, note attachment changes,
+and `ticket create`, `ticket reply` and `ticket internal-note`. It requires an
+updated Tailscale proxy that supplies the full-login recovery scope on WebSocket
+upgrade. Use the same account, server, workspace and upload proxy. Direct server
+connections and tagged nodes without a recovery scope cannot use this option.
+
+`retry` sends the saved bytes and original revision. Keep files at their original
+paths until the write succeeds. The CLI checks whether confirmed uploads still
+exist. If a file is missing, it needs the unchanged source to restore it unless
+the original revision is already obsolete. If the HTTP response was lost, it can send the
+same file again under the same content ID. `details.replayed` identifies a replay
+receipt except for task creation, whose response does not distinguish a replay.
+
+A version conflict leaves the entry pending. Inspect the record before deciding
+whether to start a new operation. `nrc recovery discard "$id"` removes only the
+local entry. It cannot undo a commit or delete an upload. The journal under
+`~/.config/nrc/recovery-v1/` contains the request text and pending file paths in
+unencrypted form, not copies of file contents. Treat it as private data.
+`recovery list` marks unreadable entries separately and still shows the others.
 
 ## Shared customer projects
 

@@ -234,6 +234,7 @@ func ticketCommand(action string) *cobra.Command {
 	}
 	if action == "create" || action == "reply" || action == "internal-note" {
 		c.Flags().String("operation-id", "", operationIDHelp)
+		c.Flags().Bool("recoverable", false, recoveryHelp)
 	}
 	if action == "create" || action == "update" || action == "list" {
 		for _, f := range []string{"title", "requester", "requester-name", "company", "contact", "assignee", "status", "priority"} {
@@ -521,7 +522,7 @@ func ticketCreate(cmd *cobra.Command, s *conn.Session, kind uint16, parent uint6
 	var atts []p.Attachment
 	var e error
 	if attach != "" {
-		atts, e = upload.UploadFiles(parseFilePaths(attach), s.Config.GetProxyURL(), s.Config.WorkspaceID)
+		atts, e = commandFiles(cmd, s, parseFilePaths(attach))
 		if e != nil {
 			return e
 		}
@@ -537,7 +538,17 @@ func ticketCreate(cmd *cobra.Command, s *conn.Session, kind uint16, parent uint6
 	if e != nil {
 		return e
 	}
-	r, e := s.SendWithOperationID(&p.Message{Opcode: p.C_CreateAsset, Data: data}, commandOperationID(cmd))
+	msg := &p.Message{Opcode: p.C_CreateAsset, Data: data}
+	var r *p.Message
+	if recoverable(cmd) {
+		var parentRevision *int64
+		if len(guard) > 0 {
+			parentRevision = &guard[0]
+		}
+		r = startPending(cmd, s, msg, commandOperationID(cmd), parentRevision)
+	} else {
+		r, e = s.SendWithOperationID(msg, commandOperationID(cmd))
+	}
 	if e != nil {
 		var serverError *conn.ServerError
 		if errors.As(e, &serverError) {

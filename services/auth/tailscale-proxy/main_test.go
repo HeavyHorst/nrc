@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -310,11 +311,14 @@ func TestPortalAdminTransportKeepsUpgradeOffOrdinaryUpstream(t *testing.T) {
 	dial := func(path string) (*websocket.Conn, *http.Response, error) {
 		return websocket.Dial(ctx, "ws"+strings.TrimPrefix(h.URL, "http")+path, &websocket.DialOptions{HTTPHeader: header})
 	}
-	c, _, err := dial("/alice-private")
+	c, resp, err := dial("/alice-private")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.CloseNow()
+	if got := resp.Header.Values("X-NRC-Recovery-Scope"); !slices.Equal(got, []string{recoveryScope("alice@example.com")}) {
+		t.Fatalf("protected upgrade scope: %v", got)
+	}
 	if err := c.Write(ctx, websocket.MessageBinary, []byte("fixture admin frame")); err != nil {
 		t.Fatal(err)
 	}
@@ -337,6 +341,60 @@ func TestPortalAdminTransportKeepsUpgradeOffOrdinaryUpstream(t *testing.T) {
 	}
 	if _, resp, err := dial("/ordinary-workspace"); err == nil || resp == nil || resp.StatusCode != http.StatusTeapot {
 		t.Fatalf("ordinary workspace upgrade did not reach the ordinary upstream: %v", err)
+	}
+}
+
+func TestRecoveryScopeThroughReverseProxy(t *testing.T) {
+	old := jwtSecret
+	jwtSecret = []byte("fixture-jwt-signing-key")
+	t.Cleanup(func() { jwtSecret = old })
+	const header = "X-NRC-Recovery-Scope"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Values(header) != nil {
+			t.Error("inbound recovery scope reached backend")
+		}
+		w.Header().Add(header, strings.Repeat("a", 64))
+		w.Header().Add(header, strings.Repeat("b", 64))
+		if r.URL.Path == "/reject" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		c.CloseNow()
+	}))
+	defer backend.Close()
+	target, _ := url.Parse(backend.URL)
+	for _, login := range []string{"alice@example.com", "alice@other.example", "tag:amp"} {
+		t.Run(login, func(t *testing.T) {
+			proxy := httptest.NewServer(proxyHandler(newNRCProxy(target), workspaceTestIdentity(login), nil))
+			defer proxy.Close()
+			for _, path := range []string{"/team", "/reject", "/search"} {
+				h := http.Header{}
+				h.Set(header, strings.Repeat("c", 64))
+				h.Set("X-Tailscale-User", "spoof@example.com")
+				c, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(proxy.URL, "http")+path, &websocket.DialOptions{HTTPHeader: h})
+				if path == "/reject" {
+					if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+						t.Fatalf("expected failed upgrade: %v", err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				} else {
+					c.CloseNow()
+				}
+				var want []string
+				if path == "/team" && login != "tag:amp" {
+					want = []string{fmt.Sprintf("%x", sha256.Sum256([]byte(login)))}
+				}
+				if got := resp.Header.Values(header); !slices.Equal(got, want) {
+					t.Errorf("%s: scope %v, want %v", path, got, want)
+				}
+			}
+		})
 	}
 }
 
@@ -581,8 +639,20 @@ func TestHandleUploadRetry(t *testing.T) {
 	post := func(w http.ResponseWriter, workspace string) {
 		r := httptest.NewRequest("POST", "/upload?workspace="+workspace, bytes.NewReader(body.Bytes()))
 		r.Header.Set("X-Tailscale-Login", "alice")
+		r.Header.Set("X-Tailscale-User", "alice@one.example")
+		r.Header.Set("X-NRC-If-Recovery-Scope", recoveryScope("alice@one.example"))
 		r.Header.Set("Content-Type", form.FormDataContentType())
 		handleUpload(w, r)
+	}
+	changed := httptest.NewRequest("POST", "/upload?workspace=team", bytes.NewReader(body.Bytes()))
+	changed.Header.Set("X-Tailscale-Login", "alice")
+	changed.Header.Set("X-Tailscale-User", "alice@two.example")
+	changed.Header.Set("X-NRC-If-Recovery-Scope", recoveryScope("alice@one.example"))
+	changed.Header.Set("Content-Type", form.FormDataContentType())
+	denied := httptest.NewRecorder()
+	handleUpload(denied, changed)
+	if _, err := os.Stat(path); denied.Code != http.StatusPreconditionFailed || !os.IsNotExist(err) {
+		t.Fatalf("account changed: status %d, stat %v", denied.Code, err)
 	}
 	retry := func(workspace string) {
 		w := httptest.NewRecorder()

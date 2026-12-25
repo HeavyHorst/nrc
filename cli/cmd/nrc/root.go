@@ -59,7 +59,9 @@ func sendMutationAt(cmd *cobra.Command, s *conn.Session, msg *protocol.Message, 
 	id := commandOperationID(cmd)
 	var resp *protocol.Message
 	var err error
-	if stamp == nil {
+	if recoverable(cmd) {
+		resp = startPending(cmd, s, msg, id, stamp)
+	} else if stamp == nil {
 		resp, err = s.SendWithOperationID(msg, id)
 	} else {
 		resp, err = s.SendGuardedOperation(msg, id, *stamp)
@@ -145,6 +147,9 @@ func init() {
 	rootCmd.PersistentFlags().Bool("pretty", false, "Indent JSON output (not JSONL streams)")
 	rootCmd.PersistentFlags().String("fields", "", "Comma-separated resource fields to select")
 	rootCmd.AddCommand(versionCmd, capabilitiesCmd)
+	for _, command := range []*cobra.Command{taskCreateCmd, taskAttachCmd, taskUpdateCmd, noteCreateCmd, noteUpdateCmd, noteAttachCmd, noteReplaceAttachmentCmd, noteRemoveAttachmentCmd, notePatchCmd, noteRevertCmd} {
+		command.Flags().Bool("recoverable", false, recoveryHelp)
+	}
 	batchApplyCmd.Flags().String("operation-id", "", operationIDHelp+" (--atomic only)")
 	assetUpdateCmd.Flags().Bool("replace", false, "With --if-updated-at, replace instead of patching; clears attachments and any omitted payload")
 	for _, command := range []*cobra.Command{taskUpdateCmd, taskMoveCmd, taskAttachCmd, taskDeleteCmd, assetUpdateCmd, assetDeleteCmd} {

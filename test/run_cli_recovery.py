@@ -1,0 +1,163 @@
+"""Match real CLI kill histories before exploring the bounded recovery model."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+
+from campaign_report import campaign_report
+from model_hunts import bfs
+from run_browser_recovery import CFG, ROOT, vector
+from run_mutation_audit import mutate
+
+
+def check(runner, spec, output, report, family):
+    if family == 'Recovery':
+        expected = {(a, b) for a in range(1, 7) for b in range(3)}
+        fields = 'before receipt task file post pending outcome account gc'
+        invariants = 'Once Guard Cleanup Replay Uploads Isolation Available'
+        mutations = [('Once', '!.writes=@+1', '!.writes=@+2'),
+                     ('Guard', 'IF s.rev=1', 'IF s.rev>=1'),
+                     ('Cleanup', 'IF s.result>=3', 'IF FALSE'),
+                     ('Replay', 'IF s.receipts>0', 'IF FALSE'),
+                     ('Isolation', 'IF other THEN', 'IF FALSE THEN'),
+                     ('Available', 's.blob=1 \\/ s.rev#1', 'TRUE'),
+                     ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
+    elif family == 'Retries':
+        expected = {(a, n, b) for a in range(1, 4) for n in (0, 1) for b in range(1, 4)
+                    if (a, b) != (3, 1)}
+        fields = 'saved1 receipt1 posts1 saved2 receipt2 posts2 removed busy posts fresh replay pending receipt'
+        invariants = 'Exclusive Released Once Confirmed Responses Journals Held Durable'
+        mutations = [('Exclusive', '!.busy=@+1', '!.busy=@+1, !.locked=FALSE'),
+                     ('Released', '!.round=@+1, !.locked=FALSE', '!.round=@+1, !.locked=TRUE'),
+                     ('Once', '!.writes=@+(1-s.receipt), !.receipt=1,', '!.writes=@+1, !.receipt=1,'),
+                     ('Confirmed', '!.saved=1', '!.saved=0'),
+                     ('Responses', '!.replay=@+s.receipt', '!.replay=@'),
+                     ('Journals', '!.pending=@ \\ {i}', '!.pending={}'),
+                     ('Held', '!.replied=@ \\cup {i}', '!.replied=@ \\cup {i}, !.owners=@ \\ {i}'),
+                     ('Durable', '!.confirmed=@ \\cup {i}', '!.confirmed=@')]
+    elif family == 'MultiFile':
+        expected = {(cut, fault) for cut in range(1, 5) for fault in range(3) if fault != 2 or cut >= 3}
+        fields = 'checkpoint first second receipt attachments pending blocked'
+        invariants = 'Atomic Available Digest Prefix'
+        mutations = [('Atomic', '!.files=s.saved', '!.files=1'),
+                     ('Available', '(s.saved=0 \\/ 1 \\in s.blobs)', 'TRUE'),
+                     ('Digest', '(s.fault#1 \\/ s.blocked=1)', 'TRUE'),
+                     ('Prefix', 'IF s.saved=1 THEN 3 ELSE 1', '1')]
+    else:
+        existing = {2} if family == 'Assets' else {2, 3}
+        expected = {(cut, peer, kind) for cut in (1, 2) for kind in range(1, 4)
+                    for peer in range(3) if not peer or kind in existing}
+        fields = 'before receipt target outcome pending child'
+        invariants = 'Once Replay Cleanup Deleted '
+        if family == 'Assets':
+            invariants += 'Guard Created Attachment'
+            mutations = [('Guard', 'IF s.peer=1 THEN 3', 'IF FALSE THEN 3'),
+                         ('Attachment', 'Execute(Refusal,s.kind=3)', 'Execute(Refusal,FALSE)'),
+                         ('Deleted', 'IF s.live=0 THEN 4', 'IF FALSE THEN 4')]
+        else:
+            invariants += 'Recipient Internal Parent'
+            mutations = [('Recipient', 'IF s.kind=2', 'IF FALSE'),
+                         ('Internal', 'IF s.kind=2', 'IF s.kind#1'),
+                         ('Parent', 'Execute(Refusal,s.kind#1)', 'Execute(Refusal,FALSE)')]
+
+    filename = 'cli-recovery' if family == 'Recovery' else family
+    rows = json.loads((output / (filename+'.json')).read_text())
+    width = len(next(iter(expected)))
+    if len(rows) != len(expected) or {tuple(r[:width]) for r in rows
+            if len(r) == width + len(fields.split())} != expected:
+        raise ValueError(f'{family}: incomplete schedules or observations')
+    if family == 'Retries' and any(r[9] != int((r[0], r[2]) == (2, 1)) for r in rows):
+        raise ValueError('unexpected removal schedule')
+    report['histories'] = len(rows)
+    if family != 'Recovery':
+        output = output / family
+        output.mkdir()
+    scenario = 'fault' if family == 'MultiFile' else 'peer'
+
+    def replay(name, log, reject=False):
+        trace = spec / 'RecoveryTrace.tla'
+        data = ',\n'.join(map(vector, log))
+        trace.write_text(rf'''---- MODULE RecoveryTrace ----
+EXTENDS {family}
+VARIABLE i
+Log == <<{data}>>
+Start == Init /\ i=0
+Step == \/ /\ i<Len(Log) /\ Action /\ UNCHANGED i
+           /\ s'.cut \in {{0,Log[i+1][1]}} /\ s'.{scenario} \in {{0,Log[i+1][2]}}
+        \/ /\ i<Len(Log) /\ s.pc=8 /\ Obs=Log[i+1] /\ s'=Initial /\ i'=i+1
+        \/ UNCHANGED <<s,i>>
+Missing == i#Len(Log)
+====
+''')
+        (output / (name+'.tla')).write_text(trace.read_text())
+        return bfs(runner, trace, 'INIT Start\nNEXT Step\nINVARIANT Missing\n',
+                   output, name, None if reject else 'Missing')
+
+    report['replay'] = replay('baseline', rows)
+    report['negative'] = {}
+    for col, name in enumerate(fields.split(), width):
+        bad = [row.copy() for row in rows]
+        if name == 'account':
+            bad[0][col] = 2
+        elif name == 'gc':
+            bad[6][col] = 0
+        else:
+            row = next((r for r in bad if r[col]), bad[0])
+            row[col] ^= 1
+        report['negative'][name] = replay(name, bad, True)
+    model = spec / (family+'.tla')
+    report['search'] = bfs(runner, model, CFG+f'INVARIANTS {invariants}\n', output, 'search')
+    report['late'] = bfs(runner, model, CFG+'INVARIANT NoLate\n', output, 'late', 'NoLate')
+    report['mutants'] = {}
+
+    def challenge(module, controls):
+        source = module.read_text()
+        try:
+            for inv, old, new in controls:
+                module.write_text(mutate(source, dict(name=inv, old=old, new=new)))
+                report['mutants'][inv] = bfs(runner, model, CFG+f'INVARIANT {inv}\n', output, inv, inv)
+        finally:
+            module.write_text(source)
+
+    challenge(model, mutations)
+    if family in ('Assets', 'Tickets'):
+        challenge(spec/'Records.tla', [('Once', '!.writes=@+1', '!.writes=@+2'),
+                                       ('Replay', 'IF s.receipts=1', 'IF FALSE'),
+                                       ('Cleanup', 'IF s.result>=3', 'IF FALSE')])
+
+
+def client_control(work, output):
+    source = work/'cli/cmd/nrc/recovery.go'
+    original = source.read_text()
+    for case in ('baseline', 'omit-workspace'):
+        if case != 'baseline':
+            source.write_text(mutate(original, dict(name=case, old='s.Config.Server, s.Config.WorkspaceID,',
+                                                    new='s.Config.Server,')))
+        run = subprocess.run(['go', 'test', '-count=1', '-run', '^TestRecoveryCommands$', '-v', './cmd/nrc'],
+                             cwd=work/'cli', text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (output / f'client-{case}.log').write_text(run.stdout)
+        if case == 'baseline':
+            run.check_returncode()
+            if '--- PASS: TestRecoveryCommands' not in run.stdout:
+                raise ValueError('CLI test did not execute')
+        elif run.returncode != 1 or 'exposed workspace:' not in run.stdout:
+            raise ValueError('CLI mutant did not expose the pending entry')
+    source.write_text(original)
+    return 'workspace omission detected'
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, required=True)
+    with campaign_report(ROOT, 'cli-recovery', parser.parse_args()) as (work, output, report):
+        runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
+        subprocess.run(['go', 'test', '-count=1', '-run', '^TestCLIRecovery$', '.'], cwd=work/'test/e2e',
+                       env=dict(os.environ, NRC_OPERATION_TRACE_DIR=str(output)), check=True)
+        spec = work/'test/model_check/cli_recovery/spec'
+        check(runner, spec, output, report, 'Recovery')
+        for family in ('Assets', 'Tickets', 'MultiFile', 'Retries'):
+            report[family] = {}
+            check(runner, spec, output, report[family], family)
+        report['client_control'] = client_control(work, output)
+        report['status'] = 'passed'

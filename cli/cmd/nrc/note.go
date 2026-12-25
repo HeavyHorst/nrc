@@ -1353,7 +1353,7 @@ var noteCreateCmd = &cobra.Command{
 		defer s.Close()
 
 		preview := makeNotePreview(title, content, project, tags, format)
-		attachments := uploadNoteAttachmentsFromFlag(s, attach)
+		attachments := uploadNoteAttachmentsFromFlag(cmd, s, attach)
 		payload, err := protocol.EncodeCreateAssetWithAttachments(s.RoomID, protocol.AssetTypeNote, protocol.ParentTypeNone, 0, preview, content, attachments)
 		if err != nil {
 			conn.Fatal("Invalid attachments: %v", err)
@@ -1587,7 +1587,7 @@ var noteUpdateCmd = &cobra.Command{
 		}
 		attachments := existing.Attachments
 		if attach != "" {
-			newAttachments := uploadNoteAttachmentsFromFlag(s, attach)
+			newAttachments := uploadNoteAttachmentsFromFlag(cmd, s, attach)
 			if len(attachments)+len(newAttachments) > upload.MaxAttachmentsCmd {
 				conn.Fatal("Too many note attachments: %d existing + %d new > %d", len(attachments), len(newAttachments), upload.MaxAttachmentsCmd)
 			}
@@ -1646,7 +1646,7 @@ var noteAttachCmd = &cobra.Command{
 			conn.Fatal("Asset %d is not a note", noteID)
 		}
 
-		newAttachments := uploadNoteAttachments(s, args[1:])
+		newAttachments := uploadNoteAttachments(cmd, s, args[1:])
 		if len(existing.Attachments)+len(newAttachments) > upload.MaxAttachmentsCmd {
 			conn.Fatal("Too many note attachments: %d existing + %d new > %d", len(existing.Attachments), len(newAttachments), upload.MaxAttachmentsCmd)
 		}
@@ -1695,7 +1695,7 @@ var noteReplaceAttachmentCmd = &cobra.Command{
 			conn.Fatal("Invalid attachment selector: %v", err)
 		}
 
-		newAttachments := uploadNoteAttachments(s, args[2:])
+		newAttachments := uploadNoteAttachments(cmd, s, args[2:])
 		attachments := append([]protocol.Attachment{}, existing.Attachments...)
 		oldAttachment := attachments[index]
 		attachments[index] = newAttachments[0]
@@ -1843,25 +1843,25 @@ func updateNoteAttachments(cmd *cobra.Command, s *conn.Session, noteID uint64, e
 	return true
 }
 
-func uploadNoteAttachmentsFromFlag(s *conn.Session, attach string) []protocol.Attachment {
+func uploadNoteAttachmentsFromFlag(cmd *cobra.Command, s *conn.Session, attach string) []protocol.Attachment {
 	if attach == "" {
 		return nil
 	}
-	return uploadNoteAttachments(s, parseFilePaths(attach))
+	return uploadNoteAttachments(cmd, s, parseFilePaths(attach))
 }
 
-func uploadNoteAttachments(s *conn.Session, filePaths []string) []protocol.Attachment {
+func uploadNoteAttachments(cmd *cobra.Command, s *conn.Session, filePaths []string) []protocol.Attachment {
 	if len(filePaths) == 0 {
 		return nil
 	}
 	if output.Human() {
 		fmt.Fprintf(os.Stderr, "Uploading %d note attachment(s)...\n", len(filePaths))
 	}
-	attachments, err := upload.UploadFiles(filePaths, s.Config.GetProxyURL(), s.Config.WorkspaceID)
+	attachments, err := commandFiles(cmd, s, filePaths)
 	if err != nil {
 		conn.Fatal("Error uploading files: %v", err)
 	}
-	if output.Human() {
+	if output.Human() && !recoverable(cmd) {
 		output.PrintSuccess("Uploaded %d file(s)", len(attachments))
 	}
 	return attachments

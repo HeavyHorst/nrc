@@ -115,6 +115,16 @@ For [guarded operation envelopes](../test/model_check/multi_client/analysis-repo
 run `python3 -B test/run_envelope_model.py --output /tmp/nrc-envelope` with a
 new directory. `envelope.json` records WebSocket replies and SQLite counts.
 
+For [CLI recovery](../test/model_check/cli_recovery/analysis-report.md), run
+`python3 -B test/run_cli_recovery.py --output /tmp/nrc-cli-recovery` on Linux
+with a new directory. The regular E2E suite keeps a stale edit and a late replay
+after deletion. The campaign checks five projections against separate TLC models:
+`cli-recovery.json` (18 task interruptions), `Assets.json` (10 note and File cases),
+`Tickets.json` (14 ticket and entry cases), `MultiFile.json` (10 two-file
+interruptions) and `Retries.json` (16 repeated crashes and competing retries).
+It also rebuilds a CLI without workspace isolation. The proxy
+suite separately exercises authenticated HTTP upgrades.
+
 For [unversioned browser and CLI writes](../test/model_check/multi_client/analysis-report.md#unversioned-writes),
 run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`
 with Node 24, Playwright Chromium and a new output directory. Compare

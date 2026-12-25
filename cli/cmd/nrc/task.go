@@ -196,12 +196,12 @@ var taskCreateCmd = &cobra.Command{
 				fmt.Fprintln(cmd.ErrOrStderr(), "Uploading attachments...")
 			}
 			filePaths := parseFilePaths(attach)
-			atts, err := upload.UploadFiles(filePaths, s.Config.GetProxyURL(), s.Config.WorkspaceID)
+			atts, err := commandFiles(cmd, s, filePaths)
 			if err != nil {
 				conn.Fatal("Error uploading files: %v", err)
 			}
 			attachments = atts
-			if output.Human() {
+			if output.Human() && !recoverable(cmd) {
 				output.PrintSuccess("Uploaded %d file(s)", len(attachments))
 			}
 		}
@@ -211,12 +211,15 @@ var taskCreateCmd = &cobra.Command{
 			conn.FatalInvalid("Error: %v", err)
 		}
 
-		resp, err := s.SendAndRecv(&protocol.Message{
-			Opcode: protocol.C_CreateTask,
-			Data:   taskData,
-		})
-		if err != nil {
-			conn.Fatal("Error: %v", err)
+		msg := &protocol.Message{Opcode: protocol.C_CreateTask, Data: taskData}
+		var resp *protocol.Message
+		if recoverable(cmd) {
+			resp = startPending(cmd, s, msg, operationID, nil)
+		} else {
+			resp, err = s.SendAndRecv(msg)
+			if err != nil {
+				conn.Fatal("Error: %v", err)
+			}
 		}
 
 		if resp.Opcode != protocol.S_TaskCreated {
@@ -254,6 +257,9 @@ var taskUpdateCmd = &cobra.Command{
 		paths := parseFilePaths(attach)
 
 		changed := cmd.Flags().Changed
+		if recoverable(cmd) && len(paths) == 0 {
+			conn.FatalInvalid("task update --recoverable requires --attach")
+		}
 		if changed("attach") && len(paths) == 0 {
 			conn.FatalInvalid("--attach requires at least one file")
 		}
@@ -474,7 +480,7 @@ func appendTaskFiles(cmd *cobra.Command, s *conn.Session, taskID uint64, paths [
 	if output.Human() {
 		fmt.Fprintf(cmd.ErrOrStderr(), "Uploading %d file(s)...\n", len(paths))
 	}
-	files, err := upload.UploadFiles(paths, s.Config.GetProxyURL(), s.Config.WorkspaceID)
+	files, err := commandFiles(cmd, s, paths)
 	if err != nil {
 		conn.Fatal("Error uploading files: %v", err)
 	}

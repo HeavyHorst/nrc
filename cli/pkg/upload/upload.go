@@ -2,6 +2,7 @@ package upload
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heavyhorst/nrc/protocol-go"
 )
@@ -33,6 +35,94 @@ type UploadResponse struct {
 
 // UploadFile uploads a file to the proxy service and returns attachment metadata
 func UploadFile(filePath, proxyURL, workspace string) (*protocol.Attachment, error) {
+	return uploadFile(filePath, proxyURL, workspace, nil, "")
+}
+
+// Pending pins the bytes before the request referencing them is journaled.
+type Pending struct {
+	Path       string
+	Digest     [32]byte
+	Attachment protocol.Attachment
+}
+
+func Prepare(path string) (Pending, error) {
+	// Clean/Abs can remove a symlink followed by .. before the OS sees it.
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return Pending{}, err
+		}
+		if filepath.VolumeName(path) != "" || (len(path) > 0 && os.IsPathSeparator(path[0])) {
+			return Pending{}, fmt.Errorf("use a fully qualified file path")
+		}
+		path = cwd + string(os.PathSeparator) + path
+	}
+	if !utf8.ValidString(path) || strings.ContainsAny(filepath.Base(path), "\r\n") {
+		return Pending{}, fmt.Errorf("invalid recovery file path")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return Pending{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > MaxFileSize {
+		return Pending{}, fmt.Errorf("expected a regular file of at most 100 MB")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return Pending{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, MaxFileSize+1))
+	if err != nil {
+		return Pending{}, err
+	}
+	if n != info.Size() {
+		return Pending{}, fmt.Errorf("file changed while preparing upload")
+	}
+	p := Pending{Path: path, Digest: [32]byte(h.Sum(nil))}
+	// Match generateFileID and multipart.CreateFormFile in the NRC proxy path.
+	p.Attachment = protocol.Attachment{FileId: fmt.Sprintf("att_%x", p.Digest[:16]), Filename: filepath.Base(path), Size: uint64(n), MimeType: "application/octet-stream", UploadedAt: time.Now().UnixNano()}
+	return p, nil
+}
+
+// A confirmed but unreferenced upload may have been quarantined by offline GC.
+func (p Pending) Available(proxyURL string) (bool, error) {
+	req, err := http.NewRequest(http.MethodHead, FileURL(p.Attachment, proxyURL), nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Cache-Control", "no-cache")
+	client := http.Client{Timeout: RequestTimeout, CheckRedirect: noRedirect}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		return false, nil
+	case http.StatusOK:
+		return resp.ContentLength == int64(p.Attachment.Size), nil
+	default:
+		return false, fmt.Errorf("checking saved upload: %s", resp.Status)
+	}
+}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+func (p Pending) Publish(proxyURL, workspace, scope string) error {
+	att, err := uploadFile(p.Path, proxyURL, workspace, &p, scope)
+	if err != nil {
+		return err
+	}
+	if att.FileId != p.Attachment.FileId || att.Size != p.Attachment.Size || att.Filename != p.Attachment.Filename || att.MimeType != p.Attachment.MimeType {
+		return fmt.Errorf("upload receipt does not match prepared attachment")
+	}
+	return nil
+}
+
+func uploadFile(filePath, proxyURL, workspace string, pending *Pending, scope string) (*protocol.Attachment, error) {
 	if proxyURL == "" {
 		return nil, fmt.Errorf("proxy URL not configured (set PROXY_URL environment variable)")
 	}
@@ -45,6 +135,9 @@ func UploadFile(filePath, proxyURL, workspace string) (*protocol.Attachment, err
 	}
 
 	// Check file size
+	if pending != nil && !fileInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("recovery source must be a regular file")
+	}
 	if fileInfo.Size() > MaxFileSize {
 		sizeMB := float64(fileInfo.Size()) / 1024 / 1024
 		return nil, fmt.Errorf("file exceeds 100 MB limit (%.1f MB)", sizeMB)
@@ -67,8 +160,12 @@ func UploadFile(filePath, proxyURL, workspace string) (*protocol.Attachment, err
 		return nil, fmt.Errorf("cannot create form field: %v", err)
 	}
 
-	if _, err := io.Copy(part, file); err != nil {
+	start := body.Len()
+	if _, err := io.Copy(part, io.LimitReader(file, MaxFileSize+1)); err != nil {
 		return nil, fmt.Errorf("cannot read file: %v", err)
+	}
+	if body.Len()-start > MaxFileSize || (pending != nil && sha256.Sum256(body.Bytes()[start:]) != pending.Digest) {
+		return nil, fmt.Errorf("file changed since upload preparation")
 	}
 
 	// Close multipart
@@ -85,6 +182,10 @@ func UploadFile(filePath, proxyURL, workspace string) (*protocol.Attachment, err
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	client := &http.Client{Timeout: RequestTimeout}
+	if pending != nil {
+		req.Header.Set("X-NRC-If-Recovery-Scope", scope)
+		client.CheckRedirect = noRedirect
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("upload failed: %v", err)

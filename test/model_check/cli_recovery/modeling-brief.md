@@ -1,0 +1,17 @@
+# CLI recovery
+
+Can a user resume a file attachment after losing the CLI, without overwriting a peer edit or recreating a deleted task? Check the journal, HTTP publication, SQLite receipt and CLI confirmation separately. A retry is an explicit user action. Discard forgets only the local entry.
+
+Use one existing task, one operation ID, one file, one interruption, one competing edit or delete and a second account. Observe both sides of the SQLite commit with a server restart. Include a lost HTTP reply independently of a lost WebSocket reply. A confirmed upload needs no local source while the proxy still serves it. Remove an unreferenced file before retry to check restoration. A published upload without a local checkpoint can require another POST of the same bytes.
+
+The bounded check concerns process death, not power loss, long-term blob retention or eventual network availability. A real authenticated proxy is required in production. The test proxy supplies the handshake identity and checks multipart bytes; separate proxy tests exercise WhoIs and the real HTTP upgrade.
+
+## Three independent recovery questions
+
+1. Can an interrupted note update overwrite an edit or resurrect a deleted asset? Contrast the revision guard with new notes and File assets, which have no prior target.
+2. Can a ticket reply reach a changed recipient? Compare a public reply with an internal note on the same parent. Check whether deletion also removes the entry and whether a prior receipt survives the cascade.
+3. For two different files, which POSTs may repeat? Interrupt publication on either side of each save. Change the first unconfirmed source or remove a confirmed blob. Require both identities in the committed task, even when only one POST has to repeat.
+
+## Repeated recovery and competing retries
+
+Kill a File upload after HTTP publication, then kill two successive retries. Can a second process acquire the same journal before the owner dies? Can it recover after the kernel releases the lock? Compare that local exclusion with two independent copies of the same pending entry. Hold both requests before forwarding, then release them together. Require one durable File, one attachment, one history event and one receipt even if the first commit predates both contenders. Include a second interruption while restoring a missing confirmed upload.

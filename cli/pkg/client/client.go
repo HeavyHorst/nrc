@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sync"
 	"time"
 
@@ -11,13 +12,14 @@ import (
 )
 
 type Client struct {
-	url         string
-	workspaceID string
-	conn        *websocket.Conn
-	mu          sync.RWMutex
-	connected   bool
-	done        chan struct{}
-	inbox       chan *protocol.Message
+	url           string
+	workspaceID   string
+	conn          *websocket.Conn
+	mu            sync.RWMutex
+	connected     bool
+	recoveryScope string
+	done          chan struct{}
+	inbox         chan *protocol.Message
 }
 
 func New(url, workspaceID string) *Client {
@@ -27,6 +29,15 @@ func New(url, workspaceID string) *Client {
 		done:        make(chan struct{}),
 		inbox:       make(chan *protocol.Message, 100),
 	}
+}
+
+var recoveryScopePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// RecoveryScope returns the last successful handshake's scope, or "" if absent or invalid.
+func (c *Client) RecoveryScope() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.recoveryScope
 }
 
 // Connect establishes WebSocket connection
@@ -40,13 +51,17 @@ func (c *Client) Connect(ctx context.Context) error {
 		HandshakeTimeout: 10 * time.Second,
 	}
 
-	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+	conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
 
 	c.conn = conn
 	c.connected = true
+	c.recoveryScope = ""
+	if values := resp.Header.Values("X-NRC-Recovery-Scope"); len(values) == 1 && recoveryScopePattern.MatchString(values[0]) {
+		c.recoveryScope = values[0]
+	}
 
 	// Start message reading loop
 	go c.readLoop()

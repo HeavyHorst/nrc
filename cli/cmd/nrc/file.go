@@ -9,7 +9,6 @@ import (
 
 	"github.com/heavyhorst/nrc/cli/pkg/conn"
 	"github.com/heavyhorst/nrc/cli/pkg/output"
-	"github.com/heavyhorst/nrc/cli/pkg/upload"
 	protocol "github.com/heavyhorst/nrc/protocol-go"
 	"github.com/spf13/cobra"
 )
@@ -120,6 +119,10 @@ func newFileCommand() *cobra.Command {
 			use = "upload <path>"
 		}
 		cmd := &cobra.Command{Use: use, Short: action + " File metadata (link separately using customer/edge commands)", Args: cobra.ExactArgs(1), Annotations: map[string]string{"mutation": "true"}}
+		if action == "upload" {
+			cmd.Flags().Bool("recoverable", false, recoveryHelp)
+			cmd.Flags().String("operation-id", "", operationIDHelp)
+		}
 		for _, name := range []string{"title", "description", "category"} {
 			cmd.Flags().String(name, "", "Set "+name+" (empty clears optional fields)")
 		}
@@ -151,15 +154,18 @@ func newFileCommand() *cobra.Command {
 				return &conn.InvalidArgumentError{Err: err}
 			}
 			if action == "upload" {
-				att, err := upload.UploadFile(args[0], s.Config.GetProxyURL(), s.Config.WorkspaceID)
+				files, err := commandFiles(cmd, s, args)
 				if err != nil {
 					return err
 				}
-				data, err := protocol.EncodeCreateAssetWithAttachmentsAndCorrelation(s.RoomID, protocol.AssetTypeFile, protocol.ParentTypeNone, 0, preview, payload, []protocol.Attachment{*att}, 1)
+				data, err := protocol.EncodeCreateAssetWithAttachmentsAndCorrelation(s.RoomID, protocol.AssetTypeFile, protocol.ParentTypeNone, 0, preview, payload, files, 1)
 				if err != nil {
-					return fmt.Errorf("binary uploaded as %s but asset not created: %w", att.FileId, err)
+					if recoverable(cmd) {
+						return err
+					}
+					return fmt.Errorf("binary uploaded as %s but asset not created: %w", files[0].FileId, err)
 				}
-				created, err := createUploadedFile(s, data, att.FileId)
+				created, err := createUploadedFile(cmd, s, data, files[0].FileId)
 				if err != nil || created == nil {
 					return err
 				}
@@ -189,11 +195,19 @@ func newFileCommand() *cobra.Command {
 	return group
 }
 
-func createUploadedFile(s *conn.Session, data []byte, binaryID string) (*protocol.Asset, error) {
+func createUploadedFile(cmd *cobra.Command, s *conn.Session, data []byte, binaryID string) (*protocol.Asset, error) {
 	unknown := func(err error) (*protocol.Asset, error) {
 		return nil, &conn.CommandError{Err: fmt.Errorf("File creation unconfirmed (binary %s); inspect file list before retrying upload: %w", binaryID, err)}
 	}
-	resp, err := s.SendAndRecv(&protocol.Message{Opcode: protocol.C_CreateAsset, Data: data})
+	msg := &protocol.Message{Opcode: protocol.C_CreateAsset, Data: data}
+	var resp *protocol.Message
+	var err error
+	id := commandOperationID(cmd)
+	if recoverable(cmd) {
+		resp = startPending(cmd, s, msg, id, nil)
+	} else {
+		resp, err = s.SendWithOperationID(msg, id)
+	}
 	if err != nil {
 		var rejected *conn.ServerError
 		if errors.As(err, &rejected) {

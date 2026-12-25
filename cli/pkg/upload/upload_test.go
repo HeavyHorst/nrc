@@ -1,15 +1,58 @@
 package upload
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	protocol "github.com/heavyhorst/nrc/protocol-go"
 )
+
+func TestPrepareRejectsWindowsDriveRelativePaths(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows drive semantics")
+	}
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("report.pdf", []byte("wrong file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{`/report.pdf`, `\report.pdf`, `C:report.pdf`} {
+		if _, err := Prepare(path); err == nil || err.Error() != "use a fully qualified file path" {
+			t.Errorf("Prepare(%q): %v", path, err)
+		}
+	}
+}
+
+func TestPreparePreservesSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink traversal")
+	}
+	root := t.TempDir()
+	t.Chdir(root)
+	if err := os.MkdirAll("other/subdir", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other/subdir", "link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("report", []byte("wrong"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("other/report", []byte("right"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"link/../report", root + "/link/../report"} {
+		p, err := Prepare(path)
+		if err != nil || p.Digest != sha256.Sum256([]byte("right")) || p.Attachment.Filename != "report" || !filepath.IsAbs(p.Path) {
+			t.Fatalf("wrong file: %+v %v", p, err)
+		}
+	}
+}
 
 func TestUploadFileTrimsTrailingProxySlash(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

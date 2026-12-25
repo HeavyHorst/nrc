@@ -71,13 +71,37 @@ func parsePortalAccountAdminKey(value string, sharedKeys ...string) ([]byte, err
 	return decoded, nil
 }
 
+const recoveryScopeHeader = "X-NRC-Recovery-Scope"
+
+type recoveryScopeKey struct{}
+
+func recoveryScope(fullLogin string) string {
+	sum := sha256.Sum256([]byte(fullLogin))
+	return hex.EncodeToString(sum[:])
+}
+
+func newNRCProxy(target *url.URL) *httputil.ReverseProxy {
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	// ReverseProxy copies backend headers even when it hijacks a 101 response.
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		resp.Header.Del(recoveryScopeHeader)
+		if resp.StatusCode == http.StatusSwitchingProtocols && strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+			if scope, _ := resp.Request.Context().Value(recoveryScopeKey{}).(string); scope != "" {
+				resp.Header.Set(recoveryScopeHeader, scope)
+			}
+		}
+		return nil
+	}
+	return proxy
+}
+
 func portalAdminTransport(ordinary http.Handler, backend string) (http.Handler, error) {
 	target, err := url.Parse(backend)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" ||
 		target.User != nil || target.Path != "" || target.RawQuery != "" || target.ForceQuery || target.Fragment != "" {
 		return nil, errors.New("NRC_PORTAL_ACCOUNT_ADMIN_BACKEND must be a dedicated, isolated HTTP(S) origin")
 	}
-	protected := httputil.NewSingleHostReverseProxy(target)
+	protected := newNRCProxy(target)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil // Never send the proof or admin frames to an environment-configured HTTP proxy.
 	protected.Transport = transport
@@ -324,7 +348,7 @@ func main() {
 		log.Fatalf("invalid backend URL: %v", err)
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(nginxURL)
+	proxy := newNRCProxy(nginxURL)
 
 	// Enable WebSocket support by flushing responses immediately
 	proxy.FlushInterval = -1 // Flush immediately for streaming/WebSocket
@@ -400,6 +424,13 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if expected := r.Header.Values("X-NRC-If-Recovery-Scope"); len(expected) != 0 {
+		user := r.Header.Get("X-Tailscale-User")
+		if len(expected) != 1 || user == "" || expected[0] != recoveryScope(user) {
+			http.Error(w, "upload account changed", http.StatusPreconditionFailed)
+			return
+		}
+	}
 	workspace := r.URL.Query().Get("workspace")
 	storeUpload(w, r, workspace, login)
 }
@@ -1158,6 +1189,7 @@ func taggedNodeLogin(node *tailcfg.Node) (string, error) {
 
 func injectIdentityHeaders(r *http.Request, localClient whoIsClient) (string, error) {
 	// These headers are assertions by this boundary, never by its callers.
+	r.Header.Del(recoveryScopeHeader)
 	for _, header := range []string{"X-Tailscale-Login", "X-Tailscale-User", "X-Tailscale-Node", "X-NRC-Auth", portalAdminProofHeader, "X-NRC-AI-Auth", "X-NRC-Publish-Auth", "X-NRC-Newsletter-Auth", "X-NRC-Calls-Auth", "X-NRC-User-Type", "X-NRC-Bot-Secret", "X-NRC-Bot-Nickname", "X-NRC-Denied-Workspaces"} {
 		r.Header.Del(header)
 	}
@@ -1218,11 +1250,13 @@ func injectIdentityHeaders(r *http.Request, localClient whoIsClient) (string, er
 		r.Header.Del("X-Tailscale-Node")
 	}
 	r.Header.Set("X-NRC-Auth", token)
-	// Only sign workspace upgrades, not HTTP requests or sidecar routes.
-	if len(portalAccountAdminKey) != 0 && verifiedHuman && r.Method == http.MethodGet &&
+	workspaceUpgrade := r.Method == http.MethodGet &&
 		workspaceNamePattern.MatchString(workspace) && !strings.HasPrefix(workspace, "search") &&
-		slices.Contains(portalAdminSubjects[workspace], fullLogin) &&
-		httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade") {
+		httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade")
+	if workspaceUpgrade && whois.Node != nil && !whois.Node.IsTagged() {
+		*r = *r.WithContext(context.WithValue(r.Context(), recoveryScopeKey{}, recoveryScope(fullLogin)))
+	}
+	if workspaceUpgrade && len(portalAccountAdminKey) != 0 && verifiedHuman && slices.Contains(portalAdminSubjects[workspace], fullLogin) {
 		mac := hmac.New(sha256.New, portalAccountAdminKey)
 		mac.Write([]byte(token))
 		r.Header.Set(portalAdminProofHeader, hex.EncodeToString(mac.Sum(nil)))
@@ -1264,8 +1298,7 @@ func handleFeatures(allowed customerUsers, localClient whoIsClient) http.Handler
 		}
 		_, calls := callsBackend(os.Getenv("NRC_CALLS_BACKEND"))
 		reviewPortalOrigin := strings.TrimSpace(os.Getenv("TICKETS_ORIGIN"))
-		scope := sha256.Sum256([]byte(whois.UserProfile.LoginName))
-		w.Header().Set("X-NRC-Recovery-Scope", hex.EncodeToString(scope[:]))
+		w.Header().Set(recoveryScopeHeader, recoveryScope(whois.UserProfile.LoginName))
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
 			Customers           bool   `json:"customers"`

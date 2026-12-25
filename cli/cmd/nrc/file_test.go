@@ -104,7 +104,7 @@ func TestFilePostWriteFailuresAreNotRetryable(t *testing.T) {
 				_, err = readCommittedFile(s, 123)
 				identifier = "123"
 			} else {
-				_, err = createUploadedFile(s, []byte{1}, identifier)
+				_, err = createUploadedFile(newFileCommand(), s, []byte{1}, identifier)
 			}
 			if err == nil || conn.Classify(err).Retryable || !strings.Contains(err.Error(), identifier) {
 				t.Fatalf("unsafe error: %v", err)

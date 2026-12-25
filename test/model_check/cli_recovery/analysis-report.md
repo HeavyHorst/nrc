@@ -1,0 +1,37 @@
+# Where a retry can change the result
+
+`appendTaskFiles` reads the task once. Re-running it after a lost acknowledgement would merge a second attachment or use a different `updated_at`. `commandFiles` prepares an NRC content ID and `startPending` freezes the encoded task body and guard before `runPending` publishes any file. The lock serializes writers in the same local scope. `savePending` replaces the entry after each confirmed POST. An interrupted replacement leaves the preceding checkpoint usable.
+
+`Session.SendGuardedOperation` rebuilds the envelope from those bytes. `sqlite_execute_operation` looks up the receipt before checking the target. A peer can change or delete the target between the two sends. Without a receipt the old revision must fail. With a receipt the retry must return the original ID without touching any durable rows. A refused write stays pending until discarded.
+
+`TestCLIRecovery` runs a separate CLI with a temporary home, one real NRC server and a recording proxy. Cuts 1–6 stop before file publication, after publication before HTTP reply, before forwarding the guarded frame, immediately before and after SQLite COMMIT, and before delivering the observed acknowledgement. The two COMMIT cuts kill and restart the server too. For each cut the peer does nothing, edits or deletes. The trace records cut, peer, initial and final receipt counts, live tasks, live attachments, successful POSTs, outstanding journal entries and response class. The probe also compares the original guard and wire bytes, the file metadata and complete SQLite rows. Changed-account retries must make no writes. No inference from a sleep or a timeout counts as a commit.
+
+The last two columns count changed-account handshakes and record whether the fixture removed an unreferenced upload. The fixture simulates the effect of garbage collection without running the collector. The CLI checks availability with HEAD and restores missing bytes from the original source if the guard can still match. Response 3 means a version conflict and 4 means a missing task. An unrelated CLI error fails the probe.
+
+Only completed histories are projected into TLC. Internal actions are unobserved. The model allows a peer before or after retry admission and another account to attempt a retry. Replay constrains only the observed projection. Independent exploration then checks the full bounded relation, including discard. Negative observations and transition mutations are separate checks. The model does not generalize one-file task histories to other command types or prove that an arbitrary HTTP proxy is content-addressed.
+
+## A receipt survives deletion
+
+`Assets` and `Tickets` share the receipt transitions in `Records`. The proxy closes the connection before forwarding `C_Operation` (cut 1) or after reading the server acknowledgement (cut 2). A separate CLI process then edits or deletes the target before retry. The probe compares the two frames byte for byte and checks the returned ID against the lost acknowledgement. SQLite must match the post-peer snapshot on replay or refusal. These cases interrupt delivery, not SQLite itself.
+
+Each row records cut, peer (none, edit, delete), command kind, receipt count before the peer and after retry, target presence, response class, pending entries and dependent rows. The four response classes are fresh commit, replay, conflict and missing target. The probe checks the exact server error before encoding a refusal.
+
+The probe checks the first commit before a peer can erase it. This includes the note text, File content ID, ticket body, entry recipient and the timeline projection in `ticket_entry_metadata`. The model also explores edits and deletes after retry admission and after a new record commits. Real peers act before retry and only on pre-existing targets.
+
+`Assets` distinguishes note creation, guarded note update and File creation. Only the File needs an attachment row. `Tickets` distinguishes ticket creation, a public reply and an internal note. `ticketCreate` embeds the parent revision in a public reply. `sqlite_mutate_asset` checks that revision before parent existence, so a missing parent means conflict for a public reply but missing target for an internal note. Changing the requester allows an internal note but must prevent an uncommitted public reply. Deleting the parent removes its entries without erasing the original receipt.
+
+## One checkpoint covers one file
+
+`MultiFile` follows `runPending` through two different task-create attachments. Cuts 1 and 2 kill the CLI before and after the first HTTP save, cuts 3 and 4 around the second. The proxy withholds the response at each cut. A changed unconfirmed source must stop the retry before another POST. A missing confirmed blob requires a restore before the second upload. The probe compares both byte strings, the journal paths and the stored attachment ordinals.
+
+Rows record cut, fault (none, changed source, removed blob), confirmed count at death, successful saves per file, new receipts, new attachment rows, pending entries and refused retries. The model covers one interruption and at most one fault. It does not explore another interruption during restoration or a concurrent collector between HEAD and commit.
+
+## The journal lock and the SQLite receipt cover different races
+
+`runPending` holds the scope lock from before `readPending` until after cleanup. On Linux a killed process loses its `flock`. `Retries` starts with a File upload killed after publication but before the HTTP reply. It then kills two successive retry processes at HTTP save (1), before frame forwarding (2) or after the server response (3). After cut 2, the fixture can remove the unreferenced blob and kill the next process during restoration. Cut 3 already references the blob, so the probe excludes (3,1).
+
+After the third kill the probe starts one final retry or two with separate copies of the journal. The proxy waits for all outbound frames before forwarding any, then holds all replies before delivering any. At both barriers each journal must still contain the pending operation and its confirmed upload. A separate CLI using each home must report lock contention without changing the journal or sending a write. The probe also checks contention at the two earlier retry cuts.
+
+Both clients must get the same File ID. The probe observes overlapping requests, but SQLite may serialize them in either order. If neither earlier cut observed a commit, the final database check establishes only the net effect of the competing requests: one receipt, history event, asset and attachment. There is no intermediate snapshot between the two replies. The retry mutations test the model. Only the separate workspace-omission control rebuilds a changed CLI.
+
+`Retries.json` records first cut, extra journal count, second cut, then (confirmed uploads, receipts, cumulative saves) at each retry death. The remaining fields record removal, lock refusals, total saves, fresh and replay replies, leftover entries and final receipts. TLC matches those observations and independently explores both execution and cleanup orders. This bounds CLI process death, not machine failure, server restart or arbitrary numbers of retries.
