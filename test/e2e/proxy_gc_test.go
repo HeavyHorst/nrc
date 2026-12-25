@@ -1,0 +1,319 @@
+//go:build linux
+
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	protocol "github.com/heavyhorst/nrc/protocol-go"
+)
+
+func TestProxyGC(t *testing.T) {
+	if os.Getenv("NRC_PUBLICATION_PROXY") == "" {
+		t.Skip("run via test/run_proxy_gc.py")
+	}
+	cli := filepath.Join(t.TempDir(), "nrc")
+	build := exec.Command("go", "build", "-o", cli, "./cmd/nrc")
+	build.Dir = filepath.Join(repoRootFromThisFile(t), "cli")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v %s", err, out)
+	}
+	lib := buildCommitFault(t)
+	var rows [][]int
+	for index, stage := range []string{"temp", "blob", "grant", "race", "before", "after"} {
+		t.Run(stage, func(t *testing.T) {
+			rows = append(rows, publicationHistory(t, cli, lib, stage, index+1))
+		})
+	}
+	writeOperationTrace(t, "ProxyGC", rows)
+}
+
+func publicationHistory(t *testing.T, cli, lib, stage string, cut int) []int {
+	dir := t.TempDir()
+	files, source, db := filepath.Join(dir, "files"), filepath.Join(dir, "fixture.bin"), operationDB(dir)
+	if err := os.Mkdir(files, 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("shared content\x00\xff")
+	digest := sha256.Sum256(body)
+	fileID := fmt.Sprintf("att_%x", digest[:16])
+	blob := filepath.Join(files, fileID)
+	grant := filepath.Join(files, ".workspace-access", fileID, fmt.Sprintf("%x", sha256.Sum256([]byte(operationWorkspace))))
+	write := func(path string, data []byte) {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(source, body)
+	read := func(path string) []byte {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	present := func(path string, want []byte) int {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return 0
+		}
+		if !bytes.Equal(read(path), want) {
+			t.Fatalf("invalid contents: %s", path)
+		}
+		return 1
+	}
+	glob := func(parts ...string) []string {
+		paths, err := filepath.Glob(filepath.Join(parts...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+	arm, reached := filepath.Join(dir, "arm"), filepath.Join(dir, "reached")
+	var env map[string]string
+	if cut >= 5 {
+		env = map[string]string{"LD_PRELOAD": lib, "NRC_THREAD_COUNT": "1", "NRC_TEST_COMMIT_KIND": "receipt", "NRC_TEST_COMMIT_DB": db, "NRC_TEST_COMMIT_ARM": arm, "NRC_TEST_COMMIT_REACHED": reached}
+	}
+	server := startServerInWorkDirWithEnv(t, dir, env)
+	t.Cleanup(func() { server.killAndWait(t) })
+	c := operationWriter(t)
+	sendOperation(t, c, protocol.C_CreateTask, protocol.EncodeTaskCreateWithCorrelation(0, "seed", "", 1, 1), 0)
+	mustReadUntilOpcode(t, c, protocol.S_TaskCreated, 12)
+	seed := readOperationState(t, db, "1")
+	if cut >= 5 {
+		write(arm, []byte("1"+stage))
+	}
+	port, err := allocateServerPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	start := func(cmd *exec.Cmd) *bytes.Buffer {
+		var log bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &log, &log
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				cmd.Process.Kill()
+				cmd.Wait()
+			}
+		})
+		return &log
+	}
+	kill := func(cmd *exec.Cmd) {
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatalf("expected SIGKILL: %v", err)
+		}
+	}
+	launch := func(barrier string) *exec.Cmd {
+		cmd := exec.Command(os.Getenv("NRC_PUBLICATION_PROXY"), "-test.run=^TestPublicationProxy$")
+		cmd.Dir = dir
+		cmd.Env = []string{"NRC_JWT_SECRET=" + e2eJWTSecret, "CUT=" + barrier, "LISTEN=" + addr, fmt.Sprintf("BACKEND=http://127.0.0.1:%d", serverPort)}
+		log := start(cmd)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+			if err == nil {
+				conn.Close()
+				return cmd
+			}
+			if time.Now().After(deadline) {
+				cmd.Process.Kill()
+				cmd.Wait()
+				t.Fatalf("proxy startup: %s", log)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	proxy := launch(stage)
+	gc := func(refusal string) {
+		cmd := exec.Command(buildServerBinaryOnce(t), "attachment-gc", "--apply", "--attachments-dir", files)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if (err != nil) != (refusal != "") || !strings.Contains(string(out), refusal) || (refusal == "" && !bytes.Contains(out, []byte("attachment-gc APPLY:"))) {
+			t.Fatalf("GC expected %q: %v %s", refusal, err, out)
+		}
+	}
+	command := func(home string, args ...string) *exec.Cmd {
+		cfg := filepath.Join(home, ".config/nrc")
+		if err := os.MkdirAll(cfg, 0700); err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(cfg, "config.yaml"), []byte(fmt.Sprintf("server: ws://%s/\nworkspace_id: %s\nproxy_url: http://%s\n", addr, operationWorkspace, addr)))
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		t.Cleanup(cancel)
+		cmd := exec.CommandContext(ctx, cli, args...)
+		cmd.Dir, cmd.Env = home, []string{"HOME=" + home}
+		return cmd
+	}
+	ids := []string{recoveryID}
+	if stage == "race" {
+		ids = append(ids, "abcdef0123456789abcdef0123456789")
+	}
+	var clients []*exec.Cmd
+	var logs []*bytes.Buffer
+	for _, id := range ids {
+		cmd := command(t.TempDir(), "file", "upload", source, "--recoverable", "--operation-id", id)
+		clients = append(clients, cmd)
+		logs = append(logs, start(cmd))
+	}
+	home := clients[0].Dir
+	journal := func(home string) []string { return glob(home, ".config/nrc/recovery-v1/*/*.pending") }
+	locks, blocked, replayed, confirmed := 0, 0, 0, 0
+	var entities []uint64
+	if stage == "race" {
+		for i, cmd := range clients {
+			var result struct{ ID uint64 }
+			if err := cmd.Wait(); err != nil || json.Unmarshal(logs[i].Bytes(), &result) != nil || result.ID == 0 {
+				t.Fatalf("publisher: %v %s", err, logs[i])
+			}
+			entities = append(entities, result.ID)
+		}
+		if entities[0] == entities[1] {
+			t.Fatal("distinct File operations collapsed")
+		}
+	} else {
+		if cut <= 3 {
+			waitRecoveryStop(t, proxy)
+			kill(proxy)
+			if err := clients[0].Wait(); err == nil || !strings.Contains(logs[0].String(), "recovery_failed") {
+				t.Fatalf("lost HTTP response: %v %s", err, logs[0])
+			}
+		} else {
+			waitForCommitBoundary(t, reached, stage)
+			waitRecoveryStop(t, server.cmd)
+			kill(clients[0])
+			gc("requires exclusive storage access")
+			locks++
+			server.killAndWait(t)
+			if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatal("server not killed")
+			}
+			gc("Attachment store is in use")
+			locks++
+			kill(proxy)
+		}
+		paths := journal(home)
+		if len(paths) != 1 {
+			t.Fatal(paths)
+		}
+		data := read(paths[0])
+		var entry struct{ Confirmed, Uploads []json.RawMessage }
+		if len(data) <= 32 || sha256.Sum256(data[32:]) != [32]byte(data[:32]) || json.Unmarshal(data[32:], &entry) != nil || len(entry.Confirmed)+len(entry.Uploads) != 1 {
+			t.Fatal("bad pending journal")
+		}
+		confirmed = len(entry.Confirmed)
+	}
+	active, marked := present(blob, body), present(grant, []byte(operationWorkspace))
+	temps := glob(files, ".upload-*")
+	for _, path := range temps {
+		present(path, body)
+	}
+	if (cut == 1) != (len(temps) == 1) || (cut >= 2) != (active == 1) || (cut >= 3) != (marked == 1) || (cut >= 5) != (confirmed == 1) {
+		t.Fatalf("wrong cut %d: temporary=%d active=%d grant=%d confirmed=%d", cut, len(temps), active, marked, confirmed)
+	}
+	if cut >= 5 {
+		gc("")
+		server = startServerInWorkDirWithEnv(t, dir, nil)
+	}
+	quarantine := glob(files, ".quarantine/batch-*", fileID)
+	for _, path := range quarantine {
+		present(path, body)
+	}
+	remaining := present(blob, body)
+	before := readOperationState(t, db, "1")
+	if cut < 4 || cut == 5 {
+		if before != seed {
+			t.Fatal("unexpected early write")
+		}
+	}
+	if stage != "race" {
+		proxy = launch("")
+		retry := func() *exec.Cmd { return command(home, "recovery", "retry", recoveryID) }
+		if cut >= 5 {
+			if err := os.Remove(source); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if stage == "before" {
+			out, err := retry().CombinedOutput()
+			if err == nil || !bytes.Contains(out, []byte("saved upload missing")) || len(journal(home)) != 1 || readOperationState(t, db, "1") != seed {
+				t.Fatalf("missing source: %v %s", err, out)
+			}
+			blocked++
+			write(source, body)
+		}
+		out, err := retry().CombinedOutput()
+		var result struct {
+			ID        uint64
+			Operation string
+			Details   struct {
+				Replayed *bool
+				ID       string `json:"operation_id"`
+			}
+		}
+		if err != nil || json.Unmarshal(out, &result) != nil || result.ID == 0 || result.Operation != "committed" || result.Details.ID != recoveryID || result.Details.Replayed == nil {
+			t.Fatalf("retry: %v %s", err, out)
+		}
+		if *result.Details.Replayed {
+			replayed++
+		}
+		entities = append(entities, result.ID)
+	}
+	pending := 0
+	for _, cmd := range clients {
+		pending += len(journal(cmd.Dir))
+	}
+	var predicates []string
+	for i, id := range ids {
+		predicates = append(predicates, fmt.Sprintf(`EXISTS(SELECT 1 FROM operation_receipts r JOIN assets a ON r.result=a.id JOIN asset_attachments f ON f.asset_id=a.id WHERE r.operation_id=x'%s' AND r.opcode=%d AND a.id=x'%016x' AND a.asset_type=%d AND f.ordinal=0 AND f.file_id=CAST('%s' AS BLOB) AND f.size=x'%016x' AND EXISTS(SELECT 1 FROM history WHERE entity_kind=2 AND entity_id=a.id))`, id, protocol.C_CreateAsset, entities[i], protocol.AssetTypeFile, fileID, len(body)))
+	}
+	state := readOperationState(t, db, strings.Join(predicates, " AND "))
+	if state.Assets != len(ids) || state.Files != len(ids) || state.History != seed.History+len(ids) || state.Receipts != len(ids) || (cut == 6 && state != before) {
+		t.Fatalf("invalid File effects: %+v", state)
+	}
+	if present(blob, body) != 1 || present(grant, []byte(operationWorkspace)) != 1 || pending != 0 {
+		t.Fatal("incomplete recovery before final GC")
+	}
+	server.killAndWait(t)
+	kill(proxy)
+	gc("")
+	if state != readOperationState(t, db, strings.Join(predicates, " AND ")) {
+		t.Fatal("offline sweep changed File records")
+	}
+	if cut == 1 {
+		// Report residue separately: correcting cleanup must not break replay.
+		left := present(temps[0], body)
+		writeOperationTrace(t, "staging-residue", map[string]int{"files": left, "bytes": left * len(body)})
+	}
+	proxy = launch("")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/files/" + fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 || !bytes.Equal(data, body) || len(glob(files, "att_*")) != 1 {
+		t.Fatalf("download after GC: %v %s", err, resp.Status)
+	}
+	kill(proxy)
+	return []int{cut, len(ids), len(temps), active, marked, confirmed, locks, remaining, len(quarantine), before.Receipts, blocked, len(read(filepath.Join(dir, "posts"))), replayed, state.Receipts, pending, present(blob, body)}
+}

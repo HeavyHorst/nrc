@@ -19,3 +19,7 @@ Kill a File upload after HTTP publication, then kill two successive retries. Can
 ## Combined process death
 
 After losing the initial upload reply, interrupt the first retry before or after its upload checkpoint. On the next retry kill both the CLI and the server on either side of the receipt COMMIT, in both kill orders. Does the reopened database agree with the phase before either final request reaches it? Can two independent journal copies then recover the same File without repeating a confirmed upload or changing an already committed row?
+
+## Publication, collection and restart
+
+Interrupt the real proxy before blob rename, between blob and grant, and after grant but before the HTTP reply. Distinguish temporary files, named blobs and grants. Race two uploads of the same bytes under distinct operation IDs. Check each File independently. Stop the writer before and after SQLite COMMIT, verify both offline GC locks, then kill all three processes and apply GC. Can the CLI recover a quarantined upload? Without the source, it must refuse a missing blob and still replay a committed File. Require a readable blob after the next offline sweep.

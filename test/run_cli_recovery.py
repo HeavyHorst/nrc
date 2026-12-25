@@ -23,6 +23,17 @@ def check(runner, spec, output, report, family):
                      ('Isolation', 'IF other THEN', 'IF FALSE THEN'),
                      ('Available', 's.blob=1 \\/ s.rev#1', 'TRUE'),
                      ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
+    elif family == 'ProxyGC':
+        expected = {(cut, 2 if cut == 4 else 1) for cut in range(1, 7)}
+        fields = 'temp active grant confirmed locks remaining quarantine before blocked posts replay receipts pending blob'
+        invariants = 'Publication Exclusion Offline Live Distinct Restored Replay'
+        mutations = [('Publication', '!.published=@ \\cup {i}, !.blob=1', '!.published=@ \\cup {i}, !.blob=0'),
+                     ('Exclusion', '!.locks=@+1, !.proxy=FALSE', '!.locks=@, !.proxy=FALSE'),
+                     ('Offline', r's.pc=7 /\ ~s.server /\ ~s.proxy', 's.pc=7'),
+                     ('Live', '!.pc=5, !.blob=IF s.receipts={} THEN 0 ELSE @', '!.pc=5, !.blob=0'),
+                     ('Distinct', '!.pc=8, !.blob=', '!.pc=8, !.receipts={1}, !.blob='),
+                     ('Restored', 's.blob=0 /\\ s.blocked=1', 's.blob=0'),
+                     ('Replay', '!.replay=Cardinality(s.receipts)', '!.replay=0')]
     elif family == 'Combined':
         expected = {(cut, order, first) for cut in (4, 5) for order in (0, 1) for first in (1, 2)}
         fields = 'saved1 posts1 saved2 reopened posts2 busy posts fresh replay pending receipt'

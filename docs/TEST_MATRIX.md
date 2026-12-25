@@ -126,6 +126,12 @@ interruptions), `Retries.json` (16 repeated crashes and competing retries) and
 It also rebuilds a CLI without workspace isolation. The proxy
 suite separately exercises authenticated HTTP upgrades.
 
+Run `python3 -B test/run_proxy_gc.py --output /tmp/nrc-proxy-gc` on Linux with a
+new directory for [publication and offline GC](../test/model_check/cli_recovery/analysis-report.md#proxy-publication-and-offline-gc).
+It builds the proxy test binary in a disposable tree and runs the CLI, NRC and
+`attachment-gc --apply` against temporary storage. `ProxyGC.json` covers three
+publication cuts, two simultaneous publishers and two SQLite commit cuts.
+
 For [unversioned browser and CLI writes](../test/model_check/multi_client/analysis-report.md#unversioned-writes),
 run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`
 with Node 24, Playwright Chromium and a new output directory. Compare
