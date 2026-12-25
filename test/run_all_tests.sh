@@ -16,6 +16,7 @@ run() {
 
 # Check inventory and runners before building.
 run python3 -B test/run_browser_tests.py --check
+run python3 -B test/run_specular.py check
 run env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_*.py'
 
 # Main package in both production and deterministic-simulation configurations.

@@ -78,6 +78,7 @@ Missing == ~(i = Len(Log) /\ Match)
     if [(r['action'], r['cut']) for r in rows] != [(a, c) for a in (2, 1) for c in range(4)]:
         raise ValueError('missing graph schedule')
     logs = list(map(observations, rows))
+    report['histories'] = len(logs)
     report['replay'] = replay('graph', logs)
     report['negative'] = {}
     for name, case, step, col, bad in [('root', 0, 1, 3, 2), ('comment', 0, 2, 4, 1), ('edge', 0, 3, 6, 1),

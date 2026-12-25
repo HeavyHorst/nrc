@@ -138,6 +138,7 @@ Missing == ~(i=Len(Log) /\ Match)
         (output / (name + '.tla')).write_text(trace.read_text())
         return bfs(runner, trace, 'INIT Start\nNEXT Step\nINVARIANT Missing\n', output, name, None if reject else 'Missing')
 
+    report['histories'] = len(rows)
     report['projections'] = len(logs)
     report['replay'] = replay('cascade', logs)
     report['negative'] = {}

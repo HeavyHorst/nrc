@@ -1,0 +1,3 @@
+# Example user crontab. Set PATH for the test toolchain and refresh the dedicated checkout separately.
+0 1 * * 1-6 cd /srv/nrc && umask 077 && python3 -B test/run_specular.py nightly --reports "$HOME/nrc-specular"
+0 1 * * 0 cd /srv/nrc && umask 077 && python3 -B test/run_specular.py weekly --reports "$HOME/nrc-specular"

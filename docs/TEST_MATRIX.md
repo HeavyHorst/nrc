@@ -4,17 +4,24 @@ NRC separates fast correctness checks, deterministic simulation, real-process be
 
 ## Revalidate the bounded models
 
-Run from the repository root on Linux. Use an output directory outside the checkout so later snapshots cannot pick up earlier reports. This loop stops on the first failure and keeps root builds sequential.
+Run from the repository root on Linux with Python 3.11+, the normal test tools, Java, and a kernel that permits io_uring. Use a persistent report directory outside the checkout. Keep it private: the source patches include uncommitted and untracked files. The runner locks that directory and runs campaigns serially. Use one directory per checkout and avoid other root builds during a run.
 
 ```bash
-set -e
-out=$(mktemp -d)
-python3 -B test/run_model_check.py --mutations --output "$out/simulation"
-for model in sqlite_executor group_commit concurrent_groups admission fairness stream_return \
-             wakeup rearm budget event_loop starvation duplex recovery close_reuse; do
-    python3 -B test/run_executor_model.py --model "$model" --output "$out/$model"
-done
+out="$HOME/nrc-specular"
+base=$(git merge-base HEAD origin/main)
+python3 -B test/run_specular.py changed --base "$base" --plan
+python3 -B test/run_specular.py changed --base "$base" --reports "$out"
+python3 -B test/run_specular.py nightly --reports "$out"
+python3 -B test/run_specular.py weekly --reports "$out"
 ```
+
+For a branch check, use the merge base above. For a push, pass the pre-push commit instead. `changed` compares the working tree, including deletions and untracked source. Shared or unknown code selects every campaign. Documentation alone outside the model directories skips the run. `check` in the regular matrix checks TLA+ paths and runner presence without invoking TLC.
+
+`nightly` runs all bounded campaigns with their built-in controls, including process crashes. `weekly` also rebuilds simulation mutants and repeats the SQLite executor, crash and monitoring campaigns with fresh processes at the same bounds. `--only lifecycle` selects a focused run that cannot replace a full baseline. The [example crontab](../test/specular.crontab.example) does not install a schedule or update the checkout.
+
+Each timestamped `report.md` and `summary.json` records the source tree, selection, previous clean passes and child results. A missing report, nonzero exit or different source fails the suite. A dash means the runner did not supply the measurement. State counts sum distinct states per exhausted search and can overlap. Mutation counts cover recorded controls on passing runs. Check the child logs for failures. Overlap pools cross-thread pairs across baseline calls. Simulation has no measured thread overlap.
+
+The instrumentation review flags changed SQL writes, protocol names, queues, state transitions and unmapped paths. Compare those changes against the named campaigns' probes even when the run passes. The scan is heuristic and cannot prove that probes cover every write. Nightly and weekly runs compare with the last successful clean full run on the current history, or HEAD if none exists. Set `--base` to the last manually reviewed commit to keep earlier changes visible until review.
 
 The Linux runner searches for a complete order of the recorded intervals, then replays the witness with `TraceMatched`. During replay, `Audit.tla` changes each listed observation separately and checks that `Matches` rejects the change at that step. Search runs without those extra assertions. The selected replay must also reach the hunt trigger. Only accepted baseline traces contribute to `trace-coverage.md`.
 

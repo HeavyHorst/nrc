@@ -18,7 +18,7 @@ def pinned_hegel(root, source):
                                    cwd=source, env=env, text=True).strip()
 
 
-def snapshot(root, work, output):
+def snapshot_index(root, scratch):
     env = os.environ.copy()
 
     def git(*args):
@@ -29,18 +29,21 @@ def snapshot(root, work, output):
     # from the real index so previously added, now ignored files stay tracked.
     index = git('rev-parse', '--path-format=absolute', '--git-path', 'index')
     objects = git('rev-parse', '--path-format=absolute', '--git-path', 'objects')
-    scratch = work.parent
     shutil.copy2(index, scratch / 'index')
     (scratch / 'objects').mkdir()
     env.update(GIT_INDEX_FILE=str(scratch / 'index'), GIT_OBJECT_DIRECTORY=str(scratch / 'objects'),
                GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
     git('add', '-A', '--', '.')
-    tree = git('write-tree')
+    return commit, git('write-tree'), env
+
+
+def snapshot(root, work, output):
+    commit, tree, env = snapshot_index(root, work.parent)
     with (output / 'source.patch').open('wb') as patch:
         subprocess.run(['git', 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
                         '--no-color', '--src-prefix=a/', '--dst-prefix=b/',
                         '--no-renames', commit, tree], cwd=root, env=env, stdout=patch, check=True)
-    git('checkout-index', '--all', f'--prefix={work}/')
+    subprocess.run(['git', 'checkout-index', '--all', f'--prefix={work}/'], cwd=root, env=env, check=True)
     return commit, tree
 
 
