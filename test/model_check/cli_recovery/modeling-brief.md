@@ -23,3 +23,7 @@ After losing the initial upload reply, interrupt the first retry before or after
 ## Publication, collection and restart
 
 Interrupt the real proxy before blob rename, between blob and grant, and after grant but before the HTTP reply. Distinguish temporary files, named blobs and grants. Race two uploads of the same bytes under distinct operation IDs. Check each File independently. Stop the writer before and after SQLite COMMIT, verify both offline GC locks, then kill all three processes and apply GC. Can the CLI recover a quarantined upload? Without the source, it must refuse a missing blob and still replay a committed File. Require a readable blob after the next offline sweep.
+
+## Staging residue
+
+Kill the proxy before renaming a blob or its workspace grant. After recovery, can an interrupted offline sweep resume without overwriting a quarantined file? Check dry run, interruption after rename, a repeated sweep inside retention, expiry and another sweep. Keep the published blob and grant readable and leave unrelated files untouched.

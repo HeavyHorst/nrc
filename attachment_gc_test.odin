@@ -112,6 +112,89 @@ attachment_gc_test_batch_path :: proc(dir: string, now: i64) -> string {
 }
 
 @(test)
+test_attachment_gc_staging_retention :: proc(t: ^testing.T) {
+	dir := attachment_gc_test_directory("staging")
+	_ = os.remove_all(dir)
+	testing.expect(t, os.make_directory(dir) == nil)
+	defer os.remove_all(dir)
+	live := make(map[string]struct{})
+	defer delete(live)
+	options := Attachment_GC_Options {
+		attachments_dir = dir,
+		retention_days  = 1,
+	}
+	now := i64(1_800_000_000_000_000_000)
+	access := storage_layout_path(dir, ".workspace-access"); defer delete(access)
+	group := storage_layout_path(access, ATTACHMENT_GC_TEST_TASK_ID); defer delete(group)
+	testing.expect(t, os.make_directory(access) == nil && os.make_directory(group) == nil)
+	testing.expect(t, attachment_gc_test_write(dir, ".upload-4294967295", "ab"))
+	testing.expect(t, attachment_gc_test_write(group, ".upload-4294967295", "ab"))
+	controls := []string{".upload-", ".upload-01", ".upload-4294967296", ".upload-1x", ".upload-1_2", ".upload-+2"}
+	for name in controls do testing.expect(t, attachment_gc_test_write(dir, name, "keep"))
+	link := storage_layout_path(dir, ".upload-1"); defer delete(link)
+	target := storage_layout_path(dir, controls[0]); defer delete(target)
+	testing.expect(t, os.symlink(target, link) == nil)
+	other := storage_layout_path(dir, "other"); defer delete(other)
+	alias := storage_layout_path(access, ATTACHMENT_GC_TEST_ASSET_ID); defer delete(alias)
+	testing.expect(t, os.make_directory(other) == nil && os.symlink(other, alias) == nil)
+	testing.expect(t, attachment_gc_test_write(other, ".upload-2", "keep"))
+	quarantine := storage_layout_path(dir, ATTACHMENT_GC_STAGING_NAME); defer delete(quarantine)
+	dry, ok := attachment_gc_sweep(options, live, now, dir)
+	testing.expect(t, ok && dry.staged_files == 2 && dry.staged_bytes == 4 && !os.exists(quarantine))
+	options.apply = true
+	first, applied := attachment_gc_sweep(options, live, now, dir)
+	testing.expect(t, applied && first.staged_files == 2 && first.expired_staged == 0)
+	testing.expect(t, attachment_gc_test_write(quarantine, "1800000000000000000-blob.upload-01", "unrelated"))
+	testing.expect(t, attachment_gc_test_write(dir, ".upload-4294967295", "new"))
+	_, collision := attachment_gc_sweep(options, live, now, dir)
+	testing.expect(t, !collision, "never replace an existing quarantine entry")
+	day := i64(24 * time.Hour)
+	retry, retried := attachment_gc_sweep(options, live, now + day - 1, dir)
+	testing.expect(t, retried && retry.staged_files == 1 && retry.staged_bytes == 3 && retry.expired_staged == 0)
+	check := proc(t: ^testing.T, path, want: string) {
+		data, err := os.read_entire_file(path, context.allocator)
+		defer delete(data)
+		testing.expect(t, err == nil && string(data) == want, path)
+	}
+	blob := fmt.aprintf("%s/%d-blob.upload-4294967295", quarantine, now); defer delete(blob)
+	grant := fmt.aprintf("%s/%d-%s.upload-4294967295", quarantine, now, ATTACHMENT_GC_TEST_TASK_ID); defer delete(grant)
+	newer := fmt.aprintf("%s/%d-blob.upload-4294967295", quarantine, now + day - 1); defer delete(newer)
+	options.apply = false
+	preview, inspected := attachment_gc_sweep(options, live, now + day, dir)
+	testing.expect(t, inspected && preview.expired_staged == 2)
+	check(t, blob, "ab")
+	check(t, grant, "ab")
+	check(t, newer, "new")
+	options.apply = true
+	expired, purged := attachment_gc_sweep(options, live, now + day, dir)
+	testing.expect(t, purged && expired.expired_staged == 2 && expired.staged_files == 0)
+	testing.expect(t, !os.exists(blob) && !os.exists(grant))
+	check(t, newer, "new")
+	again, repeated := attachment_gc_sweep(options, live, now + day, dir)
+	testing.expect(t, repeated && again.expired_staged == 0 && again.staged_files == 0)
+	options.retention_days = 0
+	testing.expect(t, attachment_gc_test_write(dir, ".upload-0", "blob"))
+	testing.expect(t, attachment_gc_test_write(group, ".upload-0", "grant"))
+	zero, staged := attachment_gc_sweep(options, live, now + day, dir)
+	testing.expect(t, staged && zero.expired_staged == 1 && !os.exists(newer))
+	fresh := fmt.aprintf("%s/%d-blob.upload-0", quarantine, now + day); defer delete(fresh)
+	marker := fmt.aprintf("%s/%d-%s.upload-0", quarantine, now + day, ATTACHMENT_GC_TEST_TASK_ID); defer delete(marker)
+	check(t, fresh, "blob")
+	check(t, marker, "grant")
+	last, cleaned := attachment_gc_sweep(options, live, now + day, dir)
+	testing.expect(t, cleaned && last.expired_staged == 2 && !os.exists(fresh) && !os.exists(marker))
+	check(t, link, "keep")
+	untouched := storage_layout_path(alias, ".upload-2"); defer delete(untouched)
+	check(t, untouched, "keep")
+	for name in controls {
+		path := storage_layout_path(dir, name); defer delete(path)
+		testing.expect(t, os.exists(path))
+	}
+	unknown := storage_layout_path(quarantine, "1800000000000000000-blob.upload-01"); defer delete(unknown)
+	testing.expect(t, os.exists(unknown) && os.exists(link))
+}
+
+@(test)
 test_attachment_gc_file_id_validation_is_exact :: proc(t: ^testing.T) {
 	testing.expect(t, attachment_file_id_is_valid(ATTACHMENT_GC_TEST_TASK_ID))
 	testing.expect(t, !attachment_file_id_is_valid("att_0000000000000000000000000000000"))

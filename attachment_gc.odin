@@ -26,6 +26,7 @@ foreign attachment_gc_libc {
 ATTACHMENT_GC_COMMAND :: "attachment-gc"
 ATTACHMENT_GC_DEFAULT_DIRECTORY :: "/data/files"
 ATTACHMENT_GC_QUARANTINE_NAME :: ".quarantine"
+ATTACHMENT_GC_STAGING_NAME :: ".upload-quarantine"
 ATTACHMENT_GC_MANIFEST_NAME :: "manifest.v1"
 ATTACHMENT_GC_COMPLETE_NAME :: "complete"
 ATTACHMENT_GC_BATCH_PREFIX :: "batch-"
@@ -49,6 +50,9 @@ Attachment_GC_Stats :: struct {
 	active_bytes:    i64,
 	orphan_files:    int,
 	orphan_bytes:    i64,
+	staged_files:    int,
+	staged_bytes:    i64,
+	expired_staged:  int,
 	restored_files:  int,
 	purged_batches:  int,
 	purged_files:    int,
@@ -229,17 +233,108 @@ attachment_gc_batch_timestamp :: proc(name: string) -> (i64, bool) {
 	return value, ok && value > 0
 }
 
+// os.CreateTemp(dir, ".upload-*") uses a canonical decimal uint32 suffix.
+attachment_gc_is_upload :: proc(name: string) -> bool {
+	prefix :: ".upload-"
+	if !strings.has_prefix(name, prefix) do return false
+	digits := name[len(prefix):]
+	if len(digits) == 0 || len(digits) > 10 || len(digits) > 1 && digits[0] == '0' do return false
+	for c in digits do if c < '0' || c > '9' do return false
+	n, ok := strconv.parse_i64(digits, 10)
+	return ok && n <= i64(max(u32))
+}
+
+// Staging files never participate in blob restoration. Each atomic move
+// carries its own retention start and source scope, even across a GC crash.
+attachment_gc_expire_uploads :: proc(dir: string, now_ns, retention_ns: i64, apply: bool, stats: ^Attachment_GC_Stats) -> bool {
+	if !os.exists(dir) do return true
+	if !storage_layout_is_real_directory(dir) do return false
+	entries, err := os.read_all_directory_by_path(dir, context.allocator)
+	if err != nil do return false
+	defer os.file_info_slice_delete(entries, context.allocator)
+	for entry in entries {
+		name := entry.name
+		if entry.type != .Regular || len(name) <= 20 || name[19] != '-' do continue
+		valid := true
+		for c in name[:19] do if c < '0' || c > '9' {valid = false; break}
+		if !valid do continue
+		started, parsed := strconv.parse_i64(name[:19], 10)
+		if !parsed || started <= 0 || started > now_ns || now_ns - started < retention_ns do continue
+		rest := name[20:]
+		dot := strings.index_byte(rest, '.')
+		if dot < 0 || (rest[:dot] != "blob" && !attachment_file_id_is_valid(rest[:dot])) || !attachment_gc_is_upload(rest[dot:]) do continue
+		stats.expired_staged += 1
+		if apply {
+			path := storage_layout_path(dir, name)
+			defer delete(path)
+			if os.remove(path) != nil do return false
+		}
+	}
+	return !apply || attachment_gc_sync_directory(dir)
+}
+
+attachment_gc_stage_uploads :: proc(
+	dir, scope, quarantine: string,
+	entries: []os.File_Info,
+	now_ns: i64,
+	options: Attachment_GC_Options,
+	stats: ^Attachment_GC_Stats,
+) -> bool {
+	moved := false
+	for entry in entries {
+		if entry.type != .Regular || !attachment_gc_is_upload(entry.name) do continue
+		stats.staged_files += 1
+		stats.staged_bytes += entry.size
+		if !options.apply do continue
+		if !os.exists(quarantine) {
+			if os.make_directory(quarantine, os.perm(0o700)) != nil || !attachment_gc_sync_directory(options.attachments_dir) do return false
+		}
+		if !storage_layout_is_real_directory(quarantine) do return false
+		source := fmt.caprintf("%s/%s", dir, entry.name)
+		defer delete(source)
+		dest := fmt.caprintf("%s/%019d-%s%s", quarantine, now_ns, scope, entry.name)
+		defer delete(dest)
+		if linux.renameat2(linux.AT_FDCWD, source, linux.AT_FDCWD, dest, {.NOREPLACE}) != .NONE do return false
+		moved = true
+	}
+	return !moved || attachment_gc_sync_directory(quarantine) && attachment_gc_sync_directory(dir)
+}
+
 attachment_gc_scan_active :: proc(
-	attachments_dir: string,
+	options: Attachment_GC_Options,
+	now_ns, retention_ns: i64,
 	live: map[string]struct{},
 	candidates: ^[dynamic]Attachment_GC_Candidate,
 	stats: ^Attachment_GC_Stats,
 ) -> bool {
+	attachments_dir := options.attachments_dir
 	entries, read_err := os.read_all_directory_by_path(attachments_dir, context.allocator)
 	if read_err != nil do return false
 	defer os.file_info_slice_delete(entries, context.allocator)
+	staging := storage_layout_path(attachments_dir, ATTACHMENT_GC_STAGING_NAME)
+	defer delete(staging)
+	if !attachment_gc_expire_uploads(staging, now_ns, retention_ns, options.apply, stats) do return false
+	if !attachment_gc_stage_uploads(attachments_dir, "blob", staging, entries, now_ns, options, stats) do return false
 	for entry in entries {
-		if entry.name == ATTACHMENT_GC_QUARANTINE_NAME do continue
+		if entry.name == ATTACHMENT_GC_QUARANTINE_NAME || entry.name == ATTACHMENT_GC_STAGING_NAME do continue
+		if entry.type == .Regular && attachment_gc_is_upload(entry.name) do continue
+		if entry.name == ".workspace-access" && entry.type == .Directory {
+			access := storage_layout_path(attachments_dir, entry.name)
+			defer delete(access)
+			groups, err := os.read_all_directory_by_path(access, context.allocator)
+			if err != nil do return false
+			defer os.file_info_slice_delete(groups, context.allocator)
+			for group in groups {
+				if group.type != .Directory || !attachment_file_id_is_valid(group.name) do continue
+				dir := storage_layout_path(access, group.name)
+				defer delete(dir)
+				grants, grant_err := os.read_all_directory_by_path(dir, context.allocator)
+				if grant_err != nil do return false
+				defer os.file_info_slice_delete(grants, context.allocator)
+				if !attachment_gc_stage_uploads(dir, group.name, staging, grants, now_ns, options, stats) do return false
+			}
+			continue
+		}
 		if entry.type != .Regular || !attachment_file_id_is_valid(entry.name) {
 			stats.skipped_entries += 1
 			continue
@@ -569,7 +664,7 @@ attachment_gc_sweep :: proc(
 
 	candidates := make([dynamic]Attachment_GC_Candidate)
 	defer attachment_gc_destroy_candidates(&candidates)
-	if !attachment_gc_scan_active(options.attachments_dir, live, &candidates, &stats) do return stats, false
+	if !attachment_gc_scan_active(options, now_ns, retention_ns, live, &candidates, &stats) do return stats, false
 	if options.apply && !attachment_gc_quarantine(options.attachments_dir, quarantine_dir, candidates[:], now_ns) do return stats, false
 	return stats, true
 }
@@ -645,6 +740,7 @@ run_attachment_gc :: proc(options: Attachment_GC_Options) -> bool {
 		stats.skipped_entries,
 		stats.unsafe_batches,
 	)
-	if !options.apply && (stats.orphan_files > 0 || stats.purged_batches > 0) do fmt.println("No files changed; rerun with --apply after reviewing the dry-run counts.")
+	fmt.printf("upload staging: quarantine=%d (%d bytes) expire=%d\n", stats.staged_files, stats.staged_bytes, stats.expired_staged)
+	if !options.apply && (stats.orphan_files > 0 || stats.purged_batches > 0 || stats.staged_files > 0 || stats.expired_staged > 0) do fmt.println("No files changed; rerun with --apply after reviewing the dry-run counts.")
 	return true
 }

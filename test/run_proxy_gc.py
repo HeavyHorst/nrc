@@ -1,6 +1,5 @@
 """Build the proxy with publication barriers only in a frozen campaign tree."""
 import argparse
-import json
 import os
 import shutil
 import subprocess
@@ -13,6 +12,12 @@ from run_mutation_audit import mutate
 
 
 def instrument(work):
+    gc = work / 'attachment_gc.odin'
+    gc.write_text(mutate(gc.read_text(), dict(name='after staging rename', old='moved = true', new='''
+        if os.get_env_alloc("NRC_STOP_STAGING", context.allocator) == "1" {
+            for { _ = linux.kill(linux.getpid(), .SIGSTOP) }
+        }
+        moved = true''')))
     proxy = work / 'services/auth/tailscale-proxy'
     source = proxy / 'main.go'
     text = source.read_text()
@@ -21,7 +26,7 @@ def instrument(work):
                           ('grant', '// Log upload')]:
         hook = f'publicationBarrier("{stage}")'
         if stage == 'temp':
-            hook = 'if filepath.Dir(path) == fileStoragePath { ' + hook + ' }'
+            hook = 'if filepath.Dir(path) == fileStoragePath { ' + hook + ' } else { publicationBarrier("grant-temp") }'
         text = mutate(text, dict(name=stage, old=anchor, new=hook+'\n\t'+anchor))
     source.write_text(text)
     shutil.copyfile(work/'test/model_check/cli_recovery/proxy_test.go.in', proxy/'publication_test.go')
@@ -39,6 +44,7 @@ if __name__ == '__main__':
         subprocess.run(['go', 'test', '-race', '-count=1', '-run', '^TestProxyGC$', '-v', '.'],
                        cwd=work/'test/e2e', check=True, env=dict(os.environ,
                        NRC_OPERATION_TRACE_DIR=str(output), NRC_PUBLICATION_PROXY=str(binary)))
-        report['staging_residue'] = json.loads((output/'staging-residue.json').read_text())
+        report['staging'] = {}
+        check(runner, work/'test/model_check/cli_recovery/spec', output, report['staging'], 'Staging')
         check(runner, work/'test/model_check/cli_recovery/spec', output, report, 'ProxyGC')
         report['status'] = 'passed'

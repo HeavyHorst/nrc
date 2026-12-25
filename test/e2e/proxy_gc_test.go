@@ -33,16 +33,27 @@ func TestProxyGC(t *testing.T) {
 		t.Fatalf("build CLI: %v %s", err, out)
 	}
 	lib := buildCommitFault(t)
-	var rows [][]int
-	for index, stage := range []string{"temp", "blob", "grant", "race", "before", "after"} {
+	var rows, staging [][]int
+	for index, stage := range []string{"temp", "blob", "grant", "race", "before", "after", "grant-temp"} {
 		t.Run(stage, func(t *testing.T) {
-			rows = append(rows, publicationHistory(t, cli, lib, stage, index+1))
+			cut := index + 1
+			if stage == "grant-temp" {
+				cut = 2
+			} // Blob published, grant not yet visible.
+			row, sweep := publicationHistory(t, cli, lib, stage, cut)
+			if stage != "grant-temp" {
+				rows = append(rows, row)
+			}
+			if sweep != nil {
+				staging = append(staging, sweep)
+			}
 		})
 	}
 	writeOperationTrace(t, "ProxyGC", rows)
+	writeOperationTrace(t, "Staging", staging)
 }
 
-func publicationHistory(t *testing.T, cli, lib, stage string, cut int) []int {
+func publicationHistory(t *testing.T, cli, lib, stage string, cut int) ([]int, []int) {
 	dir := t.TempDir()
 	files, source, db := filepath.Join(dir, "files"), filepath.Join(dir, "fixture.bin"), operationDB(dir)
 	if err := os.Mkdir(files, 0700); err != nil {
@@ -144,9 +155,13 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) []int {
 		}
 	}
 	proxy := launch(stage)
-	gc := func(refusal string) {
-		cmd := exec.Command(buildServerBinaryOnce(t), "attachment-gc", "--apply", "--attachments-dir", files)
+	collector := func(args ...string) *exec.Cmd {
+		cmd := exec.Command(buildServerBinaryOnce(t), append([]string{"attachment-gc", "--attachments-dir", files}, args...)...)
 		cmd.Dir = dir
+		return cmd
+	}
+	gc := func(refusal string, args ...string) {
+		cmd := collector(append([]string{"--apply"}, args...)...)
 		out, err := cmd.CombinedOutput()
 		if (err != nil) != (refusal != "") || !strings.Contains(string(out), refusal) || (refusal == "" && !bytes.Contains(out, []byte("attachment-gc APPLY:"))) {
 			t.Fatalf("GC expected %q: %v %s", refusal, err, out)
@@ -224,6 +239,10 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) []int {
 	}
 	active, marked := present(blob, body), present(grant, []byte(operationWorkspace))
 	temps := glob(files, ".upload-*")
+	markers := glob(filepath.Dir(grant), ".upload-*")
+	if (stage == "grant-temp" && len(markers) != 1) || (stage != "grant-temp" && len(markers) != 0) {
+		t.Fatal(markers)
+	}
 	for _, path := range temps {
 		present(path, body)
 	}
@@ -295,14 +314,70 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) []int {
 	}
 	server.killAndWait(t)
 	kill(proxy)
-	gc("")
+	var sweep []int
+	if stage == "temp" || stage == "grant-temp" {
+		paths, payload, scope := temps, body, "blob"
+		if stage == "grant-temp" {
+			paths, payload, scope = markers, []byte(operationWorkspace), fileID
+		}
+		path := paths[0]
+		control := filepath.Join(filepath.Dir(path), ".upload-keep")
+		write(control, []byte("keep"))
+		// Leave work for the restarted collector, regardless of directory order.
+		other := filepath.Join(filepath.Dir(path), ".upload-0")
+		if other == path {
+			other = filepath.Join(filepath.Dir(path), ".upload-1")
+		}
+		partial := []byte("partial")
+		write(other, partial)
+		sources := func() int { return present(path, payload) + 2*present(other, partial) }
+		sweep = []int{cut, active, sources()}
+		var first string
+		observe := func() {
+			copies := glob(files, ".upload-quarantine", "*")
+			mask := 0
+			for _, copy := range copies {
+				switch {
+				case strings.HasSuffix(copy, "-"+scope+filepath.Base(path)) && present(copy, payload) == 1 && mask&1 == 0:
+					mask |= 1
+				case strings.HasSuffix(copy, "-"+scope+filepath.Base(other)) && present(copy, partial) == 1 && mask&2 == 0:
+					mask |= 2
+				default:
+					t.Fatal(copy)
+				}
+			}
+			if len(copies) == 1 && first == "" {
+				first = copies[0]
+			}
+			if len(copies) == 2 && copies[0] != first && copies[1] != first {
+				t.Fatal("retry reset retention")
+			}
+			if present(blob, body) != 1 || present(grant, []byte(operationWorkspace)) != 1 || present(control, []byte("keep")) != 1 {
+				t.Fatal("sweep changed published or unrelated data")
+			}
+			sweep = append(sweep, sources(), mask)
+		}
+		if out, err := collector().CombinedOutput(); err != nil || !bytes.Contains(out, []byte("upload staging: quarantine=2 ")) {
+			t.Fatalf("dry run: %v %s", err, out)
+		}
+		observe()
+		cmd := collector("--apply")
+		cmd.Env = append(os.Environ(), "NRC_STOP_STAGING=1")
+		start(cmd)
+		waitRecoveryStop(t, cmd)
+		kill(cmd)
+		observe()
+		gc("")
+		observe()
+		for range 2 {
+			gc("", "--retention-days", "0")
+			observe()
+		}
+	} else {
+		gc("")
+	}
 	if state != readOperationState(t, db, strings.Join(predicates, " AND ")) {
 		t.Fatal("offline sweep changed File records")
-	}
-	if cut == 1 {
-		// Report residue separately: correcting cleanup must not break replay.
-		left := present(temps[0], body)
-		writeOperationTrace(t, "staging-residue", map[string]int{"files": left, "bytes": left * len(body)})
 	}
 	proxy = launch("")
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/files/" + fileID)
@@ -315,5 +390,5 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int) []int {
 		t.Fatalf("download after GC: %v %s", err, resp.Status)
 	}
 	kill(proxy)
-	return []int{cut, len(ids), len(temps), active, marked, confirmed, locks, remaining, len(quarantine), before.Receipts, blocked, len(read(filepath.Join(dir, "posts"))), replayed, state.Receipts, pending, present(blob, body)}
+	return []int{cut, len(ids), len(temps), active, marked, confirmed, locks, remaining, len(quarantine), before.Receipts, blocked, len(read(filepath.Join(dir, "posts"))), replayed, state.Receipts, pending, present(blob, body)}, sweep
 }

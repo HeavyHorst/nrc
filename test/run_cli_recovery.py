@@ -23,6 +23,15 @@ def check(runner, spec, output, report, family):
                      ('Isolation', 'IF other THEN', 'IF FALSE THEN'),
                      ('Available', 's.blob=1 \\/ s.rev#1', 'TRUE'),
                      ('Uploads', 'IF s.checkpoint=1', 'IF FALSE')]
+    elif family == 'Staging':
+        expected = {(1, 0), (2, 1)}
+        fields = 'initial dry dryQ stopped stoppedQ retry retryQ expired expiredQ repeat repeatQ'
+        invariants = 'Preview Atomic Retained Purged Stable'
+        mutations = [('Preview', 'PreviewStep == Record(2,s.src,s.q)', 'PreviewStep == Record(2,0,s.q)'),
+                     ('Atomic', 'Record(3,s.src-f,f)', 'Record(3,s.src,f)'),
+                     ('Retained', 'Record(5,0,s.src+IF s.eligible THEN 0 ELSE s.q)', 'Record(5,0,s.src)'),
+                     ('Purged', 'Record(7,s.src,IF s.eligible THEN 0 ELSE s.q)', 'Record(7,s.src,s.q)'),
+                     ('Stable', 'Record(8,s.src,s.q)', 'Record(8,1,s.q)')]
     elif family == 'ProxyGC':
         expected = {(cut, 2 if cut == 4 else 1) for cut in range(1, 7)}
         fields = 'temp active grant confirmed locks remaining quarantine before blocked posts replay receipts pending blob'

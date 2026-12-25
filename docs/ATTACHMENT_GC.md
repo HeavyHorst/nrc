@@ -58,6 +58,20 @@ It may create the database's standard lock file if that file is missing.
 Quarantine lives at `/data/files/.quarantine`. Incomplete or structurally unexpected batches are
 never purged automatically.
 
+## Interrupted uploads
+
+The proxy reserves `.upload-` followed by a decimal uint32 without leading zeros
+in the attachment root and in `.workspace-access/att_<32 lowercase hex>/`.
+Do not store other files under these names. The `upload staging` line reports
+regular files that GC would quarantine, their total size and the number due to expire.
+
+With `--apply`, GC moves these files into `.upload-quarantine` without replacing
+existing entries. Each name records the sweep time, source scope and original name.
+After an interruption, run the same command again. Files already moved keep their
+original retention start. A later applied sweep frees the space once the same
+retention period has elapsed, even with zero days set. GC never restores an
+unfinished upload as a published blob or workspace grant.
+
 ## Backup consistency
 
 Purging attachments can make an older database-only backup incomplete. Back up the task-data and
