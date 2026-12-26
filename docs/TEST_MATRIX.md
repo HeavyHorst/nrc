@@ -161,6 +161,11 @@ run `python3 -B test/run_unversioned_model.py --output /tmp/nrc-unversioned`
 with Node 24, Playwright Chromium and a new output directory. Compare
 `baseline.json` with `color.json` and `priority.json` from disposable builds.
 
+For [cross-worker task recovery](../test/model_check/system/modeling-brief.md), run
+`python3 -B test/run_specular.py weekly --only system --reports "$HOME/nrc-specular"`
+on Linux with io_uring, Odin, Go, Python with SQLite and the Specular Lite prerequisites.
+The runner builds two disposable servers in sequence. Run it separately from other root builds.
+
 For [retained rooms and DMs](../test/model_check/retained/modeling-brief.md), run
 `python3 -B test/run_retained_model.py --output /tmp/nrc-retained` on Linux with
 io_uring, Odin, Go and the Specular Lite prerequisites. Choose a new directory.

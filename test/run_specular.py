@@ -22,7 +22,7 @@ CLIENT = {'multi_client', 'graph', 'cascade', 'repeat', 'boundary', 'optimistic'
           'guarded', 'envelope', 'unversioned'}
 STORAGE = {'browser_storage', 'proxy_gc', 'cli_recovery', 'backup'}
 WEB = {'browser_recovery', 'browser_storage', 'multi_tab'} | CLIENT
-APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained'}
+APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system'}
 ALL = SIM | LINUX | APP
 
 # A directory can serve multiple campaigns. Keep the inventory independent of
@@ -34,6 +34,7 @@ MODULES = {
     'cli_recovery': 'Assets Combined DurableUpload GCCrashes MultiFile ProxyGC Records Recovery Retries Staging StorageRetry Tickets',
     'multi_client': 'Boundary Cascade Clients Envelope Graph Guarded Mutations Optimistic Repeat Unversioned',
     'monitoring': 'Monitor MonitorCommit MonitorLease MonitorOverflow MonitorRace', 'retained': 'Retained',
+    'system': 'System',
     **{name: 'MC Match base' for name in LINUX},
     'sqlite_executor': 'MC Match Trace base', 'sqlite_transactions': 'MC Match Trace base',
     'close_reuse': 'MC Match', 'event_loop': 'MC Match', 'starvation': 'MC Match Scheduler',
@@ -291,6 +292,22 @@ def validate(name, child, weekly):
                 raise ValueError('incomplete monitoring evidence')
         if name == 'asset_recovery':
             exhausted(block['mixed'])
+        if name == 'system':
+            controls = {'early', 'suffix', 'stale'}
+            controls.update(f'{kind}{i}' for kind in ('foreign', 'missing') for i in range(1, 5))
+            controls.update(f'recovery{i}_{shard}' for i in (3, 4) for shard in (40, 21))
+            controls.update({'duplicate3', 'duplicate4'})
+            mutants = dict(misroute='Routing', lost='Recovery', phantom='Recovery', duplicateWrite='Durable',
+                           rebroadcast='Delivery', disconnected='Delivery', excluded='Replacement')
+            if (set(block['replays']) != {f'system{i}' for i in range(1, 5)} or len(witnesses) != 4
+                    or any(r.get('invariant') != 'Missing' for r in witnesses)
+                    or set(block['negative']) != controls
+                    or {k: m.get('invariant') for k, m in block['mutants'].items()} != mutants
+                    or not all(m.get('witness_steps', 0) > 0 for m in block['mutants'].values())):
+                raise ValueError('incomplete system evidence')
+            exhausted(block['implementation_mutants']['suppressed'])
+            for result in block['negative'].values():
+                exhausted(result)
 
 
 def run(root, reports, profile, base, only):
