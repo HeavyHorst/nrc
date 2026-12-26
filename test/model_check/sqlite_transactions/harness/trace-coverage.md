@@ -20,6 +20,13 @@ cross-lane call pairs in the batch. Flip the competing writer's visibility in
 read 4's second observation to force rejection. Flip both observations on the
 same clocks to require the opposite order. Neither edit counts as a real run.
 
+Apply these checks separately to the free and synchronized four-job runs.
+`within_round_ratio` counts positive-duration overlaps across all 1,024
+pairs. `focused_ratio` counts only writer 3 against reader 4 in 256 rounds.
+The synchronized run must reach 20% on that pair and show both outcomes
+among overlaps. Keep the free run and the full-trace ratios in the report
+even when the synchronized run meets its target.
+
 For the synchronized two-job workload, count every round, including late
 readers. The pair target requires at least 20% overlapping rounds and both
 visibility outcomes among overlaps. Report the full batch denominator of

@@ -23,6 +23,12 @@ and database stay warm. Mode 4 of the TLA+ model collects all witnesses in one
 search with 127 resets. Temporal replay starts from 128 independent initial
 states, each with access to just one writer and one reader call.
 
+Mode 9 repeats mode 7 on a fresh database. Only writer 3 and reader 4
+rendezvous, using the same pre-call work as mode 8. Reader 1 can finish
+without either of them, so writer 2 can still run first. The timers start
+after the rendezvous and the extra work. The runner reuses the four-job
+model and stores this replay under `transactions/contended`.
+
 The `swap_inserts` control rebuilds only the disposable fixture. Its first
 writer must see the other task, with count one. Both final IDs still exist.
 The runner passes the same mutated run through the detailed replay before

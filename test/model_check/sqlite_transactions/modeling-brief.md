@@ -12,6 +12,10 @@ Explore both writer orders. Check the three individual runs against the detailed
 executor model separately. In a further 256 rounds, can either snapshot or
 commit come first within the same observed timeboxes? Keep serial rounds too.
 
+Repeat those 256 rounds with writer 3 and reader 4 starting together at the
+SQLite boundary. Can reader 4 both see and miss task 3 during overlapping
+calls while still respecting the commit order of both writers?
+
 Isolate reader 1 and writer 3 in 128 further rounds on distinct ordering keys.
 Start them together at the SQLite boundary. Does the reader consistently see
 either the empty table or just task 3? Require real evidence of both outcomes

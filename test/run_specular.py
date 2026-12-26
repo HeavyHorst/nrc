@@ -213,6 +213,8 @@ def validate(name, child, weekly):
     if name in LINUX:
         if name == 'sqlite_executor' and child['transactions']['pairs']['target_met'] is not True:
             raise ValueError('insufficient transaction pair coverage')
+        if name == 'sqlite_executor' and child['transactions']['contended']['target_met'] is not True:
+            raise ValueError('insufficient four-job contention coverage')
         if name == 'sqlite_rollback' and not child['rollback_concurrency']['overlapping']:
             raise ValueError('missing rollback overlap')
         for case in CASES[name]:
@@ -231,7 +233,7 @@ def validate(name, child, weekly):
             exhausted(tx['exploration'])
             if not all(tx['cases'][key]['replay'] for key in TRANSACTIONS):
                 raise ValueError('missing projected transaction replay')
-            for batch in ('windows', 'pairs'):
+            for batch in ('windows', 'pairs', 'contended'):
                 if not tx[batch]['replay']:
                     raise ValueError(f'missing transaction replay: {batch}')
             exhausted(tx['pairs']['exploration'])

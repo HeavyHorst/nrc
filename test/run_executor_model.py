@@ -506,9 +506,9 @@ def window_histories(folder, name, width, trials):
     return histories
 
 
-def check_window_trials(runner, spec, folder, traces, name):
-    pair = name == 'pairs'
-    source, trials, width, reader = (8, 128, 1, 1) if pair else (7, 256, 2, 4)
+def check_window_trials(runner, spec, folder, traces, source):
+    pair = source == 8
+    name, trials, width, reader = ('pairs', 128, 1, 1) if pair else ('windows', 256, 2, 4)
     mode = TX_REPLAYS.index(name)
     logs = [[json.loads(line) for line in (traces/f'{source}-{lane}.ndjson').read_text().splitlines()]
             for lane in range(2)]
@@ -522,6 +522,7 @@ def check_window_trials(runner, spec, folder, traces, name):
     replay = check(runner, spec, folder, mode, logs)
     histories = window_histories(folder, name, width, trials)
     orders, outcomes = Counter(), Counter()
+    focused = Counter()
     races = []
     alternate = None
     for trial, history in enumerate(histories):
@@ -529,11 +530,13 @@ def check_window_trials(runner, spec, folder, traces, name):
         orders[''.join(str(e['job']) for e in writers)] += 1
         for w in writers:
             for r in readers:
-                if max(w['point_start'], r['point_start']) > min(w['point_stop'], r['point_stop']):
+                if max(w['point_start'], r['point_start']) >= min(w['point_stop'], r['point_stop']):
                     continue
                 wi, ri = history.index(w['job']), history.index(r['job'])
                 outcome = 'commit_first' if wi < ri else 'snapshot_first'
                 outcomes[outcome] += 1
+                if w['job'] == 3 and r['job'] == reader:
+                    focused[outcome] += 1
                 races.append(dict(trial=trial, writer=w['job'], reader=r['job'], history=history))
                 # Swapping adjacent, independent events leaves every other
                 # snapshot unchanged. Test both outcomes on identical clocks.
@@ -574,6 +577,8 @@ def check_window_trials(runner, spec, folder, traces, name):
         early['rows_before'] = early['rows_after'] = 1
         check(runner, spec, folder, mode, control, negative='future_insert')
     return dict(replay=replay, trials=len(histories), writer_orders=orders, outcomes=outcomes,
+                focused_outcomes=focused, focused_ratio=sum(focused.values())/trials,
+                within_round_ratio=len(races)/(width*width*trials),
                 cross_thread_pairs=width*width*trials, races=races, alternate_trial=trial,
                 overlapping_trials=len({r['trial'] for r in races}), alternate_history=h,
                 full_trace=trace_metrics(logs))
@@ -628,23 +633,29 @@ def check_transactions(runner, executor, output, tree):
         r['ids_before'] = r['ids_after'] = w['ids_after']
         check(runner, spec, folder, mode, logs, negative='uncommitted')
         case['outer_only_control'] = check(runner, relaxed, folder/'outer_only', mode, logs)
-    for name in ('windows', 'pairs'):
-        report[name] = check_window_trials(runner, spec, folder, output/'traces', name)
+    for source, name in [(7, 'windows'), (8, 'pairs'), (9, 'contended')]:
+        # The synchronized four-job cohort uses the same model and controls
+        # as the free run. Keep its witnesses separate from that baseline.
+        dest = folder/'contended' if source == 9 else folder
+        dest.mkdir(exist_ok=True)
+        batch = report[name] = check_window_trials(runner, spec, dest, output/'traces', source)
+        if source != 7:
+            batch['target_met'] = batch['focused_ratio'] >= .2 and len(batch['focused_outcomes']) == 2
     report['coverage'] = audit(model, folder, report['cases'])
-    windows = report['windows']
     pairs = report['pairs']
-    pairs['overlap_ratio'] = len(pairs['races'])/pairs['trials']
-    pairs['target_met'] = pairs['overlap_ratio'] >= .2 and len(pairs['outcomes']) == 2
+    pairs['overlap_ratio'] = pairs['focused_ratio']
     ratios = {name: c['linearization_overlaps']/c['cross_thread_pairs'] for name, c in report['cases'].items()}
-    ratios['windows'] = len(windows['races'])/windows['full_trace']['cross_thread_pairs']
-    ratios['pairs'] = len(pairs['races'])/pairs['full_trace']['cross_thread_pairs']
+    for name in ('windows', 'pairs', 'contended'):
+        batch = report[name]
+        ratios[name] = len(batch['races'])/batch['full_trace']['cross_thread_pairs']
     report['coverage']['boundary_ratios'] = ratios
     report['coverage']['below_boundary_target'] = [name for name, ratio in ratios.items() if ratio < .2]
     report['coverage']['no_window_overlap'] = [name for name, case in report['cases'].items()
                                                if not case['linearization_overlaps']]
     if set(report['coverage']['low_overlap']) - {'visible_first'}:
         raise RuntimeError('Insufficient transaction overlap')
-    report['trace_negatives'] = sorted(p.stem for p in folder.glob('Search_*.log')
+    report['trace_negatives'] = sorted(str(p.relative_to(folder).with_suffix(''))
+                                       for dest in (folder, folder/'contended') for p in dest.glob('Search_*.log')
                                        if p.stem[7:] not in TX_REPLAYS)
     report['exploration'] = bfs(runner, spec/'MC.tla', (spec/'MC.cfg').read_text(), folder, 'MC')
     pair_cfg = (spec/'Pair.cfg').read_text()
@@ -1002,8 +1013,10 @@ def main():
         write_results(spec, output, report)
         if args.model == 'sqlite_rollback' and not report['rollback_concurrency']['overlapping']:
             raise RuntimeError('Insufficient coverage: no failed COMMIT overlapped the first reader step')
-        if args.model == 'sqlite_executor' and not report['transactions']['pairs']['target_met']:
-            raise RuntimeError('Insufficient pair coverage: require 20% overlap and both observed orders among overlaps')
+        if args.model == 'sqlite_executor':
+            for batch in ('pairs', 'contended'):
+                if not report['transactions'][batch]['target_met']:
+                    raise RuntimeError(f'Insufficient {batch} coverage: require 20% focused overlap and both orders')
         report['status'] = 'passed'
 
 

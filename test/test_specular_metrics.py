@@ -47,10 +47,11 @@ class SpecularMetricsTests(unittest.TestCase):
             model_mutations=dict(a=dict(cycle='SocketProgress')), odin_mutations=dict(b=['fast', 'slow']),
             transactions=dict(cases=dict(slow=case), exploration=bfs(6), trace_negatives=['late'],
                               coverage=dict(below_boundary_target=['windows'], no_window_overlap=['slow']),
+                              contended=dict(trials=2, replay='ok', full_trace=dict(actions=dict(write=4, read=4))),
                               pairs=dict(trials=4, replay='ok', full_trace=dict(actions=dict(write=4, read=4)),
                                          overlap_ratio=.5, exploration=bfs(3), target_met=False))))
-        self.assertEqual(result['histories'], 7)
-        self.assertEqual(result['steps'], 21)
+        self.assertEqual(result['histories'], 9)
+        self.assertEqual(result['steps'], 29)
         self.assertEqual(result['states'], 33)
         self.assertEqual(result['overlap'], .3)
         self.assertEqual(result['mutations'], 2)

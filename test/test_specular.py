@@ -113,6 +113,9 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             validate('group_commit', report, False)
         with self.assertRaisesRegex(ValueError, 'pair coverage'):
             validate('sqlite_executor', dict(transactions=dict(pairs=dict(target_met=False))), False)
+        with self.assertRaisesRegex(ValueError, 'contention coverage'):
+            tx = dict(pairs=dict(target_met=True), contended=dict(target_met=False))
+            validate('sqlite_executor', dict(transactions=tx), False)
 
     def test_evidence(self):
         def execute(code):

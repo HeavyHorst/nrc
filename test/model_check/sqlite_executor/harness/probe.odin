@@ -38,6 +38,7 @@ probe_published: chan.Chan(bool)
 probe_gate: bool
 probe_batch: bool
 probe_pair: bool
+probe_contended: bool
 probe_arrivals: int
 
 probe_now :: proc() -> i64 {
@@ -85,7 +86,7 @@ probe_wait_for_insert :: proc() {
 	_, _ = chan.recv(probe_published)
 }
 
-// Each lane arrives once. The worker drains both jobs before the next pair.
+// Each lane arrives once. The worker drains all jobs before the next round.
 // Neither SQLite boundary timer includes the rendezvous.
 probe_rendezvous :: proc() {
 	target := 2 * (executor_tx.trial + 1)
@@ -101,7 +102,7 @@ probe_snapshot :: proc(store: ^Store) -> (i64, c.int) {
 	statement, rc := prepare(store, "SELECT count(*) FROM tasks")
 	if rc != sql.OK do return 0, rc
 	defer sql.finalize(statement)
-	if probe_pair {
+	if probe_pair || (probe_contended && executor_tx.job == 4) {
 		probe_rendezvous()
 		// Vary reader start without touching main or delaying a timed call.
 		if executor_tx.trial % 16 == 15 {
@@ -247,10 +248,11 @@ probe_trials :: proc(p: ^Worker_Port, path: cstring) {
 test_executor_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for mode in 0 ..< 9 {
+	for mode in 0 ..< 10 {
 		probe_logs = {}
 		probe_batch = mode >= 7
 		probe_pair = mode == 8
+		probe_contended = mode == 9
 		probe_arrivals = 0
 		probe_gate = mode == 0 || mode == 6
 		probe_published, _ = chan.create_buffered(chan.Chan(bool), 5, context.allocator)

@@ -116,7 +116,7 @@ def metrics(report: dict) -> dict:
                     overlaps += case['overlaps']
                     if case['overlaps'] < .2 * case['cross_thread_pairs'] and name not in coverage.get('low_overlap', []):
                         warnings.append(f"{path}{name}: low overlap ({case['overlaps']}/{case['cross_thread_pairs']}).")
-        for key in ('windows', 'pairs'):
+        for key in ('windows', 'pairs', 'contended'):
             batch = block.get(key, {})
             search(batch.get('exploration'))
             if batch.get('replay'):

@@ -58,7 +58,7 @@ def instrument_executor(work, model):
     path = work / 'workspace_db/store.odin'
     source = path.read_text()
     replace('return sql.exec(store.db, c_query, nil, nil, nil)', '''if query == "COMMIT" && !store.read_only && executor_tx.op == "execute" {
-        if probe_pair {
+        if probe_pair || (probe_contended && executor_tx.job == 3) {
             probe_rendezvous()
             if executor_tx.trial % 16 == 14 do probe_sql_work(store, 1500)
         }
