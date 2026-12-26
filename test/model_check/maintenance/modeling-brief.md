@@ -1,8 +1,14 @@
 # Monitor maintenance retries on credit release
 
-When all 48 writer slots are occupied, the worker remembers the refused maintenance job. It retries after a final completion returns credits, before processing more socket input. A retry uses the current tick's budget and never reserves a slot permanently. [Admission.tla](spec/Admission.tla) checks progress assuming writers finish and only slots constrain admission. With retries disabled, 32 writes can finish and 32 replacements can arrive before every tick. `saturation.log` must reproduce that old cycle.
+When all 48 writer slots are occupied, the worker remembers the refused maintenance job. It retries after a final completion returns credits, before processing more socket input. A retry uses the current tick's budget and never reserves a slot permanently. [Admission.tla](spec/Admission.tla) checks progress assuming writers finish. With retries disabled, 32 writes can finish and 32 replacements can arrive before every tick. `saturation.log` must reproduce that old cycle.
 
-The [pressure probe](../../e2e/maintenance_load_test.go) fills the port with 48 WebSocket clients and disables further ticks after one refusal. The first release must return occupancy to 48 with maintenance at FIFO position 49. Clients refill the queue behind it. [Pressure.tla](spec/Pressure.tla) checks this order and the final drain. The probe checks SQLite after refusal, after the group containing the page commits and after all 111 client writes finish. It does not establish a time bound or progress under sustained byte exhaustion.
+The [pressure probe](../../e2e/maintenance_load_test.go) fills the port with 48 WebSocket clients and disables further ticks after one refusal. The first release must return occupancy to 48 with maintenance at FIFO position 49. Clients refill the queue behind it. [Pressure.tla](spec/Pressure.tla) checks this order and the final drain. The probe checks SQLite after refusal, after the group containing the page commits and after all 111 client writes finish.
+
+## One small write returns enough bytes
+
+Maintenance returns two cursors inside the completion. The live probe checks that it charges only the completion and ordering record, which every writer already pays for. The [worker test](../../../worker_db_test.odin) fills a reduced byte budget with two CreateTask writes and six slots left, with and without reserved read bytes. It checks admission immediately after the first release, before a second release or tick. Restoring the old frame charge must fail that assertion.
+
+The byte model scales each small write to three units and maintenance to two. With the old frame allowance, maintenance needs four units and a replacement write can win every retry. `byte_saturation.log` must show this cycle in the reduced configuration. This does not establish that the old cycle could repeat indefinitely with the production mix of requests and 10 MiB writer budget. The guarantee concerns credit availability after a final writer release, not allocator failures or elapsed time.
 
 ## A maintenance page shares the outer commit
 

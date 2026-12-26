@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from campaign_report import campaign_report
+from campaign_report import campaign_report, pinned_hegel
 from maintenance_load import instrument_load, check_load
 from model_hunts import bfs
 from run_browser_recovery import ROOT, CFG, vector
@@ -175,7 +175,8 @@ Missing == ~(Done /\ cursor=Len(Log))
     model.write_text(original)
     check_load(runner, spec, output, report, partial(replay, module='Pressure'))
     admission = spec/'Admission.tla'
-    config = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANT RetryOnRelease = '
+    common = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANTS '
+    config = common+'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = '
     report['stages']['Admission'] = bfs(runner, admission, config+'TRUE\n', output, 'admission')
     report['saturation'] = bfs(runner, admission, config+'FALSE\n', output, 'saturation', 'Progress')
     actions = json.loads((output/'saturation.log.trace.json').read_text())['counterexample']['action']
@@ -183,12 +184,48 @@ Missing == ~(Done /\ cursor=Len(Log))
     if cycle != [[48, 'Tick', 48], [48, 'Drain', 16], [16, 'Refill', 48]] or actions[-1][2] != actions[0][0]:
         raise ValueError('expected a full-port cycle with continuing client dispatch')
     report['saturation']['actions'] = cycle
+    config = common+'BytePressure = TRUE RetryOnRelease = TRUE FrameReserve = '
+    report['stages']['Bytes'] = bfs(runner, admission, config+'FALSE\n', output, 'bytes')
+    report['byte_saturation'] = bfs(runner, admission, config+'TRUE\n', output, 'byte_saturation', 'Progress')
+    actions = json.loads((output/'byte_saturation.log.trace.json').read_text())['counterexample']['action']
+    cycle = [[src[1]['used'], action['name'], dst[1]['used']] for src, action, dst in actions]
+    if cycle != [[2, 'Tick', 2], [2, 'Drain', 1], [1, 'Tick', 1], [1, 'Refill', 2]] or actions[-1][2] != actions[0][0]:
+        raise ValueError('expected a rejected retry between writer release and refill')
+    report['byte_saturation']['actions'] = cycle
+
+
+def check_byte_retry(work, output, report):
+    path = work/'workspace_db/executor_linux.odin'
+    source = path.read_text()
+    anchor = 'request.operation == .Get_Task || request.operation == .Command) && !take_credit'
+    mutant = mutate(source, dict(name='frame_reserve', old=anchor,
+                    new=anchor.replace(')', ' || request.operation == .Monitor_Maintenance)')))
+    env = dict(os.environ, HEGEL_LIBHEGEL_PATH=pinned_hegel(ROOT, work))
+    name = 'test_worker_db_monitor_byte_retry'
+    for case, code in [('byte_worker', source), ('frame_reserve', mutant)]:
+        path.write_text(code)
+        result = output/f'{case}.json'
+        log = output/f'{case}.log'
+        with log.open('w') as stream:
+            run = subprocess.run(['./test/run_odin_tests.sh', '.', '-define:ODIN_TEST_LOG_LEVEL=error',
+                                  f'-define:ODIN_TEST_NAMES=main.{name}', f'-define:ODIN_TEST_JSON_REPORT={result}'],
+                                 cwd=work, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        if not result.exists():
+            raise ValueError(f'missing worker test result: {log}')
+        test, = json.loads(result.read_text())['packages']['main']
+        passed = case == 'byte_worker'
+        if (test['name'] != name or test['success'] is not passed or (run.returncode == 0) != passed
+                or not passed and 'maintenance missed first byte release' not in log.read_text()):
+            raise ValueError(f'unexpected worker result: {log}')
+        report[case] = 'admitted' if passed else 'missed first release'
+    path.write_text(source)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     with campaign_report(ROOT, 'maintenance', parser.parse_args()) as (work, output, report):
+        check_byte_retry(work, output, report)
         instrument(work)
         instrument_load(work)
         observe(work, output)

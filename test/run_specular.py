@@ -294,7 +294,7 @@ def validate(name, child, weekly):
         if name == 'asset_recovery':
             exhausted(block['mixed'])
         if name == 'maintenance':
-            for stage in ('Pressure', 'Admission'):
+            for stage in ('Pressure', 'Admission', 'Bytes'):
                 exhausted(block['stages'][stage])
             lengths = dict(maintenance1=20, maintenance2=18, maintenance3=19, maintenance4=22, pressure=230)
             controls = {'overtake', 'cursor', 'partial2', 'partial3', 'pressure_early_refusal', 'pressure_late_retry',
@@ -308,6 +308,8 @@ def validate(name, child, weekly):
             if ({k: r.get('witness_steps') for k, r in block['replays'].items()} != lengths
                     or any(r.get('invariant') != 'Missing' for r in witnesses)
                     or block['saturation'] != dict(cycle='Progress', actions=[[48, 'Tick', 48], [48, 'Drain', 16], [16, 'Refill', 48]])
+                    or block['byte_saturation'] != dict(cycle='Progress', actions=[[2, 'Tick', 2], [2, 'Drain', 1], [1, 'Tick', 1], [1, 'Refill', 2]])
+                    or block['byte_worker'] != 'admitted' or block['frame_reserve'] != 'missed first release'
                     or set(block['negative']) != controls or set(block['implementation_mutants']) != {'short_tick'}
                     or {k: m.get('invariant') for k, m in block['mutants'].items()} != mutants
                     or not all(m.get('witness_steps', 0) > 0 for m in block['mutants'].values())):

@@ -602,6 +602,77 @@ worker_db_test_task_handler :: proc(t: ^testing.T, c: ^NRC_Connection) {
 }
 
 @(test)
+test_worker_db_monitor_byte_retry :: proc(t: ^testing.T) {
+	old_td := new(Server_Thread); old_td^ = td
+	td = {}; defer {td = old_td^; free(old_td)}
+	td.backing_allocator = context.allocator
+	worker_state_init_core(nil, 0, 8)
+	defer worker_state_destroy_core_for_test()
+	threads: [1]^thread.Thread
+	server := NRC_Server{threads = threads[:]}
+	td.server = &server
+	dir, err := os.make_directory_temp("", "nrc-monitor-bytes-*", context.allocator)
+	if !testing.expect(t, err == nil) do return
+	defer {os.remove_all(dir); delete(dir)}
+	name := fmt.aprintf("%s/worker.db", dir); defer delete(name)
+	paths := [1]cstring{strings.clone_to_cstring(name)}; defer delete(paths[0])
+	base := size_of(db.Completion) + size_of(db.Order_Stream)
+	// Each write carries one byte each for workspace, title and creator.
+	writer_budget := 2 * (base + 3)
+	for reserve in ([2]int{0, mem.Megabyte}) {
+		e, start_err := db.start_executor(
+			paths[:], 1, 8, writer_budget + reserve, base, context.allocator,
+			create_databases = true, command_handler = sqlite_execute_command, read_reserved_bytes = reserve,
+		)
+		if !testing.expect_value(t, start_err, .None) do return
+		defer db.destroy_executor(e)
+		port := &e.ports[0]
+		worker_db_attach(port)
+		defer {
+			worker_db_begin_shutdown()
+			for len(td.database.pending) > 0 do _ = worker_db_drain()
+			db.join_executor(e)
+			worker_db_detach()
+		}
+		worker_db_test_count = 0
+		for id in u64(1) ..= 2 {
+			write := db.Request {
+				operation = .Create_Task, request_id = id, ordering_key = id, workspace = "w",
+				task = {conv_id = pr.WORKSPACE_DATA_ID, title = []byte{'x'}, created_by = []byte{'a'}},
+			}
+			if !testing.expect(t, db.submit(port, write)) do return
+			td.database.pending[id] = {callback = worker_db_test_callback}
+			td.database.next_request = id
+		}
+		testing.expect_value(t, port.writer_charged_bytes, writer_budget)
+		worker_db_monitor_maintenance()
+		testing.expect(t, td.database.monitor_retry && !td.database.monitor_pending && port.in_flight == 2)
+		// Stop immediately after the first final release. No second tick or
+		// second writer release can mask a missed admission here.
+		start := clock.now_monotonic()
+		for {
+			if first, ok := db.receive(port); ok {
+				testing.expect(t, first.request.request_id == 1 && first.result.status == sql.OK)
+				worker_db_release(first, td.database.pending[1])
+				break
+			}
+			if time.diff(start, clock.now_monotonic()) > 5 * time.Second do testing.fail_now(t, "First writer timed out")
+			time.sleep(time.Millisecond)
+		}
+		if !testing.expect(t, td.database.monitor_pending && !td.database.monitor_retry, "maintenance missed first byte release") do return
+		testing.expect_value(t, port.writer_charged_bytes, writer_budget - 3)
+		testing.expect_value(t, port.in_flight, 2)
+		for len(td.database.pending) > 0 {
+			_ = worker_db_drain()
+			if time.diff(start, clock.now_monotonic()) > 5 * time.Second do testing.fail_now(t, "Maintenance timed out")
+		}
+		testing.expect(t, worker_db_test_count == 1 && worker_db_test_results[0].status == sql.OK)
+		testing.expect(t, td.database.monitor_due[0] != {} && !td.database.monitor_pending)
+		testing.expect(t, port.charged_bytes == 0 && port.writer_charged_bytes == 0)
+	}
+}
+
+@(test)
 test_worker_db_monitor_maintenance_without_clients :: proc(t: ^testing.T) {
 	// Exercise timer entry, admission, real writer and completion without a
 	// socket or io_uring. Only the worker's owned shards may be maintained.

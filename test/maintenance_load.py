@@ -41,6 +41,9 @@ pressure_mark :: proc(name: string) {
             pressure_mark(fmt.bprintf(buf[:], "full-%d-%d", pressure_last_writer, port.writer_in_flight))
         }''')
     insert('writer', 'published = true\n\tif rejection != nil do rejection^ = .None', '''
+    if request.operation == .Monitor_Maintenance && charge != size_of(Completion) + size_of(Order_Stream) {
+        panic("maintenance must fit the smallest writer credit")
+    }
     if pressure_writer(request) {
         if request.shard != 0 do panic("unexpected writer shard")
         pressure_last_writer = int(request.operation_id[14])

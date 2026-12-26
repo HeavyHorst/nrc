@@ -325,7 +325,9 @@ submit :: proc(port: ^Worker_Port, request: Request, rejection: ^Admission_Rejec
 	if !take_credit(&remaining, len(request.actor)) || !take_credit(&remaining, len(request.body)) do return false
 	if len(request.ticket_reads) > remaining / size_of(Ticket_Read_Cursor) do return false
 	remaining -= len(request.ticket_reads) * size_of(Ticket_Read_Cursor)
-	if (request.operation == .Get_Task || request.operation == .Command || request.operation == .Monitor_Maintenance) && !take_credit(&remaining, e.max_result_bytes) do return false
+	// Maintenance returns only inline cursors in Completion. Charging a frame
+	// budget here would let small writers keep out the retry on every release.
+	if (request.operation == .Get_Task || request.operation == .Command) && !take_credit(&remaining, e.max_result_bytes) do return false
 	if request.operation == .Put_Task || request.operation == .Create_Task {
 		// A replay can restore a longer creator name from the original receipt.
 		if request.operation == .Create_Task && (request.operation_id != [16]byte{}) &&
@@ -761,7 +763,7 @@ execute_job :: proc(store: ^Store, job: ^Completion, max_result_bytes: int, hand
 	if rc == sql.OK {
 		switch r.operation {
 		case .Command, .Monitor_Maintenance:
-			job.result.command.limit = max_result_bytes
+			job.result.command.limit = r.operation == .Command ? max_result_bytes : 0
 			rc = handler(store, &job.request, &job.result.command)
 			if rc == sql.OK do rc = seal_command_output(&job.result.command)
 		case .Create_Task:
