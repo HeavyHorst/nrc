@@ -4,6 +4,7 @@ import pr "../protocol"
 import sql "../sqlite"
 import "core:c"
 import "core:os"
+import "core:sync"
 import "core:sync/chan"
 import "core:testing"
 import "core:thread"
@@ -11,6 +12,20 @@ import "core:thread"
 fair_gate: chan.Chan(bool)
 fair_remaining: [2]int
 fair_rolling: bool
+fair_mode: int
+fair_arrivals: int
+FAIR_SWEEPS :: 6
+
+// Both lane sweeps and both worker refills finish before the next sweep.
+// No measured interval includes this wait. The tail runs without a gate.
+fair_barrier :: proc(round: int) {
+	deadline := probe_now() + 5_000_000_000
+	sync.atomic_add(&fair_arrivals, 1)
+	for sync.atomic_load(&fair_arrivals) < 4 * round {
+		assert(probe_now() < deadline)
+		sync.cpu_relax()
+	}
+}
 
 @(thread_local)
 fair_event: Probe_Event
@@ -30,6 +45,10 @@ fair_end :: proc(port: ^Worker_Lane, lane: int) {
 	fair_event.more = port.streaming != 0
 	assert(len(probe_logs[lane]) < cap(probe_logs[lane]))
 	probe_end(lane, fair_event)
+	if fair_mode >= 5 && fair_event.job % 2 == 0 {
+		round := len(probe_logs[lane]) / 2
+		if round <= FAIR_SWEEPS do fair_barrier(round)
+	}
 	// The model treats the peer refill as one batch, not three racing submits.
 	if fair_event.frames == 2 do _, _ = chan.recv(fair_gate)
 }
@@ -50,6 +69,10 @@ fair_command :: proc(store: ^Store, request: ^Request, output: ^Command_Output) 
 		}
 		_, rc := scalar(store, "SELECT count(*) FROM tasks")
 		return rc
+	}
+	if fair_mode == 6 && fair_event.job == 1 {
+		sum, rc := scalar(store, "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<15000) SELECT sum(i) FROM n")
+		assert(rc == sql.OK && sum == 112507500)
 	}
 	task := pr.Task {
 		id     = id,
@@ -116,6 +139,32 @@ fair_submit :: proc(producer: ^Fair_Producer) {
 FAIR_WINDOW :: 3
 FAIR_TOTAL :: 24
 
+fair_total :: proc(index: int) -> int {
+	if fair_mode == 4 do return FAIR_TOTAL
+	if fair_mode == 6 && index == 0 do return 15
+	return FAIR_SWEEPS + FAIR_WINDOW
+}
+
+fair_refuse :: proc(producer: ^Fair_Producer, request: Request, expected: Admission_Rejection) {
+	reason: Admission_Rejection
+	start := probe_now()
+	accepted := submit(producer.port, request, &reason)
+	stop := probe_now()
+	assert(!accepted && reason == expected)
+	append(
+		&probe_logs[2 + producer.index],
+		Probe_Event {
+			op = "refuse",
+			job = request.request_id / 100,
+			sequence = request.request_id,
+			start = start,
+			stop = stop,
+			credits = producer.port.in_flight,
+			status = c.int(reason),
+		},
+	)
+}
+
 @(thread_local)
 fair_received: Probe_Event
 
@@ -124,6 +173,8 @@ fair_received: Probe_Event
 fair_run_port :: proc(producer: ^Fair_Producer) {
 	p := producer.port
 	tid := 2 + producer.index
+	total := fair_total(producer.index)
+	window := fair_mode == 6 && producer.index == 1 ? 2 : FAIR_WINDOW
 	requests: [2]Request
 	for &r, lane in requests {
 		r = {
@@ -133,7 +184,7 @@ fair_run_port :: proc(producer: ^Fair_Producer) {
 			ordering_key = u64(lane),
 			opcode       = lane == 0 ? .C_ListDMs : .C_GetTasks,
 		}
-		for _ in 0 ..< FAIR_WINDOW {
+		for _ in 0 ..< window {
 			r.request_id += 1
 			fair_enqueue(producer, r)
 		}
@@ -146,7 +197,7 @@ fair_run_port :: proc(producer: ^Fair_Producer) {
 		probe_end(tid, {op = "start", start = start})
 	}
 	seen: [2]int
-	for n in 0 ..< 2 * FAIR_TOTAL {
+	for n in 0 ..< 2 * total {
 		job := await_completion(p)
 		lane := job.lane
 		queue := u64(1 + producer.index + 2 * lane)
@@ -158,9 +209,14 @@ fair_run_port :: proc(producer: ^Fair_Producer) {
 		fair_received.credits = p.in_flight
 		append(&probe_logs[tid], fair_received)
 		// Run freely on either side of a burst of paired releases.
-		if n >= 8 && n < 20 {
+		if fair_mode == 4 && n >= 8 && n < 20 {
 			executor_tx.trial += 1
 			probe_rendezvous()
+		}
+		refill := seen[lane] <= total - window
+		if refill {
+			requests[lane].request_id += 1
+			if fair_mode == 7 do fair_refuse(producer, requests[lane], .Worker_Limit)
 		}
 		start := probe_now()
 		release_completion(p, job)
@@ -169,23 +225,34 @@ fair_run_port :: proc(producer: ^Fair_Producer) {
 			&probe_logs[tid],
 			Probe_Event{op = "release", job = queue, sequence = fair_received.sequence, start = start, stop = stop, credits = p.in_flight},
 		)
-		if seen[lane] <= FAIR_TOTAL - FAIR_WINDOW {
-			requests[lane].request_id += 1
-			fair_enqueue(producer, requests[lane])
+		if refill do fair_enqueue(producer, requests[lane])
+		if fair_mode >= 5 && n % 2 == 1 && n < 2 * FAIR_SWEEPS {
+			round := (n + 1) / 2
+			assert(seen == [2]int{round, round})
+			if fair_mode == 8 && round == FAIR_SWEEPS {
+				before := probe_now()
+				finish_submissions(p)
+				probe_end(tid, {op = "close", job = u64(producer.index + 1), start = before}, p.in_flight)
+				requests[0].request_id += 1
+				fair_refuse(producer, requests[0], .Unavailable)
+			}
+			fair_barrier(round)
 		}
 	}
-	assert(seen == [2]int{FAIR_TOTAL, FAIR_TOTAL})
+	assert(seen == [2]int{total, total})
 	assert(p.in_flight == 0 && p.charged_bytes == 0 && len(p.orders) == 0)
-	finish_submissions(p)
+	if fair_mode != 8 do finish_submissions(p)
 }
 
 @(test)
 test_fairness_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for trial in 0 ..< 9 {
-		mode := trial >= 5 ? trial - 5 : trial
-		fair_rolling = mode == 4
+	for trial in 0 ..< 13 {
+		mode := trial >= 9 ? trial - 9 : trial
+		fair_mode = mode
+		fair_arrivals = 0
+		fair_rolling = mode >= 4
 		probe_contended = trial >= 4
 		probe_arrivals = 0
 		probe_logs = {}
@@ -202,15 +269,16 @@ test_fairness_timeboxes :: proc(t: ^testing.T) {
 		counts := [4]int{3, 3, 2, 2}
 		counts[hot] = stream ? 2 : 33
 		counts[hot + 2] = 4
-		if mode == 4 do counts = {FAIR_TOTAL, FAIR_TOTAL, FAIR_TOTAL, FAIR_TOTAL}
+		if fair_rolling do counts = {fair_total(0), fair_total(1), fair_total(0), fair_total(1)}
 		fair_remaining = {counts[0] + counts[1], counts[2] + counts[3]}
 		if stream do fair_remaining[0] += 3
-		e, err := start_executor(paths[:], 2, 40, 1024 * 1024, 1024, context.allocator, command_handler = fair_command)
+		capacity := mode == 7 ? 2 * FAIR_WINDOW : 40
+		e, err := start_executor(paths[:], 2, capacity, 1024 * 1024, 1024, context.allocator, command_handler = fair_command)
 		if !testing.expect_value(t, err, .None) do return
 		defer destroy_executor(e)
 		body := [1]byte{1}
 		producers := [2]Fair_Producer{{port = &e.ports[0]}, {port = &e.ports[1], index = 1}}
-		if mode == 4 {
+		if fair_rolling {
 			peer := thread.create_and_start_with_poly_data(&producers[1], fair_run_port)
 			fair_run_port(&producers[0])
 			thread.join(peer)
@@ -280,6 +348,13 @@ test_fairness_timeboxes :: proc(t: ^testing.T) {
 			assert(seen == counts)
 		}
 		join_executor(e)
+		if mode == 8 {
+			assert(close(&store) == sql.OK)
+			store, rc = open(path, false)
+			assert(rc == sql.OK)
+			rows, status := scalar(&store, "SELECT count(*) FROM tasks")
+			assert(status == sql.OK && rows == i64(counts[0] + counts[1]))
+		}
 		check := Probe_Event {
 			op    = "check",
 			start = probe_now(),

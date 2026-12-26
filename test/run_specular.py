@@ -169,7 +169,7 @@ def save(folder, data):
             lines.append(f"- {name}: {race['overlapping']}/{race['attempts']} focused pairs overlapped "
                          f"({', '.join(race['outcomes'])}). Excluded from baseline overlap.")
         if 'rolling' in row:
-            lines.append('- '+rolling_summary(row['rolling']))
+            lines.append('- '+row['rolling'])
         for warning in row.get('metrics', {}).get('warnings', []):
             lines.append(f'- {name}: {warning}')
         if row.get('error'):
@@ -342,7 +342,7 @@ def run(root, reports, profile, base, only):
             if name in CONTENTION:
                 row['contention'] = child['contention']
             if name == 'fairness':
-                row['rolling'] = child['cases']['rolling']
+                row['rolling'] = rolling_summary(child['cases'])
             row.update(status='passed', metrics=values)
             if data['clean']:
                 row['last_pass'] = data['commit']

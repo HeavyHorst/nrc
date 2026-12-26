@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from run_specular import ALL, CASES, affected, changes, command, history, inventory, plan, run, validate
+from run_executor_model import sweep_evidence
 
 
 class SuiteTests(unittest.TestCase):
@@ -96,6 +97,20 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         with self.assertRaises(KeyError):
             validate('monitoring', dict(histories=3), False)
 
+    def test_asymmetric_sweeps_require_a_duration_margin(self):
+        logs = [[], [], [], []]
+        for i in range(1, 10):
+            for q in range(1, 5):
+                seq = 100*q+i
+                window = 3 if q % 2 else 2
+                logs[2+(q-1)%2].append(dict(op='enqueue', sequence=seq, stop=100*(i+1-window)+70))
+                start = 100*(i+1) + (30 if q%2 == 0 else 0)
+                logs[(q-1)//2].append(dict(sequence=seq, counter=1, start=start, stop=start+(11 if q == 1 else 10)))
+        self.assertEqual(sweep_evidence('asymmetric', logs)['slower_writer'], 0)
+        for visit in logs[0][2:8:2]:
+            visit['stop'] = visit['start'] + 20
+        self.assertEqual(sweep_evidence('asymmetric', logs)['slower_writer'], 3)
+
     def test_linux_gates(self):
         search = dict(exhausted=True, distinct=9)
         case = dict(replay='accepted', exploration=search)
@@ -108,7 +123,14 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         report['trace_negatives'] = ['Search_rolling_'+op for op in ('receive', 'release', 'enqueue', 'credits')]
         rolling = report['cases']['rolling'] = dict(case, paired_releases=12, overlapping_releases=3,
                                                    shared_service=[2, 8, 7, 3])
-        for name in CASES['fairness'][:-1]:
+        report['model_mutations'].update(Drain=dict(cycle='Drain'), Capacity=dict(invariant='Capacity'),
+                                         Restored=dict(action='Restored'))
+        report['trace_negatives'].extend(['Search_loaded_shutdown_credits', 'Search_loaded_shutdown_wrong_lane'])
+        for name, evidence in [('four_queues', {}), ('asymmetric', dict(slower_writer=3)),
+                               ('full_ports', dict(retries=24)), ('loaded_shutdown', dict(after_close=12, persisted=18))]:
+            report['cases'][name] = dict(case, sweeps=dict(overlaps=2, **evidence))
+            report['trace_negatives'].append(f'Search_{name}_altered')
+        for name in CASES['fairness'][:4]:
             report['cases']['contended_' + name] = dict(replay='ok', focused_pairs=5, focused_overlaps=1, peer_visits=0)
             report['trace_negatives'].append(f'Search_contended_{name}_contention')
         with self.assertRaisesRegex(ValueError, 'contention coverage'):
@@ -119,6 +141,13 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             validate('fairness', report, False)
         first['peer_visits'] = 1
         validate('fairness', report, False)
+        for name, field in [('four_queues', 'overlaps'), ('asymmetric', 'slower_writer'), ('full_ports', 'retries'),
+                            ('loaded_shutdown', 'after_close'), ('loaded_shutdown', 'persisted')]:
+            evidence = report['cases'][name]['sweeps']
+            evidence[field] -= 1
+            with self.assertRaisesRegex(ValueError, 'sweep'):
+                validate('fairness', report, False)
+            evidence[field] += 1
         for field, bad in [('overlapping_releases', 2), ('shared_service', [2, 8, 1, 3])]:
             previous = rolling[field]
             rolling[field] = bad

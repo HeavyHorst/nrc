@@ -43,3 +43,29 @@ fall between the later first refill's end and the earlier last refill's start.
 The next visit on that lane must take a peer replacement submitted in the
 same interval before the counted visit began. Require at least two such IDs
 per queue. Read and write competition can occur at different times.
+
+## Four queues with a shared backlog
+
+In the last four load cases each lane visits both ports once per sweep.
+After each of six sweeps, both lanes and both workers meet outside the timed
+calls. Workers replace each completed request before they meet. The tail
+runs freely. Check the raw clocks and IDs: the last submission in each
+queue's window must finish before the first visit of the sweep. At least two
+requests per queue are then ready, and each visit takes one. Require a reader
+and writer visit to overlap in at least two sweeps. These are visit intervals,
+not measurements of simultaneous SQL execution or production throughput.
+
+* `four_queues`: each worker submits nine reads and nine writes, three at a time per lane.
+* `asymmetric`: A submits 15 of each with window three, B nine with window two.
+  A's writes also sum 15,000 integers in SQLite. After the first sweep, A's
+  writer visit must last at least twice as long as the longest of the three
+  other visits in at least three of five sweeps.
+* `full_ports`: each port has six admission slots. Try the replacement before
+  releasing the held completion. Require `Worker_Limit`, release and retry the
+  same ID on the same lane. Check all 24 retries. This fills the worker budget,
+  not each underlying SPSC ring.
+* `loaded_shutdown`: close each port after its sixth refill on both lanes.
+  A new write must fail with `Unavailable`. Dispatch the remaining twelve
+  requests after both refusals, release every completion and join. Close the
+  last handle, reopen the database and check the row count and all 18 task IDs.
+  This tests orderly executor shutdown between sweeps, not process death.

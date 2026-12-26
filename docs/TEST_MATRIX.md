@@ -194,8 +194,10 @@ For [multi-worker fairness](../test/model_check/fairness/modeling-brief.md), run
 The [four baseline traces](../test/model_check/fairness/harness/trace-coverage.md)
 swap the busy port. Four more use concurrent producers. In the ninth trace,
 two workers drain and replenish their own ports. Both must get repeated turns
-against a waiting peer on each lane. TLC checks progress under repeated refills.
-The bound counts competing dispatches, not elapsed time.
+against a waiting peer on each lane. Four more traces keep all four queues
+busy during six sweeps: balanced load, asymmetric load, full worker ports
+with retries and shutdown with outstanding requests. TLC checks progress
+under repeated refills. The bound counts competing dispatches, not elapsed time.
 
 For [stream returns](../test/model_check/stream_return/modeling-brief.md), run
 `python3 -B test/run_executor_model.py --model stream_return --output /tmp/nrc-stream-return`.

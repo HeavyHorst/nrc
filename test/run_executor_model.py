@@ -22,6 +22,7 @@ TRANSACTIONS = ['long_reader', 'long_writer', 'visible_first']
 TX_REPLAYS = [*TRANSACTIONS, 'windows', 'pairs']
 # Extra schedules share the original model bounds and BFS, not its witness.
 CONTENTION = {'group_commit': (0, 1, 2, 6), 'admission': range(6), 'fairness': range(4)}
+SWEEPS = ('four_queues', 'asymmetric', 'full_ports', 'loaded_shutdown')
 CASES = {
     'sqlite_crash': ['before_commit', 'partial_frame', 'after_sync', 'after_commit', 'after_publish', 'after_receive', 'legacy_commit', 'after_receive_retry'],
     'sqlite_rollback': ['commit_fk', 'check_abort', 'trigger_rollback', 'before_rollback',
@@ -30,7 +31,7 @@ CASES = {
     'group_commit': ['constraint', 'deferred_fk', 'too_big', 'auto_rollback', 'projection', 'spool_seal', 'success'],
     'concurrent_groups': ['mixed', 'local_rejection', 'held_stream', 'rollback_stream'],
     'admission': ['slots', 'bytes', 'connection_count', 'connection_bytes', 'stream_pressure', 'borrowing'],
-    'fairness': ['group_first', 'group_last', 'spool_first', 'spool_last', 'rolling'],
+    'fairness': ['group_first', 'group_last', 'spool_first', 'spool_last', 'rolling', *SWEEPS],
     'stream_return': ['live', 'gone', 'mid_disconnect', 'stop_live', 'shutdown_mid', 'detach_first'],
     'wakeup': ['coalesced', 'late', 'delayed_write', 'merge_ready', 'merge_blocked',
                'close_during_drain', 'request_before_poll', 'request_during_scan'],
@@ -414,8 +415,11 @@ def merge(folder, mode, model):
                 event['fault_code'] = event.pop('trial')
     if model == 'sqlite_executor' and mode >= 4:
         times += ('sql_start', 'sql_stop', 'point_start', 'point_stop')
+    coverage = trace_metrics(logs, serial)
+    if model == 'fairness' and mode < len(CASES[model]) and CASES[model][mode] in SWEEPS:
+        coverage['sweeps'] = sweep_evidence(CASES[model][mode], logs)
     rank_times(logs, times)
-    return logs, trace_metrics(logs, serial)
+    return logs, coverage
 
 
 def rank_times(logs, times):
@@ -818,6 +822,58 @@ def rolling_evidence(logs):
                 shared_service=[served[q] for q in range(1, 5)])
 
 
+def sweep_evidence(name, logs):
+    # Use the original clock: ranks preserve order but not durations.
+    workers = logs[2:]
+    offers = {e['sequence']: e for owner in workers for e in owner if e['op'] == 'enqueue'}
+    visits = {e['sequence']: e for lane in logs[:2] for e in lane if e['counter'] == 1}
+    overlaps = slower = 0
+    previous_stop = -1
+    for turn in range(1, 7):
+        sweep = [visits[100*q + turn] for q in range(1, 5)]
+        start = min(e['start'] for e in sweep)
+        if start <= previous_stop:
+            raise ValueError(f'{name}: interleaved sweeps at turn {turn}')
+        previous_stop = max(e['stop'] for e in sweep)
+        # At least two jobs on each queue before either lane enters; even
+        # after the four pops every queue therefore still has work.
+        for q in range(1, 5):
+            window = 2 if name == 'asymmetric' and q % 2 == 0 else 3
+            if offers[100*q + turn + window-1]['stop'] >= start:
+                raise ValueError(f'{name}: missing backlog on queue {q} in sweep {turn}')
+        a, b, r, s = sweep
+        overlaps += any(max(w['start'], read['start']) < min(w['stop'], read['stop'])
+                        for w in (a, b) for read in (r, s))
+        if turn > 1:  # Exclude opening SQLite handles.
+            slower += a['stop'] - a['start'] >= 2 * max(e['stop'] - e['start'] for e in (b, r, s))
+    evidence = dict(overlaps=overlaps)
+    if name == 'asymmetric':
+        evidence['slower_writer'] = slower
+    if name == 'full_ports':
+        retries = 0
+        for owner in workers:
+            for i, e in enumerate(owner):
+                if e['op'] != 'refuse':
+                    continue
+                release, retry = owner[i+1:i+3]
+                if (release['op'], release['job'], retry['op'], retry['sequence']) != (
+                        'release', e['job'], 'enqueue', e['sequence']):
+                    raise ValueError('wrong retry after port saturation')
+                retries += 1
+        evidence['retries'] = retries
+    if name == 'loaded_shutdown':
+        stops = []
+        for owner in workers:
+            close, = [e for e in owner if e['op'] == 'close']
+            rejected, = [e for e in owner if e['op'] == 'refuse']
+            if rejected['start'] <= close['stop']:
+                raise ValueError('missing post-close submission')
+            stops.append(rejected['stop'])
+        evidence['after_close'] = sum(e['start'] > max(stops) for e in visits.values())
+        evidence['persisted'] = workers[0][-1]['counter']
+    return evidence
+
+
 def validate_rolling(report):
     rolling = report['cases']['rolling']
     hits = rolling['overlapping_releases']
@@ -828,6 +884,20 @@ def validate_rolling(report):
             or any(f'Search_rolling_{op}' not in report['trace_negatives']
                    for op in ('receive', 'release', 'enqueue', 'credits'))):
         raise ValueError(f'insufficient rolling service evidence: {hits}/12, {service}')
+    for name in SWEEPS:
+        evidence = report['cases'][name]['sweeps']
+        if (any(type(n) is not int for n in evidence.values()) or not 2 <= evidence['overlaps'] <= 6
+                or f'Search_{name}_altered' not in report['trace_negatives']
+                or name == 'asymmetric' and not 3 <= evidence['slower_writer'] <= 5
+                or name == 'full_ports' and evidence['retries'] != 24
+                or name == 'loaded_shutdown' and (evidence['after_close'], evidence['persisted']) != (12, 18)):
+            raise ValueError(f'insufficient sweep evidence: {name}: {evidence}')
+    if ('Search_loaded_shutdown_credits' not in report['trace_negatives']
+            or 'Search_loaded_shutdown_wrong_lane' not in report['trace_negatives']
+            or report['model_mutations']['Restored'] != {'action': 'Restored'}
+            or report['model_mutations']['Drain'] != {'cycle': 'Drain'}
+            or report['model_mutations']['Capacity']['invariant'] != 'Capacity'):
+        raise ValueError('missing pressure or shutdown control')
 
 
 def contention_summary(model, cases):
@@ -1065,11 +1135,29 @@ def main():
                 check(runner, spec, output, mode, logs, negative=True)
             if name == 'rolling':
                 coverage.update(rolling_evidence(logs))
+                residual = deepcopy(logs)
+                residual[2][-1]['credits'] += 1
+                check(runner, spec, output, mode, residual, negative='credits')
                 for op, field in [('receive', 'sequence'), ('release', 'credits'), ('enqueue', 'sequence')]:
                     control = deepcopy(logs)
                     event = [e for e in control[3] if e['op'] == op][12]
                     event[field] -= 1
                     check(runner, spec, output, mode, control, negative=op)
+            if name in SWEEPS:
+                if name == 'four_queues':
+                    logs[1][7]['sequence'] += 1
+                elif name == 'asymmetric':
+                    logs[3][3]['credits'] += 1
+                elif name == 'full_ports':
+                    next(e for e in logs[3] if e['op'] == 'refuse')['status'] = 1
+                else:
+                    wrong_lane = deepcopy(logs)
+                    refusal = next(e for e in wrong_lane[2] if e['op'] == 'refuse')
+                    refusal['job'] += 2
+                    refusal['sequence'] += 200
+                    check(runner, spec, output, mode, wrong_lane, negative='wrong_lane')
+                    logs[2][-1]['counter'] -= 1
+                check(runner, spec, output, mode, logs, negative='altered')
             if name == 'spool_first':
                 blocked = next(e for e in logs[0] if e['frames'] == 2)
                 blocked['more'] = False

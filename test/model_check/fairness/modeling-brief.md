@@ -32,3 +32,19 @@ whenever a queue has fewer than three pending requests. A busy queue need
 never empty, so require each queue to empty infinitely often or dispatch
 infinitely often. As a control, keep both lanes scanning but suppress writer
 dispatch. TLC must report a cycle violating `Progress`.
+
+The [four shared-backlog traces](harness/INSTRUMENTATION.md#four-queues-with-a-shared-backlog)
+check competition on all queues at once. Replay matches refusal reasons and
+IDs, credits, closure and the final write count. Cyclic exploration omits the
+sweep barriers. Balanced load uses the same state graph as `rolling`.
+Asymmetric load reduces B's window to two. Timing differences belong to the
+real trace only.
+
+For saturation, start with three requests per queue. Model a refused refill
+after dispatch, then combine release and retry into one step. Assume the
+worker eventually attempts each enabled refill and retry. Check that a retry
+adds exactly one request when the marker clears, even if the queue still
+has work. For shutdown, let either port close independently and require its
+queues to drain. Reject a read substituted for the refused post-close write.
+The controls duplicate a retry (`Capacity`), lose one on a nonempty queue
+(`Restored`) and stop dispatch after both ports close (`Drain`).
