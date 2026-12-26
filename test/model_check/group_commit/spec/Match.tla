@@ -2,7 +2,7 @@
 EXTENDS base
 Mask(rows) == (IF 1 \in rows THEN 1 ELSE 0) + (IF 2 \in rows THEN 2 ELSE 0) + (IF 3 \in rows THEN 4 ELSE 0)
 Matches(t,e,j) ==
-    /\ t = (IF e.op \in {"submit","receive","release","observe","check"} THEN 3 ELSE IF j = 4 THEN 2 ELSE 1)
+    /\ t = (IF e.op \in {"submit","receive","release","observe","snapshot","check"} THEN 3 ELSE IF j = 4 THEN 2 ELSE 1)
     /\ t = 3 => e.credits = s'.submitted - s'.released
     /\ e.op \in {"submit","take","finish","publish","receive","release"} => e.sequence = j
     /\ e.op = "receive" => e.counter = s'.received
@@ -20,5 +20,5 @@ Matches(t,e,j) ==
     /\ e.op \in {"finalize","commit","resolve"} => e.status = s'.rc
     /\ e.op = "rollback" => (e.counter = Mask(s'.rows) /\ e.autocommit)
     /\ e.op = "resolve" => (e.counter = Len(s'.batch) /\ e.autocommit)
-    /\ e.op \in {"observe","check"} => e.counter = Mask(s'.rows)
+    /\ e.op \in {"observe","snapshot","check"} => e.counter = Mask(s'.rows)
 ====

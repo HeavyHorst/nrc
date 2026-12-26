@@ -20,6 +20,8 @@ from run_mutation_audit import mutate
 ROOT = Path(__file__).resolve().parents[1]
 TRANSACTIONS = ['long_reader', 'long_writer', 'visible_first']
 TX_REPLAYS = [*TRANSACTIONS, 'windows', 'pairs']
+# Extra schedules share the original model bounds and BFS, not its witness.
+CONTENTION = {'group_commit': (0, 1, 2, 6), 'admission': range(6), 'fairness': range(4)}
 CASES = {
     'sqlite_crash': ['before_commit', 'partial_frame', 'after_sync', 'after_commit', 'after_publish', 'after_receive', 'legacy_commit', 'after_receive_retry'],
     'sqlite_rollback': ['commit_fk', 'check_abort', 'trigger_rollback', 'before_rollback',
@@ -278,6 +280,10 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
              'fair_begin(port, lane); defer fair_end(port, lane)',
              'fair_event.frames = job.result.command.more ? 2 : 4')
         path.write_text(source)
+        path = db / 'probe_test.odin'
+        source = path.read_text()
+        replace('probe_logs: [3]', 'probe_logs: [4]')
+        path.write_text(source)
         return
     wrap('pushed := spsc.try_push(port.completions, job)', 'send_event := probe_begin("publish", job)',
          'probe_end(lane, send_event)', 2)
@@ -361,6 +367,8 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         for op, anchor in [('finalize', 'rc := finalize_slices(store)'), ('commit', 'rc = execute(store, "COMMIT")')]:
             wrap(anchor, f'{op}_start := probe_now()',
                  f'if jobs > 0 do probe_end(0, {{op = "{op}", job = probe_first, start = {op}_start, status = rc}})')
+        if model.name == 'group_commit':
+            wrap('commit_start := probe_now()', 'if probe_contended && jobs > 0 do probe_rendezvous()', '')
     path.write_text(source)
     if model == common:
         instrument_executor(work, model)
@@ -369,8 +377,9 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
 
 
 def merge(folder, mode, model):
+    owners = 4 if model == 'fairness' and mode >= len(CASES[model]) else 3
     logs = [[json.loads(line) for line in (folder / f'{mode}-{tid}.ndjson').read_text().splitlines()]
-            for tid in range(3)]
+            for tid in range(owners)]
     for log in logs:
         if not log or any(e['start'] > e['stop'] or (i and log[i-1]['stop'] > e['start'])
                           for i, e in enumerate(log)):
@@ -384,6 +393,12 @@ def merge(folder, mode, model):
         for event in events:
             event['start'] = event['stop']
     times = ('start', 'stop')
+    if model == 'admission' and mode >= len(CASES[model]):
+        for event in logs[2]:
+            if event['op'] == 'attempt':
+                if not event['start'] < event['point_stop'] <= event['stop']:
+                    raise RuntimeError('Invalid submit interval')
+                event['stop'] = event.pop('point_stop')
     if model == 'sqlite_rollback':
         for lane in logs:
             for event in lane:
@@ -431,10 +446,10 @@ def sql_overlap(logs, name):
     return pairs
 
 
-def check(runner, spec, output, mode, logs, negative=False, witness=None):
+def check(runner, spec, output, mode, logs, negative=False, witness=None, label=None):
     config = 'Search' if witness is None else 'Trace'
     cases = TX_REPLAYS if spec.parent.name == 'sqlite_transactions' else CASES[spec.parent.name]
-    name = config + '_' + cases[mode]
+    name = config + '_' + (label or cases[mode])
     if negative:
         name += '_' + (negative if isinstance(negative, str) else 'negative')
     cfg = output / (name + '.cfg')
@@ -475,7 +490,7 @@ def check(runner, spec, output, mode, logs, negative=False, witness=None):
         states = json.loads(Path(str(log) + '.trace.json').read_text())['counterexample']['state']
         path = output / (name + '.witness.ndjson')
         path.write_text(''.join(json.dumps(s['pc']) + '\n' for _, s in states[1:]))
-        return check(runner, spec, output, mode, logs, witness=path)
+        return check(runner, spec, output, mode, logs, witness=path, label=label)
     return stats
 
 
@@ -758,6 +773,39 @@ def implementation_control(work, spec, output, runner, command, env):
     return {fault: CASES[model]}
 
 
+def contention_summary(model, cases):
+    width = 5 if model == 'fairness' else 1
+    attempts = overlaps = 0
+    outcomes = set()
+    for mode in CONTENTION[model]:
+        label = 'contended_' + CASES[model][mode]
+        case = cases[label]
+        hits = case['focused_overlaps']
+        if not case['replay'] or case['focused_pairs'] != width or type(hits) is not int or not 0 <= hits <= width:
+            raise ValueError(f'incomplete contention evidence: {label}')
+        attempts += width
+        overlaps += hits
+        if model == 'fairness':
+            visits = case['peer_visits']
+            if type(visits) is not int or visits < 0:
+                raise ValueError(f'invalid peer service count: {label}')
+            if visits and hits:
+                outcomes.add('peer_service')
+        elif model == 'group_commit':
+            if case['final_mask'] != {0: 5, 1: 0, 2: 5, 6: 7}[mode]:
+                raise ValueError(f'wrong post-commit visibility: {label}')
+            if hits and case['final_mask']:
+                outcomes.add('committed')
+        else:
+            if case['accepted'] is not (mode not in (1, 3)):
+                raise ValueError(f'wrong admission outcome: {label}')
+            if hits:
+                outcomes.add('accepted' if case['accepted'] else 'refused')
+    required = {'group_commit': {'committed'}, 'fairness': {'peer_service'}, 'admission': {'accepted', 'refused'}}
+    return dict(attempts=attempts, overlapping=overlaps, outcomes=sorted(outcomes),
+                target_met=overlaps * 5 >= attempts and outcomes == required[model])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -983,13 +1031,49 @@ def main():
         if args.model != 'sqlite_crash':
             baseline[2][-1]['credits'] += 1
             check(runner, spec, output, mode, baseline, negative='credits')
+        if args.model in CONTENTION:
+            for trial, mode in enumerate(CONTENTION[args.model], len(cases)):
+                name = 'contended_' + cases[mode]
+                logs, case = merge(traces, trial, args.model)
+                report['cases'][name] = case
+                case['replay'] = check(runner, spec, output, mode, logs, label=name)
+                if args.model == 'group_commit':
+                    commit, = [e for e in logs[0] if e['op'] == 'commit']
+                    snapshot, after = [e for e in logs[2] if e['op'] == 'snapshot']
+                    if after['start'] <= commit['stop']:
+                        raise RuntimeError('Missing post-commit group visibility control')
+                    pairs = [(commit, snapshot)]
+                    case['visible_mask'] = snapshot['counter']
+                    case['final_mask'] = after['counter']
+                    snapshot['counter'] = 1  # Never a complete group in these schedules.
+                elif args.model == 'admission':
+                    write, = [e for e in logs[0] if e['op'] == 'write']
+                    attempt, = [e for e in logs[2] if e['op'] == 'attempt' and e['job'] == 2]
+                    pairs = [(write, attempt)]
+                    case['accepted'] = attempt['accepted']
+                    attempt['credits'] += 1
+                else:
+                    producers = [[e for e in lane if e['op'] == 'enqueue'] for lane in logs[2:]]
+                    pairs = list(zip(*producers))
+                    if len(pairs) != 5:
+                        raise RuntimeError('Expected five paired submissions per port')
+                    # Check service separately: both lanes must actually dispatch
+                    # on different ports, not merely overlap during queue fill.
+                    case['peer_visits'] = sum(a['counter'] > 0 and b['counter'] > 0 and a['job'] + 2 != b['job']
+                                              and max(a['start'], b['start']) < min(a['stop'], b['stop'])
+                                              for a in logs[0] for b in logs[1])
+                    producers[1][0]['sequence'] += 1
+                case['focused_pairs'] = len(pairs)
+                case['focused_overlaps'] = sum(max(a['start'], b['start']) < min(a['stop'], b['stop']) for a, b in pairs)
+                check(runner, spec, output, mode, logs, negative='contention', label=name)
+            report['contention'] = contention_summary(args.model, report['cases'])
         report['coverage'] = audit(model, output, report['cases'])
         if args.model == 'sqlite_rollback':
             attempts = [case['competing'] for case in report['cases'].values() if 'competing' in case]
             report['rollback_concurrency'] = dict(attempts=len(attempts), overlapping=sum(attempts),
                                                    full_trace_target_met=not report['coverage']['low_overlap'])
         report['trace_negatives'] = sorted(p.stem for p in output.glob('Search_*.log')
-                                           if p.stem[7:] not in cases)
+                                           if p.stem[7:] not in report['cases'])
         if args.model == 'sqlite_executor':
             report['transactions'] = check_transactions(runner, model, output, report['tree'])
             report['transaction_concurrency'] = 'insufficient' if report['transactions']['coverage']['below_boundary_target'] else 'met'
@@ -1011,6 +1095,8 @@ def main():
             write_results(tx_spec, output/'transactions', tx)
         report['odin_mutations'] = implementation_control(work, spec, output, runner, command, env)
         write_results(spec, output, report)
+        if args.model in CONTENTION and not report['contention']['target_met']:
+            raise RuntimeError(f"Insufficient contention coverage: {report['contention']}")
         if args.model == 'sqlite_rollback' and not report['rollback_concurrency']['overlapping']:
             raise RuntimeError('Insufficient coverage: no failed COMMIT overlapped the first reader step')
         if args.model == 'sqlite_executor':

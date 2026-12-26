@@ -104,7 +104,22 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         with self.assertRaisesRegex(KeyError, 'liveness'):
             validate('fairness', report, False)
         report['hunt']['liveness'] = search
+        report['contention'] = dict(target_met=True, attempts=20, overlapping=4, outcomes=['peer_service'])
+        report['trace_negatives'] = []
+        for name in CASES['fairness']:
+            report['cases']['contended_' + name] = dict(replay='ok', focused_pairs=5, focused_overlaps=1, peer_visits=0)
+            report['trace_negatives'].append(f'Search_contended_{name}_contention')
+        with self.assertRaisesRegex(ValueError, 'contention coverage'):
+            validate('fairness', report, False)
+        first = report['cases']['contended_group_first']
+        del first['peer_visits']
+        with self.assertRaisesRegex(KeyError, 'peer_visits'):
+            validate('fairness', report, False)
+        first['peer_visits'] = 1
         validate('fairness', report, False)
+        report['cases']['contended_group_first']['focused_overlaps'] = 0
+        with self.assertRaisesRegex(ValueError, 'contention coverage'):
+            validate('fairness', report, False)
         report['cases'] = dict.fromkeys(CASES['group_commit'], case)
         with self.assertRaisesRegex(ValueError, 'model mutation'):
             validate('group_commit', report, False)

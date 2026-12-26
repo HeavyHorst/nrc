@@ -42,7 +42,7 @@ probe_contended: bool
 probe_arrivals: int
 
 probe_now :: proc() -> i64 {
-	if probe_batch {
+	if probe_batch || probe_contended {
 		// Both lanes need the same timebase even when threads migrate.
 		ts, err := linux.clock_gettime(.MONOTONIC_RAW)
 		assert(err == .NONE)
@@ -86,8 +86,7 @@ probe_wait_for_insert :: proc() {
 	_, _ = chan.recv(probe_published)
 }
 
-// Each lane arrives once. The worker drains all jobs before the next round.
-// Neither SQLite boundary timer includes the rendezvous.
+// Two participants arrive once per round, outside the timed calls.
 probe_rendezvous :: proc() {
 	target := 2 * (executor_tx.trial + 1)
 	deadline := probe_now() + 5_000_000_000

@@ -11,3 +11,9 @@ and reads back task IDs from the writer inside its transaction. Each bit in
 tasks 1, 2 or 3. At resolve, the same field counts group members. After a local
 constraint the mask changes from 3 to 1. The negative replay substitutes 2, so
 checking just the row count would miss it.
+
+Four additional schedules pair `execute(COMMIT)` with the first step of one
+aggregate on a second connection. The barrier precedes both clocks. Repeat
+the aggregate after join to check the full surviving set: 5 for a constraint
+or size rejection, 0 for deferred FK failure and 7 for success. Replay must
+reject mask 1 during the race. Only the first snapshot counts toward overlap.

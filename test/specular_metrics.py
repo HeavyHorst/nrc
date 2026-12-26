@@ -111,6 +111,8 @@ def metrics(report: dict) -> dict:
                     continue  # Transaction cases project these same executor logs.
                 add('histories', 1)
                 actions(case)
+                if name.startswith('contended_'):
+                    continue  # Synchronized starts have a separate denominator.
                 if case.get('cross_thread_pairs') and 'overlaps' in case:
                     pairs += case['cross_thread_pairs']
                     overlaps += case['overlaps']

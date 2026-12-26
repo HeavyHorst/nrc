@@ -6,6 +6,7 @@ import "core:c"
 import "core:os"
 import "core:sync/chan"
 import "core:testing"
+import "core:thread"
 
 fair_gate: chan.Chan(bool)
 fair_remaining: [2]int
@@ -77,11 +78,37 @@ fair_refill :: proc(peer: ^Worker_Port, queue: int) {
 	}
 }
 
+Fair_Producer :: struct {
+	port:         ^Worker_Port,
+	index, count: int,
+	requests:     [40]Request,
+}
+
+fair_submit :: proc(producer: ^Fair_Producer) {
+	for r, i in producer.requests[:producer.count] {
+		// Both ports have at least three writes or reads plus two more jobs.
+		if i < 5 {
+			executor_tx.trial = i
+			probe_rendezvous()
+		}
+		start := probe_now()
+		assert(submit(producer.port, r))
+		stop := probe_now()
+		append(
+			&probe_logs[2 + producer.index],
+			Probe_Event{op = "enqueue", job = r.request_id / 100, sequence = r.request_id, start = start, stop = stop, credits = producer.port.in_flight},
+		)
+	}
+}
+
 @(test)
 test_fairness_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for mode in 0 ..< 4 {
+	for trial in 0 ..< 8 {
+		mode := trial % 4
+		probe_contended = trial >= 4
+		probe_arrivals = 0
 		probe_logs = {}
 		fair_gate, _ = chan.create_buffered(chan.Chan(bool), 2, context.allocator)
 		defer chan.destroy(fair_gate)
@@ -102,6 +129,7 @@ test_fairness_timeboxes :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, err, .None) do return
 		defer destroy_executor(e)
 		body := [1]byte{1}
+		producers := [2]Fair_Producer{{port = &e.ports[0]}, {port = &e.ports[1], index = 1}}
 		for count, q in counts {
 			for i in 1 ..= count {
 				r := Request {
@@ -115,8 +143,20 @@ test_fairness_timeboxes :: proc(t: ^testing.T) {
 				if q == hot && stream && i == 1 do r.body = body[:]
 				// Only the port-wide spool hold can stall this independent writer.
 				if q == hot && stream && i == 2 do r.ordering_key = 2
-				assert(submit(&e.ports[q % 2], r))
+				producer := &producers[q % 2]
+				if probe_contended {
+					producer.requests[producer.count] = r
+					producer.count += 1
+				} else {
+					assert(submit(producer.port, r))
+				}
 			}
+		}
+		if probe_contended {
+			peer := thread.create_and_start_with_poly_data(&producers[1], fair_submit)
+			fair_submit(&producers[0])
+			thread.join(peer)
+			thread.destroy(peer)
 		}
 		start := probe_now()
 		for _ in 0 ..< 2 do chan.send(fair_gate, true)
@@ -166,6 +206,6 @@ test_fairness_timeboxes :: proc(t: ^testing.T) {
 			}
 		}
 		probe_end(2, check, e.ports[0].in_flight + e.ports[1].in_flight)
-		probe_flush(t, out, mode)
+		probe_flush(t, out, trial)
 	}
 }

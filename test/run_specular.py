@@ -11,7 +11,7 @@ import tempfile
 
 from campaign_report import snapshot_index
 from model_hunts import FAULTS, HUNTS
-from run_executor_model import CASES, TRANSACTIONS
+from run_executor_model import CASES, CONTENTION, TRANSACTIONS, contention_summary
 from run_model_check import MODELS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,6 +163,10 @@ def save(folder, data):
     for path, reasons in data['review'].items():
         lines.append(f"- `{path}`: {', '.join(reasons)}. Review: {', '.join(sorted(affected(path)))}.")
     for name, row in data['jobs'].items():
+        if 'contention' in row:
+            race = row['contention']
+            lines.append(f"- {name}: {race['overlapping']}/{race['attempts']} focused pairs overlapped "
+                         f"({', '.join(race['outcomes'])}). Excluded from baseline overlap.")
         for warning in row.get('metrics', {}).get('warnings', []):
             lines.append(f'- {name}: {warning}')
         if row.get('error'):
@@ -252,6 +256,14 @@ def validate(name, child, weekly):
                      'stream_return': 'swap_audiences', 'starvation': 'fresh_first'}.get(key)
             if fault and not block.get('odin_mutations', {}).get(fault):
                 raise ValueError(f'missing implementation mutation: {fault}')
+        if name in CONTENTION:
+            for mode in CONTENTION[name]:
+                label = 'contended_' + CASES[name][mode]
+                if f'Search_{label}_contention' not in child['trace_negatives']:
+                    raise ValueError(f'incomplete contention evidence: {label}')
+            race = contention_summary(name, child['cases'])
+            if not race['target_met'] or race != child['contention']:
+                raise ValueError(f'insufficient contention coverage: {name}')
         return
     families = {'backup': MODULES['backup'].split(), 'multi_client': ['', 'mixed'],
                 'cli_recovery': ['', 'Assets', 'Tickets', 'MultiFile', 'Retries', 'Combined'],
@@ -322,6 +334,8 @@ def run(root, reports, profile, base, only):
             if result.returncode or child.get('status') != 'passed':
                 raise ValueError(child.get('error') or 'incomplete campaign')
             validate(name, child, profile == 'weekly')
+            if name in CONTENTION:
+                row['contention'] = child['contention']
             row.update(status='passed', metrics=values)
             if data['clean']:
                 row['last_pass'] = data['commit']

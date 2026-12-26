@@ -12,6 +12,7 @@ Peer(i) == IF i % 2 = 1 THEN i+1 ELSE i-1
 Batch(i) == IF i = Hot THEN (IF Stream THEN 2 ELSE 33)
             ELSE IF i = Hot+2 THEN 4 ELSE IF i > 2 THEN 2 ELSE 3
 Init == s = [q |-> [i \in Queues |-> Batch(i)], cursor |-> <<1,3>>,
+             loaded |-> [i \in Queues |-> 0],
              spool |-> 0, started |-> FALSE, checked |-> FALSE,
              skipped |-> [i \in Queues |-> 0]]
 StartWork == /\ ~s.started /\ s' = [s EXCEPT !.started = TRUE]
@@ -36,7 +37,11 @@ Visit(i) ==
 Drained == (\A i \in Queues : s.q[i] = 0) /\ s.spool = 0
 Check == /\ Drained /\ ~s.checked /\ s' = [s EXCEPT !.checked = TRUE]
 Done == s.checked /\ Drained
+Enqueue(j) == /\ ~s.started /\ j \in Queues /\ s.loaded[j] < Batch(j)
+              /\ j > 2 => s.loaded[j-2] = Batch(j-2)
+              /\ s' = [s EXCEPT !.loaded[j] = @+1]
 Step(op,j) == CASE op = "start" -> StartWork [] op = "visit" -> Visit(j)
+               [] op = "enqueue" -> Enqueue(j)
                [] op = "refill" -> Refill(j)
                [] op = "return" -> ReturnChunk [] op = "check" -> Check
 ====

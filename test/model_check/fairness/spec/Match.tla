@@ -2,7 +2,11 @@
 EXTENDS base
 Offset(j) == IF j = Peer(Hot) /\ s.spool = 3 THEN 3 ELSE 0
 Matches(t,e,j) ==
-    /\ t = (IF e.op = "visit" THEN Lane(j) ELSE 3)
+    /\ t = (CASE e.op = "visit" -> Lane(j) [] e.op = "enqueue" -> 3 + ((j-1) % 2) [] OTHER -> 3)
+    /\ e.op = "enqueue" =>
+        /\ e.sequence = 100*j + s'.loaded[j]
+        /\ e.credits = s'.loaded[j] + (IF j > 2 THEN Batch(j-2) ELSE 0)
+    /\ e.op = "start" => (s.loaded = s.q \/ (\A i \in Queues : s.loaded[i] = 0))
     /\ e.op = "refill" => (j = Peer(Hot) /\ s.spool = 3 /\ e.credits = Batch(j))
     /\ e.op = "visit" =>
         /\ e.counter = s.q[j] - s'.q[j]

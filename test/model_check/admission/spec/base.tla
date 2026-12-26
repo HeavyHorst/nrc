@@ -81,6 +81,7 @@ Check == /\ s.closed /\ s.n = Len(Keys) /\ ~s.checked /\ s.accepted = s.released
          /\ s' = [s EXCEPT !.checked = TRUE]
 Done == s.checked /\ s.slots = 0 /\ s.bytes = 0
 Step(op,j) == CASE op = "attempt" -> Attempt(j) [] op = "publish" -> Publish(j)
+               [] op = "write" -> j = 1 /\ j \in s.pending /\ UNCHANGED s
                [] op = "receive" -> Receive(j) [] op = "release" -> Release(j)
                [] op = "close" -> Close [] op = "check" -> Check
 ====

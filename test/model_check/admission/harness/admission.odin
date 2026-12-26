@@ -15,6 +15,13 @@ admission_command :: proc(store: ^Store, request: ^Request, output: ^Command_Out
 		id     = request.request_id,
 		status = .Todo,
 	}
+	if probe_contended && request.request_id == 1 {
+		probe_rendezvous()
+		start := probe_now()
+		rc := put_task(store, request.workspace, &task)
+		probe_end(0, {op = "write", job = request.request_id, start = start, status = rc})
+		return rc
+	}
 	return put_task(store, request.workspace, &task)
 }
 
@@ -68,8 +75,10 @@ admission_attempt :: proc(p: ^Worker_Port, scenario: Admission_Case, id: int) {
 		counter = u64(size_of(Completion) + size_of(Order_Stream) + len(r.workspace) + len(r.body) + p.executor.max_result_bytes),
 	}
 	reason: Admission_Rejection
+	if probe_contended && id == 2 do probe_rendezvous()
 	e.start = probe_now()
 	e.accepted = submit(p, r, &reason)
+	if probe_contended do e.point_stop = probe_now()
 	e.status = c.int(reason)
 	admission_sample(p, e)
 }
@@ -108,7 +117,11 @@ test_admission_timeboxes :: proc(t: ^testing.T) {
 		{{1, 2, 3, 4, 5, 1, 1}, {1, 6, 7}, {}, 6, 5, 1},
 	}
 	MiB :: 1024 * 1024
-	for scenario, mode in cases {
+	for trial in 0 ..< 2 * len(cases) {
+		mode := trial % len(cases)
+		scenario := cases[mode]
+		probe_contended = trial >= len(cases)
+		probe_arrivals = 0
 		probe_logs = {}
 		dir, path := test_database_path(t)
 		defer test_remove_database(dir, path)
@@ -170,6 +183,6 @@ test_admission_timeboxes :: proc(t: ^testing.T) {
 			destroy_task(&task)
 		}
 		admission_sample(p, check)
-		probe_flush(t, out, mode)
+		probe_flush(t, out, trial)
 	}
 }

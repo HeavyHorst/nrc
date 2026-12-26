@@ -34,12 +34,12 @@ FIELDS = {
                         'execute': 'key sequence status rows_before rows_after',
                         'finish receive': 'counter', 'submit pop receive release empty miss': 'credits',
                         'publish pop receive release': 'more failed'},
-    'group_commit': {**GROUP, 'observe': 'counter credits'},
+    'group_commit': {**GROUP, 'observe snapshot': 'counter credits'},
     'concurrent_groups': {**GROUP, 'snapshot reread': 'counter', 'submit take finish publish receive release': 'sequence key'},
-    'admission': {'attempt receive release close check': 'credits bytes writers writer_bytes',
+    'admission': {'write': 'status', 'attempt receive release close check': 'credits bytes writers writer_bytes',
                   'attempt receive release': 'own_slots own_bytes own_writes key',
                   'attempt': 'accepted status write counter', 'publish receive release': 'key more status failed', 'check': 'counter'},
-    'fairness': {'start': '', 'visit': 'counter sequence frames more', 'refill': 'credits',
+    'fairness': {'start': '', 'enqueue': 'sequence credits', 'visit': 'counter sequence frames more', 'refill': 'credits',
                  'return': 'credits more', 'check': 'counter credits'},
     'stream_return': {'submit receive callback release disconnect stop detach join': 'credits',
                       'publish receive callback release consume': 'status failed more frames',
@@ -189,7 +189,7 @@ def write_results(spec, output, report):
             if 'pairs' in report:
                 runs['one writer and one reader'] = report['pairs']['exploration']
         else:
-            runs = {case: result['exploration'] for case, result in report['cases'].items()}
+            runs = {case: result['exploration'] for case, result in report['cases'].items() if 'exploration' in result}
         if 'ordinary' in report:
             runs['ordinary (model only)'] = report['ordinary']
         for kind in ('safety', 'liveness'):
@@ -198,6 +198,10 @@ def write_results(spec, output, report):
         for name, run in runs.items():
             lines.append(f"| {name} | {run['distinct']} | {run['depth']} |")
         lines += ['', 'See [accepted actions and intervals](trace-coverage.md).']
+        if 'contention' in report:
+            race = report['contention']
+            lines.append(f"Focused intervals overlapped in {race['overlapping']}/{race['attempts']} paired starts. "
+                         'The full-trace ratios include all cross-thread combinations.')
         if 'rollback_concurrency' in report:
             race = report['rollback_concurrency']
             lines.append(f"Failed COMMIT overlapped the first reader step in {race['overlapping']}/{race['attempts']} synchronized starts. "

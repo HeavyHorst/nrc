@@ -100,5 +100,6 @@ Step(op,j) == CASE op = "submit" -> Submit(j) [] op = "take" -> Take(j)
     [] op = "rollback" -> Rollback(j) [] op = "resolve" -> Resolve(j)
     [] op = "finish" -> Finish(j) [] op = "publish" -> Publish(j)
     [] op = "receive" -> Receive(j) [] op = "release" -> Release(j)
+    [] op = "snapshot" -> j = 1 /\ s.seen /\ UNCHANGED s
     [] op = "observe" -> Observe(j) [] op = "check" -> Check(j)
 ====

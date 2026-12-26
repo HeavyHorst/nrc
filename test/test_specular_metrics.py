@@ -41,6 +41,7 @@ class SpecularMetricsTests(unittest.TestCase):
         case = dict(replay='TLC stats', actions=dict(write=2, read=4), overlaps=1, cross_thread_pairs=8)
         result = metrics(dict(
             cases=dict(slow=dict(case, exploration=bfs(8)), fast=dict(case, overlaps=2, cross_thread_pairs=2),
+                       contended_fast=dict(case, overlaps=8),
                        serial=dict(replay='ok', actions=dict(write=1), overlaps=0, cross_thread_pairs=0)),
             trace_negatives=['bad'], coverage=dict(low_overlap=['slow'], missing=['receive']),
             hunt=dict(safety=bfs(5), liveness=bfs(9), premise=dict(witness_steps=42)), ordinary=bfs(2),
@@ -50,8 +51,8 @@ class SpecularMetricsTests(unittest.TestCase):
                               contended=dict(trials=2, replay='ok', full_trace=dict(actions=dict(write=4, read=4))),
                               pairs=dict(trials=4, replay='ok', full_trace=dict(actions=dict(write=4, read=4)),
                                          overlap_ratio=.5, exploration=bfs(3), target_met=False))))
-        self.assertEqual(result['histories'], 9)
-        self.assertEqual(result['steps'], 29)
+        self.assertEqual(result['histories'], 10)
+        self.assertEqual(result['steps'], 35)
         self.assertEqual(result['states'], 33)
         self.assertEqual(result['overlap'], .3)
         self.assertEqual(result['mutations'], 2)

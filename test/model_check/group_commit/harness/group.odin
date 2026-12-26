@@ -69,11 +69,29 @@ probe_rows :: proc(store: ^Store, p: ^Worker_Port, op: string, job: u64) {
 	probe_end(2, event, p.in_flight)
 }
 
+// One statement sees one snapshot, even if COMMIT races the scan.
+group_snapshot :: proc(store: ^Store, p: ^Worker_Port, racing: bool) {
+	stmt, status := prepare(
+		store,
+		`SELECT coalesce(sum(CASE id WHEN x'0000000000000001' THEN 1
+	                         WHEN x'0000000000000002' THEN 2 WHEN x'0000000000000003' THEN 4 ELSE 8 END),0) FROM tasks`,
+	)
+	assert(status == sql.OK)
+	if racing do probe_rendezvous()
+	start := probe_now()
+	assert(sql.step(stmt) == sql.ROW)
+	stop := probe_now()
+	append(&probe_logs[2], Probe_Event{op = "snapshot", job = 1, start = start, stop = stop, counter = u64(sql.column_int64(stmt, 0)), credits = p.in_flight})
+	assert(sql.finalize(stmt) == sql.OK)
+}
+
 @(test)
 test_group_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for mode in 0 ..= 6 {
+	for mode, trial in ([?]int{0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 6}) {
+		probe_contended = trial >= 7
+		probe_arrivals = 0
 		probe_logs = {}
 		dir, path := test_database_path(t)
 		defer test_remove_database(dir, path)
@@ -129,6 +147,7 @@ CREATE TRIGGER force_rollback BEFORE INSERT ON fault_rollback BEGIN SELECT RAISE
 		_, early := receive(p)
 		assert(!early)
 		chan.send(gate.resume, true)
+		if probe_contended do group_snapshot(&store, p, true)
 		for _ in 0 ..< 4 {
 			job := await_completion(p)
 			event := probe_begin("release", job)
@@ -136,7 +155,8 @@ CREATE TRIGGER force_rollback BEFORE INSERT ON fault_rollback BEGIN SELECT RAISE
 			probe_end(2, event, p.in_flight)
 		}
 		join_executor(e)
+		if probe_contended do group_snapshot(&store, p, false)
 		probe_rows(&store, p, "check", 4)
-		probe_flush(t, out, mode)
+		probe_flush(t, out, trial)
 	}
 }

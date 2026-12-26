@@ -4,7 +4,8 @@ RECURSIVE Mask(_)
 Mask(rows) == IF rows = {} THEN 0 ELSE LET i == CHOOSE x \in rows : TRUE IN
               2^(i-1) + Mask(rows \ {i})
 Matches(t,e,j) ==
-    /\ t = (IF e.op # "publish" THEN 3 ELSE IF j \in W THEN 1 ELSE 2)
+    /\ t = (IF e.op \notin {"publish","write"} THEN 3 ELSE IF j \in W THEN 1 ELSE 2)
+    /\ e.op = "write" => e.status = 0
     /\ t = 3 =>
         /\ e.credits = s'.slots /\ e.bytes = s'.bytes
         /\ e.writers = s'.writers /\ e.writer_bytes = s'.wb
