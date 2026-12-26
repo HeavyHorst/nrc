@@ -11,7 +11,7 @@ import tempfile
 
 from campaign_report import snapshot_index
 from model_hunts import FAULTS, HUNTS
-from run_executor_model import CASES, CONTENTION, TRANSACTIONS, contention_summary, validate_rolling
+from run_executor_model import CASES, CONTENTION, SERIAL, TRANSACTIONS, contention_summary, validate_rolling
 from model_coverage import rolling_summary
 from run_model_check import MODELS
 
@@ -24,6 +24,13 @@ STORAGE = {'browser_storage', 'proxy_gc', 'cli_recovery', 'backup'}
 WEB = {'browser_recovery', 'browser_storage', 'multi_tab'} | CLIENT
 APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'shared_shard', 'maintenance'}
 ALL = SIM | LINUX | APP
+
+# Classify the replay contract, independently of whether a run passed or overlapped.
+EVIDENCE = {
+    **dict.fromkeys(LINUX - SERIAL, 'interval-linearization'),
+    **dict.fromkeys(SIM | SERIAL, 'serial-observation'),
+    **dict.fromkeys(APP, 'projected-scenario'),
+}
 
 # A directory can serve multiple campaigns. Keep the inventory independent of
 # discovery: adding a file must not silently claim that a runner exercises it.
@@ -146,8 +153,13 @@ def save(folder, data):
     tmp.replace(folder / 'summary.json')
     lines = [f"# Specular: {data['profile']} ({data['status']})", '',
              f"Commit `{data['commit']}` · tree `{data['tree']}` · base `{data['base']}`", '',
-             '| Campaign | Result | Histories | Steps | States | Mutation controls | Negative | Overlap | Last clean pass |',
-             '|---|---|---:|---:|---:|---:|---:|---:|---|']
+             'Replay method describes the check, not its result. Only passed rows supply evidence for this tree.',
+             '',
+             '- `interval-linearization`: find a model order consistent with recorded intervals. Check overlap separately.',
+             '- `serial-observation`: replay events in the observed or simulated order.',
+             '- `projected-scenario`: match selected events or snapshots at scenario boundaries.', '',
+             '| Campaign | Result | Replay method | Histories | Steps | States | Mutation controls | Negative | Overlap | Last clean pass |',
+             '|---|---|---|---:|---:|---:|---:|---:|---:|---|']
     for key, row in data['jobs'].items():
         values = row.get('metrics', {})
         numbers = [str(values[k]) if values.get(k) is not None else '–'
@@ -157,7 +169,7 @@ def save(folder, data):
         status = row['status']
         if 'exit' in row:
             status = f'[{status}]({key}.log)'
-        lines.append(' | '.join(['| '+key, status, *numbers, row.get('last_pass', '–')+' |']))
+        lines.append(' | '.join(['| '+key, status, row['evidence_class'], *numbers, row.get('last_pass', '–')+' |']))
     lines += ['', '– means unavailable. A failed run does not classify untested mutations as survivors.',
               'A pass applies only to the recorded tree and bounds. See each campaign’s summary.json for raw evidence.',
               '', '## Instrumentation review', '']
@@ -375,9 +387,10 @@ def run(root, reports, profile, base, only):
     for key, name in enumerate(selected):
         label = name if name not in selected[:key] else name+'_repeat'
         jobs[label] = dict(status='pending', name=name)
-    for key in jobs:
+    for key, row in jobs.items():
+        row['evidence_class'] = EVIDENCE[row.get('name', key)]
         if key in previous:
-            jobs[key]['last_pass'] = previous[key]
+            row['last_pass'] = previous[key]
     data.update(suite='nrc-specular', profile='focused' if only else profile,
                 status='incomplete', jobs=jobs, started_at=now, baseline_missing=not base,
                 requested_profile=profile)
@@ -443,7 +456,8 @@ if __name__ == '__main__':
         base = history(ROOT, args.reports, args.profile, args.base)[0] if args.reports else args.base
         data = changes(ROOT, base or 'HEAD')
         data['baseline_missing'] = not base
-        print(json.dumps(dict(**data, jobs=args.only or plan(args.profile, data['affected'])), indent=2))
+        jobs = args.only or plan(args.profile, data['affected'])
+        print(json.dumps(dict(**data, jobs=jobs, evidence_classes={name: EVIDENCE[name] for name in jobs}), indent=2))
         sys.exit(0)
     if not args.reports or args.reports.resolve().is_relative_to(ROOT):
         parser.error('choose --reports outside the repository')

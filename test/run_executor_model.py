@@ -23,6 +23,7 @@ TX_REPLAYS = [*TRANSACTIONS, 'windows', 'pairs']
 # Extra schedules share the original model bounds and BFS, not its witness.
 CONTENTION = {'group_commit': (0, 1, 2, 6), 'admission': range(6), 'fairness': range(4)}
 SWEEPS = ('four_queues', 'asymmetric', 'full_ports', 'loaded_shutdown')
+SERIAL = {'duplex', 'recovery', 'close_reuse', 'sqlite_crash'}
 CASES = {
     'sqlite_crash': ['before_commit', 'partial_frame', 'after_sync', 'after_commit', 'after_publish', 'after_receive', 'legacy_commit', 'after_receive_retry'],
     'sqlite_rollback': ['commit_fk', 'check_abort', 'trigger_rollback', 'before_rollback',
@@ -395,7 +396,7 @@ def merge(folder, mode, model):
                           for i, e in enumerate(log)):
             raise RuntimeError('Missing events or non-monotonic owner clock')
     events = [e for log in logs for e in log]
-    serial = model in ('duplex', 'recovery', 'close_reuse', 'sqlite_crash')
+    serial = model in SERIAL
     if serial:
         # Serial roles use observed event order, not overlapping timeboxes.
         if len({e['stop'] for e in events}) != len(events):

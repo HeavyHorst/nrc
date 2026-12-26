@@ -23,13 +23,23 @@ Each timestamped `report.md` and `summary.json` records the source tree, selecti
 
 The instrumentation review flags changed SQL writes, protocol names, queues, state transitions and unmapped paths. Compare those changes against the named campaigns' probes even when the run passes. The scan is heuristic and cannot prove that probes cover every write. Nightly and weekly runs compare with the last successful clean full run on the current history, or HEAD if none exists. Set `--base` to the last manually reviewed commit to keep earlier changes visible until review.
 
+### What a passing replay establishes
+
+`--plan` lists `evidence_classes` by campaign. Each job in `summary.json` records its `evidence_class`, shown as **Replay method** in `report.md`. Weekly repeats use the same method. Check the result separately: skipped and failed jobs provide no new passing evidence. These classes describe NRC's trace checks, not grades or a claim that every implementation behavior has been modeled.
+
+| Replay method | What the matcher checks | Limit |
+|---|---|---|
+| `interval-linearization` | A complete model order fits the measured intervals and each owner's event order. | One compatible order suffices. The method alone does not establish that operations overlapped. |
+| `serial-observation` | The model accepts the recorded sequence from deterministic simulation or ordered Linux observations. | No search over competing thread orders. |
+| `projected-scenario` | Selected events or snapshots agree with a scenario model, such as maintenance retries or records after restart. | Concurrent clients can run, but the matcher does not order all their internal operations. |
+
 The Linux runner searches for a complete order of the recorded intervals, then replays the witness with `TraceMatched`. During replay, `Audit.tla` changes each listed observation separately and checks that `Matches` rejects the change at that step. Search runs without those extra assertions. The selected replay must also reach the hunt trigger. Only accepted baseline traces contribute to `trace-coverage.md`.
 
 The [hunt definitions](../test/model_hunts.py) generate `Hunt.tla` and `MC_hunt_*.cfg` in the report directory. After ordinary exploration, TLC must disprove `Unreached` on the model independently of replay. The runner then checks safety and, where specified, progress under the model's fairness assumptions. An incomplete exploration fails the run. `summary.json` separates altered traces, changes to model transitions and rebuilt Odin mutants. The latter change frame scope in Group Commit, swap stream recipients or reverse queue order under sustained load. The runner must observe the intended effect before replay rejection counts.
 
 Read `bug-report.md` alongside `summary.json`. A passing run covers the selected bounds. `workflow_complete` in the Linux templates stays false: the automatic field checks cannot establish that every observable production write has a probe. Compare the [field inventory](../test/model_coverage.py) with each model's `spec/instrumentation-spec.md` and `harness/INSTRUMENTATION.md` when changing the implementation. Historical controls in the source notes are separate from the controls recorded for a run.
 
-The three files in duplex, recovery and close reuse come from **one dispatch thread**. Replay preserves the order of its observations. Other cases report overlapping interval pairs divided by all cross-thread pairs. The report flags ratios below Specular's 20% target. Gates enforce specific races and often serialize the rest of the trace. Repeating a gated order cannot establish fairness under arbitrary load.
+The three files in duplex, recovery and close reuse come from **one dispatch thread**. These campaigns and `sqlite_crash` replay observations in stop-time order. The other Linux campaigns report overlapping interval pairs divided by all cross-thread pairs. The report flags ratios below Specular's 20% target. Gates enforce specific races and often serialize the rest of the trace. Repeating a gated order cannot establish fairness under arbitrary load.
 
 ## SQLite executor on Linux
 

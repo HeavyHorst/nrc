@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from run_specular import ALL, CASES, affected, changes, command, history, inventory, plan, run, validate
+from run_specular import ALL, CASES, EVIDENCE, affected, changes, command, history, inventory, plan, run, validate
 from run_executor_model import sweep_evidence
 
 
@@ -60,6 +60,7 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
 
     def test_profiles_and_inventory(self):
         self.assertEqual(set(plan('nightly', [])), ALL)
+        self.assertEqual(set(EVIDENCE), ALL)
         self.assertEqual(plan('weekly', []).count('sqlite_executor'), 2)
         self.assertIn('--mutations', command('lifecycle', True))
         module = self.root/'test/model_check/new.tla'
@@ -175,6 +176,10 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             report = json.loads(sorted(self.reports.glob('*/summary.json'))[-1].read_text())
             self.assertEqual(report['profile'], 'focused')
             self.assertTrue(report['baseline_missing'])
+            self.assertEqual(report['jobs']['monitoring']['evidence_class'], 'projected-scenario')
+            self.assertEqual(report['jobs']['sqlite_executor']['evidence_class'], 'interval-linearization')
+            for name in ('sqlite_crash', 'lifecycle'):
+                self.assertEqual(report['jobs'][name]['evidence_class'], 'serial-observation')
             return report['jobs']['monitoring']
         first = self.git('rev-parse', 'HEAD')
         self.assertEqual(execute(0)['metrics']['histories'], 13)
