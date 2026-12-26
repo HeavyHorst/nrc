@@ -4,28 +4,34 @@ CONSTANT Mode
 VARIABLE s
 vars == <<s>>
 Hot == 1 + (Mode % 2)
-Stream == Mode >= 2
+Stream == Mode \in {2,3}
+Rolling == Mode = 4
+Window == 3
+Total == 24
 \* Queues 1,2 are writer ports; 3,4 are their independent readers.
 Queues == 1..4
 Lane(i) == IF i <= 2 THEN 1 ELSE 2
 Peer(i) == IF i % 2 = 1 THEN i+1 ELSE i-1
 Batch(i) == IF i = Hot THEN (IF Stream THEN 2 ELSE 33)
             ELSE IF i = Hot+2 THEN 4 ELSE IF i > 2 THEN 2 ELSE 3
-Init == s = [q |-> [i \in Queues |-> Batch(i)], cursor |-> <<1,3>>,
+Init == s = [q |-> [i \in Queues |-> IF Rolling THEN 0 ELSE Batch(i)], cursor |-> <<1,3>>,
              loaded |-> [i \in Queues |-> 0],
+             released |-> [i \in Queues |-> 0], held |-> <<0,0>>,
              spool |-> 0, started |-> FALSE, checked |-> FALSE,
              skipped |-> [i \in Queues |-> 0]]
 StartWork == /\ ~s.started /\ s' = [s EXCEPT !.started = TRUE]
-Refill(i) == /\ s.started /\ s.q[i] = 0 /\ ~(Stream /\ i = Hot)
-             /\ s' = [s EXCEPT !.q[i] = Batch(i)]
+\* Cyclic exploration abstracts identities and permits any arrival within the window.
+Refill(i) == /\ s.started /\ ~(Stream /\ i = Hot)
+             /\ IF Rolling THEN s.q[i] < Window /\ s' = [s EXCEPT !.q[i] = @+1]
+                ELSE s.q[i] = 0 /\ s' = [s EXCEPT !.q[i] = Batch(i)]
 \* 1/3: worker owns first/final chunk. 2/4: return queued for the writer.
 ReturnChunk == /\ s.spool \in {1,3} /\ s' = [s EXCEPT !.spool = @+1]
 Blocked(i) == i = Hot /\ s.spool # 0
 AfterPop(i) == IF i # Hot THEN s.spool ELSE CASE s.spool = 2 -> 3
                 [] s.spool = 4 -> 0 [] OTHER -> s.spool
 Width(i) == IF i = Hot /\ AfterPop(i) # 0 THEN 0
-            ELSE IF i = Hot /\ ~Stream /\ s.q[i] > 32 THEN 32
-            ELSE IF i = Hot /\ ~Stream THEN s.q[i]
+            ELSE IF i = Hot /\ ~Stream /\ ~Rolling /\ s.q[i] > 32 THEN 32
+            ELSE IF i = Hot /\ ~Stream /\ ~Rolling THEN s.q[i]
             ELSE IF s.q[i] > 0 THEN 1 ELSE 0
 Visit(i) ==
     /\ s.started /\ ~s.checked /\ s.cursor[Lane(i)] = i
@@ -36,12 +42,24 @@ Visit(i) ==
          !.skipped[other] = IF n > 0 /\ s.q[other] > 0 /\ ~Blocked(other) THEN @+1 ELSE @]
 Drained == (\A i \in Queues : s.q[i] = 0) /\ s.spool = 0
 Check == /\ Drained /\ ~s.checked /\ s' = [s EXCEPT !.checked = TRUE]
+         /\ Rolling => (\A i \in Queues : s.released[i] = Total)
 Done == s.checked /\ Drained
+Port(j) == 1 + ((j-1) % 2)
+Live(j) == s.loaded[j] - s.released[j]
+Offer(j) == /\ j \in Queues /\ s.loaded[j] < Total /\ Live(j) < Window
+            /\ s.held[Port(j)] = 0
+            /\ s' = [s EXCEPT !.loaded[j] = @+1, !.q[j] = @+1]
+Receive(j) == /\ Rolling /\ s.held[Port(j)] = 0 /\ Live(j) > s.q[j]
+              /\ s' = [s EXCEPT !.held[Port(j)] = j]
+Release(j) == /\ Rolling /\ s.held[Port(j)] = j
+              /\ s' = [s EXCEPT !.held[Port(j)] = 0, !.released[j] = @+1]
 Enqueue(j) == /\ ~s.started /\ j \in Queues /\ s.loaded[j] < Batch(j)
               /\ j > 2 => s.loaded[j-2] = Batch(j-2)
               /\ s' = [s EXCEPT !.loaded[j] = @+1]
 Step(op,j) == CASE op = "start" -> StartWork [] op = "visit" -> Visit(j)
-               [] op = "enqueue" -> Enqueue(j)
+               [] op = "enqueue" -> IF Rolling THEN Offer(j) ELSE Enqueue(j)
+               [] op = "receive" -> Receive(j)
+               [] op = "release" -> Release(j)
                [] op = "refill" -> Refill(j)
                [] op = "return" -> ReturnChunk [] op = "check" -> Check
 ====

@@ -10,6 +10,7 @@ import "core:thread"
 
 fair_gate: chan.Chan(bool)
 fair_remaining: [2]int
+fair_rolling: bool
 
 @(thread_local)
 fair_event: Probe_Event
@@ -40,6 +41,13 @@ fair_command :: proc(store: ^Store, request: ^Request, output: ^Command_Output) 
 	assert(id == fair_event.sequence + fair_event.counter)
 	fair_event.counter += 1
 	if request.opcode == .C_GetTasks {
+		if fair_rolling {
+			// Give both workers time to refill while SQLite processes a read.
+			query :: "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1500) SELECT sum(i)+(SELECT count(*) FROM tasks) FROM n"
+			value, rc := scalar(store, query)
+			assert(value >= 1125750 && value <= 1125750 + 2 * FAIR_TOTAL)
+			return rc
+		}
 		_, rc := scalar(store, "SELECT count(*) FROM tasks")
 		return rc
 	}
@@ -84,6 +92,16 @@ Fair_Producer :: struct {
 	requests:     [40]Request,
 }
 
+fair_enqueue :: proc(producer: ^Fair_Producer, r: Request) {
+	start := probe_now()
+	assert(submit(producer.port, r))
+	stop := probe_now()
+	append(
+		&probe_logs[2 + producer.index],
+		Probe_Event{op = "enqueue", job = r.request_id / 100, sequence = r.request_id, start = start, stop = stop, credits = producer.port.in_flight},
+	)
+}
+
 fair_submit :: proc(producer: ^Fair_Producer) {
 	for r, i in producer.requests[:producer.count] {
 		// Both ports have at least three writes or reads plus two more jobs.
@@ -91,22 +109,83 @@ fair_submit :: proc(producer: ^Fair_Producer) {
 			executor_tx.trial = i
 			probe_rendezvous()
 		}
+		fair_enqueue(producer, r)
+	}
+}
+
+FAIR_WINDOW :: 3
+FAIR_TOTAL :: 24
+
+@(thread_local)
+fair_received: Probe_Event
+
+// One worker owns this port from first submission through closure. Never wait
+// for the peer while owning a credit that the peer needs to make progress.
+fair_run_port :: proc(producer: ^Fair_Producer) {
+	p := producer.port
+	tid := 2 + producer.index
+	requests: [2]Request
+	for &r, lane in requests {
+		r = {
+			workspace    = "w",
+			request_id   = u64(100 * (1 + producer.index + 2 * lane)),
+			operation    = .Command,
+			ordering_key = u64(lane),
+			opcode       = lane == 0 ? .C_ListDMs : .C_GetTasks,
+		}
+		for _ in 0 ..< FAIR_WINDOW {
+			r.request_id += 1
+			fair_enqueue(producer, r)
+		}
+	}
+	executor_tx.trial = 0
+	probe_rendezvous()
+	if producer.index == 0 {
 		start := probe_now()
-		assert(submit(producer.port, r))
+		for _ in 0 ..< 2 do chan.send(fair_gate, true)
+		probe_end(tid, {op = "start", start = start})
+	}
+	seen: [2]int
+	for n in 0 ..< 2 * FAIR_TOTAL {
+		job := await_completion(p)
+		lane := job.lane
+		queue := u64(1 + producer.index + 2 * lane)
+		seen[lane] += 1
+		assert(job.request.request_id == queue * 100 + u64(seen[lane]))
+		assert(job.result.status == sql.OK && !job.result.delivery_failed && !job.result.command.more)
+		fair_received.job = queue
+		fair_received.sequence = job.request.request_id
+		fair_received.credits = p.in_flight
+		append(&probe_logs[tid], fair_received)
+		// Run freely on either side of a burst of paired releases.
+		if n >= 8 && n < 20 {
+			executor_tx.trial += 1
+			probe_rendezvous()
+		}
+		start := probe_now()
+		release_completion(p, job)
 		stop := probe_now()
 		append(
-			&probe_logs[2 + producer.index],
-			Probe_Event{op = "enqueue", job = r.request_id / 100, sequence = r.request_id, start = start, stop = stop, credits = producer.port.in_flight},
+			&probe_logs[tid],
+			Probe_Event{op = "release", job = queue, sequence = fair_received.sequence, start = start, stop = stop, credits = p.in_flight},
 		)
+		if seen[lane] <= FAIR_TOTAL - FAIR_WINDOW {
+			requests[lane].request_id += 1
+			fair_enqueue(producer, requests[lane])
+		}
 	}
+	assert(seen == [2]int{FAIR_TOTAL, FAIR_TOTAL})
+	assert(p.in_flight == 0 && p.charged_bytes == 0 && len(p.orders) == 0)
+	finish_submissions(p)
 }
 
 @(test)
 test_fairness_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for trial in 0 ..< 8 {
-		mode := trial % 4
+	for trial in 0 ..< 9 {
+		mode := trial >= 5 ? trial - 5 : trial
+		fair_rolling = mode == 4
 		probe_contended = trial >= 4
 		probe_arrivals = 0
 		probe_logs = {}
@@ -119,10 +198,11 @@ test_fairness_timeboxes :: proc(t: ^testing.T) {
 		defer close(&store)
 		paths := [1]cstring{path}
 		hot := mode % 2
-		stream := mode >= 2
+		stream := mode == 2 || mode == 3
 		counts := [4]int{3, 3, 2, 2}
 		counts[hot] = stream ? 2 : 33
 		counts[hot + 2] = 4
+		if mode == 4 do counts = {FAIR_TOTAL, FAIR_TOTAL, FAIR_TOTAL, FAIR_TOTAL}
 		fair_remaining = {counts[0] + counts[1], counts[2] + counts[3]}
 		if stream do fair_remaining[0] += 3
 		e, err := start_executor(paths[:], 2, 40, 1024 * 1024, 1024, context.allocator, command_handler = fair_command)
@@ -130,69 +210,76 @@ test_fairness_timeboxes :: proc(t: ^testing.T) {
 		defer destroy_executor(e)
 		body := [1]byte{1}
 		producers := [2]Fair_Producer{{port = &e.ports[0]}, {port = &e.ports[1], index = 1}}
-		for count, q in counts {
-			for i in 1 ..= count {
-				r := Request {
-					workspace    = "w",
-					request_id   = u64(100 * (q + 1) + i),
-					operation    = .Command,
-					ordering_key = q >= 2 ? 1 : 0,
-					opcode       = q >= 2 ? .C_GetTasks : .C_ListDMs,
-				}
-				if q == hot && !stream do r.opcode = .C_ApplyTransaction
-				if q == hot && stream && i == 1 do r.body = body[:]
-				// Only the port-wide spool hold can stall this independent writer.
-				if q == hot && stream && i == 2 do r.ordering_key = 2
-				producer := &producers[q % 2]
-				if probe_contended {
-					producer.requests[producer.count] = r
-					producer.count += 1
-				} else {
-					assert(submit(producer.port, r))
-				}
-			}
-		}
-		if probe_contended {
-			peer := thread.create_and_start_with_poly_data(&producers[1], fair_submit)
-			fair_submit(&producers[0])
+		if mode == 4 {
+			peer := thread.create_and_start_with_poly_data(&producers[1], fair_run_port)
+			fair_run_port(&producers[0])
 			thread.join(peer)
 			thread.destroy(peer)
-		}
-		start := probe_now()
-		for _ in 0 ..< 2 do chan.send(fair_gate, true)
-		probe_end(2, {op = "start", start = start})
-		seen: [4]int
-		for index in ([2]int{1 - hot, hot}) {
-			p := &e.ports[index]
-			first: ^Completion
-			for p.in_flight > 0 {
-				job := await_completion(p)
-				assert(job.result.status == sql.OK && !job.result.delivery_failed)
-				q := 2 * job.lane + index
-				assert(job.request.request_id == u64(100 * (q + 1) + seen[q] + 1))
-				if job.result.command.more {
-					assert(first == nil && stream && q == hot)
-					first = job
-				} else {
-					seen[q] += 1
-					if job.result.command.spool.open {
-						fair_refill(&e.ports[1 - hot], 2 - hot)
-						seen[1 - hot] += 3
-						counts[1 - hot] += 3
-						fair_return(p, job)
+		} else {
+			for count, q in counts {
+				for i in 1 ..= count {
+					r := Request {
+						workspace    = "w",
+						request_id   = u64(100 * (q + 1) + i),
+						operation    = .Command,
+						ordering_key = q >= 2 ? 1 : 0,
+						opcode       = q >= 2 ? .C_GetTasks : .C_ListDMs,
+					}
+					if q == hot && !stream do r.opcode = .C_ApplyTransaction
+					if q == hot && stream && i == 1 do r.body = body[:]
+					// Only the port-wide spool hold can stall this independent writer.
+					if q == hot && stream && i == 2 do r.ordering_key = 2
+					producer := &producers[q % 2]
+					if probe_contended {
+						producer.requests[producer.count] = r
+						producer.count += 1
 					} else {
-						release_completion(p, job)
+						assert(submit(producer.port, r))
 					}
 				}
-				if first != nil && seen[hot + 2] == counts[hot + 2] {
-					fair_return(p, first)
-					first = nil
+			}
+			if probe_contended {
+				peer := thread.create_and_start_with_poly_data(&producers[1], fair_submit)
+				fair_submit(&producers[0])
+				thread.join(peer)
+				thread.destroy(peer)
+			}
+			start := probe_now()
+			for _ in 0 ..< 2 do chan.send(fair_gate, true)
+			probe_end(2, {op = "start", start = start})
+			seen: [4]int
+			for index in ([2]int{1 - hot, hot}) {
+				p := &e.ports[index]
+				first: ^Completion
+				for p.in_flight > 0 {
+					job := await_completion(p)
+					assert(job.result.status == sql.OK && !job.result.delivery_failed)
+					q := 2 * job.lane + index
+					assert(job.request.request_id == u64(100 * (q + 1) + seen[q] + 1))
+					if job.result.command.more {
+						assert(first == nil && stream && q == hot)
+						first = job
+					} else {
+						seen[q] += 1
+						if job.result.command.spool.open {
+							fair_refill(&e.ports[1 - hot], 2 - hot)
+							seen[1 - hot] += 3
+							counts[1 - hot] += 3
+							fair_return(p, job)
+						} else {
+							release_completion(p, job)
+						}
+					}
+					if first != nil && seen[hot + 2] == counts[hot + 2] {
+						fair_return(p, first)
+						first = nil
+					}
 				}
 			}
+			for &port in e.ports do finish_submissions(&port)
+			assert(seen == counts)
 		}
-		for &port in e.ports do finish_submissions(&port)
 		join_executor(e)
-		assert(seen == counts)
 		check := Probe_Event {
 			op    = "check",
 			start = probe_now(),

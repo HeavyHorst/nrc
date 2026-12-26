@@ -20,3 +20,15 @@ not assume service for any particular port or that the worker returns a chunk.
 Check progress of returned chunks separately. The blocked writer has no
 unconditional progress guarantee. Exclude admission retries, OS scheduling,
 wakeup correctness, dependencies across lanes, maintenance and multiple shards.
+
+For continuous load, run two independent port owners against the same writer
+and reader. Replay all 96 single requests from submission through release.
+Check FIFO order per queue, one held completion per worker, port credits and
+the 48 stored IDs. Reject altered receive IDs, release balances, replacement
+IDs and final credits.
+
+The cyclic model drops request IDs and worker ownership. It allows arrivals
+whenever a queue has fewer than three pending requests. A busy queue need
+never empty, so require each queue to empty infinitely often or dispatch
+infinitely often. As a control, keep both lanes scanning but suppress writer
+dispatch. TLC must report a cycle violating `Progress`.

@@ -49,7 +49,7 @@ def bfs(runner, module, cfg, output, name, violation=None):
                                  '--config', str(config), '--heap', '256m', '--log', str(log)],
                                 cwd=module.parent, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
     text = log.read_text()
-    if violation in ('SocketProgress', 'DatabaseProgress'):
+    if violation in ('SocketProgress', 'DatabaseProgress', 'Progress'):
         if result.returncode != 13 or f'Temporal property {violation} was violated' not in text:
             raise RuntimeError(f'Expected cycle violating {violation}: {log}')
         return dict(cycle=violation)
@@ -110,6 +110,9 @@ def controls(runner, spec, output):
     faults = [FAULTS[spec.parent.name]] if spec.parent.name in FAULTS else []
     if spec.parent.name == 'sqlite_crash':
         faults.append((3, 'base', 's.receipt = 0', 'TRUE', 'AtMostOnce'))
+    if spec.parent.name == 'fairness':
+        # Keep scanning but stop dispatching writes, even with a ready head.
+        faults.append((4, 'base', 'n == Width(i)', 'n == IF i <= 2 THEN 0 ELSE Width(i)', 'Progress'))
     if spec.parent.name == 'sqlite_rollback':
         faults.extend([
             (10, 'base', '!.discarded = TRUE', '!.discarded = FALSE', 'CleanWriter'),
@@ -121,7 +124,8 @@ def controls(runner, spec, output):
         cfg = (spec/'MC.cfg').read_text().split('INVARIANT')[0].replace('Mode = 0', f'Mode = {mode}')
         source.write_text(mutate(original, dict(name=violation, old=old, new=new)))
         try:
-            results[violation] = bfs(runner, spec/'MC.tla', cfg+'INVARIANT '+violation+'\n',
+            kind = 'PROPERTY ' if violation == 'Progress' else 'INVARIANT '
+            results[violation] = bfs(runner, spec/'MC.tla', cfg+kind+violation+'\n',
                                      output, 'mutant_'+violation, violation)
         finally:
             source.write_text(original)

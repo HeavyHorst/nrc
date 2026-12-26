@@ -11,7 +11,8 @@ import tempfile
 
 from campaign_report import snapshot_index
 from model_hunts import FAULTS, HUNTS
-from run_executor_model import CASES, CONTENTION, TRANSACTIONS, contention_summary
+from run_executor_model import CASES, CONTENTION, TRANSACTIONS, contention_summary, validate_rolling
+from model_coverage import rolling_summary
 from run_model_check import MODELS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -167,6 +168,8 @@ def save(folder, data):
             race = row['contention']
             lines.append(f"- {name}: {race['overlapping']}/{race['attempts']} focused pairs overlapped "
                          f"({', '.join(race['outcomes'])}). Excluded from baseline overlap.")
+        if 'rolling' in row:
+            lines.append('- '+rolling_summary(row['rolling']))
         for warning in row.get('metrics', {}).get('warnings', []):
             lines.append(f'- {name}: {warning}')
         if row.get('error'):
@@ -245,7 +248,7 @@ def validate(name, child, weekly):
             exhausted(block['hunt']['safety'])
             if HUNTS[key][3]:
                 exhausted(block['hunt']['liveness'])
-            faults = {'sqlite_crash': {'AtMostOnce'}, 'sqlite_rollback': {'CleanWriter', 'Persisted'},
+            faults = {'fairness': {'Progress'}, 'sqlite_crash': {'AtMostOnce'}, 'sqlite_rollback': {'CleanWriter', 'Persisted'},
                       'starvation': {'FreshFirst', 'NoDrain'}, 'recovery': {'Duplicate'}}.get(key, set())
             if key in FAULTS:
                 faults.add(FAULTS[key][-1])
@@ -264,6 +267,8 @@ def validate(name, child, weekly):
             race = contention_summary(name, child['cases'])
             if not race['target_met'] or race != child['contention']:
                 raise ValueError(f'insufficient contention coverage: {name}')
+        if name == 'fairness':
+            validate_rolling(child)
         return
     families = {'backup': MODULES['backup'].split(), 'multi_client': ['', 'mixed'],
                 'cli_recovery': ['', 'Assets', 'Tickets', 'MultiFile', 'Retries', 'Combined'],
@@ -336,6 +341,8 @@ def run(root, reports, profile, base, only):
             validate(name, child, profile == 'weekly')
             if name in CONTENTION:
                 row['contention'] = child['contention']
+            if name == 'fairness':
+                row['rolling'] = child['cases']['rolling']
             row.update(status='passed', metrics=values)
             if data['clean']:
                 row['last_pass'] = data['commit']

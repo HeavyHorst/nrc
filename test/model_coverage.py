@@ -39,7 +39,7 @@ FIELDS = {
     'admission': {'write': 'status', 'attempt receive release close check': 'credits bytes writers writer_bytes',
                   'attempt receive release': 'own_slots own_bytes own_writes key',
                   'attempt': 'accepted status write counter', 'publish receive release': 'key more status failed', 'check': 'counter'},
-    'fairness': {'start': '', 'enqueue': 'sequence credits', 'visit': 'counter sequence frames more', 'refill': 'credits',
+    'fairness': {'start': '', 'enqueue receive release': 'sequence credits', 'visit': 'counter sequence frames more', 'refill': 'credits',
                  'return': 'credits more', 'check': 'counter credits'},
     'stream_return': {'submit receive callback release disconnect stop detach join': 'credits',
                       'publish receive callback release consume': 'status failed more frames',
@@ -144,6 +144,11 @@ def audit(model, output, cases):
                 low_overlap=[n for n, c in cases.items() if c['owners'] > 1 and c['overlap_ratio'] < .2])
 
 
+def rolling_summary(case):
+    return (f"Rolling fairness: {case['overlapping_releases']}/{case['paired_releases']} release pairs overlapped. "
+            f"Replacement visits with a waiting peer (write A/B, read A/B): {case['shared_service']}.")
+
+
 def write_results(spec, output, report):
     findings = json.loads((spec / 'findings.json').read_text())
     findings['workflow_complete'] = False
@@ -202,6 +207,8 @@ def write_results(spec, output, report):
             race = report['contention']
             lines.append(f"Focused intervals overlapped in {race['overlapping']}/{race['attempts']} paired starts. "
                          'The full-trace ratios include all cross-thread combinations.')
+        if 'rolling' in report.get('cases', {}):
+            lines.append(rolling_summary(report['cases']['rolling']))
         if 'rollback_concurrency' in report:
             race = report['rollback_concurrency']
             lines.append(f"Failed COMMIT overlapped the first reader step in {race['overlapping']}/{race['attempts']} synchronized starts. "

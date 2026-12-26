@@ -30,7 +30,7 @@ CASES = {
     'group_commit': ['constraint', 'deferred_fk', 'too_big', 'auto_rollback', 'projection', 'spool_seal', 'success'],
     'concurrent_groups': ['mixed', 'local_rejection', 'held_stream', 'rollback_stream'],
     'admission': ['slots', 'bytes', 'connection_count', 'connection_bytes', 'stream_pressure', 'borrowing'],
-    'fairness': ['group_first', 'group_last', 'spool_first', 'spool_last'],
+    'fairness': ['group_first', 'group_last', 'spool_first', 'spool_last', 'rolling'],
     'stream_return': ['live', 'gone', 'mid_disconnect', 'stop_live', 'shutdown_mid', 'detach_first'],
     'wakeup': ['coalesced', 'late', 'delayed_write', 'merge_ready', 'merge_blocked',
                'close_during_drain', 'request_before_poll', 'request_during_scan'],
@@ -284,6 +284,15 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         source = path.read_text()
         replace('probe_logs: [3]', 'probe_logs: [4]')
         path.write_text(source)
+        path = db / 'executor_linux_test.odin'
+        source = path.read_text()
+        replace('if job, ok := receive(port); ok do return job', '''recv_start := fair_rolling ? probe_now() : 0
+            if job, ok := receive(port); ok {
+                if !fair_rolling do return job
+                fair_received = {op = "receive", start = recv_start, stop = probe_now()}
+                return job
+            }''')
+        path.write_text(source)
         return
     wrap('pushed := spsc.try_push(port.completions, job)', 'send_event := probe_begin("publish", job)',
          'probe_end(lane, send_event)', 2)
@@ -377,7 +386,7 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
 
 
 def merge(folder, mode, model):
-    owners = 4 if model == 'fairness' and mode >= len(CASES[model]) else 3
+    owners = 4 if model == 'fairness' and mode >= CASES[model].index('rolling') else 3
     logs = [[json.loads(line) for line in (folder / f'{mode}-{tid}.ndjson').read_text().splitlines()]
             for tid in range(owners)]
     for log in logs:
@@ -773,6 +782,54 @@ def implementation_control(work, spec, output, runner, command, env):
     return {fault: CASES[model]}
 
 
+def rolling_evidence(logs):
+    workers = logs[2:]
+    releases = [[e for e in owner if e['op'] == 'release'] for owner in workers]
+    pairs = list(zip(*releases, strict=True))[8:20]
+    hits = sum(max(a['start'], b['start']) < min(a['stop'], b['stop']) for a, b in pairs)
+    refills = []
+    for owner in workers:
+        replacements = []
+        for i, e in enumerate(owner):
+            if e['op'] != 'release' or e['sequence'] % 100 > 21:
+                continue
+            nxt = owner[i+1]
+            if (nxt['op'], nxt['job'], nxt['sequence']) != ('enqueue', e['job'], e['sequence']+3):
+                raise ValueError('missing immediate same-queue replacement')
+            replacements.append(nxt)
+        if len(replacements) != 42:
+            raise ValueError('incomplete rolling window')
+        refills.append(replacements)
+    # Exclude the startup and tail, even if one worker runs far ahead.
+    start = max(batch[0]['stop'] for batch in refills)
+    stop = min(batch[-1]['start'] for batch in refills)
+    offered = {e['sequence']: e['stop'] for batch in refills for e in batch if start < e['start'] and e['stop'] < stop}
+    served = Counter()
+    for lane in logs[:2]:
+        for visit, peer in zip(lane, lane[1:]):
+            # The next visit on this lane must take a replacement already
+            # waiting on the other port before this visit began.
+            if (visit['counter'] == peer['counter'] == 1 and visit['job'] != peer['job']
+                    and visit['sequence'] in offered and peer['sequence'] in offered
+                    and max(offered[visit['sequence']], offered[peer['sequence']]) < visit['start']
+                    and visit['stop'] < stop):
+                served[visit['job']] += 1
+    return dict(paired_releases=len(pairs), overlapping_releases=hits,
+                shared_service=[served[q] for q in range(1, 5)])
+
+
+def validate_rolling(report):
+    rolling = report['cases']['rolling']
+    hits = rolling['overlapping_releases']
+    service = rolling['shared_service']
+    if (rolling['paired_releases'] != 12 or type(hits) is not int or not 3 <= hits <= 12
+            or len(service) != 4 or any(type(n) is not int or not 2 <= n <= 21 for n in service)
+            or report['model_mutations']['Progress'] != {'cycle': 'Progress'}
+            or any(f'Search_rolling_{op}' not in report['trace_negatives']
+                   for op in ('receive', 'release', 'enqueue', 'credits'))):
+        raise ValueError(f'insufficient rolling service evidence: {hits}/12, {service}')
+
+
 def contention_summary(model, cases):
     width = 5 if model == 'fairness' else 1
     attempts = overlaps = 0
@@ -1006,6 +1063,13 @@ def main():
             if name == 'group_first':
                 logs[0][0]['counter'] += 1
                 check(runner, spec, output, mode, logs, negative=True)
+            if name == 'rolling':
+                coverage.update(rolling_evidence(logs))
+                for op, field in [('receive', 'sequence'), ('release', 'credits'), ('enqueue', 'sequence')]:
+                    control = deepcopy(logs)
+                    event = [e for e in control[3] if e['op'] == op][12]
+                    event[field] -= 1
+                    check(runner, spec, output, mode, control, negative=op)
             if name == 'spool_first':
                 blocked = next(e for e in logs[0] if e['frames'] == 2)
                 blocked['more'] = False
@@ -1097,6 +1161,8 @@ def main():
         write_results(spec, output, report)
         if args.model in CONTENTION and not report['contention']['target_met']:
             raise RuntimeError(f"Insufficient contention coverage: {report['contention']}")
+        if args.model == 'fairness':
+            validate_rolling(report)
         if args.model == 'sqlite_rollback' and not report['rollback_concurrency']['overlapping']:
             raise RuntimeError('Insufficient coverage: no failed COMMIT overlapped the first reader step')
         if args.model == 'sqlite_executor':

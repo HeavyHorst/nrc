@@ -100,13 +100,15 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         search = dict(exhausted=True, distinct=9)
         case = dict(replay='accepted', exploration=search)
         report = dict(cases=dict.fromkeys(CASES['fairness'], case), hunt=dict(safety=search),
-                      model_mutations=dict(Bound=dict(witness_steps=4)))
+                      model_mutations=dict(Bound=dict(witness_steps=4), Progress=dict(cycle='Progress')))
         with self.assertRaisesRegex(KeyError, 'liveness'):
             validate('fairness', report, False)
         report['hunt']['liveness'] = search
         report['contention'] = dict(target_met=True, attempts=20, overlapping=4, outcomes=['peer_service'])
-        report['trace_negatives'] = []
-        for name in CASES['fairness']:
+        report['trace_negatives'] = ['Search_rolling_'+op for op in ('receive', 'release', 'enqueue', 'credits')]
+        rolling = report['cases']['rolling'] = dict(case, paired_releases=12, overlapping_releases=3,
+                                                   shared_service=[2, 8, 7, 3])
+        for name in CASES['fairness'][:-1]:
             report['cases']['contended_' + name] = dict(replay='ok', focused_pairs=5, focused_overlaps=1, peer_visits=0)
             report['trace_negatives'].append(f'Search_contended_{name}_contention')
         with self.assertRaisesRegex(ValueError, 'contention coverage'):
@@ -117,6 +119,12 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             validate('fairness', report, False)
         first['peer_visits'] = 1
         validate('fairness', report, False)
+        for field, bad in [('overlapping_releases', 2), ('shared_service', [2, 8, 1, 3])]:
+            previous = rolling[field]
+            rolling[field] = bad
+            with self.assertRaisesRegex(ValueError, 'rolling'):
+                validate('fairness', report, False)
+            rolling[field] = previous
         report['cases']['contended_group_first']['focused_overlaps'] = 0
         with self.assertRaisesRegex(ValueError, 'contention coverage'):
             validate('fairness', report, False)

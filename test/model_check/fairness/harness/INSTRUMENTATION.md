@@ -18,10 +18,28 @@ Search must find a complete order consistent with the intervals, then temporal
 replay must consume the whole witness. `MC.cfg` checks cyclic schedules
 separately, including runs where the worker retains a chunk forever.
 
-Repeat each case with two producer threads, one per port. Logs 3 and 4
+Repeat the four backlog cases with two producer threads, one per port. Logs 3 and 4
 record every initial `enqueue`, including request ID and port balance. Pair
 the first five submissions by position, starting the clocks after each
 rendezvous. Change the first ID on port B to test rejection. The second
 producer joins before the executor gates open. The driver then drains both
 ports. Check overlapping nonempty visits on distinct ports separately from
 submission overlap. This does not model two simultaneous drains.
+
+In `rolling`, each thread keeps its port until shutdown. It submits three
+requests per lane before the gates open. After each release it immediately
+replaces that request on the same queue until it has submitted 24. The final
+three releases per queue drain the window. The window counts outstanding
+requests, including completed ones. The executor can find a queue empty.
+Each rolling read adds a recursive sum over 1,500 integers to the task count.
+This gives the workers time to refill without pausing either executor lane.
+
+Time only successful `receive` calls and the calls to `release_completion`
+and `submit` with `CLOCK_MONOTONIC_RAW`. Polling and the rendezvous before
+releases 9 through 20 stay outside those intervals. The suite requires at
+least three strictly overlapping release pairs out of twelve. Count a new
+request as shared service only if both its submission and its nonempty visit
+fall between the later first refill's end and the earlier last refill's start.
+The next visit on that lane must take a peer replacement submitted in the
+same interval before the counted visit began. Require at least two such IDs
+per queue. Read and write competition can occur at different times.
