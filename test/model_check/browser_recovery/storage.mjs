@@ -36,8 +36,8 @@ async function exercise(cut, peer) {
     BACKEND: `http://127.0.0.1:${backend}`, LISTEN: address };
   const children = new Set(), sends = [], errors = [];
   let context, server, proxy, company, blob;
-  function run(bin, args, extra = {}) {
-    const child = spawn(resolve(bin), args, { cwd, env: { ...env, ...extra }, stdio: ["pipe", "inherit", "inherit"] });
+  function run(bin, args, extra = {}, stdout = "inherit") {
+    const child = spawn(resolve(bin), args, { cwd, env: { ...env, ...extra }, stdio: ["pipe", stdout, "inherit"] });
     children.add(child);
     child.on("exit", () => children.delete(child));
     return child;
@@ -209,9 +209,46 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
     await start(peer === 1 ? "" : "hold-reply");
     const tabs = [await tab(), await tab()];
     const boxes = await Promise.all(tabs.map(dialog));
+    const origin = process.hrtime.bigint(), events = [];
+    const now = () => Number(process.hrtime.bigint() - origin);
+    const ids = s => [s.browser, s.cli, s.link].map(id => id ? Number(BigInt(`0x${id}`)) : 0);
+    function observe() {
+      const start = now(), snapshot = state();
+      events.push([4, start, now(), 0, ...ids(snapshot)]);
+      return snapshot;
+    }
     await Promise.all(tabs.map(async (page, i) => {
       assert.deepEqual(await journal(page), saved);
+      // Timestamp RPC invocation (before the send gate) and its correlated
+      // success callback, not a broadcast, gate release or dialog close.
+      let pending;
+      await page.exposeFunction("rpcBoundary", (op, target, id, replay) => {
+        const time = now();
+        if (id === undefined) {
+          assert.equal(pending, undefined);
+          pending = [i + 1, time, 0, op, target];
+        } else {
+          assert.equal(pending[3], op);
+          pending[2] = time;
+          events.push([...pending, id, replay]);
+          pending = undefined;
+        }
+      });
       await page.evaluate(() => {
+        for (const [api, method, op, index] of [[NRCAssets, "sendCreateAsset", 30, 7], [NRCEdges, "sendCreateEdge", 40, 6]]) {
+          const call = api[method];
+          api[method] = function (...args) {
+            const options = args[index];
+            if (!options?.operationId) return call.apply(this, args);
+            rpcBoundary(op, op === 40 ? Number(args[4]) : 0);
+            args[index] = { ...options, onSuccess(detail) {
+              const id = op === 30 ? detail.assetId ?? detail.asset.assetId : detail.edgeId ?? detail.edge.edgeId;
+              rpcBoundary(op, 0, Number(id), Number(!!detail.replayed));
+              options.onSuccess(detail);
+            } };
+            return call.apply(this, args);
+          };
+        }
         const send = ws.send.bind(ws);
         ws.send = packet => {
           const view = new DataView(packet);
@@ -225,13 +262,25 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
       assert.equal((await head).status(), 200);
       await page.waitForFunction(() => !!window.release30);
     }));
-    const cli = run("nrc", cut === 1 ? ["recovery", "retry", operation] : cliArgs);
-    const exited = once(cli, "exit");
+    const cliStart = now();
+    const cli = run("nrc", cut === 1 ? ["recovery", "retry", operation] : cliArgs, {}, "pipe");
+    let stdout = "";
+    cli.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    const exited = once(cli, "close").then(result => {
+      const stop = now();
+      assert.equal(result[0], 0, stdout);
+      const reply = JSON.parse(stdout);
+      assert.equal(reply.resource_type, "file");
+      assert.equal(reply.operation, cut === 1 ? "committed" : "created");
+      if (cut === 1) assert.equal(reply.details.operation_id, operation);
+      events.push([3, cliStart, stop, 30, 0, reply.id, Number(!!reply.details?.replayed)]);
+      return result;
+    });
     if (peer === 1) assert.equal((await exited)[0], 0);
     else await until(() => existsSync(`${cwd}/reply-ready`), "CLI upload awaiting proxy response");
     async function checkpoint() {
       for (const page of tabs) assert.deepEqual(await journal(page), saved, "premature journal cleanup");
-      return Number(!!state().cli);
+      return Number(!!observe().cli);
     }
     row.push(await checkpoint());
     await Promise.all(tabs.map(p => p.evaluate(() => release30())));
@@ -248,11 +297,13 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
     await Promise.all(boxes.map(b => b.waitFor({ state: "detached" })));
     if (peer === 2) {
       assert.ok(children.has(cli));
-      assert.equal(state().cli, null);
+      assert.equal(observe().cli, null);
       proxy.stdin.end("1");
       assert.equal((await exited)[0], 0);
     }
     const final = state();
+    histories.push({ cut, peer, company: Number(company), initial: ids(initial), final: ids(final),
+      events: events.sort((a, b) => a[1] - b[1]) });
     assert.equal(final.matching, 2);
     assert.notEqual(final.browser, final.cli);
     assert.ok(final.link);
@@ -289,10 +340,11 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
   }
 }
 
-const rows = [];
+const rows = [], histories = [];
 for (const cut of [1,2,3]) for (const peer of (cut === 3 ? [1,2] : [1,2,3])) {
   console.log("BrowserStorage", cut, peer);
   rows.push(await exercise(cut, peer));
   console.log(JSON.stringify(rows.at(-1)));
 }
 writeFileSync("rows.json", JSON.stringify(rows));
+writeFileSync("intervals.json", JSON.stringify(histories));

@@ -76,6 +76,11 @@ func TestSharedShard(t *testing.T) {
 			}
 			events := [][]int{{0, scenario}}
 			record := func(row ...int) { events = append(events, row) }
+			// Only the two uninterrupted runs have replies for every invocation.
+			live := scenario <= 2
+			epoch := time.Now()
+			tick := func() int { return int(time.Since(epoch).Nanoseconds()) }
+			var intervals [][]int
 			env := map[string]string{"NRC_THREAD_COUNT": "2"}
 			mark("bundle-on")
 			server := startServerInWorkDirWithEnv(t, dir, env)
@@ -128,7 +133,10 @@ func TestSharedShard(t *testing.T) {
 			}
 			snapshot := func(round int) {
 				path := file("data/sharded-00000000000000000001/shard_040/workspace.sqlite3")
-				out, err := exec.Command("python3", "../model_check/shared_shard/snapshot.py", path, fmt.Sprint(p.C_ApplyTransaction), fmt.Sprint(p.S_TransactionResult), names[0], names[1], names[2]).CombinedOutput()
+				cmd := exec.Command("python3", "../model_check/shared_shard/snapshot.py", path, fmt.Sprint(p.C_ApplyTransaction), fmt.Sprint(p.S_TransactionResult), names[0], names[1], names[2])
+				start := tick()
+				out, err := cmd.CombinedOutput()
+				stop := tick()
 				if err != nil {
 					t.Fatalf("snapshot: %v %s", err, out)
 				}
@@ -147,6 +155,9 @@ func TestSharedShard(t *testing.T) {
 					durable[i] = g
 				}
 				record(4, int(rows[0].ID), int(rows[1].ID), int(rows[2].ID))
+				if live {
+					intervals = append(intervals, []int{4, start, stop, int(rows[0].ID), int(rows[1].ID), int(rows[2].ID), rows[0].Original, rows[1].Original, rows[2].Original})
+				}
 			}
 			// A normal-queue echo fences all earlier task, asset and edge frames.
 			fence := func(i int, quiet bool) {
@@ -252,10 +263,17 @@ func TestSharedShard(t *testing.T) {
 				}
 				mark("collect")
 				mark(cut)
+				var pending [3][]int
 				for _, w := range order {
 					cid := 100*(round+1) + w
 					reject := round == 0 && w == 2 && (scenario == 2 || scenario == 5)
-					sendOperation(t, writers[w-1], p.C_ApplyTransaction, sharedBatch(t, names[w-1], uint32(cid), reject), 7)
+					batch := sharedBatch(t, names[w-1], uint32(cid), reject)
+					pending[w-1] = []int{w, 0, 0, cid, 0}
+					if reject {
+						pending[w-1][4] = 1
+					}
+					pending[w-1][1] = tick()
+					sendOperation(t, writers[w-1], p.C_ApplyTransaction, batch, 7)
 					wait(fmt.Sprintf("admitted-%d", cid))
 					record(1, cid)
 				}
@@ -294,13 +312,18 @@ func TestSharedShard(t *testing.T) {
 					remove(cut)
 					record(6)
 					for i, c := range writers {
-						a, err := p.DecodeTransactionResult(expect(c, p.S_TransactionResult))
+						data := expect(c, p.S_TransactionResult)
+						pending[i][2] = tick()
+						a, err := p.DecodeTransactionResult(data)
 						check(err)
 						row := []int{7, i + 1, int(a.CorrelationID), int(a.Status), int(a.FailedOperation)}
 						for _, r := range a.Results {
 							row = append(row, int(r.Type), int(r.EntityID))
 						}
 						record(row...)
+						if live {
+							intervals = append(intervals, append(pending[i], row[2:]...))
+						}
 					}
 					snapshot(round)
 					for i := range names {
@@ -314,6 +337,9 @@ func TestSharedShard(t *testing.T) {
 				}
 			}
 			writeOperationTrace(t, fmt.Sprintf("bundle%d", scenario), events)
+			if live {
+				writeOperationTrace(t, fmt.Sprintf("shared%d", scenario), intervals)
+			}
 		})
 	}
 }

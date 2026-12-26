@@ -207,8 +207,19 @@ async function compete(open,order) {
   const workspace = `optimistic-${order}`;
   const pages = await fixture(open,workspace);
   const seed = snapshot(workspace);
-  const write = (i,fresh=false) => pages[i].evaluate(async ({i,fresh}) => {
-    const base = fresh ? await read() : baseNote;
+  // Both contexts use the driver's clock. Stop each RPC independently, not at the join.
+  const origin = process.hrtime.bigint();
+  const now = () => Number(process.hrtime.bigint()-origin);
+  const intervals = [];
+  const measure = async (i,fn,args) => {
+    const span = [i+1,now()];
+    intervals.push(span);
+    const result = await pages[i].evaluate(fn,args);
+    span.push(now());
+    return result;
+  };
+  const write = (i,fresh=false) => measure(i,({i,fresh}) => {
+    const base = fresh ? rebaseNote : baseNote;
     const operationId = new Uint8Array(16).fill(fresh ? 3 : i+1);
     const body = fresh ? `${base.payload} + merged` : `Draft ${i+1}`;
     return new Promise(resolve => {
@@ -218,7 +229,10 @@ async function compete(open,order) {
     });
   },{i,fresh});
   const replies = [];
-  if (order === 'race') replies.push(...await Promise.all([write(0),write(1)]));
+  if (order === 'race') {
+    replies.push(...await Promise.all([write(0),write(1)]));
+    assert.equal(globSync(`${TMPDIR}/**/both-admitted`).length,1);
+  }
   else {
     const i = order === 'first' ? 0 : 1;
     replies[i] = await write(i);
@@ -237,22 +251,32 @@ async function compete(open,order) {
   const winner = replies[0][1] ? 0 : 1;
   replies.push(await write(1-winner));
   const refused = await checkpoint();
+  const rebase = await measure(1-winner,async () => {
+    let cid;
+    const {asset} = await rpc(o => { cid = NRCAssets.sendGetAsset(0n,noteId,o); });
+    window.rebaseNote = {...asset};
+    await NRCEdges.requestAllEdges(0n);
+    return {body:rebaseNote.payload,stamp:String(rebaseNote.updatedAt),cid,frames:fullReads.filter(r => r[0]===cid)};
+  });
   replies.push(await write(1-winner,true));
   const merged = await checkpoint();
   replies.push(await write(winner));
   const db = await checkpoint();
   const clients = [];
-  for (const p of pages) {
-    clients.push(await p.evaluate(async () => {
+  for (const [i,p] of pages.entries()) {
+    const readback = await measure(i,async () => {
       let cid;
       const {asset:final} = await rpc(o => { cid = NRCAssets.sendGetAsset(0n,noteId,o); });
+      return {cid,body:final.payload,stamp:String(final.updatedAt)};
+    });
+    clients.push(await p.evaluate(async readback => {
       // The RPC promise can resume before the second socket listener runs.
       await NRCEdges.requestAllEdges(0n);
-      return {patches,events,results,cid,frames:fullReads.filter(r => r[0]===cid),body:final.payload,stamp:String(final.updatedAt)};
-    }));
+      return {patches,events,results,...readback,frames:fullReads.filter(r => r[0]===readback.cid)};
+    },readback));
     await p.context().close();
   }
-  return {order,seed,first,refused,merged,db,replies,clients,streams};
+  return {order,seed,first,refused,merged,db,replies,clients,streams,intervals,rebase};
 }
 
 async function deleteControl(open, kind, stale) {

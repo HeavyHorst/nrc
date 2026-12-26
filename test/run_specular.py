@@ -25,11 +25,21 @@ WEB = {'browser_recovery', 'browser_storage', 'multi_tab'} | CLIENT
 APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'shared_shard', 'maintenance'}
 ALL = SIM | LINUX | APP
 
+# Application timeboxes supplement the scenario replays, not every internal step.
+INTERVAL_CASES = {
+    'maintenance': ({'mixed': 6}, {'late', 'partial', 'cursor'}),
+    'shared_shard': ({'shared1': 15, 'shared2': 15}, {'timing', 'retry', 'receipt'}),
+    'optimistic': ({'optimisticRace': 8}, {'guard', 'receipt', 'state', 'time'}),
+    'browser_storage': ({f'BrowserStorageC{c}P{p}': size for c, sizes in enumerate(
+        ((7, 8, 8), (7, 8, 8), (4, 5)), 1) for p, size in enumerate(sizes, 1)}, {'Replay', 'Result', 'Time'}),
+}
+
 # Classify the replay contract, independently of whether a run passed or overlapped.
 EVIDENCE = {
     **dict.fromkeys(LINUX - SERIAL, 'interval-linearization'),
     **dict.fromkeys(SIM | SERIAL, 'serial-observation'),
-    **dict.fromkeys(APP, 'projected-scenario'),
+    **dict.fromkeys(APP - INTERVAL_CASES.keys(), 'projected-scenario'),
+    **dict.fromkeys(INTERVAL_CASES, 'scenario-with-intervals'),
 }
 
 # A directory can serve multiple campaigns. Keep the inventory independent of
@@ -157,6 +167,7 @@ def save(folder, data):
              '',
              '- `interval-linearization`: find a model order consistent with recorded intervals. Check overlap separately.',
              '- `serial-observation`: replay events in the observed or simulated order.',
+             '- `scenario-with-intervals`: also linearize selected application calls. See counts below.',
              '- `projected-scenario`: match selected events or snapshots at scenario boundaries.', '',
              '| Campaign | Result | Replay method | Histories | Steps | States | Mutation controls | Negative | Overlap | Last clean pass |',
              '|---|---|---|---:|---:|---:|---:|---:|---:|---|']
@@ -172,7 +183,13 @@ def save(folder, data):
         lines.append(' | '.join(['| '+key, status, row['evidence_class'], *numbers, row.get('last_pass', '–')+' |']))
     lines += ['', '– means unavailable. A failed run does not classify untested mutations as survivors.',
               'A pass applies only to the recorded tree and bounds. See each campaign’s summary.json for raw evidence.',
-              '', '## Instrumentation review', '']
+              '', '## Application intervals', '',
+              'These calls and controls are separate from the table. Strict overlap refers to distinct owners, not internal SQL work.', '']
+    for key, row in data['jobs'].items():
+        for case, counts in row.get('intervals', {}).items():
+            lines.append(f"- {key}/{case}: {counts['calls']} calls, {counts['overlaps']}/{counts['pairs']} pairs overlapped, "
+                         f"{counts['controls']} altered histories rejected.")
+    lines += ['', '## Instrumentation review', '']
     if data['baseline_missing']:
         lines.append('No prior clean full run available. Only local changes were compared with HEAD.')
     for path, reasons in data['review'].items():
@@ -221,6 +238,34 @@ def validate(name, child, weekly):
         if search.get('exhausted') is not True or not search.get('distinct', 0) > 0:
             raise ValueError('missing or incomplete positive search')
 
+    if name in INTERVAL_CASES:
+        sizes, controls = INTERVAL_CASES[name]
+        intervals = child.get('intervals', {})
+        if intervals.keys() != sizes.keys():
+            raise ValueError('missing interval histories')
+        for case, size in sizes.items():
+            evidence = intervals[case]
+            rows, order = evidence['rows'], evidence['order']
+            if (len(rows) != size or sorted(order) != list(range(1, size+1))
+                    or evidence['negative'].keys() != controls):
+                raise ValueError(f'incomplete interval evidence: {case}')
+            # Recheck the chosen path on raw timestamps, independently of TLC's ranks.
+            pairs = overlaps = 0
+            for pos, index in enumerate(order):
+                owner, start, stop, *_ = rows[index-1]
+                if start >= stop:
+                    raise ValueError(f'invalid interval: {case}')
+                for prior in order[:pos]:
+                    peer, begin, end, *_ = rows[prior-1]
+                    if stop <= begin or (owner == peer and (prior > index or end > start)):
+                        raise ValueError(f'invalid interval order: {case}')
+                    if owner != peer:
+                        pairs += 1
+                        overlaps += start < end
+            if not overlaps or (pairs, overlaps) != (evidence['pairs'], evidence['overlaps']):
+                raise ValueError(f'invalid interval coverage: {case}')
+            for search in evidence['negative'].values():
+                exhausted(search)
     if name in SIM:
         model = child['models'][name]
         if (set(child['models']) != {name} or child['options']['mutations'] is not weekly
@@ -421,6 +466,9 @@ def run(root, reports, profile, base, only):
             if result.returncode or child.get('status') != 'passed':
                 raise ValueError(child.get('error') or 'incomplete campaign')
             validate(name, child, profile == 'weekly')
+            if name in INTERVAL_CASES:
+                row['intervals'] = {case: dict(calls=len(e['rows']), pairs=e['pairs'], overlaps=e['overlaps'],
+                                               controls=len(e['negative'])) for case, e in child['intervals'].items()}
             if name in CONTENTION:
                 row['contention'] = child['contention']
             if name == 'fairness':

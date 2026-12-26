@@ -7,10 +7,31 @@ from pathlib import Path
 import subprocess
 
 from campaign_report import campaign_report
+from interval_replay import check_intervals
 from model_hunts import bfs
 from run_browser_recovery import ROOT, CFG, vector
 from run_mutation_audit import mutate
 from shared_load import instrument_load, check_load
+
+
+SHARED_INTERVALS = r'''
+Initial == [ids |-> <<0,0,0>>, original |-> <<0,0,0>>]
+Apply(v,e) ==
+    IF e[1]=4 THEN
+        IF SubSeq(e,4,Len(e)) = (v.ids \o v.original) THEN {v} ELSE {}
+    ELSE
+        LET w == e[1]
+            cid == e[4]
+            fresh == v.ids[w]=0
+            n == IF fresh THEN 1+Cardinality({i \in 1..3: v.ids[i]#0}) ELSE v.ids[w]
+            reply == SubSeq(e,6,Len(e))
+        IN IF e[5]=1 THEN
+               IF fresh /\ reply = <<cid,1,3>> THEN {v} ELSE {}
+           ELSE IF reply = <<cid,0,65535,1,2*n-1,1,2*n,3,n,5,n>> THEN
+               IF fresh THEN {[v EXCEPT !.ids[w]=n, !.original[w]=cid]} ELSE {v}
+           ELSE {}
+Accept(v) == \A w \in 1..3: v.ids[w]>0 /\ v.original[w]>0
+'''
 
 
 def instrument(work):
@@ -99,6 +120,24 @@ Missing == ~(Done /\ cursor=Len(Log))
         if rows[0] != [0, case] or [r[1] for r in rows if r[0] == 1] != [101,102,103,203,202,201,302,301,303]:
             raise ValueError(f'wrong shared schedule {case}')
         replay(f'bundle{case}', rows, 'replays')
+        if case <= 2:
+            name = f'shared{case}'
+            history = json.loads((output / f'{name}.json').read_text())
+            # Each round logs the held snapshot, three replies and the released snapshot.
+            if [r[0] for r in history] != [4, 1, 2, 3, 4] * 3 or [
+                r[3:5] for r in history if r[0] != 4
+            ] != [[100*k+w, int(case == 2 and k == 1 and w == 2)]
+                  for k in range(1, 4) for w in range(1, 4)]:
+                raise ValueError(f'wrong interval requests: {name}')
+            # Only move A's invocation/return: C must now allocate before A.
+            timing = [r.copy() for r in history]
+            timing[1][1:3] = [history[3][2]+1, history[4][2]-1]
+            retry = [r.copy() for r in history]
+            retry[6][8:] = history[8][8:]  # A receives C's IDs on retry.
+            receipt = [r.copy() for r in history]
+            receipt[-1][6] = 301  # SQLite overwrote A's original correlation.
+            check_intervals(runner, spec, output, report, name, history, SHARED_INTERVALS,
+                            dict(timing=timing, retry=retry, receipt=receipt))
         i = rows.index([9, 1])
         replay(f'early{case}', rows[:i] + [[8, 1, 1, 1]] + rows[i:])
         replay(f'truncated{case}', rows[:-1])

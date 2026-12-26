@@ -31,7 +31,17 @@ The instrumentation review flags changed SQL writes, protocol names, queues, sta
 |---|---|---|
 | `interval-linearization` | A complete model order fits the measured intervals and each owner's event order. | One compatible order suffices. The method alone does not establish that operations overlapped. |
 | `serial-observation` | The model accepts the recorded sequence from deterministic simulation or ordered Linux observations. | No search over competing thread orders. |
+| `scenario-with-intervals` | Selected calls must also admit a complete real-time order against an independent reference state. | Only the named histories have timeboxes. Overlapping calls need not execute SQL simultaneously. |
 | `projected-scenario` | Selected events or snapshots agree with a scenario model, such as maintenance retries or records after restart. | Concurrent clients can run, but the matcher does not order all their internal operations. |
+
+The [application matcher](../test/interval_replay.py) records owner, monotonic start and stop in nanoseconds, then the operation and observations. TLC may reorder overlapping calls. A call that ends when another starts goes first. The child report keeps the raw rows and a one-based witness order. The suite checks the order and overlap counts against the raw times. Each altered history must exhaust the search without a witness. The application counts appear separately from the baseline table.
+
+| History | Measurements and reference state |
+|---|---|
+| `shared1`, `shared2` | Three writers each send three transactions. Go measures through frame read and times independent SQLite snapshots. The model allocates IDs and preserves original receipts across rejection and retry. The existing scenario checks group atomicity and crash cuts. |
+| `mixed` | Two WebSocket writes and the first timer page span the same commit gate. The model stages their results, publishes them together and checks snapshots on both sides. The page ends when Go observes its callback marker. |
+| `optimisticRace` | Playwright times two patches and subsequent reads, retry, merge and replay. The test executor waits for both admissions before starting the group. The model checks guards, bodies and receipts against the final SQLite state. |
+| `BrowserStorageC…P…` | After restart, two tabs resume a journal while the CLI writes a separate File. The [recovery brief](../test/model_check/browser_recovery/modeling-brief.md) describes the eight schedules and their RPC and process boundaries. |
 
 The Linux runner searches for a complete order of the recorded intervals, then replays the witness with `TraceMatched`. During replay, `Audit.tla` changes each listed observation separately and checks that `Matches` rejects the change at that step. Search runs without those extra assertions. The selected replay must also reach the hunt trigger. Only accepted baseline traces contribute to `trace-coverage.md`.
 

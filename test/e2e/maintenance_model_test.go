@@ -91,6 +91,11 @@ func TestMaintenanceModel(t *testing.T) {
 			}
 			events := [][]int{{0, scenario}}
 			record := func(row ...int) { events = append(events, row) }
+			origin := time.Now()
+			now := func() int { return int(time.Since(origin).Nanoseconds()) }
+			var windows [][]int
+			var started [3]int
+			measuring := false
 			env := map[string]string{"NRC_THREAD_COUNT": "1"}
 			server := startServerInWorkDirWithEnv(t, dir, env)
 			defer func() {
@@ -105,7 +110,9 @@ func TestMaintenanceModel(t *testing.T) {
 			snapshot := func(shard, size int, writers ...string) {
 				path := file(fmt.Sprintf("data/sharded-00000000000000000001/shard_%03d/workspace.sqlite3", shard))
 				args := []string{"../model_check/maintenance/snapshot.py", path, fmt.Sprint(size), fmt.Sprint(p.S_TransactionResult)}
+				begin := now()
 				out, err := exec.Command("python3", append(args, writers...)...).CombinedOutput()
+				end := now()
 				if err != nil {
 					t.Fatalf("snapshot %v: %s", err, out)
 				}
@@ -119,12 +126,18 @@ func TestMaintenanceModel(t *testing.T) {
 				}
 				durable = row.Rows
 				record(1, shard, row.Stale, row.Graphs)
+				if measuring {
+					windows = append(windows, []int{4, begin, end, row.Stale, row.Graphs})
+				}
 			}
 			pages := func(count int) {
 				for n := 1; n <= count; n++ {
 					var seq, shard, in, limit, out, through, tick, budget int
 					_, err := fmt.Sscanf(wait(fmt.Sprintf("page-%d-*", n)), "page-%d-%d-%d-%d-%d-%d", &seq, &shard, &in, &limit, &out, &through)
 					check(err)
+					if measuring && n == 1 {
+						windows = append(windows, []int{3, started[2], now(), out, through})
+					}
 					_, err = fmt.Sscanf(wait(fmt.Sprintf("budget-%d-*", n)), "budget-%d-%d-%d", &seq, &tick, &budget)
 					check(err)
 					record(2, shard, in, limit, out, through, tick, budget)
@@ -160,11 +173,13 @@ func TestMaintenanceModel(t *testing.T) {
 					}
 				}
 				send := func(i, base int) {
+					started[i] = now()
 					sendOperation(t, writers[i], p.C_ApplyTransaction, sharedBatch(t, names[i], uint32(base+i+1), false), byte(7+2*i))
 				}
 				ack := func(i int) {
 					mustSetReadDeadline(t, writers[i], 10*time.Second)
 					m, err := readFaultCampaignMessage(writers[i])
+					end := now()
 					check(err)
 					if m.Opcode != p.S_TransactionResult {
 						t.Fatalf("unexpected opcode %d", m.Opcode)
@@ -177,15 +192,20 @@ func TestMaintenanceModel(t *testing.T) {
 						t.Fatalf("bad result: %+v", a)
 					}
 					record(3, i, int(a.CorrelationID), int(a.Results[3].EntityID))
+					if measuring {
+						windows = append(windows, []int{i + 1, started[i], end, int(a.CorrelationID), int(a.Results[3].EntityID)})
+					}
 				}
 				connect()
 				snapshot(0, 65, names...)
 				for _, f := range []string{"mixed", "collect", "before", "after"} {
 					mark(f)
 				}
+				measuring = scenario == 1
 				send(0, 100)
 				wait("writer-101")
 				record(4, 0)
+				started[2] = now()
 				mark("active")
 				wait("admitted")
 				record(4, 1)
@@ -197,8 +217,12 @@ func TestMaintenanceModel(t *testing.T) {
 				record(5, 0)
 				snapshot(0, 65, names...)
 				if scenario != 2 {
+					begin := now()
 					remove("before")
 					wait("at-after")
+					if measuring {
+						windows = append(windows, []int{5, begin, now(), 3})
+					}
 					record(5, 1)
 					snapshot(0, 65, names...)
 				}
@@ -211,6 +235,8 @@ func TestMaintenanceModel(t *testing.T) {
 					ack(0)
 					ack(1)
 					pages(2)
+					writeOperationTrace(t, "mixed-calls", windows)
+					measuring = false
 				} else {
 					server.killAndWait(t)
 					if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {

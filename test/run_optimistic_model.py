@@ -8,6 +8,7 @@ import tempfile
 
 from browser_fixture import local_server
 from campaign_report import campaign_report
+from interval_replay import check_intervals
 from model_hunts import bfs
 from run_browser_recovery import CFG, ROOT, vector
 from run_mutation_audit import mutate
@@ -75,6 +76,9 @@ def editor(row):
             [len(db['history']),body.index(db['body']),int(db['preview']['format']=='html'),int(db!=peer),1,0]]
 
 
+VERSIONS = ['Original','Draft 1','Draft 2','Draft 1 + merged','Draft 2 + merged']
+
+
 def competition(row):
     seed, first, merged, db = (row[k] for k in ('seed','first','merged','db'))
     asset = seed['id']
@@ -86,6 +90,8 @@ def competition(row):
     require(first['history'] == history(asset,w+1) and merged['history'] == history(asset,w+1,2-w) and
             first['id'] == merged['id'] == asset and first['preview'] == seed['preview'] == merged['preview'], 'history')
     require(first['fields']==[['payload']] and merged['fields']==[['payload']]*2, 'patch fields')
+    read = row['rebase']
+    require(read['cid'] and read['frames']==[[read['cid'],asset,first['stamp'],first['body']]], 'rebase GET frame')
     require(len(row['clients'])==2 and len(replies)==5 and len(row['streams'])==4, 'schedule length')
     receipts = []
     for i, client in enumerate(row['clients']):
@@ -112,11 +118,62 @@ def competition(row):
         require(a[:24]+a[28:] == b[:24]+b[28:], 'retry payload')
     receipts.sort(key=lambda r:r['op'])
     require(first['receipts'] == receipts[:1] and db['receipts'] == receipts, 'receipt identity')
-    versions = ['Original','Draft 1','Draft 2','Draft 1 + merged','Draft 2 + merged']
     def event(n, slot, state):
-        return [n,replies[slot][1],len(state['history']),versions.index(state['body'])]
+        return [n,replies[slot][1],len(state['history']),VERSIONS.index(state['body'])]
     return [[3,w+1,replies[w][1]],event(4,1-w,first),event(5,2,row['refused']),event(6,3,merged),event(7,4,db),
-            [len(db['history']),versions.index(db['body']),0,int(w==0),int(w==1),1]]
+            [len(db['history']),VERSIONS.index(db['body']),0,int(w==0),int(w==1),1]]
+
+
+def race_intervals(row):
+    # Invocation order, not commit order. A zero operation key denotes a GET.
+    spans = row['intervals']
+    winner = 0 if row['replies'][0][1] else 1
+    loser = 1-winner
+    require([s[0] for s in spans] == [1,2,loser+1,loser+1,loser+1,winner+1,1,2], 'race owners')
+    require(max(s[1] for s in spans[:2]) < min(s[2] for s in spans[:2]), 'no concurrent patches')
+    require(max(s[2] for s in spans[:2]) < spans[2][1] and
+            all(a[2] < b[1] for a,b in zip(spans[2:],spans[3:])), 'race barriers')
+    stamps = [row[k]['stamp'] for k in ('seed','first','merged')]
+    packets = [iter(c['patches']) for c in row['clients']]
+    rows = []
+    for span, slot in zip(spans, [0,1,2,'rebase',3,4,'final','final'], strict=True):
+        owner = span[0]-1
+        if slot in ('rebase','final'):
+            read = row['rebase'] if slot=='rebase' else row['clients'][owner]
+            rows.append(span+[0,stamps.index(read['stamp'])+1,VERSIONS.index(read['body']),1])
+        else:
+            packet = next(packets[owner])
+            wire = bytes(packet['bytes'])
+            require(wire[62:64]==b'\x02\x00', 'plain payload-only patch')
+            rows.append(span+[wire[2],stamps.index(packet['guard'])+1,VERSIONS.index(wire[70:].decode()),
+                              row['replies'][slot][1]])
+
+    db = row['db']
+    keys = ','.join(str(int(r['op'][:2],16)) for r in db['receipts'])
+    model = r'''
+Initial == [rev |-> 1, body |-> 0, receipts |-> {}]
+Apply(v,e) ==
+    LET key == e[4]
+        guard == e[5]
+        body == e[6]
+        ok == e[7]
+    IN IF key=0 THEN IF guard=v.rev /\ body=v.body THEN {v} ELSE {}
+       ELSE IF key \in v.receipts THEN IF ok=1 THEN {v} ELSE {}
+       ELSE IF guard=v.rev THEN
+           IF ok=1 THEN {[rev |-> v.rev+1, body |-> body, receipts |-> v.receipts \cup {key}]} ELSE {}
+       ELSE IF ok=0 THEN {v} ELSE {}
+''' + rf'''Accept(v) == /\ v.rev={len(db['history'])}
+             /\ v.body={VERSIONS.index(db['body'])}
+             /\ v.receipts={{{keys}}}
+'''
+    bad = {name:[r.copy() for r in rows] for name in ('guard','receipt','state','time')}
+    bad['guard'][2][4] = 2  # A fresh guard cannot give the observed stale rejection.
+    bad['receipt'][5][-1] = 0
+    bad['state'][-1][5] = 0
+    # Force the rejected call to finish before the successful call starts. Keep
+    # an overlap with the retry, changing neither observations nor owner order.
+    bad['time'][winner][1:3] = rows[2][1:3]
+    return rows, model, bad
 
 
 def check(runner, spec, output, report):
@@ -153,6 +210,8 @@ def check(runner, spec, output, report):
         require(seed['body']=='Original' and seed['preview']=={'title':'Plan','format':'markdown'} and
                 seed['history']==history(seed['id']) and not seed['receipts'], 'initial note')
     logs = [editor(r) if 'mode' in r else competition(r) for r in rows]
+    race, = (r for r in rows if r.get('order')=='race')
+    check_intervals(runner, spec, output, report, 'optimisticRace', *race_intervals(race))
     trace = spec/'OptimisticTrace.tla'
 
     def replay(name, cases, reject=False):
@@ -202,6 +261,25 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     with campaign_report(ROOT,'optimistic',parser.parse_args()) as (work,output,report), chdir(work):
         suite = work/'test/model_check/multi_client'
+        # The two Playwright promises can overlap even when the wire requests
+        # don't. Hold only the first writer until both keys reached the queue.
+        executor = work/'workspace_db/executor_linux.odin'
+        anchor = 'published = true\n\tif rejection != nil do rejection^ = .None'
+        source = mutate(executor.read_text(), dict(name='race admission', old=anchor, new=anchor+'''
+    if request.workspace == "optimistic-race" && request.opcode == .C_ApplyTransaction {
+        marker := request.operation_id[0] == 1 ? "patch-one" : "patch-two"
+        if os.write_entire_file(marker, nil) != nil do panic("race admission")
+    }'''))
+        start = 'execute_group :: proc(store: ^Store, port: ^Worker_Lane, first: ^Completion) {'
+        executor.write_text(mutate(source, dict(name='race gate', old=start, new=start+'''
+    if first.request.workspace == "optimistic-race" && first.request.opcode == .C_ApplyTransaction && !os.exists("both-admitted") {
+        for _ in 0..<8000 {
+            if os.exists("patch-one") && os.exists("patch-two") do break
+            time.sleep(time.Millisecond)
+        }
+        if !os.exists("patch-one") || !os.exists("patch-two") do panic("missing racing writer")
+        if os.write_entire_file("both-admitted", nil) != nil do panic("race marker")
+    }''')))
         runner = subprocess.check_output(['bash','test/fetch_specular_lite.sh'],text=True).strip()
         (work/'node_modules').symlink_to(ROOT/'node_modules',target_is_directory=True)
         with tempfile.TemporaryDirectory() as tmp, local_server(tmp,output/'fixture.log') as (_,env):

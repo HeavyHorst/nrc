@@ -69,6 +69,23 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         with self.assertRaisesRegex(ValueError, 'new.tla'):
             inventory(self.root)
 
+    def test_interval_evidence(self):
+        # One long call overlaps the seven short calls. The latter touch but
+        # never overlap, so swapping two of them violates real-time order.
+        rows = [[1, 0, 10, 1]] + [[i, i, i+1, 1] for i in range(2, 9)]
+        witness = dict(rows=rows, order=list(range(1, 9)), overlaps=7, pairs=28,
+                       negative=dict.fromkeys(('guard','receipt','state','time'), dict(exhausted=True, distinct=1)))
+        report = dict(intervals=dict(optimisticRace=witness), replay=dict(witness_steps=1),
+                      mutants={'guard': True}, search=dict(exhausted=True, distinct=1))
+        validate('optimistic', report, True)
+        witness['overlaps'] = 8
+        with self.assertRaisesRegex(ValueError, 'coverage'):
+            validate('optimistic', report, True)
+        witness['overlaps'] = 7
+        witness['order'][1:3] = [3, 2]
+        with self.assertRaisesRegex(ValueError, 'order'):
+            validate('optimistic', report, True)
+
     def test_baseline(self):
         first = self.git('rev-parse', 'HEAD')
         self.source.unlink()

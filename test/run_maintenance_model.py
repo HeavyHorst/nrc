@@ -7,11 +7,27 @@ from pathlib import Path
 import subprocess
 
 from campaign_report import campaign_report, pinned_hegel
+from interval_replay import check_intervals
 from maintenance_load import instrument_load, check_load
 from maintenance_mix import instrument_mix, check_mix
 from model_hunts import bfs
 from run_browser_recovery import ROOT, CFG, vector
 from run_mutation_audit import mutate
+
+
+MIXED_INTERVALS = r'''
+Initial == [committed |-> FALSE, writers |-> {}, stale |-> 0]
+Apply(v,e) ==
+    CASE e[1]=4 -> IF SubSeq(e,4,5) = (IF v.committed THEN <<v.stale,Cardinality(v.writers)>> ELSE <<0,0>>)
+                   THEN {v} ELSE {}
+      [] e[1]=5 -> IF ~v.committed /\ v.stale=64 /\ Cardinality(v.writers)+1=e[4]
+                   THEN {[v EXCEPT !.committed=TRUE]} ELSE {}
+      [] e[1]=3 -> IF ~v.committed /\ v.stale=0 /\ SubSeq(e,4,5) = <<64,65>>
+                   THEN {[v EXCEPT !.stale=64]} ELSE {}
+      [] OTHER -> IF ~v.committed /\ e[4]=100+e[1] /\ e[5]=Cardinality(v.writers)+1
+                  THEN {[v EXCEPT !.writers=@ \cup {e[1]}]} ELSE {}
+Accept(v) == v.committed /\ v.writers={1,2} /\ v.stale=64
+'''
 
 
 def instrument(work):
@@ -116,6 +132,19 @@ def check(work, output, report):
     model = spec / 'Maintenance.tla'
     trace = spec / 'Trace.tla'
     report.update(replays={}, negative={}, mutants={}, implementation_mutants={}, stages={})
+
+    calls = json.loads((output/'mixed-calls.json').read_text())
+    if [r[0] for r in calls] != [4,5,4,1,2,3] or not all(
+            r[1] < calls[1][1] < calls[1][2] < r[2] for r in calls[3:]):
+        raise ValueError('expected two writers and one maintenance page spanning COMMIT')
+    late = [r.copy() for r in calls]
+    late[1][1:3] = [calls[2][2], calls[2][2]+1]
+    partial_view = [r.copy() for r in calls]
+    partial_view[2][4] = 1
+    wrong_cursor = [r.copy() for r in calls]
+    wrong_cursor[-1][3] = 65
+    check_intervals(runner, spec, output, report, 'mixed', calls, MIXED_INTERVALS,
+                    dict(late=late, partial=partial_view, cursor=wrong_cursor))
 
     def replay(name, rows, group='negative', module='Maintenance'):
         log = '<<' + ','.join(map(vector, rows)) + '>>'

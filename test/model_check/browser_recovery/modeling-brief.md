@@ -33,6 +33,17 @@ failed sync must leave the journal intact. A successful recovery must leave
 two File records for two distinct operations, two attachment references to
 one readable blob, and exactly one link to the browser File.
 
+`BrowserStorageC<cut>P<peer>` checks the successful retries in each of the
+eight runs. One Node monotonic clock timestamps the two tabs' RPC calls and
+success callbacks, CLI spawn and close, and SQLite checkpoint reads. A write
+row ends in opcode, target File (zero for creates), returned ID and replay
+bit. A read ends in zero and the browser File, CLI File and link IDs, with
+zero for absence. There are 4–8 calls per run. The fresh shard starts with
+company 1. Each new File consumes the next asset ID, while the first link
+uses edge ID 1. Replays must return the saved ID. TLC must match every read
+and the final SQLite IDs, and reject a flipped replay bit, a changed result
+ID and a CLI interval placed on the wrong side of the first read.
+
 The model assumes one workspace and login, a flushed journal, cooperating
 tabs, one CLI operation and a proxy that supports confirmation. The experiment
 uses real process death, not power loss. It does not cover concurrent online
