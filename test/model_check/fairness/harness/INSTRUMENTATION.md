@@ -26,7 +26,11 @@ producer joins before the executor gates open. The driver then drains both
 ports. Check overlapping nonempty visits on distinct ports separately from
 submission overlap. This does not model two simultaneous drains.
 
-In `rolling`, each thread keeps its port until shutdown. It submits three
+In `rolling`, the two port owners use the first two CPUs in their inherited
+Linux affinity mask and restore the mask on exit. This case needs at least
+two available CPUs and a kernel CPU mask of at most 1,024 bits. The executor
+lanes remain unpinned.
+Each thread keeps its port until shutdown. It submits three
 requests per lane before the gates open. After each release it immediately
 replaces that request on the same queue until it has submitted 24. The final
 three releases per queue drain the window. The window counts outstanding

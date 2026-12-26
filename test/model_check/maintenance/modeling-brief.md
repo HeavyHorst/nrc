@@ -10,6 +10,20 @@ Maintenance returns two cursors inside the completion. The live probe checks tha
 
 The byte model scales each small write to three units and maintenance to two. With the old frame allowance, maintenance needs four units and a replacement write can win every retry. `byte_saturation.log` must show this cycle in the reduced configuration. This does not establish that the old cycle could repeat indefinitely with the production mix of requests and 10 MiB writer budget. The guarantee concerns credit availability after a final writer release, not allocator failures or elapsed time.
 
+## Large transactions can exhaust bytes before slots
+
+The [blend probe](../../e2e/maintenance_blend_test.go) holds the writer while eight transactions of 30 tasks each queue behind one small write. A ninth transaction exceeds the 10 MiB writer budget. Another 39 small writes still fit. The timer now sees 48 occupied writer slots. An independent read completes, but its release leaves all writer slots occupied. Only the first writer release admits maintenance. The worker checks the identity and remaining credits at each release. Release 32 opens the second group so the page joins the remaining 16 writes. The probe verifies 280 tasks before retrying the refused transaction and 310 afterward, including receipts and history.
+
+`blend.json` records cumulative writer bytes. The matcher checks each increase and the refusal boundary before mapping small and large charges to [Blend.tla](spec/Blend.tla). Its representative costs preserve which requests fit in this workload. The read must finish after the timer's refusal to trigger the second attempt. This finite burst tests progress through one refusal and drain, not fairness under unlimited arrivals.
+
+## A slow subscriber and a held stream have separate lifetimes
+
+The [stream probe](../../e2e/maintenance_stream_test.go) completes a blocker with 340 dependents. The subscriber stops reading with small socket buffers on both ends. At least 64 updates queue and a send must still be in flight when an independent read completes. A test gate holds the first returned chunk on the executor. The gate, rather than TCP, keeps the writer occupied. The read must see an empty workspace while two writes and a maintenance page wait behind the stream.
+
+The worker then withholds the final return until the executor scans the queued work. The executor must consume the return before it begins the next group. Removing the dispatch guard must trigger the pre-BEGIN assertion. Event 12 requires the maintenance callback, an empty pending map and zero outstanding slots and bytes.
+
+[Flow.tla](spec/Flow.tla) explores read positions and three outcomes. Live delivery checks all 341 updates. SIGINT begins shutdown with four writer credits outstanding. In both cases the final chunk releases its credit before the next group commits. SIGKILL leaves only the unblock transaction durable. After restart, the probe checks SQLite and runs the missing page. The group waits in the queue at this cut. The separate commit gates below cover a kill inside the group.
+
 ## A maintenance page shares the outer commit
 
 The [mixed probe](../../e2e/maintenance_model_test.go) queues two transactions around one maintenance job on shard 0. Each transaction creates two tasks, a note and an edge. The executor checks the actual three members before COMMIT. A separate SQLite reader checks monitor freshness, failure counters, records and receipts. The first page ages 64 of 65 instances.

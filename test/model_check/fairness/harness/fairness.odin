@@ -6,6 +6,7 @@ import "core:c"
 import "core:os"
 import "core:sync"
 import "core:sync/chan"
+import "core:sys/linux"
 import "core:testing"
 import "core:thread"
 
@@ -171,6 +172,27 @@ fair_received: Probe_Event
 // One worker owns this port from first submission through closure. Never wait
 // for the peer while owning a credit that the peer needs to make progress.
 fair_run_port :: proc(producer: ^Fair_Producer) {
+	// A spin rendezvous cannot align microsecond releases when both owners
+	// time-share a CPU. Pin only this cohort, outside the measured intervals.
+	allowed, selected: [128]u8
+	if fair_mode == 4 {
+		_, err := linux.sched_getaffinity(0, size_of(allowed), &allowed)
+		assert(err == .NONE)
+		index := 0
+		for cpu in 0 ..< 8 * len(allowed) {
+			bit := u8(1) << uint(cpu % 8)
+			if allowed[cpu / 8] & bit == 0 do continue
+			if index == producer.index do selected[cpu / 8] = bit
+			index += 1
+		}
+		assert(index >= 2, "rolling fairness needs two available CPUs")
+		_, err = linux.sched_setaffinity(0, size_of(selected), &selected)
+		assert(err == .NONE)
+	}
+	defer if fair_mode == 4 {
+		_, err := linux.sched_setaffinity(0, size_of(allowed), &allowed)
+		assert(err == .NONE)
+	}
 	p := producer.port
 	tid := 2 + producer.index
 	total := fair_total(producer.index)

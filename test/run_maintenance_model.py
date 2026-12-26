@@ -8,6 +8,7 @@ import subprocess
 
 from campaign_report import campaign_report, pinned_hegel
 from maintenance_load import instrument_load, check_load
+from maintenance_mix import instrument_mix, check_mix
 from model_hunts import bfs
 from run_browser_recovery import ROOT, CFG, vector
 from run_mutation_audit import mutate
@@ -103,8 +104,9 @@ def instrument(work):
     }''')
 
 
-def observe(work, output, pattern='^TestMaintenance'):
+def observe(work, output, pattern='^TestMaintenance', log=None):
     subprocess.run(['go', 'test', '-count=1', '-run', pattern, '-v', '.'], cwd=work/'test/e2e',
+                   stdout=log, stderr=subprocess.STDOUT,
                    env=dict(os.environ, NRC_MAINT_MODEL='1', NRC_OPERATION_TRACE_DIR=str(output)), check=True)
 
 
@@ -174,6 +176,7 @@ Missing == ~(Done /\ cursor=Len(Log))
         report['mutants'][name] = bfs(runner, model, CFG+'INVARIANT '+inv+'\n', output, name, inv)
     model.write_text(original)
     check_load(runner, spec, output, report, partial(replay, module='Pressure'))
+    check_mix(runner, spec, output, report, replay)
     admission = spec/'Admission.tla'
     common = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANTS '
     config = common+'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = '
@@ -228,7 +231,24 @@ def main():
         check_byte_retry(work, output, report)
         instrument(work)
         instrument_load(work)
+        instrument_mix(work)
         observe(work, output)
+        executor = work/'workspace_db/executor_linux.odin'
+        source = executor.read_text()
+        guard = 'if lane == 0 && port.streaming != 0 do continue\n\t\t\tjob := take_lane_job(port)'
+        executor.write_text(mutate(source, dict(name='stream_exclusion', old=guard, new='job := take_lane_job(port)')))
+        log = output/'stream_exclusion.log'
+        try:
+            with log.open('w') as stream:
+                observe(work, output/'overtake', '^TestMaintenanceStream$/^1$', stream)
+        except subprocess.CalledProcessError:
+            if 'panic: queued group overtook final stream return' not in log.read_text():
+                raise
+            report['stream_exclusion'] = 'overtook final return'
+        else:
+            raise ValueError('stream exclusion mutant survived')
+        finally:
+            executor.write_text(source)
         path = work/'worker_db.odin'
         path.write_text(mutate(path.read_text(), dict(name='short_tick',
             old='MONITOR_MAINTENANCE_JOBS_PER_TICK :: 8', new='MONITOR_MAINTENANCE_JOBS_PER_TICK :: 7')))

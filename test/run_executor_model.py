@@ -175,7 +175,7 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         reserves = '\n'.join(line for line in startup.splitlines() if 'read_reserved_' in line)
         replace('capacity := budget_case ? WORKER_DB_COMPLETION_BUDGET + 1 : 2', 'capacity := SQLITE_QUEUE_CAPACITY')
         replace('mem.Megabyte,\n\t\t4096,', 'SQLITE_PORT_BYTES,\n\t\tSQLITE_RESULT_BYTES,')
-        wrap('create_databases = true,', '', reserves)
+        wrap('create_databases = true,\n\t\tcommand_handler = fault != .None ? worker_db_test_spool_command : sqlite_execute_command,', '', reserves)
         drive = {'budget': 'budget_waves', 'event_loop': 'loop_drive', 'starvation': 'load_drive'}[model.name]
         wrap('if fault != .None {', f'if budget_target > 0 {{budget_run({drive}); return}}', '')
         path.write_text(source)

@@ -35,7 +35,7 @@ MODULES = {
     'multi_client': 'Boundary Cascade Clients Envelope Graph Guarded Mutations Optimistic Repeat Unversioned',
     'monitoring': 'Monitor MonitorCommit MonitorLease MonitorOverflow MonitorRace', 'retained': 'Retained',
     'system': 'System', 'shared_shard': 'Shared Load',
-    'maintenance': 'Maintenance Pressure Admission',
+    'maintenance': 'Maintenance Pressure Admission Blend Flow',
     **{name: 'MC Match base' for name in LINUX},
     'sqlite_executor': 'MC Match Trace base', 'sqlite_transactions': 'MC Match Trace base',
     'close_reuse': 'MC Match', 'event_loop': 'MC Match', 'starvation': 'MC Match Scheduler',
@@ -294,15 +294,20 @@ def validate(name, child, weekly):
         if name == 'asset_recovery':
             exhausted(block['mixed'])
         if name == 'maintenance':
-            for stage in ('Pressure', 'Admission', 'Bytes'):
+            for stage in ('Pressure', 'Admission', 'Bytes', 'Blend', 'Flow'):
                 exhausted(block['stages'][stage])
-            lengths = dict(maintenance1=20, maintenance2=18, maintenance3=19, maintenance4=22, pressure=230)
+            lengths = dict(maintenance1=20, maintenance2=18, maintenance3=19, maintenance4=22, pressure=230,
+                           blend=106, flow1=13, flow2=12, flow3=9)
             controls = {'overtake', 'cursor', 'partial2', 'partial3', 'pressure_early_refusal', 'pressure_late_retry',
+                        'blend_bytes', 'blend_read', 'blend_retry', 'blend_client', 'blend_early_refusal', 'flow1_partial', 'flow2_partial',
+                        'blend_early_read', 'flow1_early_commit', 'flow2_early_commit',
+                        'flow3_partial', 'flow1_early', 'flow2_early', 'flow3_ghost',
                         'pressure_missing_refusal', 'pressure_missing_retry', 'pressure_early_dispatch', 'pressure_suffix'}
             controls.update(f'{kind}{i}' for kind in ('truncated', 'suffix') for i in range(1, 5))
             controls.update(f'{kind}{i}' for kind in ('early', 'duplicate') for i in range(1, 4))
             mutants = dict(lost='Atomic', extra='Budget', monopoly='RotationBound', tick_reset='RotationBound',
                            resume='Reset', repeat='Exact',
+                           blend_late='Credits', blend_duplicate='Exact', flow_loss='Durable', flow_overtake='Ordered',
                            pressure_charge='Capacity', pressure_premature='Refusal', pressure_starve='RetryBound',
                            pressure_duplicate='DrainExact')
             if ({k: r.get('witness_steps') for k, r in block['replays'].items()} != lengths
@@ -310,6 +315,8 @@ def validate(name, child, weekly):
                     or block['saturation'] != dict(cycle='Progress', actions=[[48, 'Tick', 48], [48, 'Drain', 16], [16, 'Refill', 48]])
                     or block['byte_saturation'] != dict(cycle='Progress', actions=[[2, 'Tick', 2], [2, 'Drain', 1], [1, 'Tick', 1], [1, 'Refill', 2]])
                     or block['byte_worker'] != 'admitted' or block['frame_reserve'] != 'missed first release'
+                    or block['stream_exclusion'] != 'overtook final return'
+                    or not 9*1048576-120000 < block['blend_writer_bytes'] <= 10*1048576
                     or set(block['negative']) != controls or set(block['implementation_mutants']) != {'short_tick'}
                     or {k: m.get('invariant') for k, m in block['mutants'].items()} != mutants
                     or not all(m.get('witness_steps', 0) > 0 for m in block['mutants'].values())):

@@ -49,7 +49,7 @@ def bfs(runner, module, cfg, output, name, violation=None):
                                  '--config', str(config), '--heap', '256m', '--log', str(log)],
                                 cwd=module.parent, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
     text = log.read_text()
-    if violation == 'Restored':
+    if violation == 'Restored' and 'PROPERTY Restored' in cfg.splitlines():
         if result.returncode != 13 or 'Action property Restored is violated' not in text:
             raise RuntimeError(f'Expected lost retry: {log}')
         return dict(action=violation)

@@ -30,7 +30,9 @@ export async function largeComments(open) {
       if (page.fullContent && page.assets.some(a => bodies.has(a.assetId))) pages.push(page.assets.length);
     });
   });
-  await a.waitForFunction(() => serverReady && countFull() === 5).catch(async error => {
+  // ServerReady can precede session initialization. The old cache already
+  // contains five bodies, so wait for the new socket's full-content pages.
+  await a.waitForFunction(() => serverReady && pages.length > 1 && countFull() === 5).catch(async error => {
     console.error(await a.evaluate(() => ({pages,full:countFull(),cached:[...bodies.keys()].filter(id => asset(id)).length})));
     throw error;
   });
