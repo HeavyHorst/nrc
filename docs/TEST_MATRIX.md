@@ -171,6 +171,11 @@ use the same prerequisites and run
 `python3 -B test/run_specular.py weekly --only shared_shard --reports "$HOME/nrc-specular"`.
 The two builds exercise shared commits, retries after process death and a full writer port.
 
+For [monitor maintenance under writer load](../test/model_check/maintenance/modeling-brief.md),
+run `python3 -B test/run_specular.py weekly --only maintenance --reports "$HOME/nrc-specular"`
+with the same prerequisites. This campaign requires a counterexample to unconditional
+admission: see `maintenance/saturation.log` even when the campaign passes.
+
 For [retained rooms and DMs](../test/model_check/retained/modeling-brief.md), run
 `python3 -B test/run_retained_model.py --output /tmp/nrc-retained` on Linux with
 io_uring, Odin, Go and the Specular Lite prerequisites. Choose a new directory.

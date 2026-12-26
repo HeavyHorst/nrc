@@ -22,7 +22,7 @@ CLIENT = {'multi_client', 'graph', 'cascade', 'repeat', 'boundary', 'optimistic'
           'guarded', 'envelope', 'unversioned'}
 STORAGE = {'browser_storage', 'proxy_gc', 'cli_recovery', 'backup'}
 WEB = {'browser_recovery', 'browser_storage', 'multi_tab'} | CLIENT
-APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'shared_shard'}
+APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'shared_shard', 'maintenance'}
 ALL = SIM | LINUX | APP
 
 # A directory can serve multiple campaigns. Keep the inventory independent of
@@ -35,6 +35,7 @@ MODULES = {
     'multi_client': 'Boundary Cascade Clients Envelope Graph Guarded Mutations Optimistic Repeat Unversioned',
     'monitoring': 'Monitor MonitorCommit MonitorLease MonitorOverflow MonitorRace', 'retained': 'Retained',
     'system': 'System', 'shared_shard': 'Shared Load',
+    'maintenance': 'Maintenance Pressure Admission',
     **{name: 'MC Match base' for name in LINUX},
     'sqlite_executor': 'MC Match Trace base', 'sqlite_transactions': 'MC Match Trace base',
     'close_reuse': 'MC Match', 'event_loop': 'MC Match', 'starvation': 'MC Match Scheduler',
@@ -82,7 +83,7 @@ def affected(path):
         return set()
     if path.startswith(('sqlite_monitor', 'sqlite_incident', 'monitoring/',
                         'workspace_db/monitor', 'test/e2e/monitor')):
-        return {'monitoring'}
+        return {'monitoring', 'maintenance'}
     if path.startswith(('retained_', 'message_store', 'message_seal', 'sqlite_dms.', 'test/e2e/retained')):
         return {'retained'}
     if path.startswith(('attachment_gc', 'services/auth/tailscale-proxy/')):
@@ -292,6 +293,28 @@ def validate(name, child, weekly):
                 raise ValueError('incomplete monitoring evidence')
         if name == 'asset_recovery':
             exhausted(block['mixed'])
+        if name == 'maintenance':
+            for stage in ('Pressure', 'Admission'):
+                exhausted(block['stages'][stage])
+            lengths = dict(maintenance1=20, maintenance2=18, maintenance3=19, maintenance4=22, pressure=231)
+            controls = {'overtake', 'cursor', 'partial2', 'partial3', 'pressure_early_refusal',
+                        'pressure_missing_refusal', 'pressure_missing_retry', 'pressure_early_dispatch', 'pressure_suffix'}
+            controls.update(f'{kind}{i}' for kind in ('truncated', 'suffix') for i in range(1, 5))
+            controls.update(f'{kind}{i}' for kind in ('early', 'duplicate') for i in range(1, 4))
+            mutants = dict(lost='Atomic', extra='Budget', monopoly='RotationBound', tick_reset='RotationBound',
+                           resume='Reset', repeat='Exact',
+                           pressure_charge='Capacity', pressure_premature='Refusal', pressure_starve='RetryBound',
+                           pressure_duplicate='DrainExact')
+            if ({k: r.get('witness_steps') for k, r in block['replays'].items()} != lengths
+                    or any(r.get('invariant') != 'Missing' for r in witnesses)
+                    or block['saturation'] != dict(cycle='Progress', actions=[[48, 'Tick', 48], [48, 'Drain', 16], [16, 'Refill', 48]])
+                    or set(block['negative']) != controls or set(block['implementation_mutants']) != {'short_tick'}
+                    or {k: m.get('invariant') for k, m in block['mutants'].items()} != mutants
+                    or not all(m.get('witness_steps', 0) > 0 for m in block['mutants'].values())):
+                raise ValueError('incomplete maintenance evidence')
+            exhausted(block['implementation_mutants']['short_tick'])
+            for result in block['negative'].values():
+                exhausted(result)
         if name == 'shared_shard':
             exhausted(block['stages']['Load'])
             controls = {'foreign', 'suffix', 'leaked', 'load_early_refusal', 'load_missing_retry',

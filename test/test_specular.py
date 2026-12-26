@@ -47,7 +47,7 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         self.source.unlink()
         (self.root/'sqlite_monitoring_control.odin').write_text('queue_push(C_Update)')
         result = changes(self.root, 'HEAD')
-        self.assertEqual(result['affected'], ['monitoring'])
+        self.assertEqual(result['affected'], ['maintenance', 'monitoring'])
         self.assertIn('SQL write', result['review'][self.source.name])
         self.assertEqual(result['review']['sqlite_monitoring_control.odin'], ['protocol', 'queue'])
         self.assertEqual(affected('monitoring_assets.odin'), ALL)
@@ -83,7 +83,7 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         base, previous = history(self.root, self.reports, 'weekly', None)
         self.assertEqual(base, first)
         self.assertNotIn('lifecycle', previous)
-        self.assertEqual(changes(self.root, base)['affected'], ['monitoring'])
+        self.assertEqual(changes(self.root, base)['affected'], ['maintenance', 'monitoring'])
 
     def test_incomplete_evidence(self):
         search = dict(exhausted=True, distinct=17)
