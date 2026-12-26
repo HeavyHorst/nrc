@@ -2,7 +2,7 @@
 EXTENDS Naturals, Sequences
 VARIABLE s
 \* One socket projection. 1/2: edit/create; 3: control update; 4..10: deletes.
-\* 11..13: disconnect, ServerReady and completion of explicit reads.
+\* 11..13: disconnect, session initialization and completion of explicit reads.
 Live == <<1,1,1,1,1,1,1,0,1,1,1,1,1,1,1,0,0>>
 Gone(t) == <<0,0,0,0,0,1,1,t,0,0,0,0,0,0,0,0,0>>
 Direct(v) == [v EXCEPT ![4]=0, ![9]=0, ![10]=0]

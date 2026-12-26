@@ -24,6 +24,22 @@ async function open(workspace, actor, route) {
     window.asset = id => NRCAssets.roomAssets.get(0n)?.get(id);
     window.getTaskRow = id => NRCTasks.roomTasks.get(0n)?.get(id);
     window.deliveries = []; window.held = []; window.replies = [];
+    window.watchStartup = read => {
+      const socket = ws, start = initializeSession;
+      window.atReady = window.readyView = null;
+      socket.addEventListener('message', event => {
+        if (NRCFrames.opcode(new DataView(event.data)) === Opcode.S_ServerReady) window.atReady = read();
+      }, {capture:true});
+      // ServerReady can precede identity resolution. Sample the synchronous
+      // startup work before any of its read responses can reach the client.
+      window.initializeSession = function() {
+        window.initializeSession = start;
+        if (socket !== ws || !serverReady || !window.atReady) throw new Error('unexpected session start');
+        const pending = start();
+        window.readyView = read();
+        return pending;
+      };
+    };
     window.observe = () => {
       const member = (key,id) => NRCEdges.roomEdgesByEntity.get(0n)?.get(key)?.has(id);
       return [!!getTaskRow(root),!!asset(parentId),!!asset(child),!!NRCEdges.getEdge(0n,direct),!!NRCEdges.getEdge(0n,deep),
@@ -187,12 +203,11 @@ async function run(mode, cut = 0) {
     await a.evaluate(async () => {
       window.stopped = false;
       await connectWebSocket();
-      ws.addEventListener('message', event => {
-        if (new DataView(event.data).getUint16(0) === Opcode.S_ServerReady) window.initial = observe();
-      });
+      watchStartup(observe);
     });
-    await a.waitForFunction(() => serverReady);
-    row.initial = await a.evaluate(() => window.initial);
+    await a.waitForFunction(() => window.readyView !== null);
+    [row.atReady, row.initial] = await a.evaluate(() => [atReady, readyView]);
+    assert.deepEqual(row.atReady, row.offline);
     row.reloaded = await a.evaluate(() => refreshGraph());
     if (cut) {
       const expected = [0,0,0,0,0,1,1,Number(mode === 'commit'),0,0,0,0,0,0,0,0,0];

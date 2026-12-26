@@ -35,6 +35,7 @@ Complete == s.todo={} /\ s.deletion \in {0,12}
 Close == /\ s.phase=0 /\ Complete
          /\ s'=[s EXCEPT !.phase=1, !.event=4,
                 !.reply=[i \in 1..2 |-> IF s.reply[i]=0 THEN 2 ELSE s.reply[i]]]
+\* Session initialization after ServerReady and recovery identity resolution.
 Ready == /\ s.phase=1 /\ Complete
          /\ s'=[s EXCEPT !.phase=2, !.event=5, !.retry=@ \/ s.a[1]#0, !.a=Empty]
 \* Comment list is unconditional. Only queued IDs participate in the child read.

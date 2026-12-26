@@ -114,8 +114,8 @@ socket at a dispatch boundary and ignores the rest of that socket's frames.
 
 The first cut exposed a stale document. Startup refreshed comments, but an ID
 lookup merged only returned rows. A deleted document therefore survived even
-a forced lookup. The client now drops child records and link indexes at
-`ServerReady`, reloads cached child IDs and refreshes links for the open task
+a forced lookup. The client now drops child records and link indexes during
+session initialization, reloads cached child IDs and refreshes links for the open task
 or note. A separate browser control leaves the Notes register and a note
 inspector open without a hash route. After another client deletes one of two
 tasks, the surviving child note and link must appear without probe reads.
@@ -151,6 +151,11 @@ The socket closes after the server has answered. `clearPendingAssetRpc`
 reports the unresolved requests as disconnected. That result says nothing
 about whether the writes committed. The runner checks the ordered history
 and final SQLite rows, including comment identity and parentage.
+
+Both reconnect probes compare the cache at `ServerReady` arrival with the
+offline snapshot. The recovery identity lookup may still be pending. The
+models' `Ready` step samples the synchronous part of `initializeSession`
+after both prerequisites, before any startup read response can arrive.
 
 On the first reconnect, `refreshChildAssets` can lose the response while
 the next pair of writes commits. The probe records the withheld document

@@ -257,7 +257,7 @@ def main():
                 for name in ('baseline','mutant'):
                     if name == 'mutant':
                         path = work/'client/db-retry.js'
-                        anchor = 'return window.NRCFrames.encodeOperation(packet, id);'
+                        anchor = 'return window.NRCFrames.encodeOperation(packet, id, revision);'
                         path.write_text(mutate(path.read_text(),dict(name=name,old=anchor,new='''
                             if (new DataView(packet).getUint32(packet.byteLength-4) === 7102) id[0] = 44;
                             '''+anchor)))

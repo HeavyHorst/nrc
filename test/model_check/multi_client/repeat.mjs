@@ -63,7 +63,6 @@ async function prepare(page, ids) {
         const view = new DataView(event.data), op = view.getUint16(0);
         if (op === Opcode.S_ServerReady) {
           receive.call(socket,event);
-          window.readyView = snapshot();
           return;
         }
         const dispatch = !interrupt && frames.length < cut;
@@ -87,6 +86,7 @@ async function prepare(page, ids) {
     };
     window.rejoin = async (cut,interrupt) => {
       await connectWebSocket();
+      watchStartup(snapshot);
       observeSocket(cut,interrupt);
     };
   },ids);
@@ -113,8 +113,9 @@ async function run(open,workspace,cuts,order,remove) {
     const round = {};
     if (n === 2) {
       await a.evaluate(([cut,interrupt]) => rejoin(cut,interrupt),[cuts[1],interrupt]);
-      await a.waitForFunction(() => serverReady);
-      round.ready = await a.evaluate(() => readyView);
+      await a.waitForFunction(() => window.readyView !== null);
+      [round.atReady, round.ready] = await a.evaluate(() => [atReady, readyView]);
+      assert.deepEqual(round.atReady, rounds[0].offline.state);
       if (interrupt) await a.waitForFunction(() => blockedRead.length > 0);
       else await a.evaluate(() => fence());
     }
@@ -157,8 +158,9 @@ async function run(open,workspace,cuts,order,remove) {
   }
   if (remove && !deletion) deletion = await erase();
   await a.evaluate(() => rejoin(Infinity,false));
-  await a.waitForFunction(() => serverReady);
-  const final = await a.evaluate(async () => ({...await finish(),ready:readyView,replies}));
+  await a.waitForFunction(() => window.readyView !== null);
+  const final = await a.evaluate(async () => ({...await finish(),atReady,ready:readyView,replies}));
+  assert.deepEqual(final.atReady, rounds[1].offline.state);
   const other = await b.evaluate(() => finish());
   await Promise.all([a.context().close(),b.context().close()]);
   return {workspace,ids,cuts,order,remove,rounds,deletion,final,other};
