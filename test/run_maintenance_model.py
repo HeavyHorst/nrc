@@ -175,15 +175,14 @@ Missing == ~(Done /\ cursor=Len(Log))
     model.write_text(original)
     check_load(runner, spec, output, report, partial(replay, module='Pressure'))
     admission = spec/'Admission.tla'
-    config = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY '
-    report['stages']['Admission'] = bfs(runner, admission, config+'Opportunity\n', output, 'opportunity')
-    report['saturation'] = bfs(runner, admission, config+'Progress\n', output, 'saturation', 'Progress')
+    config = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANT RetryOnRelease = '
+    report['stages']['Admission'] = bfs(runner, admission, config+'TRUE\n', output, 'admission')
+    report['saturation'] = bfs(runner, admission, config+'FALSE\n', output, 'saturation', 'Progress')
     actions = json.loads((output/'saturation.log.trace.json').read_text())['counterexample']['action']
     cycle = [[src[1]['used'], action['name'], dst[1]['used']] for src, action, dst in actions]
     if cycle != [[48, 'Tick', 48], [48, 'Drain', 16], [16, 'Refill', 48]] or actions[-1][2] != actions[0][0]:
         raise ValueError('expected a full-port cycle with continuing client dispatch')
     report['saturation']['actions'] = cycle
-    report['warnings'] = ['Maintenance can starve if every timer attempt sees all 48 writer slots occupied.']
 
 
 def main():

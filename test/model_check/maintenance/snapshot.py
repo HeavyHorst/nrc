@@ -30,7 +30,7 @@ def snapshot(path, size, reply, *writers):
         tasks = db.execute('SELECT workspace,id,title,created_at FROM tasks ORDER BY id').fetchall()
         receipts = db.execute('SELECT workspace,principal,operation_id,opcode,result FROM operation_receipts ORDER BY operation_id').fetchall()
         for i, (row, receipt) in enumerate(zip(tasks, receipts, strict=True), 1):
-            n = i if i < 96 else i+1
+            n = i if i < 49 else i+1
             require(row[:3] == (ws.encode(), i.to_bytes(8, 'big'), f'pressure-{n}'.encode()), row)
             user = f'writer{(n-1)%48}'.encode()
             result = struct.pack('>QQHH', i, row[3], i-1, len(user))+user

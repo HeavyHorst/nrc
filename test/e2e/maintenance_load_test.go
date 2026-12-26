@@ -12,14 +12,13 @@ import (
 	p "github.com/heavyhorst/nrc/protocol-go"
 )
 
-// Keep sixteen writers queued across each refill. Two real timer ticks see
-// full queues. In the third wave we leave room for the timer, then
-// queue more client writes behind it before allowing another group to run.
+// Disarm the timer at capacity. Only the first returned credit can admit
+// maintenance at rank 49 before clients refill the port.
 func TestMaintenanceLoad(t *testing.T) {
 	if os.Getenv("NRC_MAINT_MODEL") != "1" {
 		t.Skip("requires maintenance instrumentation")
 	}
-	const slots, batch, timer, total = 48, 32, 96, 112
+	const slots, batch, timer, total = 48, 32, 49, 112
 	dir := t.TempDir()
 	check := func(err error) {
 		t.Helper()
@@ -80,12 +79,6 @@ func TestMaintenanceLoad(t *testing.T) {
 			admitted++
 			n := admitted
 			used := n - first + 1
-			if n == timer {
-				mark("active")
-				wait("timer-%d", used)
-				record(3, n, used)
-				continue
-			}
 			body, err := p.EncodeTaskCreateWithOperationID(0, fmt.Sprintf("pressure-%d", n), "concurrent multi-client fault mutation", 1, "", nil, uint32(n), [16]byte{14: byte(n), 15: 201})
 			check(err)
 			check(sendFaultCampaignMessage(clients[(n-1)%slots], p.C_CreateTask, body))
@@ -109,9 +102,9 @@ func TestMaintenanceLoad(t *testing.T) {
 		for n := first; n < first+count; n++ {
 			if n == timer {
 				wait("page-1-0-0-0-0-0")
-				wait("idle-1-3")
+				wait("idle-1-1")
 				checkMaintenancePages(t, dir, 1)
-				audit(acks, 1)
+				audit(first+count-2, 1)
 				record(6, n, admitted-n)
 				continue
 			}
@@ -130,6 +123,13 @@ func TestMaintenanceLoad(t *testing.T) {
 			check(validateMultiClientFaultCampaignCreation(*a.Task, fmt.Sprintf("writer%d", i), fmt.Sprintf("pressure-%d", n)))
 			record(5, n, int(a.Task.OrderIndex))
 			acks++
+			if n == 1 {
+				wait("released-1-47")
+				wait("timer-%d", slots)
+				wait("released-2")
+				admitted++
+				record(3, admitted, slots)
+			}
 		}
 	}
 	wait("drained-%d", total)

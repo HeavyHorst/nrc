@@ -173,8 +173,8 @@ The two builds exercise shared commits, retries after process death and a full w
 
 For [monitor maintenance under writer load](../test/model_check/maintenance/modeling-brief.md),
 run `python3 -B test/run_specular.py weekly --only maintenance --reports "$HOME/nrc-specular"`
-with the same prerequisites. This campaign requires a counterexample to unconditional
-admission: see `maintenance/saturation.log` even when the campaign passes.
+with the same prerequisites. The worker must admit maintenance on the first writer
+release. `maintenance/saturation.log` reproduces starvation with the retry disabled.
 
 For [retained rooms and DMs](../test/model_check/retained/modeling-brief.md), run
 `python3 -B test/run_retained_model.py --output /tmp/nrc-retained` on Linux with

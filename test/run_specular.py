@@ -296,8 +296,8 @@ def validate(name, child, weekly):
         if name == 'maintenance':
             for stage in ('Pressure', 'Admission'):
                 exhausted(block['stages'][stage])
-            lengths = dict(maintenance1=20, maintenance2=18, maintenance3=19, maintenance4=22, pressure=231)
-            controls = {'overtake', 'cursor', 'partial2', 'partial3', 'pressure_early_refusal',
+            lengths = dict(maintenance1=20, maintenance2=18, maintenance3=19, maintenance4=22, pressure=230)
+            controls = {'overtake', 'cursor', 'partial2', 'partial3', 'pressure_early_refusal', 'pressure_late_retry',
                         'pressure_missing_refusal', 'pressure_missing_retry', 'pressure_early_dispatch', 'pressure_suffix'}
             controls.update(f'{kind}{i}' for kind in ('truncated', 'suffix') for i in range(1, 5))
             controls.update(f'{kind}{i}' for kind in ('early', 'duplicate') for i in range(1, 4))

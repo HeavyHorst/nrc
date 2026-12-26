@@ -32,6 +32,7 @@ Worker_DB :: struct {
 	next_request:    u64,
 	stopping:        bool,
 	monitor_pending: bool,
+	monitor_retry:   bool,
 	monitor_shard:   int,
 	monitor_cursors: [LOGICAL_SHARD_COUNT]u64,
 	monitor_through: [LOGICAL_SHARD_COUNT]u64,
@@ -156,7 +157,11 @@ worker_db_release :: proc(job: ^db.Completion, pending: Worker_DB_Pending) {
 		delete(pending.username, worker_backing_allocator())
 		delete(pending.subject, worker_backing_allocator())
 	}
+	// Only a final completion returns credits. Give a blocked timer its
+	// chance before the worker can refill the port from client sockets.
+	retry := td.database.monitor_retry && !job.result.command.more
 	db.release_completion(td.database.port, job)
+	if retry do worker_db_submit_monitor_maintenance()
 }
 
 worker_db_resync_client :: proc(client: ^NRC_Connection) {
@@ -224,6 +229,7 @@ worker_db_monitor_maintenance :: proc() {
 
 worker_db_submit_monitor_maintenance :: proc() {
 	state := &td.database
+	state.monitor_retry = false
 	if state.stopping || state.monitor_pending || state.monitor_budget == 0 || state.next_request == max(u64) do return
 	workers := len(td.server.threads)
 	if workers == 0 do return
@@ -250,7 +256,11 @@ worker_db_submit_monitor_maintenance :: proc() {
 		monitor_cursor  = state.monitor_cursors[shard],
 		monitor_through = state.monitor_through[shard],
 	}
-	if !db.submit(state.port, request) do return
+	rejection: db.Admission_Rejection
+	if !db.submit(state.port, request, &rejection) {
+		state.monitor_retry = rejection == .Worker_Limit
+		return
+	}
 	state.monitor_budget -= 1
 	state.next_request = id
 	state.monitor_pending = true

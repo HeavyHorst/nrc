@@ -1,8 +1,8 @@
-# Monitor maintenance can miss every free slot
+# Monitor maintenance retries on credit release
 
-When a worker finds all 48 writer slots occupied, it abandons the maintenance attempt until a later timer tick. [Admission.tla](spec/Admission.tla) lets 32 writes complete between attempts. If 32 new writes take their places before every tick, users make progress but maintenance never enters the queue. `saturation.log` must show that cycle. A passing campaign confirms this limitation. It does not certify starvation freedom.
+When all 48 writer slots are occupied, the worker remembers the refused maintenance job. It retries after a final completion returns credits, before processing more socket input. A retry uses the current tick's budget and never reserves a slot permanently. [Admission.tla](spec/Admission.tla) checks progress assuming writers finish and only slots constrain admission. With retries disabled, 32 writes can finish and 32 replacements can arrive before every tick. `saturation.log` must reproduce that old cycle.
 
-The [pressure probe](../../e2e/maintenance_load_test.go) exercises the finite prefix with 48 WebSocket clients. It arms two real timer attempts at capacity, with a drain and refill between them. The third attempt gets slot 32 in its group. Another 16 writes wait behind that group. The probe checks SQLite after each refusal, after the page completes and after all 111 writes finish. [Pressure.tla](spec/Pressure.tla) explores the timer at positions 81 through 96. The cyclic model assumes the worker keeps taking steps and ignores other limits such as byte credits. It guarantees admission only when a tick sees a free slot in this abstraction.
+The [pressure probe](../../e2e/maintenance_load_test.go) fills the port with 48 WebSocket clients and disables further ticks after one refusal. The first release must return occupancy to 48 with maintenance at FIFO position 49. Clients refill the queue behind it. [Pressure.tla](spec/Pressure.tla) checks this order and the final drain. The probe checks SQLite after refusal, after the group containing the page commits and after all 111 client writes finish. It does not establish a time bound or progress under sustained byte exhaustion.
 
 ## A maintenance page shares the outer commit
 
