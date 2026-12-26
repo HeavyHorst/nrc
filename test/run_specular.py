@@ -22,7 +22,7 @@ CLIENT = {'multi_client', 'graph', 'cascade', 'repeat', 'boundary', 'optimistic'
           'guarded', 'envelope', 'unversioned'}
 STORAGE = {'browser_storage', 'proxy_gc', 'cli_recovery', 'backup'}
 WEB = {'browser_recovery', 'browser_storage', 'multi_tab'} | CLIENT
-APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system'}
+APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'shared_shard'}
 ALL = SIM | LINUX | APP
 
 # A directory can serve multiple campaigns. Keep the inventory independent of
@@ -34,7 +34,7 @@ MODULES = {
     'cli_recovery': 'Assets Combined DurableUpload GCCrashes MultiFile ProxyGC Records Recovery Retries Staging StorageRetry Tickets',
     'multi_client': 'Boundary Cascade Clients Envelope Graph Guarded Mutations Optimistic Repeat Unversioned',
     'monitoring': 'Monitor MonitorCommit MonitorLease MonitorOverflow MonitorRace', 'retained': 'Retained',
-    'system': 'System',
+    'system': 'System', 'shared_shard': 'Shared Load',
     **{name: 'MC Match base' for name in LINUX},
     'sqlite_executor': 'MC Match Trace base', 'sqlite_transactions': 'MC Match Trace base',
     'close_reuse': 'MC Match', 'event_loop': 'MC Match', 'starvation': 'MC Match Scheduler',
@@ -292,6 +292,26 @@ def validate(name, child, weekly):
                 raise ValueError('incomplete monitoring evidence')
         if name == 'asset_recovery':
             exhausted(block['mixed'])
+        if name == 'shared_shard':
+            exhausted(block['stages']['Load'])
+            controls = {'foreign', 'suffix', 'leaked', 'load_early_refusal', 'load_missing_retry',
+                        'load_late_peer', 'load_foreign_ack', 'load_suffix'}
+            controls.update(f'{kind}{i}' for kind in ('early', 'truncated') for i in range(1, 6))
+            controls.update(f'partial{i}' for i in (3, 4, 5))
+            mutants = dict(alias='Isolation', retain='Rollback', premature='Atomic', changed='Stable',
+                           rebroadcast='Once', load_leak='Capacity', load_premature='Overload',
+                           load_starve='PeerBound', load_duplicate='DrainExact')
+            lengths = {f'bundle{i}': n for i, n in enumerate((79, 79, 73, 61, 65), 1)}
+            lengths['load'] = 237
+            if ({k: r.get('witness_steps') for k, r in block['replays'].items()} != lengths
+                    or any(r.get('invariant') != 'Missing' for r in witnesses)
+                    or set(block['negative']) != controls or set(block['implementation_mutants']) != {'suppressed'}
+                    or {k: m.get('invariant') for k, m in block['mutants'].items()} != mutants
+                    or not all(m.get('witness_steps', 0) > 0 for m in block['mutants'].values())):
+                raise ValueError('incomplete shared shard evidence')
+            exhausted(block['implementation_mutants']['suppressed'])
+            for result in block['negative'].values():
+                exhausted(result)
         if name == 'system':
             controls = {'early', 'suffix', 'stale'}
             controls.update(f'{kind}{i}' for kind in ('foreign', 'missing') for i in range(1, 5))

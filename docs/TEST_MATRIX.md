@@ -166,6 +166,11 @@ For [cross-worker task recovery](../test/model_check/system/modeling-brief.md), 
 on Linux with io_uring, Odin, Go, Python with SQLite and the Specular Lite prerequisites.
 The runner builds two disposable servers in sequence. Run it separately from other root builds.
 
+For [three workspaces on one SQLite shard](../test/model_check/shared_shard/modeling-brief.md),
+use the same prerequisites and run
+`python3 -B test/run_specular.py weekly --only shared_shard --reports "$HOME/nrc-specular"`.
+The two builds exercise shared commits, retries after process death and a full writer port.
+
 For [retained rooms and DMs](../test/model_check/retained/modeling-brief.md), run
 `python3 -B test/run_retained_model.py --output /tmp/nrc-retained` on Linux with
 io_uring, Odin, Go and the Specular Lite prerequisites. Choose a new directory.
