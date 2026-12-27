@@ -6,12 +6,14 @@ import subprocess
 import sys
 
 import admission_contract
+import concurrent_groups_contract
 import group_commit_contract
 import stream_return_contract
 from run_mutation_audit import mutate
 
 
 CAMPAIGNS = {'admission': admission_contract, 'group_commit': group_commit_contract,
+             'concurrent_groups': concurrent_groups_contract,
              'stream_return': stream_return_contract}
 ACTION_CHECKS = {'Restored', 'Admission', 'Delivery'}
 TEMPORAL_CHECKS = {'SocketProgress', 'DatabaseProgress', 'Progress', 'Drain', 'Returns'}
@@ -31,8 +33,8 @@ HUNTS = {
                         'failed /\\ Seen(1) /\\ finished[Key(1)] = 2', None),
     'group_commit': (1, 's.writer = "rollback" /\\ Len(s.batch) = 3',
                      's.rows = {} /\\ s.published = {} /\\ s.rc = Constraint', None),
-    'concurrent_groups': (2, '6 \\in Items(s.delivered) /\\ 3 \\notin s.released',
-                          '7 \\notin Items(s.delivered) /\\ 1 \\notin Items(s.runs)', None),
+    'concurrent_groups': (2, 's.held = {3,6} /\\ More(3)',
+                          '6 \\in s.found /\\ 7 \\notin s.reads /\\ Items(s.runs) = {2,3}', None),
     'admission': (4, 's.n = 5 /\\ 1 \\in s.held', 's.reason = 3 /\\ s.writers = 1', None),
     'fairness': (2, 's.spool = 4', 's.q[Hot] = 1', 's.spool = 0 /\\ s.q[Hot] = 0'),
     'stream_return': (5, 's.detached /\\ s.pops = 2', 's.credits = 0 /\\ 1 \\notin s.exits', 's.joined'),
@@ -129,7 +131,6 @@ FAULTS = {
     'sqlite_crash': (3, 'base', '!.history = s.pending', '!.history = @', 'Atomic'),
     'sqlite_rollback': (0, 'base', '!.frames = @ \\ s.failed', '!.frames = @', 'NoFailedAck'),
     'sqlite_transactions': (0, 'base', "![j] = committed'", '![j] = committed', 'Prefix'),
-    'concurrent_groups': (2, 'base', '!.credits = IF More(j) THEN @ ELSE @-1', '!.credits = @-1', 'Credits'),
     'fairness': (0, 'base', '!.cursor[Lane(i)] = other', '!.cursor[Lane(i)] = i', 'Bound'),
     'wakeup': (0, 'base', '!.pending = FALSE', '!.pending = @', 'NoLostWake'),
     'rearm': (0, 'base', '!.q = @ \\ {j}', '!.q = @', 'Ownership'),

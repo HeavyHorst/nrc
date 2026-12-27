@@ -277,6 +277,25 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             with self.assertRaisesRegex(RuntimeError, 'Archived reference disagreement'):
                 replay_archive(None, self.root/'sqlite_executor', dest, self.reports/'rerun', accepts)
 
+    def test_repair_rechecks_worker_and_contention_inputs(self):
+        prior = self.reports/'prior'
+        (prior/'worker_plan').mkdir(parents=True)
+        expected = {'Search_contended_deferred_fk': True, 'Search_contended_deferred_fk_contention': False,
+                    'worker_plan/Search_planned': True, 'worker_plan/Search_planned_result': False}
+        for stem in expected:
+            (prior/(stem+'.ndjson')).write_text('[]\n')
+        with patch('run_executor_model.check') as replay:
+            results = replay_archive(None, self.root/'group_commit', prior, self.reports/'rerun', None)
+        self.assertEqual(results, {str(prior/(stem+'.ndjson')): {'tlc': ok} for stem, ok in expected.items()})
+        self.assertEqual([(c.args[3], c.kwargs['label'], c.kwargs['negative']) for c in replay.call_args_list],
+                         [(1, 'contended_deferred_fk', False), (1, 'contended_deferred_fk', 'contention'),
+                          (1, 'planned', False), (1, 'planned', 'result')])
+        baseline = prior/'Search_deferred_fk.ndjson'
+        baseline.write_text('[]\n')
+        with patch('run_executor_model.check'):
+            legacy = replay_archive(None, self.root/'group_commit', prior, self.reports/'legacy', None, [baseline.name])
+        self.assertEqual(legacy, {str(baseline): {'tlc': True}})
+
     def test_profiles_and_inventory(self):
         self.assertEqual(set(plan('nightly', [])), ALL)
         self.assertEqual(set(EVIDENCE), ALL)

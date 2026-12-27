@@ -10,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 
+import cyclic_simulation
 import deep_simulation
+import group_replay
 import executor_replay
 import progress_checks
 from admission_replay import CYCLES, observations, schedule
@@ -20,7 +22,7 @@ from model_hunts import ACTION_CHECKS, CAMPAIGNS, FAULTS, HUNTS, TEMPORAL_CHECKS
 from property_delta import compare
 from property_sources import ORDER, PAGES, contracts
 from run_executor_model import (CASES, CONTENTION, EXECUTOR_CONTROLS, SERIAL, TRANSACTIONS,
-                                contention_cases, contention_summary, validate_rolling)
+                                archive_inputs, contention_cases, contention_control, contention_summary, merge, validate_rolling)
 from model_coverage import inventory as action_inventory, rolling_summary
 from run_model_check import MODELS
 
@@ -36,7 +38,9 @@ ALL = SIM | LINUX | APP
 
 EXTRA_INPUTS = {
     'test/executor_replay.py': {'admission'},
-    'test/deep_simulation.py': {'fairness'},
+    'test/deep_simulation.py': {'fairness', *cyclic_simulation.MODELS},
+    'test/cyclic_simulation.py': set(cyclic_simulation.MODELS),
+    'test/group_replay.py': {*group_replay.PLANS, *CONTENTION},
     'test/progress_checks.py': {'admission', 'group_commit'},
 }
 
@@ -72,7 +76,8 @@ MODULES = {
     'admission': 'MC Match base ProgressMC', 'group_commit': 'MC Match base ProgressMC',
     'fairness': 'MC Match base Deep',
     'sqlite_executor': 'MC Match Trace base', 'sqlite_transactions': 'MC Match Trace base',
-    'close_reuse': 'MC Match', 'event_loop': 'MC Match', 'starvation': 'MC Match Scheduler',
+    'close_reuse': 'MC Match', 'event_loop': 'MC Match',
+    'starvation': 'MC Match Scheduler Cyclic ProgressMC', 'rearm': 'MC Match base Cyclic ProgressMC',
     'duplex': 'MC Match Duplex', 'recovery': 'MC Match Recovery',
 }
 
@@ -403,6 +408,8 @@ def save(folder, data):
         if 'executor_replay' in row:
             for rule, step in row['executor_replay'].items():
                 lines.append(f'- {key}/{rule}: only the mutated executor reproduced the violation at attempt {step}.')
+        if 'worker_plan' in row:
+            lines.append(f"- {key}: {row['worker_plan']} worker actions matched the TLC prefix; altered result rejected.")
         if 'samples' in row:
             lines.append(f"- {key}: {len(row['samples'])} random TLC samples, {sum(row['samples'].values())} "
                          'observed transitions. Samples are excluded from exhaustive state counts.')
@@ -478,6 +485,16 @@ def check_actions(name, child):
     if (reached != expected.keys() or coverage['missing'] or coverage['reached'] != len(expected)
             or coverage['denominator'] != len(expected) or coverage['sampled'] != sum(map(bool, expected.values()))):
         raise ValueError(f'incomplete replay action coverage: {name}: {sorted(expected.keys() ^ reached)}')
+
+
+def check_contention(name, child, dest):
+    for trial, (mode, label) in enumerate(contention_cases(name), len(CASES[name])):
+        logs, measured = merge(dest/'traces', trial, name)
+        group_replay.validate_replay(name, dest, mode, label, logs)
+        contention_control(name, mode, logs, measured)
+        if any(child['cases'][label][k] != v for k, v in measured.items()):
+            raise ValueError(f'contention measurements differ from raw trace: {label}')
+        group_replay.validate_replay(name, dest, mode, label+'_contention', logs, negative=True)
 
 
 def check_progress(name, evidence, dest):
@@ -606,6 +623,7 @@ def validate(name, child, weekly):
                 raise ValueError(f'missing model mutation: {key}')
             fault = {'sqlite_crash': 'omit_history', 'sqlite_transactions': 'swap_inserts',
                      'sqlite_rollback': 'retain_failed_frame', 'group_commit': 'shift_scope',
+                     'concurrent_groups': 'shift_scope',
                      'admission': 'wrong_budget_owner', 'stream_return': 'swap_audiences', 'starvation': 'fresh_first'}.get(key)
             if fault and not block.get('odin_mutations', {}).get(fault):
                 raise ValueError(f'missing implementation mutation: {fault}')
@@ -748,6 +766,8 @@ def diagnose(dest, message):
     # unrelated logs are positive witnesses, not evidence of a product defect.
     if 'snapshot differs' in message:
         return dict(stage='snapshot', next='Freeze the source and rerun before interpreting observations.')
+    if 'insufficient contention' in message.lower():
+        return dict(stage='coverage', next='Check available CPUs and rerun the whole cohort. Low overlap alone does not imply a functional failure.')
     if 'property delta' in message:
         return dict(stage='property', next='Justify each changed verdict against the source or restore the contract.')
     if 'worker transitions' in message or 'worker replay' in message or 'schedule differs' in message:
@@ -801,13 +821,10 @@ def record(folder, data, key):
         entry.update(status='open', last_run=folder.name)
         row['diagnosis'] = diagnose(folder/key, row['error'])
         traces = {}
-        stems = ['Search_'+case for case in CASES.get(row['name'], [])]
-        if row['name'] == 'sqlite_executor':
-            stems.extend(EXECUTOR_CONTROLS)
-        for stem in stems:
-            path = folder / key / (stem+'.ndjson')
+        for filename in archive_inputs(row['name']):
+            path = folder / key / filename
             if path.exists():
-                traces[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+                traces[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
         cycles = {}
         if row['name'] == 'maintenance':
             for pressure, filename in ADMISSION.items():
@@ -908,13 +925,14 @@ def run(root, reports, profile, base, only, repair=None):
                     path = prior / filename
                     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                         raise ValueError(f'archived trace changed: {path}')
-                    accepted = path.stem not in EXECUTOR_CONTROLS
+                    accepted = not archive_inputs(key)[filename][2]
                     checks = archived[str(path)] = {'tlc': accepted}
                     if key == 'sqlite_executor':
                         checks['reference'] = accepted
                         if path.stem[7:] in TRANSACTIONS:
                             checks['transaction'] = True
-                args.extend(['--recheck-from', str(prior)])
+                # Older ledgers only hashed baseline cases even if extra files exist.
+                args.extend(['--recheck-from', str(prior), *event['traces']])
         print('Running', key, flush=True)
         dest = folder / key
         with (folder / (key+'.log')).open('w') as log:
@@ -938,8 +956,18 @@ def run(root, reports, profile, base, only, repair=None):
             if result.returncode or child.get('status') != 'passed':
                 raise ValueError(child.get('error') or 'incomplete campaign')
             validate(name, child, profile == 'weekly')
-            if name in {'admission', 'group_commit', 'fairness', 'stream_return', 'event_loop'}:
+            if name in {*CAMPAIGNS, *CONTENTION}:
                 check_actions(name, child)
+            if name in CONTENTION:
+                check_contention(name, child, dest)
+            if name in group_replay.PLANS:
+                group_replay.validate_plan(name, dest/'worker_plan', child['worker_plan'], merge)
+                row['worker_plan'] = len(child['worker_plan']['worker'])
+            if name in cyclic_simulation.MODELS:
+                cyclic = cyclic_simulation.run(None, root/'test/model_check'/name/'spec', dest)
+                if cyclic != child['cyclic']:
+                    raise ValueError('cyclic summary differs from TLC evidence')
+                row['samples'] = {r['seed']: r['depth'] for r in cyclic['runs']}
             if name in {'admission', 'group_commit'}:
                 check_progress(name, child['progress'], dest)
                 row.update(progress=len(child['progress']['fair']), stalled=child['progress']['starvation']['stalled'])

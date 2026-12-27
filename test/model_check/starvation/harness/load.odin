@@ -3,6 +3,7 @@ package main
 import "core:sys/linux"
 import "core:testing"
 import "nbio"
+import db "workspace_db"
 
 LOAD_TURNS :: 16
 load_flags: [LOAD_TURNS * WORKER_CALLBACK_BUDGET]bool
@@ -14,18 +15,30 @@ load_submit :: proc() {
 load_after_pre :: proc() {
 	loop_boundary("pre")
 	if loop_round > LOAD_TURNS do return
-	if loop_round == 1 {
-		budget_open()
-	} else if budget_mode == 1 || loop_round % 2 == 1 {
-		load_submit()
-	}
+	if loop_round == 1 do budget_open()
+	submit := loop_round > 1 && (budget_mode == 1 || loop_round % 2 == 1)
+	if submit && !db.probe_contended do load_submit()
 	end := loop_round * WORKER_CALLBACK_BUDGET
 	loop_backlog(load_flags[end - WORKER_CALLBACK_BUDGET:end])
+	if submit && db.probe_contended do load_submit()
 	if loop_round == 1 do loop_receive(true)
 }
 
-load_after_tick :: proc() {
-	loop_tick_event(load_flags[:(loop_round - 1) * WORKER_CALLBACK_BUDGET])
+load_before_tick :: proc() -> i64 {
+	id := int(td.database.next_request)
+	if id <= budget_count || !db.budget_tick_job(id) do return 0
+	db.executor_tx.trial = (id - 65) / 2
+	db.probe_rendezvous()
+	return db.probe_now()
+}
+
+load_after_tick :: proc(start: i64) {
+	stop: i64
+	if start != 0 {
+		stop = db.probe_now()
+		budget_wait(1)
+	}
+	loop_tick_event(load_flags[:(loop_round - 1) * WORKER_CALLBACK_BUDGET], start, stop)
 }
 
 load_drive :: proc() {
@@ -49,5 +62,6 @@ load_drive :: proc() {
 @(test)
 test_load_timeboxes :: proc(t: ^testing.T) {
 	// Keep callback-driven replacements off. The driver submits at turn boundaries.
+	db.budget_load = true
 	budget_cases(t, []int{63, 63})
 }

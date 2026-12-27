@@ -89,7 +89,9 @@ group_snapshot :: proc(store: ^Store, p: ^Worker_Port, racing: bool) {
 test_group_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
+	observe_after := #config(NRC_OBSERVE_AFTER, 4)
 	for mode, trial in ([?]int{0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 6}) {
+		if observe_after != 4 && trial != 1 do continue
 		probe_contended = trial >= 7
 		probe_arrivals = 0
 		probe_logs = {}
@@ -139,13 +141,15 @@ CREATE TRIGGER force_rollback BEFORE INSERT ON fault_rollback BEGIN SELECT RAISE
 			assert(submit(p, r))
 			probe_end(2, {op = "submit", job = r.request_id, sequence = p.orders[0].submitted, start = start}, p.in_flight)
 			if id == 1 do _, _ = chan.recv(gate.entered)
+			if id == 4 do finish_submissions(p)
+			if id == observe_after {
+				chan.send(gate.resume, true)
+				_, _ = chan.recv(gate.entered)
+				probe_rows(&store, p, "observe", 2)
+				_, early := receive(p)
+				assert(!early)
+			}
 		}
-		finish_submissions(p)
-		chan.send(gate.resume, true)
-		_, _ = chan.recv(gate.entered)
-		probe_rows(&store, p, "observe", 2)
-		_, early := receive(p)
-		assert(!early)
 		chan.send(gate.resume, true)
 		if probe_contended do group_snapshot(&store, p, true)
 		for _ in 0 ..< 4 {

@@ -1192,7 +1192,24 @@ function setOnReminderChanged(callback) {
 
 function decodeFrameAssetPayload(asset) {
   try {
-    asset.payload = window.NRCAssetWire.decodeAssetPayloadFromWire(asset.payloadEncoding, asset.payloadRawLen, asset.payload, zstdStreamCodec);
+    // zstd-js 1.0.3 rejects some frames from its own encoder. Use fzstd
+    // only for a single, checksum-free browser frame: it skips checksums.
+    let decoder = zstdStreamCodec;
+    const bytes = asset.payload;
+    if (asset.payloadEncoding === PayloadEncoding.Zstd && window.fzstd && (bytes[4] === 0x20 || bytes[4] === 0x60)) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      // Single segment, no dictionary, one- or two-byte content size (RFC 8878).
+      const header = bytes[4] === 0x20 ? 6 : 7;
+      if (bytes.length >= header + 3 && view.getUint32(0, true) === 0xfd2fb528) {
+        const block = view.getUint16(header, true) | (bytes[header + 2] << 16);
+        const size = header === 6 ? bytes[5] : view.getUint16(5, true) + 256;
+        const lastRawOrCompressed = (block & 7) === 1 || (block & 7) === 5;
+        if (lastRawOrCompressed && header + 3 + (block >>> 3) === bytes.length && size === asset.payloadRawLen) {
+          decoder = window.fzstd;
+        }
+      }
+    }
+    asset.payload = window.NRCAssetWire.decodeAssetPayloadFromWire(asset.payloadEncoding, asset.payloadRawLen, bytes, decoder);
   } catch (error) {
     console.error("[assets] Failed to decode asset payload", {
       assetId: asset.assetId.toString(),

@@ -1,4 +1,5 @@
 """Audit only the Linux traces that completed both search and temporal replay."""
+from collections import Counter
 import json
 import re
 import shutil
@@ -6,6 +7,7 @@ import shutil
 
 # Each row binds code-side observations to event names. Keep the denominator
 # independent of the logs: deleting the only observation must leave a gap.
+FRAME_FIELDS = {'scope', 'audience', 'size', 'payload'}
 GROUP = {
     'submit take finish publish receive release': 'sequence',
     'stage execute finish publish receive release': 'status frames scope audience size payload found failed more',
@@ -83,7 +85,7 @@ def sensitivity(model, logs):
             if field == 'bytes' and op == 'fill':
                 wrong = '0'  # This observation checks a range, not exact equality.
             guard = f'e.op = "{op}"'
-            if field in ('scope', 'audience', 'size', 'payload'):
+            if field in FRAME_FIELDS:
                 guard += ' /\\ e.frames = 1'
             if field == 'task_id':
                 guard += ' /\\ e.found'
@@ -107,17 +109,33 @@ def audit(model, output, cases):
     if dispatch != fields.keys():
         raise RuntimeError(f'Update replay action inventory: {dispatch ^ fields.keys()}')
     paths = {op: [] for op in fields}
+    unseen = {op: names.copy() for op, names in fields.items()}
     for name, case in cases.items():
         if not case.get('replay'):
             raise RuntimeError(f'No complete replay: {name}')
+        counts = Counter()
         for line in (output / f'Trace_{name}.ndjson').read_text().splitlines():
             for event in json.loads(line):
                 op = event['op']
+                counts[op] += 1
                 missing = fields[op] - event.keys()
                 if missing:
                     raise RuntimeError(f'{name}/{op}: missing probe or matcher fields {missing}')
+                # A default value in every record is not evidence that the
+                # replay ever evaluated a guarded sensitivity assertion.
+                active = fields[op].copy()
+                if event.get('frames') != 1:
+                    active -= FRAME_FIELDS
+                if not event.get('found'):
+                    active.discard('task_id')
+                unseen[op] -= active
                 if name not in paths[op]:
                     paths[op].append(name)
+        if dict(counts) != case['actions']:
+            raise RuntimeError(f'{name}: replay action counts differ from trace')
+    gaps = sorted(f'{op}.{field}' for op in paths if paths[op] for field in unseen[op])
+    if gaps:
+        raise RuntimeError(f'Unexercised replay observations: {gaps}')
     reached = sum(bool(names) for names in paths.values())
     sampled = sum(bool(names and fields[op]) for op, names in paths.items())
     rows = [f'Accepted actions: {reached}/{len(paths)}; {sampled}/{len(paths)} with listed observations.',

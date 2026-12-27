@@ -40,9 +40,10 @@ class SpecularMetricsTests(unittest.TestCase):
     def test_sampled_transitions_are_not_exhausted_states(self):
         result = metrics(dict(progress=dict(fair=[bfs(11), bfs(23)], starvation=dict(cycle='Progress')),
                               deep_simulation=dict(runs=[dict(depth=20000)], negative_control=dict(invariant='Balance')),
+                              cyclic=dict(fair=bfs(7), starvation=dict(cycle='Progress'), runs=[dict(depth=20000)]),
                               executor_replay={'Admission': {}, 'BurstReasons': {}}))
-        self.assertEqual(result['states'], 34)
-        self.assertEqual(result['mutations'], 4)
+        self.assertEqual(result['states'], 41)
+        self.assertEqual(result['mutations'], 5)
         self.assertIsNone(result['steps'])
 
     def test_executor(self):

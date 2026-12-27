@@ -35,5 +35,5 @@ worker boundaries around publication, rejects interleaved rounds and tests
 each replay with the first batch count reduced by one. At least 20% of the
 fourteen pairs must strictly overlap, including both a polling turn and a turn
 that bypasses polling for queued callbacks. The last two runs repeat the
-callback backlog case and count toward the same total. The ordinary budget and
-starvation campaigns do not opt into the extra runs.
+callback backlog case and count toward the same total. Budget reuses these
+producer gates. Starvation instead races publication with callback dispatch.

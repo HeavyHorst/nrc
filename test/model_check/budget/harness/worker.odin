@@ -56,6 +56,7 @@ budget_replacement :: proc(id: int, op: string) {
 	start := db.probe_now()
 	assert(budget_submit(id, client < 48, client))
 	db.probe_end(2, {op = op, job = u64(id), start = start, write = p.writer_in_flight > writers}, p.in_flight)
+	if db.budget_tick_job(id) do return
 	budget_wait(1)
 }
 
@@ -117,16 +118,16 @@ budget_waves :: proc() {
 
 @(test)
 test_budget_timeboxes :: proc(t: ^testing.T) {
-	budget_cases(t, []int{63, 64, 65, 129})
+	budget_cases(t, []int{63, 64, 65, 129}, repeats = 2)
 }
 
 budget_mode: int
 
-budget_cases :: proc(t: ^testing.T, targets: []int, contend := false) {
+budget_cases :: proc(t: ^testing.T, targets: []int, repeats := 0) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	// Repeat the callback-backlog mode twice after the paired producer sweep.
-	for trial in 0 ..< (contend ? 2 * len(targets) + 2 : len(targets)) {
+	// Keep the original trace indices, then repeat the sweep with contention.
+	for trial in 0 ..< 2 * len(targets) + repeats {
 		mode := trial >= 2 * len(targets) ? len(targets) - 1 : trial % len(targets)
 		db.probe_contended = trial >= len(targets)
 		db.probe_arrivals = 0

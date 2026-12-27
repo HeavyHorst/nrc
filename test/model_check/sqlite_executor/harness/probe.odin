@@ -91,8 +91,10 @@ probe_rendezvous :: proc() {
 	target := 2 * (executor_tx.trial + 1)
 	deadline := probe_now() + 5_000_000_000
 	sync.atomic_add(&probe_arrivals, 1)
-	for sync.atomic_load(&probe_arrivals) < target {
-		assert(probe_now() < deadline)
+	// A clock syscall on every spin can leave the waiting lane in the
+	// kernel for most of the other lane's SQLite call.
+	for spins := 0; sync.atomic_load(&probe_arrivals) < target; spins += 1 {
+		if spins % 1024 == 1023 do assert(probe_now() < deadline)
 		sync.cpu_relax()
 	}
 }
@@ -155,8 +157,9 @@ probe_command :: proc(store: ^Store, request: ^Request, output: ^Command_Output)
 		executor_tx.sql_start = probe_now()
 		if probe_batch {
 			if mode == 7 && request.request_id == 1 {
-				// Vary the first read's work before the lane can start read 4.
-				probe_sql_work(store, 1 + (executor_tx.trial * 37) % 1024)
+				// Sweep short and long reads so read 4 can reach either side
+				// of the first COMMIT without synchronizing the free run.
+				probe_sql_work(store, 1 + 16 * ((executor_tx.trial * 37) % 256))
 			}
 		} else {
 			for _ in 0 ..< (read == (mode == 4) ? 8 : 2) {

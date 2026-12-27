@@ -77,7 +77,7 @@ try {
   await cdp.send("Network.clearBrowserCache");
   await context.setOffline(true);
   await page.reload({ waitUntil: "domcontentloaded" });
-  assert.equal(await page.evaluate(() => !!(window.marked && window.katex && window.DOMPurify && window.zstdCodec?.ZstdInit)), true);
+  assert.equal(await page.evaluate(() => !!(window.marked && window.katex && window.DOMPurify && window.zstdCodec?.ZstdInit && window.fzstd?.decompress)), true);
   assert.equal(await loadFonts(), true);
   assert.deepEqual(errors, [], "production initialization must not throw");
   assert.deepEqual(await page.locator(".app-sidebar .sidebar-nav-item.nav-tab").evaluateAll((items) =>

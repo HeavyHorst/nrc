@@ -3,13 +3,41 @@ import assert from 'node:assert/strict';
 export async function largeComments(open) {
   const a = await open('repeat-comments','writer1');
   const b = await open('repeat-comments','writer2');
+  // ServerReady can precede identity resolution. Let the initial session
+  // clear its child cache before seeding the comments for the reconnect.
+  await a.waitForFunction(() => serverReady && !NRCRecovery.unavailable());
   const doomed = await a.evaluate(async () => {
     const root = (await task('Kept')).task.id;
     const doomed = (await task('Gone')).task.id;
     window.bodies = new Map();
-    for (let i = 0; i < 5; i++) {
-      const text = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(36000))));
+    // Seed 43 produces a valid 36,046-byte frame that zstd-js 1.0.3
+    // failed to decode. Keep the multi-page history reproducible.
+    const codec = await NRCAssets.initAssets();
+    if (!codec) throw Error('Missing Zstd codec');
+    const checked = Uint8Array.of(40,181,47,253,36,1,9,0,0,120,35,17,4,131);
+    const read = () => decodeFrameAssetPayload({assetId:1n, convId:0n, payloadEncoding:1, payloadRawLen:1, payload:checked}).payload;
+    if (read() !== 'x') throw Error('Valid Zstd checksum rejected');
+    checked[checked.length - 1] ^= 1;
+    if (read() !== null) throw Error('Invalid Zstd checksum accepted');
+    for (let seed = 43; seed < 48; seed++) {
+      let x = seed;
+      const bytes = Uint8Array.from({length:36000}, () => {
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        return x;
+      });
+      const text = btoa(String.fromCharCode(...bytes));
+      if (seed === 43) {
+        // Pin the historical frame, not just its uncompressed text.
+        const frame = NRCAssetWire.encodeAssetPayloadForWire(text, codec).payloadBytes;
+        const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', frame));
+        if (hash.toHex() !== '1dc4d5eaf18456616c240173815f6657d761de23c3ffec5399c17b04c6a51e4f') {
+          throw Error('Seed 43 no longer exercises the original Zstd frame');
+        }
+      }
       const {asset} = await rpc(o => NRCAssets.sendCreateComment(0n,root,text,o));
+      if (asset.payloadEncoding !== 1 || asset.payload !== text) throw Error(`Comment round trip failed: ${seed}`);
       bodies.set(asset.assetId,text);
     }
     window.removed = (await rpc(o => NRCAssets.sendCreateComment(0n,doomed,'Deleted',o))).asset.assetId;

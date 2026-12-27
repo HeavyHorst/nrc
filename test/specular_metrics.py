@@ -89,6 +89,12 @@ def metrics(report: dict) -> dict:
             add('mutations', 1)
         if 'executor_replay' in block:
             add('mutations', len(block['executor_replay']))
+        if 'cyclic' in block:
+            search(block['cyclic']['fair'])
+            if block['cyclic']['starvation']['cycle'] == 'Progress':
+                add('mutations', 1)
+        if 'worker_plan' in block:
+            add('negative', 1)
         for key in ('stages', 'search'):
             runs = block.get(key, {})
             if 'distinct' in runs:

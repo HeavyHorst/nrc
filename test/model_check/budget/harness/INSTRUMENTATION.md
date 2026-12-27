@@ -22,3 +22,11 @@ and credits. `wave` records callbacks in `counter`, merge depth in `frames`,
 writer and reader readiness in `write` and `more`, and `POLLIN` in `found`.
 The worker polls with timeout zero and only runs another wave if readable.
 The test checks the descriptor directly, not the network scheduler's latency.
+
+Six extra `contended_` traces repeat all four targets and run 129 twice
+more. The two lanes rendezvous before publishing batches 1 and 33 against
+reads 49 and 50. Each interval starts after the gate and ends after signalling.
+At least 20% of 12 pairs must strictly overlap, with hits in both single-wave
+and rearmed runs. Replay checks all waves and must reject a missing result in
+the first batch. This measures competing producers on a full port, not races
+between the worker and later callback replacements, which remain gated.

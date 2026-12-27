@@ -19,3 +19,11 @@ after claiming the flag. The reader coalesces its signal and the worker
 rearms twice before the writer resumes. No gate holds later publications.
 Both traces use six requests per lane. The 32-turn guard catches repeated
 empty wakes; it does not limit TLC's cyclic exploration.
+
+Two extra `contended_refill` runs rendezvous after each refill submission
+and before its completion push and the next rearm. Each of the 20 pairs
+compares the push through the pending exchange against the drain through the
+last lane scan. These are composite intervals, not individual atomic races.
+Neither includes a gate or the following poll. At least 20% must strictly
+overlap, with hits on both lanes. Each replay must deliver all twelve IDs,
+finish quiet and reject a stale generation on the last delivery.

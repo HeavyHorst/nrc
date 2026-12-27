@@ -13,6 +13,7 @@ import db "workspace_db"
 stream_testing: bool
 stream_mode: int
 stream_peer: ^NRC_Connection
+STREAM_DROP_FIRST :: #config(NRC_DROP_FIRST, 0)
 
 stream_command :: proc(store: ^db.Store, request: ^db.Request, output: ^db.Command_Output) -> c.int {
 	task := pr.Task {
@@ -107,6 +108,12 @@ stream_run :: proc(t: ^testing.T, client: ^^NRC_Connection) {
 		assert(worker_db_submit(c, {operation = .Command, opcode = .C_ListDMs}, u32(i + 41), stream_callback))
 		db.probe_end(2, e, td.database.port.in_flight)
 	}
+	if STREAM_DROP_FIRST != 0 {
+		worker_db_begin_shutdown()
+		if STREAM_DROP_FIRST == 2 do stream_drop(&stream_peer, 2)
+		stream_drop(client, 1)
+		if STREAM_DROP_FIRST == 1 do stream_drop(&stream_peer, 2)
+	}
 	if stream_mode == 2 || stream_mode == 4 {
 		for worker_db_test_count == 0 {
 			assert(worker_wait_io(100 * time.Millisecond) == .NONE)
@@ -152,6 +159,7 @@ test_stream_timeboxes :: proc(t: ^testing.T) {
 	defer stream_testing = false
 	pauses := [6]int{0, 0, 1, 0, 1, 3}
 	for mode, trial in ([?]int{0, 1, 2, 3, 4, 5, 0, 1, 3, 0, 0}) {
+		if STREAM_DROP_FIRST != 0 && trial != 5 do continue
 		stream_mode = mode
 		db.probe_contended = trial >= len(pauses)
 		db.probe_arrivals = 0

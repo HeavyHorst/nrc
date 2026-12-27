@@ -1,4 +1,7 @@
-"""Reviewed guarantees for the executor, maintenance pages and admission."""
+"""Reviewed guarantees for executor campaigns and maintenance pages."""
+import re
+
+from model_coverage import inventory
 from model_hunts import ACTION_CHECKS, CAMPAIGNS, EXECUTOR_FAULTS, TEMPORAL_CHECKS
 from property_delta import configuration
 
@@ -62,8 +65,15 @@ def contracts(root, campaign, cases):
                 or len(faults) != len(rules) or {f[-1] for f in faults} != rules.keys()):
             raise ValueError(f'{campaign} checks, sources and controls disagree')
         result = {}
+        observed = inventory(campaign)
         for mode, target, old, new, name in faults:
             rule, file, anchor, action, fields = rules[name]
+            if target != 'base' or old == new or not 0 <= mode < len(cases):
+                raise ValueError(f'{campaign}/{name}: expected a transition control in a known case')
+            # Job identity is checked by dispatch, not by field sensitivity.
+            for op, field in re.findall(r'\b(\w+)\.(\w+)', fields):
+                if op not in observed or (field != 'job' and field not in observed[op]):
+                    raise ValueError(f'{campaign}/{name}: untracked observation {op}.{field}')
             result[name] = dict(guarantee=rule, implementation=locate(file, anchor),
                                 property=locate(spec+'MC.tla', '\n'+name+' =='),
                                 action=locate(spec+'base.tla', action), source=brief, observation=fields,

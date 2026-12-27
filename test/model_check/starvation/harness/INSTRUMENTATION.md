@@ -8,7 +8,7 @@ callback slot. Each send keeps a unique flag across all turns. At tick return
 earlier turns. The latter distinguishes FIFO from serving new sends first.
 
 The worker cannot enter `ppoll` in this workload. The probe checks the
-SQLite eventfd separately with a zero-timeout poll. The two lane gates and
+SQLite eventfd separately with a zero-timeout poll. In ordinary runs the lane gates and
 the wait after each new submission make the result ready before the worker
 continues. These are service checks, not measurements of production latency.
 
@@ -17,3 +17,12 @@ delivery order and the drain boundary. `Scheduler.tla` supplies the same
 publish, drain and tick operations to replay and cyclic exploration. Replay
 counts individual deliveries against the aggregate drain. Exploration drops
 IDs and the turn limit and varies how many results arrive between drains.
+
+Two `contended_` runs pair post-tick jobs 65, 67, ... with the dispatch of
+1,024 callbacks. The writer and worker rendezvous after the backlog is ready.
+The tick's `point_start` and `point_stop` bracket `worker_wait_io`, excluding
+both the rendezvous and the wait for publication before sampling the wake.
+The matcher still sees the tick observation after that wait. Pre-tick jobs
+stay gated. At least 20% of the 7 alternating and 15 both-drain pairs combined
+must strictly overlap, with hits in each schedule. The post drain must serve
+each result. Replay must reject a previous turn's send left in the queue.

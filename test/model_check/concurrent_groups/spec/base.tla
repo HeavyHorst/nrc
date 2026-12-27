@@ -64,6 +64,7 @@ Finish(j) ==
         /\ s' = [s EXCEPT !.finished[Key(j)] = SeqNo(j),
              !.found = IF (j-4) \in s.rows THEN @ \cup {j} ELSE @]
     ELSE IF j = 3 /\ s.spool = "returned" THEN
+        \* Logical end of streaming. The other lane can see finished before free_completion closes the file.
         /\ ~More(j) /\ s' = [s EXCEPT !.finished[Key(j)] = SeqNo(j), !.spool = "closed"]
     ELSE /\ s.writer = "result" /\ j = First /\ (j # 3 \/ s.spool # "prepared" \/ s.rc # 0)
          /\ s' = [s EXCEPT !.finished[Key(j)] = SeqNo(j), !.writer = "post",

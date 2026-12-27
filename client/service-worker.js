@@ -1,4 +1,4 @@
-const CACHE_NAME = "nrc-terminal-20261225scope1";
+const CACHE_NAME = "nrc-terminal-20261227codec1";
 
 const APP_SHELL = [
   "./",
@@ -37,7 +37,7 @@ const APP_SHELL = [
   "./protocol-js/workspace-requests.js?v=20261211codec2",
   "./protocol-js/frames.js?v=20261224guard2",
   "./db-retry.js?v=20261225scope1",
-  "./assets.js?v=20261224guard3",
+  "./assets.js?v=20261227codec1",
   "./transactions.js?v=20261224guard1",
   "./edges.js?v=20261224guard1",
   "./files.js?v=20261225scope1",
@@ -93,6 +93,7 @@ const EXTERNAL_SHELL = [
   "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js",
   "https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js",
   "https://cdn.jsdelivr.net/npm/@oneidentity/zstd-js@1.0.3/asm/index.umd.js",
+  "https://cdn.jsdelivr.net/npm/fzstd@0.1.1/umd/index.js",
 ];
 
 self.addEventListener("install", (event) => {

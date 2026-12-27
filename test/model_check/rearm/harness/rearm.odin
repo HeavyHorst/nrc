@@ -2,12 +2,20 @@ package workspace_db
 
 import sql "../sqlite"
 import "core:os"
+import "core:sync"
 import "core:sync/chan"
 import "core:testing"
 
 cycle_hold: bool
 @(thread_local)
 cycle_first_done: bool
+
+// Only one refill can be outstanding at this gate, regardless of lane order.
+cycle_pair :: proc(id: u64) {
+	if !probe_contended || id <= 2 do return
+	executor_tx.trial = sync.atomic_load(&probe_arrivals) / 2
+	probe_rendezvous()
+}
 
 cycle_claimed :: proc() {
 	if cycle_hold && wake_actor == 1 && !cycle_first_done do wake_barrier(0)
@@ -32,13 +40,16 @@ cycle_submit :: proc(p: ^Worker_Port, id: u64) {
 	start := probe_now()
 	assert(submit(p, r))
 	if id > 2 do probe_end(2, {op = "refill", start = start, job = u64(lane), counter = id}, p.in_flight)
+	cycle_pair(id)
 }
 
 @(test)
 test_rearm_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for mode in 0 ..< 2 {
+	for mode in 0 ..< 4 {
+		probe_contended = mode >= 2
+		probe_arrivals = 0
 		probe_logs = {}
 		wake_mode = 1
 		wake_actor = 3

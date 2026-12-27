@@ -96,13 +96,15 @@ loop_after_pre :: proc() {
 	}
 }
 
-loop_tick_event :: proc(old: []bool = nil) {
+loop_tick_event :: proc(old: []bool = nil, start: i64 = 0, stop: i64 = 0) {
 	e := db.Probe_Event {
-		op      = "tick",
-		job     = u64(loop_round),
-		start   = db.probe_now(),
-		counter = u64(loop_sent),
-		frames  = loop_received,
+		op          = "tick",
+		job         = u64(loop_round),
+		start       = db.probe_now(),
+		point_start = start,
+		point_stop  = stop,
+		counter     = u64(loop_sent),
+		frames      = loop_received,
 	}
 	e.found = loop_readable(worker_db_wake_fd())
 	e.more = loop_readable(td.my_pending_queue.wake_fd)
@@ -157,5 +159,5 @@ loop_drive :: proc() {
 
 @(test)
 test_loop_timeboxes :: proc(t: ^testing.T) {
-	budget_cases(t, []int{63, 63, 63, 65, 129}, contend = true)
+	budget_cases(t, []int{63, 63, 63, 65, 129}, repeats = 2)
 }

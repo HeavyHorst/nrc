@@ -7,6 +7,7 @@ import "core:sys/linux"
 import "core:testing"
 
 wake_mode: int
+wake_race: bool
 wake_target: ^Wake
 wake_go, wake_ack: [2]chan.Chan(bool)
 
@@ -39,6 +40,10 @@ wake_publisher :: proc(lane: int) {
 
 wake_claim :: proc(start: i64, previous: bool) {
 	wake_event("claim", start, wake_actor, previous)
+	if wake_race && wake_actor == 1 {
+		assert(!previous)
+		probe_rendezvous()
+	}
 	if wake_mode == 2 && wake_actor == 1 do wake_barrier(0)
 }
 
@@ -95,7 +100,12 @@ wake_completions :: proc(p: ^Worker_Port) {
 	if wake_mode == 4 do reader.ordering_key = 1
 	assert(submit(p, reader) && submit(p, writer))
 	wake_actor = 3
-	if wake_mode == 0 || wake_mode >= 3 do wake_allow(0)
+	if wake_race && wake_mode == 0 {
+		chan.send(wake_go[0], true)
+		probe_rendezvous()
+	} else if wake_mode == 0 || wake_mode >= 3 {
+		wake_allow(0)
+	}
 	if wake_mode == 3 do wake_allow(1)
 	if wake_mode >= 3 {
 		start := probe_now()
@@ -110,8 +120,12 @@ wake_completions :: proc(p: ^Worker_Port) {
 	rearm_completions(p)
 	switch wake_mode {
 	case 1:
-		// Race the two publishers with poll without waiting for either write.
-		for gate in wake_go do chan.send(gate, true)
+		if wake_race {
+			chan.send(wake_go[0], true)
+			probe_rendezvous()
+		} else {
+			for gate in wake_go do chan.send(gate, true)
+		}
 	case 2:
 		wake_allow(0) // The writer has claimed pending but has not written yet.
 		wake_allow(1)
@@ -122,6 +136,7 @@ wake_completions :: proc(p: ^Worker_Port) {
 		wake_allow(1)
 	}
 	wake_poll(false)
+	if wake_race && wake_mode == 1 do wake_allow(1)
 	finish_submissions(p)
 }
 
@@ -129,7 +144,12 @@ wake_completions :: proc(p: ^Worker_Port) {
 test_wakeup_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for mode in 0 ..< 8 {
+	for trial in 0 ..< 24 {
+		wake_race = trial >= 8
+		probe_contended = wake_race
+		probe_arrivals = 0
+		executor_tx.trial = 0
+		mode := wake_race ? trial % 2 : trial
 		wake_mode = mode
 		probe_logs = {}
 		wake_tracking = false
@@ -169,6 +189,6 @@ test_wakeup_timeboxes :: proc(t: ^testing.T) {
 			release_completion(p, job)
 		}
 		probe_end(2, check, p.in_flight)
-		probe_flush(t, out, mode)
+		probe_flush(t, out, trial)
 	}
 }
