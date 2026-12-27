@@ -8,9 +8,16 @@ The harness calls `tick` with `yield_after_callbacks` and a 16-entry ring.
 
 The receive log records selected buffer IDs. The supply log records the
 number of new sends. The owner log records tick boundaries, callbacks,
-returns and published descriptors. The replay uses cycle-counter intervals
-to preserve order. These hooks share a thread, so kernel concurrency does
-not imply overlapping log intervals.
+returns and published descriptors. Replay orders the three serial streams
+by observation time. It does not treat callback roles as concurrent.
+
+Each mode also saves `MODE-io.json`: owner and peer rows contain Linux TID,
+`CLOCK_MONOTONIC_RAW` start and stop in nanoseconds, operation, count and byte.
+The independent peer starts a read before the first send. It retries on
+`EAGAIN` until it gets byte 42. The owner measures `send_all_tcp` through the
+first send CQE, with both receives in the kernel. The socket replay requires
+strict overlap, distinct threads and a send before the read in the chosen
+order. Controls change the owner count, peer result or real-time order.
 
 The receive callback checks the byte for its socket and generation and
 compares the slice address with the selected buffer. The replay checks the

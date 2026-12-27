@@ -110,9 +110,10 @@ stream_run :: proc(t: ^testing.T, client: ^^NRC_Connection) {
 	}
 	if STREAM_DROP_FIRST != 0 {
 		worker_db_begin_shutdown()
+		// Leave the other handle live through all three callbacks. Shutdown
+		// suppresses requester replies, but not a live subscriber's events.
 		if STREAM_DROP_FIRST == 2 do stream_drop(&stream_peer, 2)
-		stream_drop(client, 1)
-		if STREAM_DROP_FIRST == 1 do stream_drop(&stream_peer, 2)
+		if STREAM_DROP_FIRST == 1 do stream_drop(client, 1)
 	}
 	if stream_mode == 2 || stream_mode == 4 {
 		for worker_db_test_count == 0 {

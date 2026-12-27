@@ -29,10 +29,9 @@ Duplex_Receive :: struct {
 duplex_logs: [3][dynamic; 512]Duplex_Event
 duplex_io: ^IO
 duplex_enqueued, duplex_sent: int
+duplex_peer: IO_Peer
 
-duplex_now :: proc() -> i64 {
-	return i64(time.read_cycle_counter())
-}
+duplex_now :: io_interval_now
 
 duplex_event :: proc(io: ^IO, tid: int, op: string, job: int, start: i64) {
 	e := Duplex_Event {
@@ -66,6 +65,10 @@ duplex_queued :: proc(c: ^Completion) {
 	assert(order^ == 0)
 	duplex_enqueued += 1
 	order^ = duplex_enqueued
+	if duplex_enqueued == 1 {
+		duplex_peer.rows[0][2] = duplex_now()
+		duplex_peer.rows[0][4] = i64(c.result)
+	}
 }
 
 duplex_receive :: proc(raw: rawptr, n: int, buf: []byte, _: Maybe(net.Endpoint), err: net.Network_Error) {
@@ -133,7 +136,18 @@ duplex_case :: proc(limit: int) {
 			}
 			duplex_retire(&io, pending)
 			count := max(2, limit) - queue.len(io.completed)
-			for left := count; left > 0; {
+			left := count
+			if turn == 1 {
+				// Isolate the first send so its CQE identifies the peer's byte.
+				io_peer_start(&duplex_peer, pairs[0][1], IO_READ)
+				duplex_peer.rows[0] = {i64(linux.gettid()), duplex_now(), 0, IO_SEND, 0, i64(data[0])}
+				send_all_tcp(&io, net.TCP_Socket(pairs[0][0]), data[:], &orders[0], duplex_send)
+				duplex_retire(&io, pending)
+				io_peer_finish(&duplex_peer)
+				assert(duplex_peer.rows[1][4] == 1 && duplex_peer.rows[1][5] == i64(data[0]))
+				left -= 1
+			}
+			for left > 0 {
 				batch := min(left, 16)
 				for i in 0 ..< batch do send_all_tcp(&io, net.TCP_Socket(pairs[0][0]), data[:], &orders[duplex_enqueued + i], duplex_send)
 				duplex_retire(&io, pending)
@@ -169,12 +183,14 @@ test_duplex_timeboxes :: proc(t: ^testing.T) {
 	defer delete(out)
 	for limit, mode in ([3]int{1, 3, 1024}) {
 		duplex_logs = {}
+		duplex_peer = {}
 		duplex_case(limit)
 		duplex_flush(t, out, mode)
 	}
 }
 
 duplex_flush :: proc(t: ^testing.T, out: string, mode: int) {
+	io_peer_flush(&duplex_peer, out, mode)
 	for events, tid in duplex_logs {
 		log := strings.builder_make()
 		defer strings.builder_destroy(&log)

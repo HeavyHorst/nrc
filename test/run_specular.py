@@ -1,5 +1,6 @@
 """Plan or run the NRC Specular campaigns serially on Linux."""
 import argparse
+import ast
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -13,6 +14,8 @@ import tempfile
 import cyclic_simulation
 import deep_simulation
 import group_replay
+import io_intervals
+import stream_intervals
 import executor_replay
 import progress_checks
 from admission_replay import CYCLES, observations, schedule
@@ -20,7 +23,7 @@ from campaign_report import snapshot_index
 from executor_reference import accepts
 from model_hunts import ACTION_CHECKS, CAMPAIGNS, FAULTS, HUNTS, TEMPORAL_CHECKS
 from property_delta import compare
-from property_sources import ORDER, PAGES, contracts
+from property_sources import ORDER, PAGES, PRIMARY, contracts, model_folder
 from run_executor_model import (CASES, CONTENTION, EXECUTOR_CONTROLS, SERIAL, TRANSACTIONS,
                                 archive_inputs, contention_cases, contention_control, contention_summary, merge, validate_rolling)
 from model_coverage import inventory as action_inventory, rolling_summary
@@ -37,6 +40,9 @@ APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'sh
 ALL = SIM | LINUX | APP
 
 EXTRA_INPUTS = {
+    'test/io_intervals.py': io_intervals.MODELS,
+    'test/stream_intervals.py': {'sqlite_streams'},
+    'test/model_check/duplex/harness/peer.odin': io_intervals.MODELS,
     'test/executor_replay.py': {'admission'},
     'test/deep_simulation.py': {'fairness', *cyclic_simulation.MODELS},
     'test/cyclic_simulation.py': set(cyclic_simulation.MODELS),
@@ -46,6 +52,8 @@ EXTRA_INPUTS = {
 
 # Application timeboxes supplement the scenario replays, not every internal step.
 INTERVAL_CASES = {
+    **{name: (dict.fromkeys(CASES[name], 2), io_intervals.CONTROLS) for name in io_intervals.MODELS},
+    'sqlite_streams': ({'sqlite_streams': 17}, stream_intervals.CONTROLS),
     'maintenance': ({'mixed': 6}, {'late', 'partial', 'cursor'}),
     'shared_shard': ({'shared1': 15, 'shared2': 15}, {'timing', 'retry', 'receipt'}),
     'optimistic': ({'optimisticRace': 8}, {'guard', 'receipt', 'state', 'time'}),
@@ -104,8 +112,14 @@ def inventory(root):
             mismatch.add(runner)
     if mismatch:
         raise ValueError('Review Specular inventory: ' + ', '.join(str(p.relative_to(root)) for p in sorted(mismatch)))
-    for name in ('sqlite_executor', 'maintenance', *CAMPAIGNS):
-        contracts(root, name, CASES.get(name))
+    if PRIMARY.keys() != ALL - {'sqlite_executor', 'maintenance', *CAMPAIGNS}:
+        raise ValueError('Review campaign source contracts')
+    for name in ALL:
+        rules = contracts(root, name, CASES.get(name))
+        if name in APP:
+            configs = app_configs(name, lambda path: (root/path).read_text())
+            if name != 'maintenance' and not rules.keys() <= set(configs[PRIMARY[name][0]].split()):
+                raise ValueError(f'{name}: guarantee missing from search')
     return len(expected)
 
 
@@ -115,7 +129,7 @@ def affected(path):
     if path == 'test/admission_replay.py':
         return {'maintenance'}
     if path in ('test/property_sources.py', 'test/property_delta.py'):
-        return {'sqlite_executor', 'maintenance', *CAMPAIGNS}
+        return ALL
     for name in CAMPAIGNS:
         if path == f'test/{name}_contract.py':
             return {name}
@@ -171,8 +185,7 @@ QUESTIONS = {
 def model_sources(name):
     sources = [command(name)[0]]
     sources.extend(path for path, campaigns in EXTRA_INPUTS.items() if name in campaigns)
-    if name in ('sqlite_executor', 'maintenance', *CAMPAIGNS):
-        sources.extend(['test/property_sources.py', 'test/property_delta.py'])
+    sources.extend(['test/property_sources.py', 'test/property_delta.py'])
     if name in CAMPAIGNS:
         sources.append(f'test/{name}_contract.py')
     if name in LINUX:
@@ -204,11 +217,15 @@ def model_sources(name):
         sources += [f'test/model_check/cli_recovery/spec/{m}.tla' for m in modules.split()]
         if name == 'proxy_gc':
             sources += ['test/model_check/cli_recovery/'+p for p in ('durable_test.go.in', 'gc_probe.odin.in', 'proxy_test.go.in')]
-            sources += ['test/durable_upload.py', 'test/gc_crashes.py']
+            sources += ['test/durable_upload.py', 'test/gc_crashes.py', 'test/storage_retry.py']
     else:
         sources.append(f'test/model_check/{name}/')
     if name in STORAGE:
         sources.append('test/run_cli_recovery.py')
+    if name in APP - {'asset_recovery', 'browser_recovery'}:
+        sources.append('test/run_browser_recovery.py')
+    if name == 'browser_storage':
+        sources.append('test/browser_storage_contract.py')
     if name in {'maintenance', 'shared_shard'}:
         sources.extend(['test/maintenance_load.py', 'test/maintenance_mix.py', 'test/admission_replay.py',
                         'worker_db_test.odin'] if name == 'maintenance' else ['test/shared_load.py'])
@@ -246,23 +263,152 @@ def model_review(git, base, tree, paths, review):
     return result
 
 
-def property_changes(git, before, tree, paths, selected, scratch, required=None):
+def positive_configs(source, local=False):
+    # Only five-argument bfs calls are positive searches. The sixth argument
+    # names the expected violation for replays, reachability and mutants.
+    tree = ast.parse(source)
+    if not local and (not any(isinstance(node, ast.ImportFrom) and node.module == 'run_browser_recovery'
+                              and any(alias.name == 'CFG' and not alias.asname for alias in node.names)
+                              for node in tree.body) or any(isinstance(node, ast.Name) and node.id == 'CFG'
+                              and isinstance(node.ctx, ast.Store) for node in ast.walk(tree))):
+        raise ValueError('Review CFG provider or local override')
+    calls = sorted((c for c in ast.walk(tree) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                    and c.func.id == 'bfs' and len(c.args) == 5), key=lambda c: c.lineno)
+    if any(c.keywords for c in calls):
+        raise ValueError('Review BFS keyword arguments')
+    return [ast.unparse(c.args[2]) for c in calls]
+
+
+def app_configs(name, read):
+    # Recover the positive BFS lists without executing code from a historical tree.
+    # Reject unknown templates instead of falling back to the current checks.
+    source = read('test/run_cli_recovery.py' if name in STORAGE else command(name)[0])
+    provider = source if name == 'asset_recovery' else read('test/run_browser_recovery.py')
+    graph = ast.parse(provider)
+    definitions = [node for node in graph.body if isinstance(node, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == 'CFG' for t in node.targets)]
+    if (len(definitions) != 1 or ast.literal_eval(definitions[0].value) != 'INIT Init\nNEXT Next\n'
+            or sum(isinstance(n, ast.Name) and n.id == 'CFG' and isinstance(n.ctx, ast.Store)
+                   for n in ast.walk(graph)) != 1):
+        raise ValueError('Review application graph configuration')
+    calls = positive_configs(source, local=name in ('asset_recovery', 'browser_recovery'))
+    if name in STORAGE:
+        if calls != [r"CFG + f'INVARIANTS {invariants}\n'"]:
+            raise ValueError('Review storage search')
+        modules = {'backup': 'BackupPublish BackupRestore RestoreGate', 'browser_storage': 'BrowserStorage',
+                   'cli_recovery': 'Recovery Combined Retries MultiFile Assets Tickets',
+                   'proxy_gc': 'ProxyGC Staging StorageRetry DurableUpload GCCrashes'}[name]
+        configs = {}
+        for module in modules.split():
+            helper = {'BrowserStorage': 'browser_storage_contract', 'StorageRetry': 'storage_retry',
+                      'DurableUpload': 'durable_upload', 'GCCrashes': 'gc_crashes'}.get(module)
+            if helper:
+                text = read(f'test/{helper}.py')
+            elif module in ('Assets', 'Tickets'):
+                base, = re.findall(r"invariants = '([\w ]+ )'", source)
+                assets, tickets = re.findall(r"invariants \+= '([\w ]+)'", source)
+                configs[module] = base + (assets if module == 'Assets' else tickets)
+                continue
+            else:
+                text = source.split(f"family == '{module}':")[1].split('elif family')[0].split('\n    else:')[0]
+            configs[module], = re.findall(r"invariants = '([\w ]+)'", text)
+        return configs
+    if name == 'multi_tab':
+        pairs = re.findall(r"\('(Comments|Contest|Files)', '([\w ]+)', (?:None|'\w+')\)", source)
+        if len(pairs) != 3 or len(dict(pairs)) != 3 or calls != [r"CFG + 'INVARIANTS ' + checks + '\n'"]:
+            raise ValueError('Review tab checks')
+        return dict(pairs)
+    if name == 'maintenance':
+        if (calls != ["model.with_suffix('.cfg').read_text()", r"config + 'TRUE\n'", r"config + 'FALSE\n'"]
+                or positive_configs(read('test/maintenance_load.py')) != ['CFG + invariants']
+                or positive_configs(read('test/maintenance_mix.py')) != [r"CFG + 'INVARIANTS ' + invariants + '\n'"]
+                or r"common = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANTS '" not in source
+                or re.findall(r"config = common\+'([^']+)'", source) != [
+                    'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = ',
+                    'BytePressure = TRUE RetryOnRelease = TRUE FrameReserve = ']):
+            raise ValueError('Review maintenance searches')
+        pressure, = re.findall(r'INVARIANTS ([\w ]+)\\n', read('test/maintenance_load.py'))
+        pairs = re.findall(r"\('(Blend|Flow)', '([\w ]+)'\)", read('test/maintenance_mix.py'))
+        if set(dict(pairs)) != {'Blend', 'Flow'}:
+            raise ValueError('Review mixed load checks')
+        return dict(pairs, Pressure=pressure)
+    modules = {'asset_recovery': ['Writes', 'MC'], 'multi_client': ['Clients', 'Mutations']}.get(name, [PRIMARY[name][0]])
+    if name == 'browser_recovery':
+        calls.remove(r"'INIT Start\nNEXT Advance\nINVARIANT Missing\n'")
+    if name == 'monitoring':
+        modules = MODULES[name].split()
+        calls = [calls[0], *([calls[1]] * (len(modules)-1))] if len(calls) == 2 else []
+    if name == 'shared_shard':
+        modules.append('Load')
+        calls.extend(positive_configs(read('test/shared_load.py')))
+    configs = {}
+    for module, expr in zip(modules, calls, strict=True):
+        match = re.fullmatch(r"CFG \+ 'INVARIANTS? ([\w ]+)\\n'", expr)
+        if not match:
+            raise ValueError(f'Review {module} search: {expr}')
+        configs[module] = match[1]
+    return configs
+
+
+def relations(delta):
+    result = {f'{kind}.{key}': row['relation'] for kind in ('invariants', 'actions', 'temporal')
+              for key, row in delta.get(kind, {}).items()}
+    if delta.get('fairness'):
+        result['fairness'] = delta['fairness']['relation']
+    return result
+
+
+def property_changes(git, before, tree, paths, selected, scratch, required=None, prior_cases=()):
     # Use the same disposable trees as the plan, including uncommitted helpers.
+    if required:
+        paths = git('diff', '--no-renames', '--name-only', '-z', before, tree, '--').split('\0')
     result = {}
-    for name in ('sqlite_executor', 'maintenance', *CAMPAIGNS):
-        module = 'Maintenance' if name == 'maintenance' else 'MC'
-        prefix = f'test/model_check/{name}/spec/'
+    for name in sorted(ALL.intersection(selected)):
+        module = MODELS[name][0] if name in SIM else 'Maintenance' if name == 'maintenance' else 'MC'
+        prefix = model_folder(name)
         # Local EXTENDS dependencies can change without a change to the root.
-        touched = any(p == prefix+module+'.cfg' or (p.startswith(prefix) and p.endswith('.tla')) for p in paths)
-        if name not in selected or not (touched or required == name):
+        inputs = tuple(model_sources(name))
+        tx = 'test/model_check/sqlite_transactions/spec/'
+        if name == 'sqlite_executor' and (any(p.startswith(tx) for p in paths)
+                                          or any(k.startswith('transactions/') for k in prior_cases)):
+            folders = [scratch/name/side/'transactions' for side in ('old', 'new')]
+            for dest, ref in zip(folders, (before, tree)):
+                dest.mkdir(parents=True)
+                for path in git('ls-tree', '--name-only', ref, '--', tx).splitlines():
+                    if path.endswith(('.cfg', '.tla')):
+                        (dest/Path(path).name).write_text(git('show', f'{ref}:{path}'))
+            result[name] = {f'transactions/{cfg}': compare(*folders, 'MC', *(p/(cfg+'.cfg') for p in folders))
+                            for cfg in ('MC', 'Pair')}
+        touched = {p for p in paths if p.startswith(inputs) and (p == prefix+module+'.cfg' or
+                   (name == 'rearm' and p == prefix+'Ordinary.cfg') or
+                   (p.startswith(prefix) and p.endswith('.tla')) or
+                   (name == 'event_loop' and p.startswith('test/model_check/budget/spec/')))}
+        runner_change = name in APP and any(p.startswith(inputs) and p.endswith('.py') and
+                        p not in ('test/property_sources.py', 'test/property_delta.py') for p in paths)
+        if not (touched or required == name or runner_change):
             continue
-        restored = required == name and git('ls-tree', before, '--', prefix) == git('ls-tree', tree, '--', prefix)
+        restored = required == name and not touched
         folders = [scratch/name/side for side in ('old', 'new')]
+        configs = []
         for dest, ref in zip(folders, (before, tree)):
-            dest.mkdir(parents=True)
+            dest.mkdir(parents=True, exist_ok=True)
             for path in git('ls-tree', '--name-only', ref, '--', prefix).splitlines():
                 if path.endswith(('.cfg', '.tla')):
                     (dest/Path(path).name).write_text(git('show', f'{ref}:{path}'))
+            if name == 'event_loop':
+                for src, target in [('base', 'base'), ('Match', 'Budget')]:
+                    path = f'test/model_check/budget/spec/{src}.tla'
+                    if git('ls-tree', ref, '--', path):
+                        (dest/(target+'.tla')).write_text(git('show', f'{ref}:{path}').replace('MODULE Match', 'MODULE Budget'))
+            if name in APP and git('ls-tree', ref, '--', prefix):
+                try:
+                    cfg = app_configs(name, lambda path: git('show', f'{ref}:{path}'))
+                except (ValueError, IndexError, SyntaxError, subprocess.CalledProcessError) as exc:
+                    result[name] = {'search': dict(status='unsupported', reason=f'Review search configuration: {exc}')}
+                    break
+                configs.append(cfg)
+                for key, checks in cfg.items():
+                    (dest/(key+'.cfg')).write_text('INIT Init\nNEXT Next\nINVARIANTS '+checks+'\n')
             if name == 'maintenance' and ref == before and not (dest/'Maintenance.cfg').exists():
                 # Before the checked-in config the runner supplied this list inline.
                 source = (git('show', f'{ref}:test/run_maintenance_model.py') if
@@ -270,7 +416,29 @@ def property_changes(git, before, tree, paths, selected, scratch, required=None)
                 checks = re.findall(r"CFG\+'INVARIANTS ([\w ]+)\\n', output, 'search'", source)
                 if len(checks) == 1:
                     (dest/'Maintenance.cfg').write_text('INIT Init\nNEXT Next\nINVARIANTS '+checks[0]+'\n')
-        runs = result[name] = {}
+        if name in APP and name in result:
+            continue
+        runs = result.get(name, {})
+        if name in APP:
+            for key in sorted(set().union(*configs)):
+                if (key in prior_cases or prefix+key+'.tla' in touched or prefix+'Records.tla' in touched
+                        or len(configs) != 2 or configs[0].get(key) != configs[1].get(key)):
+                    runs[key] = compare(*folders, key)
+            if name == 'maintenance' and ('Admission' in prior_cases or prefix+'Admission.tla' in touched):
+                for key, pressure in [('Admission', 'FALSE'), ('Bytes', 'TRUE')]:
+                    for dest in folders:
+                        (dest/'Admission.cfg').write_text('SPECIFICATION Spec\nPROPERTY Progress\n'
+                            f'CONSTANT BytePressure = {pressure}\nCONSTANT FrameReserve = FALSE\nCONSTANT RetryOnRelease = TRUE\n')
+                    runs[key] = compare(*folders, 'Admission')
+            if runs:
+                result[name] = runs
+            if name != 'maintenance' or not ('search' in prior_cases or touched & {prefix+'Maintenance.tla', prefix+'Maintenance.cfg'}):
+                continue
+        if name == 'sqlite_executor' and not touched and runs and not set(prior_cases).intersection(CASES[name]):
+            continue
+        if name == 'rearm':
+            runs['ordinary'] = compare(*folders, 'MC', *(p/'Ordinary.cfg' for p in folders))
+        result[name] = runs
         for mode, case in enumerate(CASES.get(name, ['search'])):
             if module == 'MC':
                 for dest in folders:
@@ -336,15 +504,15 @@ def changes(root, base, *, failure=None, folder=None, only=None):
             origin = failure['delta_base']
             restore(origin)
             required = only[0]
-        deltas = property_changes(git, origin['tree'], tree, paths, only or selected, Path(tmp), required) if folder else {}
+        prior_cases = failure.get('delta_cases', []) if required else []
+        deltas = property_changes(git, origin['tree'], tree, paths, only or selected, Path(tmp), required, prior_cases) if folder else {}
         reviews = {}
         for name, runs in deltas.items():
             # Witness order can vary. Bind review to the exact source inputs
             # and per-mode verdicts, rather than the first BFS path returned.
-            spec = f'test/model_check/{name}/spec/'
-            files = git('ls-tree', tree, '--', spec)
+            files = git('ls-tree', '-r', tree, '--', *model_sources(name))
             verdicts = {case: [d['status'], d.get('added'), d.get('removed'), d.get('not_compared'),
-                               {k: v['relation'] for k, v in d.get('invariants', {}).items()}]
+                               relations(d)]
                         for case, d in runs.items()}
             signature = json.dumps([name, origin['tree'], files, verdicts], sort_keys=True)
             reviews[name] = hashlib.sha256(signature.encode()).hexdigest()
@@ -372,7 +540,7 @@ def save(folder, data):
              '',
              '- `interval-linearization`: find a model order consistent with recorded intervals. Check overlap separately.',
              '- `serial-observation`: replay events in the observed or simulated order.',
-             '- `scenario-with-intervals`: also linearize selected application calls. See counts below.',
+             '- `scenario-with-intervals`: also linearize selected calls, not the entire scenario. See counts below.',
              '- `projected-scenario`: match selected events or snapshots at scenario boundaries.', '',
              '| Campaign | Result | Replay method | Histories | Steps | States | Mutation controls | Negative | Overlap | Last clean pass |',
              '|---|---|---|---:|---:|---:|---:|---:|---:|---|']
@@ -409,7 +577,7 @@ def save(folder, data):
             for rule, step in row['executor_replay'].items():
                 lines.append(f'- {key}/{rule}: only the mutated executor reproduced the violation at attempt {step}.')
         if 'worker_plan' in row:
-            lines.append(f"- {key}: {row['worker_plan']} worker actions matched the TLC prefix; altered result rejected.")
+            lines.append(f"- {key}: worker actions per TLC plan: {row['worker_plan']}. Each altered result was rejected.")
         if 'samples' in row:
             lines.append(f"- {key}: {len(row['samples'])} random TLC samples, {sum(row['samples'].values())} "
                          'observed transitions. Samples are excluded from exhaustive state counts.')
@@ -426,8 +594,7 @@ def save(folder, data):
     lines += ['', '## Findings and revalidation', '']
     for name, runs in data['property_deltas'].items():
         for case, delta in runs.items():
-            changes = [f"{inv}: {r['relation']}" for inv, r in delta.get('invariants', {}).items()
-                       if r['relation'] != 'equivalent']
+            changes = [f'{key}: {value}' for key, value in relations(delta).items() if value != 'equivalent']
             changes.extend('Review: '+item for item in delta.get('not_compared', []))
             lines.append(f"- {name}/{case}: {delta['status']}. {', '.join(changes)} See property_deltas in summary.json.")
     for key, finding in data['findings'].items():
@@ -533,6 +700,10 @@ def validate(name, child, weekly):
         for case, size in sizes.items():
             evidence = intervals[case]
             rows, order = evidence['rows'], evidence['order']
+            if name in io_intervals.MODELS:
+                io_intervals.validate_rows(name, case, rows, order)
+            if name == 'sqlite_streams':
+                stream_intervals.validate(evidence)
             if (len(rows) != size or sorted(order) != list(range(1, size+1))
                     or evidence['negative'].keys() != controls):
                 raise ValueError(f'incomplete interval evidence: {case}')
@@ -814,7 +985,8 @@ def record(folder, data, key):
         identity = f"{row['name']}:{row['exit']}:{message}"
         if review_key:
             identity += ':'+review_key
-            event.update(delta_base=data['delta_base'], review_key=review_key)
+            event.update(delta_base=data['delta_base'], review_key=review_key,
+                         delta_cases=sorted(data['property_deltas'][row['name']]))
         fid = hashlib.sha256(identity.encode()).hexdigest()[:16]
         row['finding'] = fid
         entry = ledger.setdefault(fid, dict(campaign=row['name'], history=[]))
@@ -905,6 +1077,8 @@ def run(root, reports, profile, base, only, repair=None):
         jobs[label] = dict(status='pending', name=name)
     for key, row in jobs.items():
         row['evidence_class'] = EVIDENCE[row.get('name', key)]
+        if row['status'] == 'pending' and (root/model_folder(row['name'])).is_dir():
+            row['contracts'] = contracts(root, row['name'], CASES.get(row['name']))
         if key in previous:
             row['last_pass'] = previous[key]
     data.update(suite='nrc-specular', profile='focused' if only else profile,
@@ -956,13 +1130,17 @@ def run(root, reports, profile, base, only, repair=None):
             if result.returncode or child.get('status') != 'passed':
                 raise ValueError(child.get('error') or 'incomplete campaign')
             validate(name, child, profile == 'weekly')
+            if name in io_intervals.MODELS:
+                io_intervals.recheck(dest, name, CASES[name], child['intervals'])
+            if name == 'sqlite_streams':
+                stream_intervals.recheck(dest, child['intervals'][name])
             if name in {*CAMPAIGNS, *CONTENTION}:
                 check_actions(name, child)
             if name in CONTENTION:
                 check_contention(name, child, dest)
             if name in group_replay.PLANS:
                 group_replay.validate_plan(name, dest/'worker_plan', child['worker_plan'], merge)
-                row['worker_plan'] = len(child['worker_plan']['worker'])
+                row['worker_plan'] = {label: len(plan['worker']) for label, plan in child['worker_plan'].items()}
             if name in cyclic_simulation.MODELS:
                 cyclic = cyclic_simulation.run(None, root/'test/model_check'/name/'spec', dest)
                 if cyclic != child['cyclic']:
@@ -1001,7 +1179,7 @@ def run(root, reports, profile, base, only, repair=None):
                 if delta['status'] != 'ok':
                     raise ValueError(f'incomplete property delta: {case}: {delta["reason"]}')
                 revised = (delta.get('review_required') and not delta.get('restored')) or delta['removed'] or any(
-                    r['relation'] != 'equivalent' for r in delta['invariants'].values())
+                    relation != 'equivalent' for relation in relations(delta).values())
                 if revised:
                     signature = data['review_keys'][name]
                     if signature not in approvals and signature != data.get('repair', {}).get('review_key'):

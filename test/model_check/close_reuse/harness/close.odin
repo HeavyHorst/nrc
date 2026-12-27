@@ -13,6 +13,7 @@ reuse_enabled: bool
 reuse_mode, reuse_parsed: int
 reuse_old: Connection_IO_Context
 reuse_result: string
+reuse_peer: nbio.IO_Peer
 
 reuse_received :: proc(ctx: Connection_IO_Context, n: int, buf: []byte, err: net.Network_Error) {
 	assert(ctx == reuse_old && reuse_result == "")
@@ -91,10 +92,16 @@ reuse_case :: proc(t: ^testing.T, c: ^NRC_Connection, peer, source, next_peer: n
 		assert(err == nil && n == 1)
 		reuse_collect("ready")
 	}
+	nbio.io_peer_start(&reuse_peer, linux.Fd(peer), nbio.IO_READ)
 	at = db.probe_now()
 	connection_close(c, reuse_mode == 3)
+	stop := db.probe_now()
+	assert(c.state == .Closing && connection_get(reuse_old.sock) == nil)
+	reuse_peer.rows[0] = {i64(linux.gettid()), at, stop, nbio.IO_DETACH, i64(c.pending_io), 0}
 	connection_test_mark_removed(reuse_old.sock)
 	reuse_sample(0, "detach", at)
+	nbio.io_peer_finish(&reuse_peer)
+	assert(reuse_peer.rows[1][4] == 0)
 	reuse_collect("collect")
 	reuse_step()
 	// Leave the cancel acknowledgement queued in the early-reuse cases.
@@ -138,10 +145,15 @@ test_reuse_timeboxes :: proc(t: ^testing.T) {
 	defer delete(out)
 	reuse_enabled = true
 	defer reuse_enabled = false
+	// Select the shared probe's CLOCK_MONOTONIC_RAW path for both clocks.
+	db.probe_contended = true
+	defer db.probe_contended = false
 	for mode in 0 ..< 4 {
 		reuse_mode = mode
+		reuse_peer = {}
 		db.probe_logs = {}
 		connection_close_barrier_run(t, .Send)
+		nbio.io_peer_flush(&reuse_peer, out, mode)
 		db.probe_flush(t, out, mode)
 	}
 }

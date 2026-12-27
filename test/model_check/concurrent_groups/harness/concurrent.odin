@@ -57,9 +57,9 @@ concurrent_release :: proc(p: ^Worker_Port, job: ^Completion) {
 test_concurrent_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	hold_until := #config(NRC_HOLD_UNTIL, 0)
+	release_first := #config(NRC_RELEASE_FIRST, 0)
 	for mode in 0 ..< 4 {
-		if hold_until != 0 && mode != 2 do continue
+		if release_first != 0 && mode != 2 do continue
 		probe_logs = {}
 		dir, path := test_database_path(t)
 		defer test_remove_database(dir, path)
@@ -129,7 +129,9 @@ CREATE TABLE fault_child(id INTEGER REFERENCES fault_parent(id) DEFERRABLE INITI
 			for expected in ([2]u64{5, 6}) {
 				job := await_completion(p)
 				assert(job.request.request_id == expected)
-				if job.request.request_id == u64(hold_until) {
+				// Both completions are held here for R6. Return either the
+				// spool or the read first, without forcing lane timing.
+				if expected == 6 && release_first == 3 {
 					concurrent_release(p, third)
 					third = nil
 				}

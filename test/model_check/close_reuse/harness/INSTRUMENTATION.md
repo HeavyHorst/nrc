@@ -25,3 +25,10 @@ close callback. No operation overwrites an occupied descriptor.
 The fixture also checks callback context, payload, active-set membership,
 replacement identity and distinct bytes in both directions. It does not
 use a second WebSocket handshake or replay an old callback artificially.
+
+The separate socket replay checks an independent peer reading the old TCP
+stream until EOF. It must overlap `connection_close` itself, not the later
+CQE harvest or descriptor reuse. The owner records its remaining pin count
+on return (two, or three with the extra pin). The peer must observe EOF
+without receiving data. The model orders detach before EOF. See the duplex
+harness for the shared clock, row format and controls.

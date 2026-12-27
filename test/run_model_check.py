@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 
+import stream_intervals
 from campaign_report import campaign_report, pinned_hegel
 from run_mutation_audit import MUTATIONS, classify, execute, mutate
 
@@ -285,6 +286,8 @@ if __name__ == '__main__':
             runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
             env = dict(os.environ, HEGEL_LIBHEGEL_PATH=pinned_hegel(ROOT, work), NRC_ODIN_TEST_RUNS='1')
             baselines = {m: validate(work, output / m, result, m, runner, env) for m, result in models.items()}
+            if 'sqlite_streams' in models:
+                report['intervals'] = {'sqlite_streams': stream_intervals.run(work, output, runner, env)}
             for m, result in models.items():
                 result['model'] = check(runner, work / 'test/model_check' / m, output / m)
             for m, result in models.items():

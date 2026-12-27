@@ -147,7 +147,8 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         self.assertEqual([e['status'] for e in events], ['open', 'open', 'model-repaired', 'open'])
         self.assertEqual(events[2]['repair']['reason'], repair['reason'])
 
-    def test_property_review_repeats_the_original_comparison(self):
+    @patch('run_specular.contracts', return_value={})
+    def test_property_review_repeats_the_original_comparison(self, _contracts):
         model = self.root/'test/model_check/monitoring/spec/Monitor.tla'
         model.parent.mkdir(parents=True)
         model.write_text('Check == TRUE')
@@ -188,6 +189,58 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             self.assertEqual(run(self.root, self.reports, 'nightly', None, ['monitoring']), 1)
             finding, = findings(self.reports).values()
             self.assertIn('property delta requires review', finding['history'][0]['error'])
+
+    def test_application_search_uses_each_revision_and_shared_folder_owner(self):
+        model = self.root/'test/model_check/multi_client/spec/Graph.tla'
+        model.parent.mkdir(parents=True)
+        model.write_text('Deleted == TRUE\nFresh == TRUE\n')
+        runner = self.root/command('graph')[0]
+        cfg = self.root/'test/run_browser_recovery.py'
+        cfg.write_text("CFG = 'INIT Init\\nNEXT Next\\n'")
+        source = "from run_browser_recovery import CFG\nbfs(runner, model, CFG + 'INVARIANTS Deleted Fresh\\n', output, 'search')"
+        runner.write_text(source)
+        self.commit()
+        runner.write_text(source.replace(' Fresh', ''))
+        self.commit()
+
+        def compare(old, new, module):
+            self.assertEqual(module, 'Graph')
+            self.assertIn('Deleted Fresh', (old/'Graph.cfg').read_text())
+            self.assertNotIn('Fresh', (new/'Graph.cfg').read_text())
+            return dict(status='ok', removed=['Fresh'])
+
+        with patch('run_specular.compare', side_effect=compare):
+            changes = property_changes(self.git, 'HEAD~1', 'HEAD', [command('graph')[0]],
+                                       ['graph', 'cascade'], self.reports/'delta')
+        self.assertEqual(set(changes), {'graph'})
+        self.assertEqual(changes['graph']['Graph']['removed'], ['Fresh'])
+        cfg.write_text("CFG = 'INIT Init\\nNEXT Other\\n'")
+        self.commit()
+        result = property_changes(self.git, 'HEAD~1', 'HEAD', ['test/run_browser_recovery.py'],
+                                  ['graph'], self.reports/'unknown')
+        self.assertEqual(result['graph']['search']['status'], 'unsupported')
+
+    def test_review_uses_original_module_selection(self):
+        path = Path('test/model_check/multi_tab/spec/Contest.tla')
+        (self.root/path).parent.mkdir(parents=True)
+        (self.root/path).write_text('Single == TRUE')
+        for file in ('test/run_browser_recovery.py', 'test/run_multi_tab.py'):
+            shutil.copyfile(Path(__file__).resolve().parents[1]/file, self.root/file)
+        self.commit()
+        (self.root/path).write_text('Single == FALSE')
+        self.commit()
+        with patch('run_specular.compare', return_value=dict(status='ok', removed=['Single'])):
+            first = property_changes(self.git, 'HEAD~1', 'HEAD', [str(path)], ['multi_tab'], self.reports/'first')
+            repair = property_changes(self.git, 'HEAD~1', 'HEAD', [], ['multi_tab'], self.reports/'repair', 'multi_tab')
+        self.assertEqual(set(first['multi_tab']), {'Contest'})
+        self.assertEqual(first, repair)
+        (self.root/path).write_text('Single == TRUE')
+        (self.root/path).parent.parent.joinpath('probe.mjs').write_text('const improved = true')
+        self.commit()
+        with patch('run_specular.compare', return_value=dict(status='ok', removed=[])):
+            restored = property_changes(self.git, 'HEAD~2', 'HEAD', [str(path)], ['multi_tab'],
+                                        self.reports/'restored', 'multi_tab', list(first['multi_tab']))
+        self.assertEqual(set(restored['multi_tab']), {'Contest'})
 
     @unittest.skipUnless(os.getenv('NRC_TEST_TLC') == '1', 'requires real TLC')
     def test_import_change_and_exact_restoration(self):

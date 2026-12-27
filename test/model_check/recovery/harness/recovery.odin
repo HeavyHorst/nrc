@@ -3,6 +3,7 @@ package nbio
 import io_uring "_io_uring"
 import "core:net"
 import "core:os"
+import "core:sync"
 import "core:sys/linux"
 import "core:testing"
 
@@ -14,6 +15,7 @@ Recovery_Read :: struct {
 }
 recovery_picked: int
 recovery_result: string
+recovery_peer_id: int
 
 recovery_id :: proc(c: ^Completion) -> int {
 	if _, ok := c.operation.(Op_Recv_Cancel); ok do return 6
@@ -24,6 +26,10 @@ recovery_id :: proc(c: ^Completion) -> int {
 
 recovery_cqe :: proc(io: ^IO, c: ^Completion, at: i64) {
 	id := recovery_id(c)
+	if id == recovery_peer_id {
+		duplex_peer.rows[0][2] = at
+		duplex_peer.rows[0][4] = i64(c.result)
+	}
 	op: string
 	if id == 6 {
 		assert(c.result == 0 || c.result == -i32(linux.Errno.ENOENT))
@@ -53,6 +59,7 @@ recovery_callback :: proc(raw: rawptr, n: int, buf: []byte, _: Maybe(net.Endpoin
 	} else {
 		assert(n == 1 && len(buf) == 1 && buf[0] == r.value)
 		assert(raw_data(buf) == raw_data(duplex_io.pbuf_ring.data_buffers[r.bid]))
+		if r.id == recovery_peer_id do duplex_peer.rows[0][5] = i64(buf[0])
 		recovery_result = "success"
 	}
 }
@@ -64,7 +71,11 @@ recovery_submit :: proc(io: ^IO, pair: [2]linux.Fd, r: ^Recovery_Read, id: int, 
 		bid   = -1,
 		value = byte(40 + id),
 	}
-	if write {
+	if id == recovery_peer_id {
+		assert(write)
+		io_peer_start(&duplex_peer, pair[1], IO_SEND, r.value)
+		duplex_peer.rows[0] = {i64(linux.gettid()), duplex_now(), 0, IO_READ, 0, 0}
+	} else if write {
 		payload := [1]byte{r.value}
 		n, err := linux.write(pair[1], payload[:])
 		assert(err == .NONE && n == 1)
@@ -72,6 +83,7 @@ recovery_submit :: proc(io: ^IO, pair: [2]linux.Fd, r: ^Recovery_Read, id: int, 
 	r.handle = recv_provided(io, net.TCP_Socket(pair[0]), r, recovery_callback)
 	assert(submit_all_pending(io) == .NONE)
 	duplex_event(io, 1, "submit", id, at)
+	if id == recovery_peer_id do sync.atomic_store(&duplex_peer.ready, true)
 }
 
 recovery_run :: proc(io: ^IO) {
@@ -96,6 +108,9 @@ recovery_case :: proc(mode: int) {
 	for &pair in pairs do assert(linux.socketpair(.UNIX, .STREAM, linux.Protocol(0), &pair) == .NONE)
 	defer for pair in pairs do for fd in pair do linux.close(fd)
 	reads: [6]Recovery_Read
+	// In cancel_error the final receive must consume the exhausted read's
+	// original byte, so use the first buffer holder rather than injecting data.
+	recovery_peer_id = mode == 1 ? 1 : 5
 	if mode != 3 {
 		for id in 1 ..= 2 {
 			recovery_submit(&io, pairs[id - 1], &reads[id], id)
@@ -132,6 +147,7 @@ recovery_case :: proc(mode: int) {
 	if mode == 1 do reads[5].value = reads[3].value
 	duplex_retire(&io)
 	recovery_run(&io)
+	io_peer_finish(&duplex_peer)
 	assert(reads[3].done && reads[5].done && num_waiting(&io) == 0)
 }
 
@@ -141,6 +157,7 @@ test_recovery_timeboxes :: proc(t: ^testing.T) {
 	defer delete(out)
 	for mode in 0 ..< 5 {
 		duplex_logs = {}
+		duplex_peer = {}
 		recovery_case(mode)
 		duplex_flush(t, out, mode)
 	}

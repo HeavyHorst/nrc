@@ -31,7 +31,8 @@ def metrics(report: dict) -> dict:
         if block.get('status') not in (None, 'passed'):
             warnings.append(f"{path}status: {block['status']}; counts may be partial")
         if 'models' in block:
-            warnings.append(path + 'Simulation only: no real trace coverage or liveness proof.')
+            warnings.append(path + ('Simulated baseline; real intervals cover selected calls only.' if block.get('intervals')
+                                    else 'Simulation only: no real trace coverage or liveness proof.'))
             for name, model in block['models'].items():
                 visit(model, path + name + '.')
         if isinstance(block.get('scope'), str):
@@ -94,7 +95,7 @@ def metrics(report: dict) -> dict:
             if block['cyclic']['starvation']['cycle'] == 'Progress':
                 add('mutations', 1)
         if 'worker_plan' in block:
-            add('negative', 1)
+            add('negative', 1 if 'worker' in block['worker_plan'] else len(block['worker_plan']))
         for key in ('stages', 'search'):
             runs = block.get(key, {})
             if 'distinct' in runs:

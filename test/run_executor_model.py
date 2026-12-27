@@ -15,6 +15,7 @@ import crash_probes
 import cyclic_simulation
 import deep_simulation
 import group_replay
+import io_intervals
 import executor_replay
 import progress_checks
 from executor_probes import instrument_executor
@@ -78,6 +79,8 @@ def instrument(work, model):
             shutil.copyfile(common / 'spec' / filename, model / 'spec' / filename)
     if model.name == 'sqlite_crash':
         return crash_probes.instrument_crash(db, model)
+    if model.name in io_intervals.MODELS:
+        shutil.copyfile(model.parent / 'duplex/harness/peer.odin', work / 'nbio/peer_test.odin')
     if model.name == 'recovery':
         path = work / 'nbio/nbio_internal_linux.odin'
         source = path.read_text()
@@ -1175,9 +1178,7 @@ def archive_inputs(name):
             inputs[f'Search_{label}.ndjson'] = (mode, label, False)
             inputs[f'Search_{label}_contention.ndjson'] = (mode, label, 'contention')
     if name in group_replay.PLANS:
-        mode = HUNTS[name][0]
-        inputs['worker_plan/Search_planned.ndjson'] = (mode, 'planned', False)
-        inputs['worker_plan/Search_planned_result.ndjson'] = (mode, 'planned', 'result')
+        inputs.update(group_replay.archive_inputs(name))
     return inputs
 
 
@@ -1256,6 +1257,8 @@ def main():
             logs, coverage = merge(traces, mode, args.model)
             report['cases'][name] = coverage
             coverage['replay'] = check(runner, spec, output, mode, logs)
+            if args.model in io_intervals.MODELS:
+                io_intervals.check(runner, spec, output, report, traces, args.model, mode, name)
             baseline = deepcopy(logs)
             if args.model == 'sqlite_crash':
                 coverage['recovered'] = logs[1][-2]['value']
