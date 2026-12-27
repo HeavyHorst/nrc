@@ -57,17 +57,21 @@ def bfs(runner, module, cfg, output, name, violation=None):
         result = subprocess.run([sys.executable, '-B', runner, 'check', str(module),
                                  '--config', str(config), '--heap', '256m', '--log', str(log)],
                                 cwd=module.parent, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
+    return bfs_result(module, cfg, log, name, violation, result.returncode)
+
+
+def bfs_result(module, cfg, log, name, violation, code):
     text = log.read_text()
     if violation in ACTION_CHECKS and f'PROPERTY {violation}' in cfg.splitlines():
-        if result.returncode != 13 or f'Action property {violation} is violated' not in text:
+        if code != 13 or f'Action property {violation} is violated' not in text:
             raise RuntimeError(f'Expected action violating {violation}: {log}')
         witness = dict(action=violation)
     elif violation in TEMPORAL_CHECKS:
-        if result.returncode != 13 or f'Temporal property {violation} was violated' not in text:
+        if code != 13 or f'Temporal property {violation} was violated' not in text:
             raise RuntimeError(f'Expected cycle violating {violation}: {log}')
         witness = dict(cycle=violation)
     elif violation:
-        if result.returncode != 12 or f'Invariant {violation} is violated' not in text:
+        if code != 12 or f'Invariant {violation} is violated' not in text:
             raise RuntimeError(f'Expected witness for {violation}: {log}')
         witness = dict(invariant=violation)
     if violation:
@@ -86,7 +90,7 @@ def bfs(runner, module, cfg, output, name, violation=None):
         return witness
     stats = re.search(r'([\d,]+) distinct states found, 0 states left on queue', text)
     depth = re.search(r'depth of the complete state graph search is (\d+)', text)
-    if result.returncode or not stats or not depth or 'Model checking completed. No error has been found.' not in text:
+    if code or not stats or not depth or 'Model checking completed. No error has been found.' not in text:
         raise RuntimeError(f'Incomplete BFS: {log}')
     return dict(distinct=int(stats[1].replace(',', '')), depth=int(depth[1]), exhausted=True)
 

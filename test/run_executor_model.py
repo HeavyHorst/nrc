@@ -12,6 +12,9 @@ import sys
 
 from campaign_report import campaign_report, pinned_hegel
 import crash_probes
+import deep_simulation
+import executor_replay
+import progress_checks
 from executor_probes import instrument_executor
 from group_probes import instrument_groups
 from model_coverage import audit, sensitivity, write_results
@@ -23,7 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TRANSACTIONS = ['long_reader', 'long_writer', 'visible_first']
 TX_REPLAYS = [*TRANSACTIONS, 'windows', 'pairs']
 # Extra schedules share the original model bounds and BFS, not its witness.
-CONTENTION = {'group_commit': (0, 1, 2, 6), 'admission': range(6), 'fairness': range(4)}
+CONTENTION = {'group_commit': (0, 1, 2, 6), 'admission': range(6), 'fairness': range(4),
+              'stream_return': (0, 1, 3, 0, 0), 'event_loop': (0, 1, 2, 3, 4, 4, 4)}
 EXECUTOR_CONTROLS = {f'Search_{case}_{change}': case for case, changes in {
     'merge': ('generation', 'frontier', 'lane_order'), 'visible_first': ('credits',),
     **dict.fromkeys(('long_reader', 'long_writer'), ('changed_snapshot', 'future_write', 'uncommitted')),
@@ -166,9 +170,9 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         shutil.copyfile(budget / 'harness/lane.odin', db / 'budget_lane_test.odin')
         wrap('cleanup_shard := 0', '_, _ = chan.recv(budget_gate)', '')
         wrap('pushed := spsc.try_push(port.completions, job)',
-             'publication := probe_begin("publish", job)', '', 2)
+             'publication := budget_publish(job)', '', 2)
         wrap('wake_signal(&owner.wake)', '', 'budget_signal(lane, publication, 1)', 2)
-        wrap('for completed in jobs[:count] {', 'publication := probe_begin("publish", first)', '')
+        wrap('for completed in jobs[:count] {', 'publication := budget_publish(first)', '')
         wrap('wake_signal(&port.owner.wake)', '', 'budget_signal(0, publication, count)')
         path.write_text(source)
         path = work / 'worker_db.odin'
@@ -307,7 +311,10 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
     if model.name == 'stream_return':
         shutil.copyfile(model / 'harness/worker.odin', work / 'stream_probe_test.odin')
         shutil.copyfile(model / 'harness/lane.odin', db / 'stream_lane_test.odin')
-        wrap('wake_signal(&owner.wake)', '', 'stream_pause(send_event)', 2)
+        replace('send_event := probe_begin("publish", job)', 'send_event := stream_publish(job)', 2)
+        replace('probe_end(lane, send_event)', 'if !probe_contended do probe_end(lane, send_event)', 2)
+        wrap('wake_signal(&owner.wake)', '', '''if probe_contended do probe_end(lane, send_event)
+             stream_pause(send_event)''', 2)
         wrap('job := take_lane_job(port)', 'scan := probe_now()',
              'if job != nil {ev := probe_begin("take", job); ev.start = scan; probe_end(lane, ev)}')
         wrap('if job, ok := spsc.try_pop(port.returns); ok {', 'pop := probe_now()',
@@ -318,6 +325,7 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         path.write_text(source)
         path = work / 'worker_db.odin'
         source = path.read_text()
+        replace('db.rearm_completions(port)', 'db.stream_rearm(port)')
         wrap('job, ok := nrc_db_receive(port)', 'receive_start := db.probe_now()',
              'if ok {received := db.probe_begin("receive", job); received.start = receive_start; db.probe_end(2, received, port.in_flight)}')
         wrap('worker_db_release(job, pending)', 'ev := db.probe_begin("release", job)',
@@ -422,6 +430,8 @@ def merge(folder, mode, model):
                 event['fault_code'] = event.pop('trial')
     if model == 'sqlite_executor' and mode >= 4:
         times += ('sql_start', 'sql_stop', 'point_start', 'point_stop')
+    if model == 'stream_return' and mode >= len(CASES[model]):
+        times += ('point_start', 'point_stop')
     coverage = trace_metrics(logs, serial)
     if model == 'fairness' and mode < len(CASES[model]) and CASES[model][mode] in SWEEPS:
         coverage['sweeps'] = sweep_evidence(CASES[model][mode], logs)
@@ -922,12 +932,55 @@ def validate_rolling(report):
         raise ValueError('missing pressure or shutdown control')
 
 
+def wake_pairs(model, mode, logs, case):
+    writer, reader, worker = logs
+    if model == 'stream_return':
+        # The release carries the *following* rearm separately. Never widen
+        # the release across the rendezvous or count that wait as work.
+        publications = [e for e in writer if e['op'] == 'publish' and e['job'] == 1][1:]
+        consumes = [e for e in writer if e['op'] == 'consume' and e['more']]
+        returns = [(e, worker[i+1]) for i, e in enumerate(worker) if e['op'] == 'release' and e['more']]
+        pairs = []
+        for pub, pop, (release, receive) in zip(publications, consumes, returns, strict=True):
+            start, stop = release['point_start'], release['point_stop']
+            if release['found'] is not True:
+                raise ValueError('Missing stream wake after publication and rearm')
+            if not (max(release['stop'], pop['stop']) <= min(start, pub['start']) and
+                    start < stop and max(stop, pub['stop']) <= receive['start'] and
+                    receive['op'] == 'receive' and receive['job'] == 1):
+                raise ValueError('Invalid spool return, rearm or next receive order')
+            pairs.append((pub, dict(start=start, stop=stop)))
+        case['replies'] = next(e['counter'] for e in worker if e['op'] == 'disconnect' and e['job'] == 1)
+    else:
+        # Both lanes publish to one wake before the fixture lets the worker
+        # proceed. Which worker boundary surrounds the batch depends on mode.
+        before = next(e for e in worker if e['op'] == ('pre', 'pre', 'tick', 'fill', 'pre')[mode])
+        after = next(e for e in worker if e['op'] == ('poll', 'poll', 'take', 'take', 'tick')[mode])
+        pairs = list(zip(writer[:2], reader[:2], strict=True))
+        if ([(a['job'], b['job']) for a, b in pairs] != [(1, 49), (33, 50)] or
+                any(e['op'] != 'publish' or not before['stop'] <= e['start'] < e['stop'] <= after['start']
+                    for pair in pairs for e in pair)):
+            raise ValueError('Missing paired publications in the worker turn')
+        case['poll_db'] = next((e['found'] for e in worker if e['op'] == 'poll'), None)
+    if (len(pairs) != 2 or any(e['start'] >= e['stop'] for pair in pairs for e in pair) or
+            max(e['stop'] for e in pairs[0]) > min(e['start'] for e in pairs[1])):
+        raise ValueError('Invalid or interleaved wake rounds')
+    return pairs
+
+
+def contention_cases(model):
+    counts = Counter()
+    for mode in CONTENTION[model]:
+        counts[mode] += 1
+        suffix = '' if counts[mode] == 1 else f'_{counts[mode]}'
+        yield mode, 'contended_' + CASES[model][mode] + suffix
+
+
 def contention_summary(model, cases):
-    width = 5 if model == 'fairness' else 1
+    width = {'fairness': 5, 'stream_return': 2, 'event_loop': 2}.get(model, 1)
     attempts = overlaps = 0
     outcomes = set()
-    for mode in CONTENTION[model]:
-        label = 'contended_' + CASES[model][mode]
+    for mode, label in contention_cases(model):
         case = cases[label]
         hits = case['focused_overlaps']
         if not case['replay'] or case['focused_pairs'] != width or type(hits) is not int or not 0 <= hits <= width:
@@ -945,12 +998,23 @@ def contention_summary(model, cases):
                 raise ValueError(f'wrong post-commit visibility: {label}')
             if hits and case['final_mask']:
                 outcomes.add('committed')
+        elif model == 'stream_return':
+            if case['replies'] != (3 if mode == 0 else 0):
+                raise ValueError(f'wrong stream delivery: {label}')
+            if hits:
+                outcomes.add('delivered' if case['replies'] else 'suppressed')
+        elif model == 'event_loop':
+            if case['poll_db'] is not (True, True, False, True, None)[mode]:
+                raise ValueError(f'wrong DB poll result: {label}')
+            if hits:
+                outcomes.add('poll' if case['poll_db'] is not None else 'backlog')
         else:
             if case['accepted'] is not (mode not in (1, 3)):
                 raise ValueError(f'wrong admission outcome: {label}')
             if hits:
                 outcomes.add('accepted' if case['accepted'] else 'refused')
-    required = {'group_commit': {'committed'}, 'fairness': {'peer_service'}, 'admission': {'accepted', 'refused'}}
+    required = {'group_commit': {'committed'}, 'fairness': {'peer_service'}, 'admission': {'accepted', 'refused'},
+                'stream_return': {'delivered', 'suppressed'}, 'event_loop': {'poll', 'backlog'}}
     return dict(attempts=attempts, overlapping=overlaps, outcomes=sorted(outcomes),
                 target_met=overlaps * 5 >= attempts and outcomes == required[model])
 
@@ -1249,8 +1313,7 @@ def main():
             baseline[2][-1]['credits'] += 1
             check(runner, spec, output, mode, baseline, negative='credits')
         if args.model in CONTENTION:
-            for trial, mode in enumerate(CONTENTION[args.model], len(cases)):
-                name = 'contended_' + cases[mode]
+            for trial, (mode, name) in enumerate(contention_cases(args.model), len(cases)):
                 logs, case = merge(traces, trial, args.model)
                 report['cases'][name] = case
                 case['replay'] = check(runner, spec, output, mode, logs, label=name)
@@ -1269,6 +1332,12 @@ def main():
                     pairs = [(write, attempt)]
                     case['accepted'] = attempt['accepted']
                     attempt['credits'] += 1
+                elif args.model in ('stream_return', 'event_loop'):
+                    pairs = wake_pairs(args.model, mode, logs, case)
+                    if args.model == 'stream_return':
+                        pairs[0][0]['more'] = False  # Premature end on chunk two.
+                    else:
+                        pairs[0][0]['counter'] -= 1  # Lost one completion from the first batch.
                 else:
                     producers = [[e for e in lane if e['op'] == 'enqueue'] for lane in logs[2:]]
                     pairs = list(zip(*producers))
@@ -1311,6 +1380,12 @@ def main():
             report['ordinary'] = bfs(runner, spec/'MC.tla', (spec/'Ordinary.cfg').read_text(), output, 'Ordinary')
         report['hunt'] = hunt(runner, spec, output, cases)
         report['model_mutations'] = controls(runner, spec, output)
+        if args.model in ('admission', 'group_commit'):
+            report['progress'] = progress_checks.run(runner, spec, output)
+        if args.model == 'admission':
+            report['executor_replay'] = executor_replay.replay(work, output)
+        if args.model == 'fairness':
+            report['deep_simulation'] = deep_simulation.run(runner, spec, output)
         if args.model == 'sqlite_executor':
             tx = report['transactions']
             tx_spec = model.parent/'sqlite_transactions/spec'

@@ -37,6 +37,14 @@ class SpecularMetricsTests(unittest.TestCase):
         self.assertIsNone(result['steps'])  # Event presence does not give multiplicity.
         self.assertIn('Simulation', ' '.join(result['warnings']))
 
+    def test_sampled_transitions_are_not_exhausted_states(self):
+        result = metrics(dict(progress=dict(fair=[bfs(11), bfs(23)], starvation=dict(cycle='Progress')),
+                              deep_simulation=dict(runs=[dict(depth=20000)], negative_control=dict(invariant='Balance')),
+                              executor_replay={'Admission': {}, 'BurstReasons': {}}))
+        self.assertEqual(result['states'], 34)
+        self.assertEqual(result['mutations'], 4)
+        self.assertIsNone(result['steps'])
+
     def test_executor(self):
         case = dict(replay='TLC stats', actions=dict(write=2, read=4), overlaps=1, cross_thread_pairs=8)
         result = metrics(dict(

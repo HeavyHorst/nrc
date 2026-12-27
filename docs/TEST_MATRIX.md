@@ -54,6 +54,15 @@ Before recording a resolution the runner repeats the entire campaign at weekly s
 
 The SQLite executor campaign also runs an independent Python model of the four-job probe. It checks queue and credit ownership, execution order and SQL visibility from the raw events. `comparison` records whether it accepted each of seven histories and ten altered inputs. The campaign requires agreement with TLC on all 17. The Python model checks observable constraints; only TLC searches for a complete ordering.
 
+### Reproduce a refusal and check progress
+
+Run `python3 -B test/run_specular.py nightly --only admission group_commit fairness stream_return event_loop --reports "$out"` for the five executor checks below. Each campaign requires a successful replay covering every action in its event inventory. An event with no sampled fields establishes occurrence only.
+
+- `admission` translates two finite TLC counterexamples into `submit` calls. The fixture holds publication until the final attempt. On the fifth submission, the count mutant reports a worker limit instead of a connection limit. On the third submission, the byte mutant refuses a write that fits exactly. The original executor must disagree with each mutant only at that last attempt. See `executor_replay` for the inputs and observed balances. The translator rejects other schedules.
+- `admission` and `group_commit` check eventual release and completion in every finite mode. Group Commit also checks that every submitted write gets a decision. These checks assume runnable actors eventually run and SQLite calls return. The `progress` controls reach a held final chunk and a pending rollback, then relax fairness at those points. TLC must show a stalled cycle in each case. This does not prove fairness under unbounded arrivals.
+- `fairness` supplements exhaustive searches with three seeded samples of 20,000 transitions under four-queue pressure. Each of 20 consecutive, non-overlapping 1,000-step blocks must serve and replenish each queue at least 32 times. The `DeepLost` control drops a replacement after the first block. `deep_simulation` lists the logs, seeds and command receipts. These samples exclude idle lane scans and do not count toward the exhaustive state total.
+- `stream_return` races the worker's rearm with publication of the next chunk. `event_loop` races reader and writer publications to the same worker wake. These are separate from ordinary schedules. The report gives strict overlaps among targeted pairs separately from all cross-thread pairs. The producer race does not measure time inside `ppoll`.
+
 ### What a passing replay establishes
 
 `--plan` lists `evidence_classes` by campaign. Each job in `summary.json` records its `evidence_class`, shown as **Replay method** in `report.md`. Weekly repeats use the same method. Check the result separately: skipped and failed jobs provide no new passing evidence. These classes describe NRC's trace checks, not grades or a claim that every implementation behavior has been modeled.

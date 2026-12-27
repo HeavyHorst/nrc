@@ -157,5 +157,5 @@ loop_drive :: proc() {
 
 @(test)
 test_loop_timeboxes :: proc(t: ^testing.T) {
-	budget_cases(t, []int{63, 63, 63, 65, 129})
+	budget_cases(t, []int{63, 63, 63, 65, 129}, contend = true)
 }

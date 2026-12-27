@@ -65,8 +65,7 @@ stream_drop :: proc(client: ^^NRC_Connection, id: u64) {
 		e.bytes += len(frame)
 		header, offset, err := ws.readFrameHeader(frame)
 		size := id == 1 ? 16 : 2500
-		if err != .None || header != (ws.header{fin = true, opcode = .opBinary, payloadLength = u64(size)}) ||
-		   len(frame) != offset + size {
+		if err != .None || header != (ws.header{fin = true, opcode = .opBinary, payloadLength = u64(size)}) || len(frame) != offset + size {
 			e.failed = true
 		}
 		if err != .None || offset >= len(frame) do continue
@@ -151,13 +150,17 @@ test_stream_timeboxes :: proc(t: ^testing.T) {
 	defer delete(out)
 	stream_testing = true
 	defer stream_testing = false
-	for pause, mode in ([6]int{0, 0, 1, 0, 1, 3}) {
+	pauses := [6]int{0, 0, 1, 0, 1, 3}
+	for mode, trial in ([?]int{0, 1, 2, 3, 4, 5, 0, 1, 3, 0, 0}) {
 		stream_mode = mode
+		db.probe_contended = trial >= len(pauses)
+		db.probe_arrivals = 0
+		db.executor_tx.trial = 0
 		db.probe_logs = {}
-		db.stream_pause_at = pause
+		db.stream_pause_at = pauses[mode]
 		db.stream_gate, _ = chan.create_buffered(chan.Chan(bool), 1, context.allocator)
 		defer chan.destroy(db.stream_gate)
 		worker_db_test_fixture(t, false, fault = .Spool)
-		db.probe_flush(t, out, mode)
+		db.probe_flush(t, out, trial)
 	}
 }

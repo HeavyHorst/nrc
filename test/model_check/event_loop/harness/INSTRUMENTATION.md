@@ -26,3 +26,14 @@ The model imports the budget transitions and matcher. Its extra `fd` bit
 tracks physical readability separately from the budget model's ready work.
 The runner checks owner intervals and replays the entire witness, including
 the final balance. A timeout cannot substitute for a missing poll event.
+
+Seven additional `contended_` runs pair writer batches starting at 1 and
+33 with reads 49 and 50 respectively. Each lane waits before starting its
+publication interval, which ends after signaling the same worker wake.
+These are producer races, not overlaps with `ppoll`. The runner checks the
+worker boundaries around publication, rejects interleaved rounds and tests
+each replay with the first batch count reduced by one. At least 20% of the
+fourteen pairs must strictly overlap, including both a polling turn and a turn
+that bypasses polling for queued callbacks. The last two runs repeat the
+callback backlog case and count toward the same total. The ordinary budget and
+starvation campaigns do not opt into the extra runs.

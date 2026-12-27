@@ -10,14 +10,18 @@ import subprocess
 import sys
 import tempfile
 
+import deep_simulation
+import executor_replay
+import progress_checks
 from admission_replay import CYCLES, observations, schedule
 from campaign_report import snapshot_index
 from executor_reference import accepts
 from model_hunts import ACTION_CHECKS, CAMPAIGNS, FAULTS, HUNTS, TEMPORAL_CHECKS
 from property_delta import compare
 from property_sources import ORDER, PAGES, contracts
-from run_executor_model import CASES, CONTENTION, EXECUTOR_CONTROLS, SERIAL, TRANSACTIONS, contention_summary, validate_rolling
-from model_coverage import rolling_summary
+from run_executor_model import (CASES, CONTENTION, EXECUTOR_CONTROLS, SERIAL, TRANSACTIONS,
+                                contention_cases, contention_summary, validate_rolling)
+from model_coverage import inventory as action_inventory, rolling_summary
 from run_model_check import MODELS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +33,12 @@ STORAGE = {'browser_storage', 'proxy_gc', 'cli_recovery', 'backup'}
 WEB = {'browser_recovery', 'browser_storage', 'multi_tab'} | CLIENT
 APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'shared_shard', 'maintenance'}
 ALL = SIM | LINUX | APP
+
+EXTRA_INPUTS = {
+    'test/executor_replay.py': {'admission'},
+    'test/deep_simulation.py': {'fairness'},
+    'test/progress_checks.py': {'admission', 'group_commit'},
+}
 
 # Application timeboxes supplement the scenario replays, not every internal step.
 INTERVAL_CASES = {
@@ -59,6 +69,8 @@ MODULES = {
     'system': 'System', 'shared_shard': 'Shared Load',
     'maintenance': 'Maintenance Pressure Admission Blend Flow',
     **{name: 'MC Match base' for name in LINUX},
+    'admission': 'MC Match base ProgressMC', 'group_commit': 'MC Match base ProgressMC',
+    'fairness': 'MC Match base Deep',
     'sqlite_executor': 'MC Match Trace base', 'sqlite_transactions': 'MC Match Trace base',
     'close_reuse': 'MC Match', 'event_loop': 'MC Match', 'starvation': 'MC Match Scheduler',
     'duplex': 'MC Match Duplex', 'recovery': 'MC Match Recovery',
@@ -93,6 +105,8 @@ def inventory(root):
 
 
 def affected(path):
+    if path in EXTRA_INPUTS:
+        return EXTRA_INPUTS[path]
     if path == 'test/admission_replay.py':
         return {'maintenance'}
     if path in ('test/property_sources.py', 'test/property_delta.py'):
@@ -151,6 +165,7 @@ QUESTIONS = {
 
 def model_sources(name):
     sources = [command(name)[0]]
+    sources.extend(path for path, campaigns in EXTRA_INPUTS.items() if name in campaigns)
     if name in ('sqlite_executor', 'maintenance', *CAMPAIGNS):
         sources.extend(['test/property_sources.py', 'test/property_delta.py'])
     if name in CAMPAIGNS:
@@ -374,6 +389,23 @@ def save(folder, data):
         for case, counts in row.get('intervals', {}).items():
             lines.append(f"- {key}/{case}: {counts['calls']} calls, {counts['overlaps']}/{counts['pairs']} pairs overlapped, "
                          f"{counts['controls']} altered histories rejected.")
+    lines += ['', '## Executor checks', '']
+    for key, row in data['jobs'].items():
+        if row['status'] != 'passed':
+            continue
+        if 'contention' in row:
+            race = row['contention']
+            lines.append(f"- {key}: {race['overlapping']}/{race['attempts']} focused pairs overlapped "
+                         f"({', '.join(race['outcomes'])}). Excluded from baseline overlap.")
+        if 'progress' in row:
+            lines.append(f"- {key}: {row['progress']} finite modes completed under weak fairness. "
+                         f"Relaxing fairness at {row['stalled']} produced a stalled cycle.")
+        if 'executor_replay' in row:
+            for rule, step in row['executor_replay'].items():
+                lines.append(f'- {key}/{rule}: only the mutated executor reproduced the violation at attempt {step}.')
+        if 'samples' in row:
+            lines.append(f"- {key}: {len(row['samples'])} random TLC samples, {sum(row['samples'].values())} "
+                         'observed transitions. Samples are excluded from exhaustive state counts.')
     lines += ['', '## Instrumentation review', '']
     if data['baseline_missing']:
         lines.append('No prior clean full run available. Only local changes were compared with HEAD.')
@@ -403,10 +435,6 @@ def save(folder, data):
                          f"{result['missed_releases']} releases across {result['cycles']} cycles per configuration.")
         if 'comparison' in row:
             lines.append(f"- {name}: independent executor model agreed on {len(row['comparison'])} histories.")
-        if 'contention' in row:
-            race = row['contention']
-            lines.append(f"- {name}: {race['overlapping']}/{race['attempts']} focused pairs overlapped "
-                         f"({', '.join(race['outcomes'])}). Excluded from baseline overlap.")
         if 'rolling' in row:
             lines.append('- '+row['rolling'])
         for warning in row.get('metrics', {}).get('warnings', []):
@@ -439,6 +467,40 @@ def history(root, reports, profile, base):
             if row['status'] == 'passed':
                 previous.setdefault(key, old['commit'])
     return base, previous
+
+
+def check_actions(name, child):
+    # Use the expected dispatch, not just the events present in this run.
+    expected = action_inventory(name)
+    reached = {op for case in child['cases'].values() if case.get('replay')
+               for op, count in case['actions'].items() if type(count) is int and count > 0}
+    coverage = child['coverage']
+    if (reached != expected.keys() or coverage['missing'] or coverage['reached'] != len(expected)
+            or coverage['denominator'] != len(expected) or coverage['sampled'] != sum(map(bool, expected.values()))):
+        raise ValueError(f'incomplete replay action coverage: {name}: {sorted(expected.keys() ^ reached)}')
+
+
+def check_progress(name, evidence, dest):
+    observed = progress_checks.run(None, ROOT/'test/model_check'/name/'spec', dest)
+    if evidence != observed or len(observed['fair']) != len(CASES[name]):
+        raise ValueError(f'progress report differs from TLC evidence: {name}')
+
+
+def confirm_executor(dest, evidence):
+    if evidence.keys() != executor_replay.ORIGINAL.keys():
+        raise ValueError('missing executor schedules')
+    for rule, original in executor_replay.ORIGINAL.items():
+        case = evidence[rule]
+        trace = json.loads((dest/f'mutant_{rule}.log.trace.json').read_text())
+        plan, reasons = executor_replay.schedule(trace, rule)
+        if (plan != json.loads((dest/f'{rule}.schedule.json').read_text()) or plan != case['bounds']
+                or reasons != case['witness_status'] or case['divergence'] != len(original)
+                or original[:-1] != reasons[:-1] or original[-1] == reasons[-1]):
+            raise ValueError(f'executor schedule differs from TLC: {rule}')
+        for version, statuses in [('original', original), ('mutant', reasons)]:
+            rows = executor_replay.observations(dest/f'replay_{rule}_{version}', plan, statuses)
+            if rows != case[version]['observations']:
+                raise ValueError(f'executor replay differs from observed submissions: {rule}/{version}')
 
 
 def validate(name, child, weekly):
@@ -550,8 +612,7 @@ def validate(name, child, weekly):
             if key in CAMPAIGNS and block['odin_mutations'][fault] != (['bytes'] if key == 'admission' else CASES[key]):
                 raise ValueError(f'wrong implementation mutation cases: {fault}')
         if name in CONTENTION:
-            for mode in CONTENTION[name]:
-                label = 'contended_' + CASES[name][mode]
+            for _, label in contention_cases(name):
                 if f'Search_{label}_contention' not in child['trace_negatives']:
                     raise ValueError(f'incomplete contention evidence: {label}')
             race = contention_summary(name, child['cases'])
@@ -877,6 +938,21 @@ def run(root, reports, profile, base, only, repair=None):
             if result.returncode or child.get('status') != 'passed':
                 raise ValueError(child.get('error') or 'incomplete campaign')
             validate(name, child, profile == 'weekly')
+            if name in {'admission', 'group_commit', 'fairness', 'stream_return', 'event_loop'}:
+                check_actions(name, child)
+            if name in {'admission', 'group_commit'}:
+                check_progress(name, child['progress'], dest)
+                row.update(progress=len(child['progress']['fair']), stalled=child['progress']['starvation']['stalled'])
+            if name == 'admission':
+                confirm_executor(dest, child['executor_replay'])
+                row['executor_replay'] = {rule: case['divergence'] for rule, case in child['executor_replay'].items()}
+            if name == 'fairness':
+                deep = child['deep_simulation']
+                if [r['seed'] for r in deep['runs']] != list(deep_simulation.SEEDS):
+                    raise ValueError('missing random simulation seeds')
+                if deep != deep_simulation.run(None, root/'test/model_check/fairness/spec', dest):
+                    raise ValueError('simulation summary differs from TLC evidence')
+                row['samples'] = {r['seed']: r['depth'] for r in deep['runs']}
             if name == 'maintenance':
                 prior = {}
                 if repair:
@@ -919,7 +995,7 @@ def run(root, reports, profile, base, only, repair=None):
             row.update(status='passed', metrics=values)
             if data['clean']:
                 row['last_pass'] = data['commit']
-        except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, IndexError) as error:
             row['error'] = str(error)
         if row['status'] == 'failed':
             record(folder, data, key)

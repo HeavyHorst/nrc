@@ -10,8 +10,9 @@ from unittest.mock import patch
 
 from executor_reference import accepts
 from property_sources import contracts
-from run_specular import ALL, CASES, EVIDENCE, affected, changes, command, diagnose, findings, history, inventory, plan, property_changes, run, validate
-from run_executor_model import replay_archive, sweep_evidence
+from run_specular import (ALL, CASES, EVIDENCE, affected, changes, check_actions, check_progress,
+                          command, diagnose, findings, history, inventory, plan, property_changes, run, validate)
+from run_executor_model import replay_archive, sweep_evidence, wake_pairs
 
 
 class SuiteTests(unittest.TestCase):
@@ -62,6 +63,42 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         self.assertIn('recovery', affected('test/model_check/duplex/harness/duplex.odin'))
         self.assertIn('backup', affected('test/model_check/cli_recovery/proxy_test.go.in'))
         self.assertFalse(affected('docs/TEST_MATRIX.md'))
+
+    def test_replay_action_must_have_an_accepted_observation(self):
+        actions = dict.fromkeys(('write', 'attempt', 'publish', 'receive', 'release', 'close', 'check'), 1)
+        report = dict(cases={'bytes': dict(replay='ok', actions=actions)},
+                      coverage=dict(reached=7, denominator=7, sampled=7, missing=[]))
+        check_actions('admission', report)
+        actions['write'] = 0
+        report['cases']['failed'] = dict(replay=False, actions={'write': 1})
+        with self.assertRaisesRegex(ValueError, 'write'):
+            check_actions('admission', report)
+
+    def test_later_receive_cannot_replace_a_stream_wake(self):
+        writer = [dict(op='publish', job=1)]
+        worker = []
+        for t in (0, 10):
+            writer.extend([dict(op='consume', more=True, stop=t+2), dict(op='publish', job=1, start=t+3, stop=t+5)])
+            worker.extend([dict(op='release', more=True, found=True, stop=t+1, point_start=t+3, point_stop=t+4),
+                           dict(op='receive', job=1, start=t+6)])
+        worker.append(dict(op='disconnect', job=1, counter=3))
+        logs = [writer, [], worker]
+        self.assertEqual(len(wake_pairs('stream_return', 0, logs, {})), 2)
+        worker[2]['found'] = False
+        with self.assertRaisesRegex(ValueError, 'Missing stream wake'):
+            wake_pairs('stream_return', 0, logs, {})
+
+    def test_progress_requires_raw_evidence(self):
+        fair = [dict(mode=i, properties=['Returns', 'Complete'], exhausted=True, distinct=42) for i in range(6)]
+        evidence = dict(fair=fair, reachability=dict(mode=4, invariant='Unreachable', witness_steps=13),
+                        starvation=dict(mode=4, cycle='Progress', stalled='Release(1)', witness_steps=13))
+        fair[4]['properties'].append('Progress')
+        with self.assertRaises(FileNotFoundError):
+            check_progress('admission', evidence, self.reports)
+        (self.reports/'progress_fair_0.log.run.json').write_text('{"command":[],"exit_code":0}')
+        (self.reports/'progress_fair_0.cfg').write_text('CONSTANT Mode = 0\nSPECIFICATION Fair\n')
+        with self.assertRaisesRegex(ValueError, 'progress configuration'):
+            check_progress('admission', evidence, self.reports)
 
     def test_incremental_contracts(self):
         cfg = self.root/'test/model_check/sqlite_executor/spec/MC.cfg'

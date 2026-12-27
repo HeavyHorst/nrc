@@ -80,6 +80,15 @@ def metrics(report: dict) -> dict:
             search(block.get(key))
         for key in ('safety', 'liveness'):
             search(block.get('hunt', {}).get(key))
+        if 'progress' in block and isinstance(block['progress'], dict):
+            for run in block['progress'].get('fair', []):
+                search(run)
+            if block['progress'].get('starvation', {}).get('cycle') == 'Progress':
+                add('mutations', 1)
+        if block.get('deep_simulation', {}).get('negative_control', {}).get('invariant') == 'Balance':
+            add('mutations', 1)
+        if 'executor_replay' in block:
+            add('mutations', len(block['executor_replay']))
         for key in ('stages', 'search'):
             runs = block.get(key, {})
             if 'distinct' in runs:

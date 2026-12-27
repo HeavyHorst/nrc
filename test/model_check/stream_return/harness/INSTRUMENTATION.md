@@ -34,3 +34,17 @@ IDs and port balances after both threads have stopped.
 The search requires a complete ordering of these intervals. Temporal replay
 checks that witness before TLC explores alternative schedules. The worker
 cannot interleave a fixture disconnect between receipt and callback return.
+
+After the six ordinary runs, `contended_live`, `contended_gone` and
+`contended_stop_live` pair each nonfinal return with the next chunk. Once
+the writer has consumed the return and read the next chunk, both sides
+leave a barrier before timing their calls on the same monotonic clock.
+`publish` spans the completion push through `wake_signal`. The preceding
+`release` stores the worker's separate `rearm_completions` interval in
+`point_start` and `point_stop`. This does not extend the release, and the
+full-trace ratio does not count the extra rearm samples. Each replay also
+has a control that marks the second chunk final. The focused gate requires
+strict overlap in at least 20% of ten pairs, including two additional live
+runs, covering both delivered and suppressed requester replies. Once both
+calls return, a zero-time poll records readability in `release.found`
+before the worker can drain another chunk. A timeout cannot replace a wake.

@@ -122,18 +122,22 @@ test_budget_timeboxes :: proc(t: ^testing.T) {
 
 budget_mode: int
 
-budget_cases :: proc(t: ^testing.T, targets: []int) {
+budget_cases :: proc(t: ^testing.T, targets: []int, contend := false) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for target, mode in targets {
+	// Repeat the callback-backlog mode twice after the paired producer sweep.
+	for trial in 0 ..< (contend ? 2 * len(targets) + 2 : len(targets)) {
+		mode := trial >= 2 * len(targets) ? len(targets) - 1 : trial % len(targets)
+		db.probe_contended = trial >= len(targets)
+		db.probe_arrivals = 0
 		budget_mode = mode
-		budget_target, budget_count = target, 0
+		budget_target, budget_count = targets[mode], 0
 		db.probe_logs = {}
 		db.budget_gate, _ = chan.create_buffered(chan.Chan(bool), 2, context.allocator)
 		db.budget_ready, _ = chan.create_buffered(chan.Chan(int), 64, context.allocator)
 		defer chan.destroy(db.budget_gate)
 		defer chan.destroy(db.budget_ready)
 		worker_db_test_fixture(t, false)
-		db.probe_flush(t, out, mode)
+		db.probe_flush(t, out, trial)
 	}
 }
