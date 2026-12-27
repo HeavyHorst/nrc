@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,10 @@ TRANSACTIONS = ['long_reader', 'long_writer', 'visible_first']
 TX_REPLAYS = [*TRANSACTIONS, 'windows', 'pairs']
 # Extra schedules share the original model bounds and BFS, not its witness.
 CONTENTION = {'group_commit': (0, 1, 2, 6), 'admission': range(6), 'fairness': range(4)}
+EXECUTOR_CONTROLS = {f'Search_{case}_{change}': case for case, changes in {
+    'merge': ('generation', 'frontier', 'lane_order'), 'visible_first': ('credits',),
+    **dict.fromkeys(('long_reader', 'long_writer'), ('changed_snapshot', 'future_write', 'uncommitted')),
+}.items() for change in changes}
 SWEEPS = ('four_queues', 'asymmetric', 'full_ports', 'loaded_shutdown')
 SERIAL = {'duplex', 'recovery', 'close_reuse', 'sqlite_crash'}
 CASES = {
@@ -934,10 +939,42 @@ def contention_summary(model, cases):
                 target_met=overlaps * 5 >= attempts and outcomes == required[model])
 
 
+def replay_archive(runner, model, prior, archive, accepts):
+    archive.mkdir()
+    cases = CASES[model.name]
+    inputs = {'Search_'+case: case for case in cases}
+    if model.name == 'sqlite_executor':
+        inputs.update(EXECUTOR_CONTROLS)
+    checked = {}
+    for stem, case in inputs.items():
+        path = prior / (stem+'.ndjson')
+        if not path.exists():
+            continue
+        logs = [json.loads(line) for line in path.read_text().splitlines()]
+        negative = stem in EXECUTOR_CONTROLS
+        check(runner, model/'spec', archive, cases.index(case), logs,
+              negative=stem[len('Search_'+case+'_'):] if negative else False)
+        evidence = checked[str(path)] = {'tlc': not negative}
+        if accepts:
+            evidence['reference'] = accepts(case, logs)
+            if evidence['reference'] is not (not negative):
+                raise RuntimeError(f'Archived reference disagreement: {path}')
+            if case in TRANSACTIONS and not negative:
+                tx = model.parent/'sqlite_transactions/spec'
+                for cfg in ('Search.cfg', 'Trace.cfg'):
+                    shutil.copyfile(model/'spec'/cfg, tx/cfg)
+                dest = archive/'transactions'
+                dest.mkdir(exist_ok=True)
+                check(runner, tx, dest, TRANSACTIONS.index(case), transaction_logs(logs))
+                evidence['transaction'] = True
+    return checked
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--model', choices=CASES, default='sqlite_executor')
+    parser.add_argument('--recheck-from', type=Path, action='append', default=[])
     args = parser.parse_args()
     cases = CASES[args.model]
     test = {'sqlite_executor': 'test_executor_timeboxes', 'group_commit': 'test_group_timeboxes',
@@ -966,6 +1003,13 @@ def main():
         else:
             subprocess.run(command, cwd=work, env=env, timeout=300, check=True)
         runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
+        accepts = None
+        if args.model == 'sqlite_executor':
+            accepts = runpy.run_path(str(work/'test/executor_reference.py'))['accepts']
+        if args.recheck_from:
+            report['rechecked'] = {}
+            for index, prior in enumerate(args.recheck_from):
+                report['rechecked'].update(replay_archive(runner, model, prior, output/f'archive_{index}', accepts))
         report['cases'] = {}
         for mode, name in enumerate(cases):
             logs, coverage = merge(traces, mode, args.model)
@@ -1008,12 +1052,14 @@ def main():
                 # independently reject the mutation through monotonicity.
                 w, r = pairs[-1]
                 r['rows_before'] = r['rows_after'] = w['rows_after']
+                r['ids_before'] = r['ids_after'] = w['ids_after']
                 check(runner, spec, output, mode, logs, negative='uncommitted')
                 logs = deepcopy(baseline)
                 first = next(e for e in logs[1] if e['op'] == 'execute' and e['job'] == 1)
                 first['rows_after'] += 1
                 check(runner, spec, output, mode, logs, negative='changed_snapshot')
                 first['rows_before'] = first['rows_after'] = 2
+                first['ids_before'] = first['ids_after'] = 3
                 check(runner, spec, output, mode, logs, negative='future_write')
             if name == 'merge':
                 received = next(e for e in logs[2] if e['op'] == 'receive' and e['job'] == 1)
@@ -1228,6 +1274,12 @@ def main():
         report['trace_negatives'] = sorted(p.stem for p in output.glob('Search_*.log')
                                            if p.stem[7:] not in report['cases'])
         if args.model == 'sqlite_executor':
+            comparison = report['comparison'] = {}
+            for stem, case in {**{'Search_'+c: c for c in cases}, **EXECUTOR_CONTROLS}.items():
+                logs = [json.loads(line) for line in (output/(stem+'.ndjson')).read_text().splitlines()]
+                comparison[stem] = accepts(case, logs)
+                if comparison[stem] is not (stem not in EXECUTOR_CONTROLS):
+                    raise RuntimeError(f'Independent executor disagreement: {stem}')
             report['transactions'] = check_transactions(runner, model, output, report['tree'])
             report['transaction_concurrency'] = 'insufficient' if report['transactions']['coverage']['below_boundary_target'] else 'met'
         for mode, name in enumerate(cases):

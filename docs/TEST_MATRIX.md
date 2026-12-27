@@ -23,6 +23,25 @@ Each timestamped `report.md` and `summary.json` records the source tree, selecti
 
 The instrumentation review flags changed SQL writes, protocol names, queues, state transitions and unmapped paths. Compare those changes against the named campaigns' probes even when the run passes. The scan is heuristic and cannot prove that probes cover every write. Nightly and weekly runs compare with the last successful clean full run on the current history, or HEAD if none exists. Set `--base` to the last manually reviewed commit to keep earlier changes visible until review.
 
+`model_review` in the plan and report lists candidate modules and review questions for each affected campaign. Check `removed` and `added` against the intended contract. The scan reads literal invariant and property names from configs and application runners. It cannot infer dynamically generated checks or decide whether a changed assumption is valid.
+
+### Recheck a finding after a correction
+
+`python3 -B test/run_specular.py findings --reports "$out"` shows the local `findings.json` ledger. Each failed job opens or reopens an observation keyed by campaign, exit code and error text with the run directory normalized. A failed test alone does not establish a product bug. Keep the original report directories alongside the ledger. A routine pass leaves open findings alone.
+
+Inspect the failing trace and source, correct the model or implementation, then run:
+
+```bash
+python3 -B test/run_specular.py repair --reports "$out" --finding "$id" \
+  --resolution model-repaired --reason "$explanation"
+```
+
+Choose `model-repaired` for changed model inputs, `fixed` for an implementation correction or `false-positive` to explain a spurious failure. The runner compares against the failed tree, including its local patch. Its file filters can rule out a documentation-only fix but cannot prove causality. The reviewer supplies the diagnosis. The runner never edits an invariant.
+
+Before recording a resolution the runner repeats the entire campaign at weekly strength, including any scheduled repeat. For Linux model repairs it also verifies and replays saved baseline `Search_<case>.ndjson` histories from failed jobs. For SQLite executor repairs this includes all ten available negative inputs, the Python comparison and the three baseline transaction projections. See `rechecked` for the verdicts. Other scenarios and controls run on fresh fixtures. A new failure keeps the original finding open.
+
+The SQLite executor campaign also runs an independent Python model of the four-job probe. It checks queue and credit ownership, execution order and SQL visibility from the raw events. `comparison` records whether it accepted each of seven histories and ten altered inputs. The campaign requires agreement with TLC on all 17. The Python model checks observable constraints; only TLC searches for a complete ordering.
+
 ### What a passing replay establishes
 
 `--plan` lists `evidence_classes` by campaign. Each job in `summary.json` records its `evidence_class`, shown as **Replay method** in `report.md`. Weekly repeats use the same method. Check the result separately: skipped and failed jobs provide no new passing evidence. These classes describe NRC's trace checks, not grades or a claim that every implementation behavior has been modeled.

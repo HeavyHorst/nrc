@@ -4,9 +4,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from run_specular import ALL, CASES, EVIDENCE, affected, changes, command, history, inventory, plan, run, validate
-from run_executor_model import sweep_evidence
+from executor_reference import accepts
+from run_specular import ALL, CASES, EVIDENCE, affected, changes, command, findings, history, inventory, plan, run, validate
+from run_executor_model import replay_archive, sweep_evidence
 
 
 class SuiteTests(unittest.TestCase):
@@ -57,6 +59,103 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         self.assertIn('recovery', affected('test/model_check/duplex/harness/duplex.odin'))
         self.assertIn('backup', affected('test/model_check/cli_recovery/proxy_test.go.in'))
         self.assertFalse(affected('docs/TEST_MATRIX.md'))
+
+    def test_incremental_contracts(self):
+        cfg = self.root/'test/model_check/sqlite_executor/spec/MC.cfg'
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text('INVARIANTS WriterHold Terminal\n')
+        cfg.with_name('Other.cfg').write_text('INVARIANT WriterHold\n')
+        cfg.with_name('Trace.tla').touch()
+        self.commit()
+        cfg.write_text('INVARIANT Terminal\nPROPERTY Progress\n')
+        review = changes(self.root, 'HEAD')['model_review']
+        path = cfg.relative_to(self.root)
+        self.assertEqual(review['sqlite_executor']['removed'], [f'{path}:invariant:WriterHold'])
+        self.assertEqual(review['sqlite_executor']['added'], [f'{path}:property:Progress'])
+        self.assertEqual(review['sqlite_crash']['removed'], [])
+        self.assertIn(str(path.with_name('Trace.tla')), review['sqlite_crash']['modules'])
+
+    def test_repair_needs_explicit_resolution_and_both_weekly_runs(self):
+        original = self.runner.read_text()
+        broken = original + 'sys.exit(7)\n'
+        self.runner.write_text(broken)
+        self.commit()
+        self.assertEqual(run(self.root, self.reports, 'nightly', None, ['monitoring']), 1)
+        fid, = findings(self.reports)
+        repair = dict(id=fid, resolution='model-repaired', reason='correct the monitor replay')
+        (self.root/'README.md').touch()
+        with self.assertRaisesRegex(ValueError, 'implementation inputs'):
+            run(self.root, self.reports, 'repair', None, None, dict(repair, resolution='fixed'))
+        self.source.write_text('SELECT 1')
+        self.commit()
+        with self.assertRaisesRegex(ValueError, 'model inputs'):
+            run(self.root, self.reports, 'repair', None, None, repair)
+        self.runner.write_text(original + 'if dest.name.endswith("_repeat"): sys.exit(7)\n')
+        self.commit()
+        self.assertEqual(run(self.root, self.reports, 'repair', None, None, repair), 1)
+        self.assertEqual(findings(self.reports)[fid]['status'], 'open')
+        self.runner.write_text(original)
+        self.commit()
+        self.assertEqual(run(self.root, self.reports, 'weekly', None, ['monitoring']), 0)
+        self.assertEqual(findings(self.reports)[fid]['status'], 'open')
+        self.assertEqual(run(self.root, self.reports, 'repair', None, None, repair), 0)
+        self.assertEqual(findings(self.reports)[fid]['status'], 'model-repaired')
+        self.runner.write_text(broken)
+        self.commit()
+        self.assertEqual(run(self.root, self.reports, 'nightly', None, ['monitoring']), 1)
+        events = findings(self.reports)[fid]['history']
+        self.assertEqual([e['status'] for e in events], ['open', 'open', 'model-repaired', 'open'])
+        self.assertEqual(events[2]['repair']['reason'], repair['reason'])
+
+    def test_independent_replay_and_archived_disagreement(self):
+        # A reader takes its snapshot before the first writer commits. The
+        # false observation below has a valid row count AND matching ID mask.
+        writer, reader, worker = [], [], []
+        owners = [writer, reader, worker]
+
+        def emit(lane, op, job, start, **extra):
+            lane.append(dict(op=op, job=job, start=start, stop=start+1,
+                             key=str([0, 1, 1, 2, 4294967297][job]), sequence=2 if job == 2 else 1,
+                             more=False, failed=False, status=0, frames=0, **extra))
+
+        for job in range(1, 5):
+            emit(worker, 'submit', job, job*2, credits=job)
+        for lane, job, t, count, mask in [(reader, 1, 10, 0, 0), (writer, 3, 11, 1, 2),
+                                           (writer, 2, 30, 2, 3), (reader, 4, 50, 2, 3)]:
+            emit(lane, 'take', job, t)
+            point, sql = (t+6, t+3) if lane is writer else (t+3, t+6)
+            emit(lane, 'execute', job, t+2, point_start=point, point_stop=point+1,
+                 sql_start=sql, sql_stop=sql+1, rows_before=count, rows_after=count,
+                 ids_before=mask, ids_after=mask)
+            lane[-1]['stop'] = t+8
+            emit(lane, 'store', job, t+9)
+            emit(lane, 'finish', job, t+11, counter=2 if job == 2 else 1)
+            emit(lane, 'publish', job, t+13)
+        for i, job in enumerate((3, 2, 1, 4)):
+            emit(worker, 'pop', job, 70+2*i+(2 if i >= 2 else 0), credits=4)
+            if i == 1:
+                emit(worker, 'empty', 1, 74, credits=4)
+        emit(worker, 'empty', 2, 80, credits=4)
+        for i, job in enumerate((3, 1, 2, 4)):
+            t = 82+i*8
+            if i:
+                emit(worker, 'empty', 1, t-4, credits=4-i)
+                emit(worker, 'empty', 2, t-2, credits=4-i)
+            emit(worker, 'receive', job, t, credits=4-i, counter=2 if job == 2 else 1)
+            emit(worker, 'release', job, t+2, credits=3-i)
+        self.assertTrue(accepts('long_reader', owners))
+        self.assertFalse(accepts('merge', owners))
+        self.assertFalse(accepts('long_reader', [reader, writer, worker]))
+        worker[4]['more'] = True
+        self.assertFalse(accepts('long_reader', owners))
+        worker[4]['more'] = False
+        reader[1].update(rows_before=1, rows_after=1, ids_before=2, ids_after=2)
+        self.assertFalse(accepts('long_reader', owners))
+        (self.reports/'Search_long_reader.ndjson').write_text(''.join(json.dumps(log)+'\n' for log in owners))
+        # Even if outer TLC accepts, the captured disagreement must block closure.
+        with patch('run_executor_model.check', return_value='accepted'):
+            with self.assertRaisesRegex(RuntimeError, 'Archived reference disagreement'):
+                replay_archive(None, self.root/'sqlite_executor', self.reports, self.reports/'rerun', accepts)
 
     def test_profiles_and_inventory(self):
         self.assertEqual(set(plan('nightly', [])), ALL)
@@ -201,7 +300,13 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         first = self.git('rev-parse', 'HEAD')
         self.assertEqual(execute(0)['metrics']['histories'], 13)
         self.source.unlink()
-        self.assertIn('snapshot', execute(1)['error'])
+        mismatch = execute(1)
+        self.assertIn('snapshot', mismatch['error'])
+        # The child reports HEAD and never writes a patch for the planned deletion.
+        self.git('restore', self.source.name)
+        repair = dict(id=mismatch['finding'], resolution='false-positive', reason='snapshot mismatch')
+        self.assertEqual(run(self.root, self.reports, 'repair', None, None, repair), 0)
+        self.assertEqual(findings(self.reports)[repair['id']]['status'], 'false-positive')
         self.runner.write_text(self.runner.read_text()+'sys.exit(7)\n')
         self.commit()
         failed = execute(1)

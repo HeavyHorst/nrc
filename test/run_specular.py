@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ import tempfile
 
 from campaign_report import snapshot_index
 from model_hunts import FAULTS, HUNTS
-from run_executor_model import CASES, CONTENTION, SERIAL, TRANSACTIONS, contention_summary, validate_rolling
+from run_executor_model import CASES, CONTENTION, EXECUTOR_CONTROLS, SERIAL, TRANSACTIONS, contention_summary, validate_rolling
 from model_coverage import rolling_summary
 from run_model_check import MODELS
 
@@ -86,6 +87,8 @@ def inventory(root):
 
 
 def affected(path):
+    if path == 'test/executor_reference.py':
+        return {'sqlite_executor'}
     if path.startswith('test/model_check/'):
         area = path.split('/')[2]
         # Executor trace templates are also copied into other Linux models.
@@ -120,17 +123,111 @@ SIGNALS = {
     'state': r'\b(?:state|phase|status)\s*[:=]|::\s*enum\b',
 }
 
+# Review questions, not claims of coverage. Include the checked-in configuration
+# and literal TLC checks assembled by application runners in the same snapshot.
+QUESTIONS = {
+    'SQL write': 'Which writes commit together, and what can a reader see after rollback?',
+    'protocol': 'Which identities, revisions and replies must the trace preserve?',
+    'queue': 'Who owns the credit until release, and what orders delivery and wakeup?',
+    'state': 'Which transitions are terminal, and can a retry repeat their effects?',
+    'shared or unmapped': 'Does this change the model boundary or require a new observation?',
+    'model input': 'Did bounds, instrumentation or acceptance criteria change?',
+    'implementation': 'Do the current scenarios still exercise this path?',
+}
 
-def changes(root, base):
+
+def model_sources(name):
+    sources = [command(name)[0]]
+    if name in LINUX:
+        sources += [f'test/model_check/{name}/', 'test/model_coverage.py', 'test/model_hunts.py']
+        sources += ['test/model_check/sqlite_executor/spec/'+f for f in ('Trace.cfg', 'Search.cfg', 'Trace.tla')]
+        if name not in {'sqlite_crash', 'duplex', 'recovery'}:
+            sources.append('test/model_check/sqlite_executor/harness/probe.odin')
+        sources += {
+            'sqlite_executor': ['test/model_check/sqlite_transactions/', 'test/executor_reference.py', 'test/executor_probes.py'],
+            'sqlite_crash': ['test/crash_probes.py'], 'group_commit': ['test/group_probes.py'],
+            'concurrent_groups': ['test/group_probes.py', 'test/model_check/group_commit/harness/'],
+            'rearm': ['test/model_check/wakeup/harness/'], 'recovery': ['test/model_check/duplex/harness/'],
+            'starvation': ['test/model_check/event_loop/harness/'],
+        }.get(name, [])
+        if name in {'event_loop', 'starvation'}:
+            sources += ['test/model_check/budget/'+p for p in ('harness/', 'spec/base.tla', 'spec/Match.tla')]
+    elif name in CLIENT:
+        modules = ['Clients', 'Mutations'] if name == 'multi_client' else [name.title()]
+        sources += [f'test/model_check/multi_client/spec/{m}.tla' for m in modules]
+        if name not in {'guarded', 'envelope'}:
+            probes = ['probe', 'mutations'] if name == 'multi_client' else [name]
+            sources += [f'test/model_check/multi_client/{p}.mjs' for p in probes]
+    elif name in {'browser_storage', 'browser_recovery'}:
+        module, probe = ('BrowserStorage', 'storage') if name == 'browser_storage' else ('MC', 'probe')
+        sources += [f'test/model_check/browser_recovery/spec/{module}.tla', f'test/model_check/browser_recovery/{probe}.mjs']
+    elif name in {'proxy_gc', 'cli_recovery'}:
+        modules = ('DurableUpload GCCrashes StorageRetry Staging ProxyGC' if name == 'proxy_gc'
+                   else 'Recovery Assets Tickets MultiFile Retries Combined Records')
+        sources += [f'test/model_check/cli_recovery/spec/{m}.tla' for m in modules.split()]
+        if name == 'proxy_gc':
+            sources += ['test/model_check/cli_recovery/'+p for p in ('durable_test.go.in', 'gc_probe.odin.in', 'proxy_test.go.in')]
+            sources += ['test/durable_upload.py', 'test/gc_crashes.py']
+    else:
+        sources.append(f'test/model_check/{name}/')
+    if name in STORAGE:
+        sources.append('test/run_cli_recovery.py')
+    if name in {'maintenance', 'shared_shard'}:
+        sources.extend(['test/maintenance_load.py', 'test/maintenance_mix.py'] if name == 'maintenance' else ['test/shared_load.py'])
+    if name in INTERVAL_CASES:
+        sources.append('test/interval_replay.py')
+    return sources
+
+
+def model_review(git, base, tree, paths, review):
+    result = {}
+    for path in paths:
+        for name in sorted(affected(path)):
+            result.setdefault(name, set()).update(review.get(path) or [
+                'model input' if path.startswith('test/') else 'implementation'])
+    for name, reasons in result.items():
+        inputs = model_sources(name)
+        modules = git('ls-tree', '-r', '--name-only', tree, '--', *inputs).splitlines()
+
+        def checks(ref):
+            files = git('ls-tree', '-r', '--name-only', ref, '--', *inputs).splitlines()
+            names = set()
+            for file in files:
+                if not file.endswith('.cfg') and not (name in APP and file == command(name)[0]):
+                    continue
+                text = git('show', f'{ref}:{file}').replace('\\n', '\n')
+                for kind, group in re.findall(r'\b(INVARIANTS?|PROPERTY|PROPERTIES)[ \t]+([\w \t]+)', text):
+                    label = 'property' if kind.startswith('PROP') else 'invariant'
+                    names.update(f'{file}:{label}:{item}' for item in group.split())
+            return names
+        before, after = checks(base), checks(tree)
+        result[name] = dict(questions=[QUESTIONS[r] for r in sorted(reasons)],
+                            modules=sorted(p for p in modules if p.endswith('.tla')),
+                            changed_modules=sorted(p for p in paths if p.endswith('.tla') and p.startswith(tuple(inputs))),
+                            checks=sorted(after), removed=sorted(before-after), added=sorted(after-before))
+    return result
+
+
+def changes(root, base, *, failure=None, folder=None):
     with tempfile.TemporaryDirectory() as tmp:
-        commit, tree, env = snapshot_index(root, Path(tmp))
+        commit, tree, env = snapshot_index(root, Path(tmp), folder)
 
         def git(*args):
             return subprocess.check_output(['git', *args], cwd=root, env=env).decode(errors='surrogateescape')
 
         base = git('rev-parse', '--verify', '--end-of-options', base+'^{commit}').strip()
+        # Reconstruct a dirty failed tree in the disposable index. The patch
+        # may include untracked probes that never existed in the base commit.
+        before = base
+        if failure and failure['tree'] != git('rev-parse', base+'^{tree}').strip():
+            patch = folder.parent / failure['run'] / 'source.patch'
+            git('read-tree', base)
+            git('apply', '--cached', '--binary', str(patch))
+            before = git('write-tree').strip()
+            if before != failure['tree']:
+                raise ValueError('archived source differs from failed tree')
         diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color']
-        paths = git(*diff, '--name-only', '-z', base, tree, '--').split('\0')[:-1]
+        paths = git(*diff, '--name-only', '-z', before, tree, '--').split('\0')[:-1]
         review = {}
         selected = set()
         for path in paths:
@@ -138,7 +235,7 @@ def changes(root, base):
             selected.update(jobs)
             if not jobs or path.startswith('test/') or path.endswith(('_test.odin', '_test.go', '.test.mjs')):
                 continue
-            lines = git(*diff, '-U0', base, tree, '--', ':(literal)'+path).splitlines()
+            lines = git(*diff, '-U0', before, tree, '--', ':(literal)'+path).splitlines()
             delta = '\n'.join(line[1:] for line in lines if line.startswith(('+', '-')) and not line.startswith(('+++ ', '--- ')))
             signals = [name for name, pattern in SIGNALS.items() if re.search(pattern, delta, re.I)]
             if jobs == ALL:
@@ -146,7 +243,9 @@ def changes(root, base):
             if signals:
                 review[path] = signals
         return dict(commit=commit, tree=tree, clean=tree == git('rev-parse', commit+'^{tree}').strip(),
-                    base=base, paths=paths, affected=sorted(selected), review=review)
+                    base_tree=git('rev-parse', before+'^{tree}').strip(),
+                    base=base, paths=paths, affected=sorted(selected), review=review,
+                    model_review=model_review(git, before, tree, paths, review))
 
 
 def plan(profile, selected):
@@ -194,7 +293,19 @@ def save(folder, data):
         lines.append('No prior clean full run available. Only local changes were compared with HEAD.')
     for path, reasons in data['review'].items():
         lines.append(f"- `{path}`: {', '.join(reasons)}. Review: {', '.join(sorted(affected(path)))}.")
+    for name, scope in data['model_review'].items():
+        lines.append(f"- {name}: {' '.join(scope['questions'])} Modules: {', '.join(scope['modules'])}. "
+                     f"Changed modules: {', '.join(scope['changed_modules']) or 'none'}. "
+                     f"Added: {', '.join(scope['added']) or 'none'}. "
+                     f"Removed: {', '.join(scope['removed']) or 'none'}.")
+    lines += ['', '## Findings and revalidation', '']
+    for key, finding in data['findings'].items():
+        lines.append(f"- `{key}` {finding['campaign']}: {finding['status']} ({finding['last_run']})")
+    if 'repair' in data:
+        lines.append(f"- Rechecking `{data['repair']['id']}`: {data['repair']['reason']}")
     for name, row in data['jobs'].items():
+        if 'comparison' in row:
+            lines.append(f"- {name}: independent executor model agreed on {len(row['comparison'])} histories.")
         if 'contention' in row:
             race = row['contention']
             lines.append(f"- {name}: {race['overlapping']}/{race['attempts']} focused pairs overlapped "
@@ -281,6 +392,12 @@ def validate(name, child, weekly):
             raise ValueError('insufficient transaction pair coverage')
         if name == 'sqlite_executor' and child['transactions']['contended']['target_met'] is not True:
             raise ValueError('insufficient four-job contention coverage')
+        if name == 'sqlite_executor':
+            expected = {**dict.fromkeys(('Search_'+case for case in CASES[name]), True),
+                        **dict.fromkeys(EXECUTOR_CONTROLS, False)}
+            if (set(child['trace_negatives']) != EXECUTOR_CONTROLS.keys() or child['comparison'].keys() != expected.keys()
+                    or any(child['comparison'][k] is not value for k, value in expected.items())):
+                raise ValueError('incomplete independent executor comparison')
         if name == 'sqlite_rollback' and not child['rollback_concurrency']['overlapping']:
             raise ValueError('missing rollback overlap')
         for case in CASES[name]:
@@ -419,14 +536,81 @@ def validate(name, child, weekly):
                 exhausted(result)
 
 
-def run(root, reports, profile, base, only):
+def findings(reports):
+    path = reports / 'findings.json'
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def record(folder, data, key):
+    # A failure is an observation, not a confirmed production bug. A routine
+    # pass can never silently resolve a different failure in the same job.
+    row = data['jobs'][key]
+    ledger = data['findings']
+    event = dict(run=folder.name, job=key, commit=data['commit'], tree=data['tree'])
+    repair = data.get('repair')
+    if row['status'] == 'failed':
+        message = row['error'].replace(str(folder), '<run>')
+        identity = f"{row['name']}:{row['exit']}:{message}"
+        fid = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        row['finding'] = fid
+        entry = ledger.setdefault(fid, dict(campaign=row['name'], history=[]))
+        entry.update(status='open', last_run=folder.name)
+        traces = {}
+        stems = ['Search_'+case for case in CASES.get(row['name'], [])]
+        if row['name'] == 'sqlite_executor':
+            stems.extend(EXECUTOR_CONTROLS)
+        for stem in stems:
+            path = folder / key / (stem+'.ndjson')
+            if path.exists():
+                traces[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        entry['history'].append(dict(event, status='open', error=row['error'], traces=traces))
+    if repair and row.get('finding') == repair['id']:
+        entry['history'][-1]['repair'] = repair
+    elif repair:
+        entry = ledger[repair['id']]
+        status = repair['resolution'] if data['status'] == 'passed' else 'open'
+        entry.update(status=status, last_run=folder.name)
+        entry['history'].append(dict(event, status=status, repair=repair))
+    tmp = folder.parent / 'findings.tmp'
+    tmp.write_text(json.dumps(ledger, indent=2)+'\n')
+    tmp.replace(folder.parent / 'findings.json')
+
+
+def run(root, reports, profile, base, only, repair=None):
     from specular_metrics import metrics
+    ledger = findings(reports)
+    if repair:
+        entry = ledger.get(repair['id'])
+        if not entry or entry['status'] != 'open':
+            raise ValueError('repair requires an open finding')
+        name = entry['campaign']
+        profile = 'weekly'
+        only = [job for job in plan(profile, ALL) if job == name]
+        failure = next(e for e in reversed(entry['history']) if 'error' in e)
+        base = failure['commit']
     now = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     folder = reports / now
     folder.mkdir(mode=0o700)
     print(folder, flush=True)
     base, previous = history(root, reports, profile, base)
-    data = changes(root, base or 'HEAD')
+    data = changes(root, base or 'HEAD', failure=failure if repair else None, folder=folder)
+    data['findings'] = ledger
+    if repair:
+        data['repair'] = dict(repair)
+        if repair['resolution'] == 'fixed':
+            sources = [p for p in data['paths'] if not p.startswith(('test/', 'benchmark/', 'vendor/'))
+                       and p.endswith(('.odin', '.go', '.js', '.mjs', '.py', '.sh', '.c'))
+                       and not p.endswith(('_test.odin', '_test.go', '.test.mjs', '.e2e.mjs')) and name in affected(p)]
+            if not sources:
+                raise ValueError('fix requires changed implementation inputs')
+            data['repair']['inputs'] = sources
+        if repair['resolution'] == 'model-repaired':
+            inputs = model_sources(name)
+            changed = [p for p in data['paths'] if any(p == src or (src.endswith('/') and p.startswith(src)) for src in inputs)
+                       and p.endswith(('.tla', '.tla.in', '.cfg', '.odin', '.odin.in', '.py', '.go', '.go.in', '.mjs', '.c'))]
+            if not changed:
+                raise ValueError('model repair requires changed model inputs')
+            data['repair']['inputs'] = sorted(changed)
     selected = only or plan(profile, data['affected'])
     jobs = {name: dict(status='not selected') for name in sorted(ALL)}
     for key, name in enumerate(selected):
@@ -444,6 +628,23 @@ def run(root, reports, profile, base, only):
         if row['status'] != 'pending':
             continue
         args = command(row['name'], profile == 'weekly')
+        archived = {}
+        if repair and repair['resolution'] == 'model-repaired' and key == entry['campaign']:
+            for event in entry['history']:
+                if not event.get('traces'):
+                    continue
+                prior = reports / event['run'] / event['job']
+                for filename, digest in event['traces'].items():
+                    path = prior / filename
+                    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                        raise ValueError(f'archived trace changed: {path}')
+                    accepted = path.stem not in EXECUTOR_CONTROLS
+                    checks = archived[str(path)] = {'tlc': accepted}
+                    if key == 'sqlite_executor':
+                        checks['reference'] = accepted
+                        if path.stem[7:] in TRANSACTIONS:
+                            checks['transaction'] = True
+                args.extend(['--recheck-from', str(prior)])
         print('Running', key, flush=True)
         dest = folder / key
         with (folder / (key+'.log')).open('w') as log:
@@ -456,6 +657,7 @@ def run(root, reports, profile, base, only):
                 raise ValueError('invalid campaign report')
             if any(child.get(field) != data[field] for field in ('commit', 'tree')):
                 row['error'] = 'campaign snapshot differs from the planned source; stopping suite'
+                record(folder, data, key)
                 break
             name = row['name']
             expected = 'model-check' if name in SIM else 'backup-restore' if name == 'backup' else name.replace('_', '-')
@@ -466,6 +668,12 @@ def run(root, reports, profile, base, only):
             if result.returncode or child.get('status') != 'passed':
                 raise ValueError(child.get('error') or 'incomplete campaign')
             validate(name, child, profile == 'weekly')
+            if archived:
+                if child.get('rechecked') != archived:
+                    raise ValueError('missing archived replay')
+                row['rechecked'] = archived
+            if name == 'sqlite_executor':
+                row['comparison'] = child['comparison']
             if name in INTERVAL_CASES:
                 row['intervals'] = {case: dict(calls=len(e['rows']), pairs=e['pairs'], overlaps=e['overlaps'],
                                                controls=len(e['negative'])) for case, e in child['intervals'].items()}
@@ -478,8 +686,12 @@ def run(root, reports, profile, base, only):
                 row['last_pass'] = data['commit']
         except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
             row['error'] = str(error)
+        if row['status'] == 'failed':
+            record(folder, data, key)
         save(folder, data)
     data['status'] = 'failed' if any(j['status'] == 'failed' for j in jobs.values()) else 'passed' if selected else 'skipped'
+    if repair and data['status'] == 'passed':
+        record(folder, data, next(k for k in reversed(jobs) if jobs[k]['status'] == 'passed'))
     save(folder, data)
     print(folder / 'report.md', data['status'])
     return int(data['status'] == 'failed')
@@ -487,12 +699,24 @@ def run(root, reports, profile, base, only):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('profile', choices=['check', 'changed', 'nightly', 'weekly'])
+    parser.add_argument('profile', choices=['check', 'changed', 'nightly', 'weekly', 'findings', 'repair'])
+    parser.add_argument('--finding')
+    parser.add_argument('--resolution', choices=['model-repaired', 'fixed', 'false-positive'])
+    parser.add_argument('--reason')
     parser.add_argument('--base', help='Git commit to compare with the current worktree')
     parser.add_argument('--plan', action='store_true', help='show selection without running tests')
     parser.add_argument('--reports', type=Path, help='persistent directory outside the checkout')
     parser.add_argument('--only', nargs='+', choices=sorted(ALL), help='focused run instead of a full profile')
     args = parser.parse_args()
+    repair = None
+    if args.profile in ('repair', 'findings') and (args.only or args.base or args.plan):
+        parser.error('findings and repair use the stored evidence, not --only, --base or --plan')
+    if args.profile == 'repair':
+        if not (args.finding and args.resolution and args.reason and args.reason.strip()):
+            parser.error('repair needs --finding, --resolution and --reason')
+        repair = dict(id=args.finding, resolution=args.resolution, reason=args.reason)
+    elif args.finding or args.resolution or args.reason:
+        parser.error('finding options require repair')
     print(f'{inventory(ROOT)} TLA+ files, {len(MODULES)} areas, {len(ALL)} campaigns')
     if args.profile == 'check':
         sys.exit(0)
@@ -513,4 +737,7 @@ if __name__ == '__main__':
     reports.mkdir(parents=True, exist_ok=True)
     with (reports / '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        sys.exit(run(ROOT, reports, args.profile, args.base, args.only))
+        if args.profile == 'findings':
+            print(json.dumps(findings(reports), indent=2))
+            sys.exit(0)
+        sys.exit(run(ROOT, reports, args.profile, args.base, args.only, repair))

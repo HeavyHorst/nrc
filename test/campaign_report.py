@@ -18,7 +18,7 @@ def pinned_hegel(root, source):
                                    cwd=source, env=env, text=True).strip()
 
 
-def snapshot_index(root, scratch):
+def snapshot_index(root, scratch, output=None):
     env = os.environ.copy()
 
     def git(*args):
@@ -34,15 +34,17 @@ def snapshot_index(root, scratch):
     env.update(GIT_INDEX_FILE=str(scratch / 'index'), GIT_OBJECT_DIRECTORY=str(scratch / 'objects'),
                GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
     git('add', '-A', '--', '.')
-    return commit, git('write-tree'), env
+    tree = git('write-tree')
+    if output is not None:
+        with (output / 'source.patch').open('wb') as patch:
+            subprocess.run(['git', 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
+                            '--no-color', '--src-prefix=a/', '--dst-prefix=b/',
+                            '--no-renames', commit, tree], cwd=root, env=env, stdout=patch, check=True)
+    return commit, tree, env
 
 
 def snapshot(root, work, output):
-    commit, tree, env = snapshot_index(root, work.parent)
-    with (output / 'source.patch').open('wb') as patch:
-        subprocess.run(['git', 'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
-                        '--no-color', '--src-prefix=a/', '--dst-prefix=b/',
-                        '--no-renames', commit, tree], cwd=root, env=env, stdout=patch, check=True)
+    commit, tree, env = snapshot_index(root, work.parent, output)
     subprocess.run(['git', 'checkout-index', '--all', f'--prefix={work}/'], cwd=root, env=env, check=True)
     return commit, tree
 
