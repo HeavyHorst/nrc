@@ -1,13 +1,16 @@
 """Exercise change selection and suite reporting against disposable Git trees."""
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from executor_reference import accepts
-from run_specular import ALL, CASES, EVIDENCE, affected, changes, command, findings, history, inventory, plan, run, validate
+from property_sources import contracts
+from run_specular import ALL, CASES, EVIDENCE, affected, changes, command, diagnose, findings, history, inventory, plan, property_changes, run, validate
 from run_executor_model import replay_archive, sweep_evidence
 
 
@@ -107,6 +110,79 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         self.assertEqual([e['status'] for e in events], ['open', 'open', 'model-repaired', 'open'])
         self.assertEqual(events[2]['repair']['reason'], repair['reason'])
 
+    def test_property_review_repeats_the_original_comparison(self):
+        model = self.root/'test/model_check/monitoring/spec/Monitor.tla'
+        model.parent.mkdir(parents=True)
+        model.write_text('Check == TRUE')
+        self.commit()
+        base = self.git('rev-parse', 'HEAD')
+        model.write_text('Check == FALSE')
+        self.commit()
+        delta = dict(status='ok', removed=[], invariants={'Check': dict(relation='strengthened')})
+        with patch('run_specular.property_changes', return_value={'monitoring': {'search': delta}}):
+            self.assertEqual(run(self.root, self.reports, 'changed', base, ['monitoring']), 1)
+            fid, = findings(self.reports)
+            failure = findings(self.reports)[fid]['history'][0]
+            self.assertEqual(failure['diagnosis']['stage'], 'property')
+            self.assertEqual(failure['delta_base']['commit'], base)
+            repair = dict(id=fid, resolution='false-positive', reason='routine recheck')
+            with self.assertRaisesRegex(ValueError, 'property-revised'):
+                run(self.root, self.reports, 'repair', None, None, repair)
+            repair.update(resolution='property-revised', reason='reviewed the changed state and its source')
+            delta['invariants'] = {'Other': dict(relation='weakened')}
+            self.assertEqual(run(self.root, self.reports, 'repair', None, None, repair), 1)
+            other = findings(self.reports)[fid]['history'][-1]['follow_up']
+            self.assertNotEqual(other, fid)
+            self.assertEqual(findings(self.reports)[other]['status'], 'open')
+            delta['invariants'] = {'Check': dict(relation='strengthened')}
+            self.assertEqual(run(self.root, self.reports, 'repair', None, None, repair), 0)
+            self.assertEqual(findings(self.reports)[fid]['status'], 'property-revised')
+            self.assertEqual(run(self.root, self.reports, 'nightly', base, ['monitoring']), 0)
+            model.write_text('Check == Other')
+            self.commit()
+            self.assertEqual(run(self.root, self.reports, 'nightly', base, ['monitoring']), 1)
+            self.assertEqual(len(findings(self.reports)), 3)
+            self.assertEqual(findings(self.reports)[fid]['status'], 'property-revised')
+
+    def test_uncompared_properties_require_review_even_with_equal_invariants(self):
+        delta = dict(status='ok', removed=[], invariants={'Check': dict(relation='equivalent')},
+                     not_compared=['Delivery'], review_required=True)
+        with patch('run_specular.property_changes', return_value={'monitoring': {'search': delta}}):
+            self.assertEqual(run(self.root, self.reports, 'nightly', None, ['monitoring']), 1)
+            finding, = findings(self.reports).values()
+            self.assertIn('property delta requires review', finding['history'][0]['error'])
+
+    @unittest.skipUnless(os.getenv('NRC_TEST_TLC') == '1', 'requires real TLC')
+    def test_import_change_and_exact_restoration(self):
+        folder = Path('test/model_check/admission/spec')
+        spec = shutil.copytree(Path(__file__).resolve().parents[1]/folder, self.root/folder)
+        mc = spec/'MC.tla'
+        mc.write_text(mc.read_text().replace('EXTENDS base', 'EXTENDS Match').replace('= Fits(s\'.n)', '= Allowed(s\'.n)'))
+        helper = spec/'Match.tla'
+        helper.write_text(helper.read_text().replace('====', 'Allowed(j) == j > 0\n===='))
+        self.commit()
+        original = self.git('rev-parse', 'HEAD')
+        helper.write_text(helper.read_text().replace('j > 0', 'j > 1'))
+        self.commit()
+        paths = [str(folder/'Match.tla')]
+        with patch.dict(CASES, admission=['slots']):
+            changed = property_changes(self.git, original, 'HEAD', paths, ['admission'], self.reports/'changed')
+            self.assertTrue(changed['admission']['slots']['review_required'])
+            self.assertNotIn('restored', changed['admission']['slots'])
+            restored = property_changes(self.git, original, original, paths, ['admission'], self.reports/'repair', 'admission')
+            self.assertTrue(restored['admission']['slots']['restored'])
+
+    def test_incomplete_comparison_cannot_disappear_on_repair(self):
+        failed = dict(status='error', reason='TLC interrupted')
+        with patch('run_specular.property_changes', return_value={'monitoring': {'search': failed}}):
+            self.assertEqual(run(self.root, self.reports, 'nightly', None, ['monitoring']), 1)
+            fid, = findings(self.reports)
+            repair = dict(id=fid, resolution='false-positive', reason='retry original comparison')
+            self.assertEqual(run(self.root, self.reports, 'repair', None, None, repair), 1)
+        with self.assertRaisesRegex(ValueError, 'missing original property comparison'):
+            run(self.root, self.reports, 'repair', None, None, repair)
+        self.assertEqual(findings(self.reports)[fid]['status'], 'open')
+
     def test_independent_replay_and_archived_disagreement(self):
         # A reader takes its snapshot before the first writer commits. The
         # false observation below has a valid row count AND matching ID mask.
@@ -144,6 +220,12 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             emit(worker, 'receive', job, t, credits=4-i, counter=2 if job == 2 else 1)
             emit(worker, 'release', job, t+2, credits=3-i)
         self.assertTrue(accepts('long_reader', owners))
+        dest = self.reports/'sqlite_executor'
+        dest.mkdir()
+        trace = dest/'Search_long_reader.ndjson'
+        trace.write_text(''.join(json.dumps(log)+'\n' for log in owners))
+        message = 'Unexpected TLC result for Search_long_reader: Search_long_reader.log'
+        self.assertTrue(diagnose(dest, message)['reference'])
         self.assertFalse(accepts('merge', owners))
         self.assertFalse(accepts('long_reader', [reader, writer, worker]))
         worker[4]['more'] = True
@@ -151,11 +233,12 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         worker[4]['more'] = False
         reader[1].update(rows_before=1, rows_after=1, ids_before=2, ids_after=2)
         self.assertFalse(accepts('long_reader', owners))
-        (self.reports/'Search_long_reader.ndjson').write_text(''.join(json.dumps(log)+'\n' for log in owners))
+        trace.write_text(''.join(json.dumps(log)+'\n' for log in owners))
+        self.assertFalse(diagnose(dest, message)['reference'])
         # Even if outer TLC accepts, the captured disagreement must block closure.
         with patch('run_executor_model.check', return_value='accepted'):
             with self.assertRaisesRegex(RuntimeError, 'Archived reference disagreement'):
-                replay_archive(None, self.root/'sqlite_executor', self.reports, self.reports/'rerun', accepts)
+                replay_archive(None, self.root/'sqlite_executor', dest, self.reports/'rerun', accepts)
 
     def test_profiles_and_inventory(self):
         self.assertEqual(set(plan('nightly', [])), ALL)
@@ -277,8 +360,16 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         report['cases'] = dict.fromkeys(CASES['group_commit'], case)
         with self.assertRaisesRegex(ValueError, 'model mutation'):
             validate('group_commit', report, False)
-        report['model_mutations'] = dict(AtomicResults=dict(witness_steps=2))
+        report['contracts'] = contracts(Path(__file__).resolve().parents[1], 'group_commit', CASES['group_commit'])
+        report['model_mutations'] = {name: dict(invariant=name, witness_steps=2) for name in report['contracts']}
+        report['model_mutations']['AtomicResults']['invariant'] = 'Isolation'
+        with self.assertRaisesRegex(ValueError, 'witness: AtomicResults'):
+            validate('group_commit', report, False)
+        report['model_mutations']['AtomicResults']['invariant'] = 'AtomicResults'
         with self.assertRaisesRegex(ValueError, 'implementation mutation'):
+            validate('group_commit', report, False)
+        report['odin_mutations'] = {'shift_scope': ['success']}
+        with self.assertRaisesRegex(ValueError, 'wrong implementation mutation cases'):
             validate('group_commit', report, False)
         with self.assertRaisesRegex(ValueError, 'pair coverage'):
             validate('sqlite_executor', dict(transactions=dict(pairs=dict(target_met=False))), False)

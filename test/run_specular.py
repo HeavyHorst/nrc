@@ -10,8 +10,12 @@ import subprocess
 import sys
 import tempfile
 
+from admission_replay import CYCLES, observations, schedule
 from campaign_report import snapshot_index
-from model_hunts import FAULTS, HUNTS
+from executor_reference import accepts
+from model_hunts import ACTION_CHECKS, CAMPAIGNS, FAULTS, HUNTS, TEMPORAL_CHECKS
+from property_delta import compare
+from property_sources import ORDER, PAGES, contracts
 from run_executor_model import CASES, CONTENTION, EXECUTOR_CONTROLS, SERIAL, TRANSACTIONS, contention_summary, validate_rolling
 from model_coverage import rolling_summary
 from run_model_check import MODELS
@@ -83,10 +87,19 @@ def inventory(root):
             mismatch.add(runner)
     if mismatch:
         raise ValueError('Review Specular inventory: ' + ', '.join(str(p.relative_to(root)) for p in sorted(mismatch)))
+    for name in ('sqlite_executor', 'maintenance', *CAMPAIGNS):
+        contracts(root, name, CASES.get(name))
     return len(expected)
 
 
 def affected(path):
+    if path == 'test/admission_replay.py':
+        return {'maintenance'}
+    if path in ('test/property_sources.py', 'test/property_delta.py'):
+        return {'sqlite_executor', 'maintenance', *CAMPAIGNS}
+    for name in CAMPAIGNS:
+        if path == f'test/{name}_contract.py':
+            return {name}
     if path == 'test/executor_reference.py':
         return {'sqlite_executor'}
     if path.startswith('test/model_check/'):
@@ -138,6 +151,10 @@ QUESTIONS = {
 
 def model_sources(name):
     sources = [command(name)[0]]
+    if name in ('sqlite_executor', 'maintenance', *CAMPAIGNS):
+        sources.extend(['test/property_sources.py', 'test/property_delta.py'])
+    if name in CAMPAIGNS:
+        sources.append(f'test/{name}_contract.py')
     if name in LINUX:
         sources += [f'test/model_check/{name}/', 'test/model_coverage.py', 'test/model_hunts.py']
         sources += ['test/model_check/sqlite_executor/spec/'+f for f in ('Trace.cfg', 'Search.cfg', 'Trace.tla')]
@@ -173,7 +190,8 @@ def model_sources(name):
     if name in STORAGE:
         sources.append('test/run_cli_recovery.py')
     if name in {'maintenance', 'shared_shard'}:
-        sources.extend(['test/maintenance_load.py', 'test/maintenance_mix.py'] if name == 'maintenance' else ['test/shared_load.py'])
+        sources.extend(['test/maintenance_load.py', 'test/maintenance_mix.py', 'test/admission_replay.py',
+                        'worker_db_test.odin'] if name == 'maintenance' else ['test/shared_load.py'])
     if name in INTERVAL_CASES:
         sources.append('test/interval_replay.py')
     return sources
@@ -208,7 +226,52 @@ def model_review(git, base, tree, paths, review):
     return result
 
 
-def changes(root, base, *, failure=None, folder=None):
+def property_changes(git, before, tree, paths, selected, scratch, required=None):
+    # Use the same disposable trees as the plan, including uncommitted helpers.
+    result = {}
+    for name in ('sqlite_executor', 'maintenance', *CAMPAIGNS):
+        module = 'Maintenance' if name == 'maintenance' else 'MC'
+        prefix = f'test/model_check/{name}/spec/'
+        # Local EXTENDS dependencies can change without a change to the root.
+        touched = any(p == prefix+module+'.cfg' or (p.startswith(prefix) and p.endswith('.tla')) for p in paths)
+        if name not in selected or not (touched or required == name):
+            continue
+        restored = required == name and git('ls-tree', before, '--', prefix) == git('ls-tree', tree, '--', prefix)
+        folders = [scratch/name/side for side in ('old', 'new')]
+        for dest, ref in zip(folders, (before, tree)):
+            dest.mkdir(parents=True)
+            for path in git('ls-tree', '--name-only', ref, '--', prefix).splitlines():
+                if path.endswith(('.cfg', '.tla')):
+                    (dest/Path(path).name).write_text(git('show', f'{ref}:{path}'))
+            if name == 'maintenance' and ref == before and not (dest/'Maintenance.cfg').exists():
+                # Before the checked-in config the runner supplied this list inline.
+                source = (git('show', f'{ref}:test/run_maintenance_model.py') if
+                          git('ls-tree', ref, '--', 'test/run_maintenance_model.py') else '')
+                checks = re.findall(r"CFG\+'INVARIANTS ([\w ]+)\\n', output, 'search'", source)
+                if len(checks) == 1:
+                    (dest/'Maintenance.cfg').write_text('INIT Init\nNEXT Next\nINVARIANTS '+checks[0]+'\n')
+        runs = result[name] = {}
+        for mode, case in enumerate(CASES.get(name, ['search'])):
+            if module == 'MC':
+                for dest in folders:
+                    cfg = dest/'MC.cfg'
+                    if not cfg.exists() or 'CONSTANT Mode = 0' not in cfg.read_text():
+                        runs[case] = dict(status='unsupported', reason='expected executor Mode = 0 template')
+                        break
+                    (dest/'mode.cfg').write_text(cfg.read_text().replace('Mode = 0', f'Mode = {mode}'))
+                if case in runs:
+                    break
+                runs[case] = compare(*folders, module, *(p/'mode.cfg' for p in folders))
+            else:
+                runs[case] = compare(*folders, module)
+            if runs[case]['status'] != 'ok':
+                break
+            if restored:
+                runs[case]['restored'] = True
+    return result
+
+
+def changes(root, base, *, failure=None, folder=None, only=None):
     with tempfile.TemporaryDirectory() as tmp:
         commit, tree, env = snapshot_index(root, Path(tmp), folder)
 
@@ -218,14 +281,17 @@ def changes(root, base, *, failure=None, folder=None):
         base = git('rev-parse', '--verify', '--end-of-options', base+'^{commit}').strip()
         # Reconstruct a dirty failed tree in the disposable index. The patch
         # may include untracked probes that never existed in the base commit.
-        before = base
-        if failure and failure['tree'] != git('rev-parse', base+'^{tree}').strip():
-            patch = folder.parent / failure['run'] / 'source.patch'
-            git('read-tree', base)
+        def restore(source):
+            if source['tree'] == git('rev-parse', source['commit']+'^{tree}').strip():
+                return source['tree']
+            patch = folder.parent / source['run'] / 'source.patch'
+            git('read-tree', source['commit'])
             git('apply', '--cached', '--binary', str(patch))
-            before = git('write-tree').strip()
-            if before != failure['tree']:
+            if git('write-tree').strip() != source['tree']:
                 raise ValueError('archived source differs from failed tree')
+            return source['tree']
+
+        before = restore(failure) if failure else git('rev-parse', base+'^{tree}').strip()
         diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color']
         paths = git(*diff, '--name-only', '-z', before, tree, '--').split('\0')[:-1]
         review = {}
@@ -242,8 +308,28 @@ def changes(root, base, *, failure=None, folder=None):
                 signals.append('shared or unmapped')
             if signals:
                 review[path] = signals
+        # Implementation edits are relative to the failed snapshot. A pending
+        # property review must instead keep its original (possibly dirty) graph.
+        origin = dict(commit=base, tree=before, run=failure['run'] if failure else None)
+        required = None
+        if failure and 'delta_base' in failure:
+            origin = failure['delta_base']
+            restore(origin)
+            required = only[0]
+        deltas = property_changes(git, origin['tree'], tree, paths, only or selected, Path(tmp), required) if folder else {}
+        reviews = {}
+        for name, runs in deltas.items():
+            # Witness order can vary. Bind review to the exact source inputs
+            # and per-mode verdicts, rather than the first BFS path returned.
+            spec = f'test/model_check/{name}/spec/'
+            files = git('ls-tree', tree, '--', spec)
+            verdicts = {case: [d['status'], d.get('added'), d.get('removed'), d.get('not_compared'),
+                               {k: v['relation'] for k, v in d.get('invariants', {}).items()}]
+                        for case, d in runs.items()}
+            signature = json.dumps([name, origin['tree'], files, verdicts], sort_keys=True)
+            reviews[name] = hashlib.sha256(signature.encode()).hexdigest()
         return dict(commit=commit, tree=tree, clean=tree == git('rev-parse', commit+'^{tree}').strip(),
-                    base_tree=git('rev-parse', before+'^{tree}').strip(),
+                    property_deltas=deltas, delta_base=origin, review_keys=reviews, base_tree=before,
                     base=base, paths=paths, affected=sorted(selected), review=review,
                     model_review=model_review(git, before, tree, paths, review))
 
@@ -299,11 +385,22 @@ def save(folder, data):
                      f"Added: {', '.join(scope['added']) or 'none'}. "
                      f"Removed: {', '.join(scope['removed']) or 'none'}.")
     lines += ['', '## Findings and revalidation', '']
+    for name, runs in data['property_deltas'].items():
+        for case, delta in runs.items():
+            changes = [f"{inv}: {r['relation']}" for inv, r in delta.get('invariants', {}).items()
+                       if r['relation'] != 'equivalent']
+            changes.extend('Review: '+item for item in delta.get('not_compared', []))
+            lines.append(f"- {name}/{case}: {delta['status']}. {', '.join(changes)} See property_deltas in summary.json.")
     for key, finding in data['findings'].items():
         lines.append(f"- `{key}` {finding['campaign']}: {finding['status']} ({finding['last_run']})")
     if 'repair' in data:
         lines.append(f"- Rechecking `{data['repair']['id']}`: {data['repair']['reason']}")
     for name, row in data['jobs'].items():
+        if 'diagnosis' in row:
+            lines.append(f"- {name}/{row['diagnosis']['stage']}: {row['diagnosis']['next']}")
+        for pressure, result in row.get('confirmed', {}).items():
+            lines.append(f"- {pressure}: admitted on release {result['first_admission']}; historical mutant missed "
+                         f"{result['missed_releases']} releases across {result['cycles']} cycles per configuration.")
         if 'comparison' in row:
             lines.append(f"- {name}: independent executor model agreed on {len(row['comparison'])} histories.")
         if 'contention' in row:
@@ -421,6 +518,21 @@ def validate(name, child, weekly):
                     raise ValueError(f'missing transaction replay: {batch}')
             exhausted(tx['pairs']['exploration'])
         for key, block in blocks.items():
+            if key in CAMPAIGNS:
+                rules = CAMPAIGNS[key].RULES
+                if block.get('model_mutations', {}).keys() != rules.keys():
+                    raise ValueError(f'incomplete model mutations: {key}')
+                if block.get('contracts') != contracts(ROOT, key, CASES[key]):
+                    raise ValueError(f'incomplete contracts: {key}')
+                for rule, witness in block['model_mutations'].items():
+                    kind = 'action' if rule in ACTION_CHECKS else 'cycle' if rule in TEMPORAL_CHECKS else 'invariant'
+                    if witness.get(kind) != rule or witness.get('witness_steps', 0) < 1:
+                        raise ValueError(f'missing {key} {kind} witness: {rule}')
+            if key == 'sqlite_executor':
+                if set(block['contracts']) != ORDER.keys() or any(
+                        block['model_mutations'][inv]['invariant'] != inv or
+                        block['model_mutations'][inv]['witness_steps'] < 1 for inv in ORDER):
+                    raise ValueError('missing executor invariant witness')
             exhausted(block['hunt']['safety'])
             if HUNTS[key][3]:
                 exhausted(block['hunt']['liveness'])
@@ -432,9 +544,11 @@ def validate(name, child, weekly):
                 raise ValueError(f'missing model mutation: {key}')
             fault = {'sqlite_crash': 'omit_history', 'sqlite_transactions': 'swap_inserts',
                      'sqlite_rollback': 'retain_failed_frame', 'group_commit': 'shift_scope',
-                     'stream_return': 'swap_audiences', 'starvation': 'fresh_first'}.get(key)
+                     'admission': 'wrong_budget_owner', 'stream_return': 'swap_audiences', 'starvation': 'fresh_first'}.get(key)
             if fault and not block.get('odin_mutations', {}).get(fault):
                 raise ValueError(f'missing implementation mutation: {fault}')
+            if key in CAMPAIGNS and block['odin_mutations'][fault] != (['bytes'] if key == 'admission' else CASES[key]):
+                raise ValueError(f'wrong implementation mutation cases: {fault}')
         if name in CONTENTION:
             for mode in CONTENTION[name]:
                 label = 'contended_' + CASES[name][mode]
@@ -468,6 +582,8 @@ def validate(name, child, weekly):
         if name == 'asset_recovery':
             exhausted(block['mixed'])
         if name == 'maintenance':
+            if set(block['contracts']) != PAGES.keys() | {'saturation', 'byte_saturation'}:
+                raise ValueError('missing maintenance contract')
             for stage in ('Pressure', 'Admission', 'Bytes', 'Blend', 'Flow'):
                 exhausted(block['stages'][stage])
             lengths = dict(maintenance1=20, maintenance2=18, maintenance3=19, maintenance4=22, pressure=230,
@@ -541,6 +657,69 @@ def findings(reports):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+ADMISSION = {'slots': 'saturation.log.trace.json', 'bytes': 'byte_saturation.log.trace.json'}
+
+
+def confirm_admission(dest, child, prior):
+    # Compare the archived schedule, not TLC state numbers or source locations,
+    # against the inputs and actual worker observations from the fresh builds.
+    result = {}
+    for pressure, filename in ADMISSION.items():
+        case = child['admission_replay'][pressure]
+        steps = schedule(dest/filename, pressure)
+        if case['cycles'] != CYCLES or json.loads((dest/f'{pressure}.schedule.json').read_text()) != steps:
+            raise ValueError(f'worker schedule differs from TLC: {pressure}')
+        for path in prior:
+            if path.name == filename and schedule(path, pressure) != steps:
+                raise ValueError(f'archived schedule differs: {path}')
+        for variant in ('fixed', 'historical'):
+            build = case[variant]
+            rows = observations(dest/build['log'], steps, pressure, variant == 'fixed')
+            if rows != build['observations']:
+                raise ValueError(f'worker report differs from observations: {pressure}/{variant}')
+        result[pressure] = dict(cycles=CYCLES, first_admission=case['fixed']['observations'][-1]['released'],
+                                missed_releases=case['historical']['observations'][-1]['released'])
+    return result
+
+
+def diagnose(dest, message):
+    # Route evidence, not blame. Expected TLC violations (e.g. NoMatch) in
+    # unrelated logs are positive witnesses, not evidence of a product defect.
+    if 'snapshot differs' in message:
+        return dict(stage='snapshot', next='Freeze the source and rerun before interpreting observations.')
+    if 'property delta' in message:
+        return dict(stage='property', next='Justify each changed verdict against the source or restore the contract.')
+    if 'worker transitions' in message or 'worker replay' in message or 'schedule differs' in message:
+        return dict(stage='reproduction', next='Compare the first divergent worker observation with the schedule. Check gates and masked effects.')
+    if dest.name in ('sqlite_executor', 'sqlite_executor_repeat') and ('disagreement' in message or 'Unexpected TLC result' in message):
+        # TLC can fail before the campaign reaches the independent comparison.
+        inputs = {**{'Search_'+case: case for case in CASES['sqlite_executor']}, **EXECUTOR_CONTROLS}
+        for stem, case in inputs.items():
+            path = dest/(stem+'.ndjson')
+            if not path.exists() or not re.search(r'\b'+stem+r'\b', message) or 'archive_' in message:
+                continue
+            try:
+                logs = [json.loads(line) for line in path.read_text().splitlines()]
+                verdict = accepts(case, logs)
+            except (OSError, ValueError, TypeError, AttributeError):
+                return dict(stage='instrumentation', next='Check the raw trace format and owner logs.', trace=path.name)
+            expected = stem not in EXECUTOR_CONTROLS
+            return dict(stage='conformance', trace=path.name, reference=verdict, expected=expected,
+                        next=('Inspect the TLC matcher and run the archived history again.' if verdict == expected else
+                              'Check the raw fields against the source and the independent model before changing TLC.'))
+    if 'disagreement' in message or 'Unexpected TLC result' in message or 'probe needs review' in message:
+        return dict(stage='conformance', next='Compare the probe and model at the rejected event, then recheck archived and fresh traces.')
+    if 'Incomplete BFS:' in message:
+        log = Path(message.split('Incomplete BFS: ')[-1])
+        if log.parent == dest and log.is_file():
+            match = re.search(r'(?:Invariant|Action property|Temporal property) (\w+) (?:is|was) violated', log.read_text())
+            witness = dest/(log.name+'.trace.json')
+            if match and witness.is_file():
+                return dict(stage='counterexample', property=match[1], witness=witness.name,
+                            next='Check the source guarantee and reproduce this order in code before attributing a defect.')
+    return dict(stage='unclassified', next='Inspect the failing job log and its controls before choosing a resolution.')
+
+
 def record(folder, data, key):
     # A failure is an observation, not a confirmed production bug. A routine
     # pass can never silently resolve a different failure in the same job.
@@ -548,13 +727,18 @@ def record(folder, data, key):
     ledger = data['findings']
     event = dict(run=folder.name, job=key, commit=data['commit'], tree=data['tree'])
     repair = data.get('repair')
+    review_key = data['review_keys'].get(row['name'])
     if row['status'] == 'failed':
         message = row['error'].replace(str(folder), '<run>')
         identity = f"{row['name']}:{row['exit']}:{message}"
+        if review_key:
+            identity += ':'+review_key
+            event.update(delta_base=data['delta_base'], review_key=review_key)
         fid = hashlib.sha256(identity.encode()).hexdigest()[:16]
         row['finding'] = fid
         entry = ledger.setdefault(fid, dict(campaign=row['name'], history=[]))
         entry.update(status='open', last_run=folder.name)
+        row['diagnosis'] = diagnose(folder/key, row['error'])
         traces = {}
         stems = ['Search_'+case for case in CASES.get(row['name'], [])]
         if row['name'] == 'sqlite_executor':
@@ -563,14 +747,27 @@ def record(folder, data, key):
             path = folder / key / (stem+'.ndjson')
             if path.exists():
                 traces[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
-        entry['history'].append(dict(event, status='open', error=row['error'], traces=traces))
+        cycles = {}
+        if row['name'] == 'maintenance':
+            for pressure, filename in ADMISSION.items():
+                path = folder/key/filename
+                if path.exists():
+                    cycles[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    try:
+                        schedule(path, pressure)
+                    except (ValueError, KeyError, TypeError, IndexError):
+                        event.setdefault('invalid_cycles', []).append(filename)
+        entry['history'].append(dict(event, status='open', error=row['error'], traces=traces,
+                                     cycles=cycles, diagnosis=row['diagnosis']))
     if repair and row.get('finding') == repair['id']:
         entry['history'][-1]['repair'] = repair
     elif repair:
         entry = ledger[repair['id']]
         status = repair['resolution'] if data['status'] == 'passed' else 'open'
+        if status == 'property-revised' and row.get('approved_review'):
+            event['approved_review'] = row['approved_review']
         entry.update(status=status, last_run=folder.name)
-        entry['history'].append(dict(event, status=status, repair=repair))
+        entry['history'].append(dict(event, status=status, repair=repair, follow_up=row.get('finding')))
     tmp = folder.parent / 'findings.tmp'
     tmp.write_text(json.dumps(ledger, indent=2)+'\n')
     tmp.replace(folder.parent / 'findings.json')
@@ -593,9 +790,15 @@ def run(root, reports, profile, base, only, repair=None):
     folder.mkdir(mode=0o700)
     print(folder, flush=True)
     base, previous = history(root, reports, profile, base)
-    data = changes(root, base or 'HEAD', failure=failure if repair else None, folder=folder)
+    data = changes(root, base or 'HEAD', failure=failure if repair else None, folder=folder, only=only)
     data['findings'] = ledger
+    approvals = {event['approved_review'] for finding in ledger.values() for event in finding['history']
+                 if event.get('status') == 'property-revised' and 'approved_review' in event}
     if repair:
+        if 'delta_base' in failure and not data['property_deltas'].get(name):
+            raise ValueError('missing original property comparison')
+        if failure['error'].startswith('property delta requires review') and repair['resolution'] != 'property-revised':
+            raise ValueError('property delta requires a property-revised explanation')
         data['repair'] = dict(repair)
         if repair['resolution'] == 'fixed':
             sources = [p for p in data['paths'] if not p.startswith(('test/', 'benchmark/', 'vendor/'))
@@ -604,11 +807,17 @@ def run(root, reports, profile, base, only, repair=None):
             if not sources:
                 raise ValueError('fix requires changed implementation inputs')
             data['repair']['inputs'] = sources
-        if repair['resolution'] == 'model-repaired':
+        if repair['resolution'] in ('model-repaired', 'instrumentation-repaired', 'property-revised'):
             inputs = model_sources(name)
             changed = [p for p in data['paths'] if any(p == src or (src.endswith('/') and p.startswith(src)) for src in inputs)
                        and p.endswith(('.tla', '.tla.in', '.cfg', '.odin', '.odin.in', '.py', '.go', '.go.in', '.mjs', '.c'))]
-            if not changed:
+            if repair['resolution'] == 'instrumentation-repaired':
+                changed = [p for p in changed if not p.endswith(('.tla', '.cfg', '.tla.in'))]
+            if repair['resolution'] == 'property-revised':
+                changed = [p for p in changed if p.endswith(('.tla', '.cfg', '.tla.in'))]
+                if 'delta_base' in failure:
+                    data['repair']['review_key'] = failure['review_key']
+            if not changed and 'review_key' not in data['repair']:
                 raise ValueError('model repair requires changed model inputs')
             data['repair']['inputs'] = sorted(changed)
     selected = only or plan(profile, data['affected'])
@@ -629,7 +838,7 @@ def run(root, reports, profile, base, only, repair=None):
             continue
         args = command(row['name'], profile == 'weekly')
         archived = {}
-        if repair and repair['resolution'] == 'model-repaired' and key == entry['campaign']:
+        if repair and repair['resolution'] in ('model-repaired', 'property-revised') and key == entry['campaign']:
             for event in entry['history']:
                 if not event.get('traces'):
                     continue
@@ -668,6 +877,32 @@ def run(root, reports, profile, base, only, repair=None):
             if result.returncode or child.get('status') != 'passed':
                 raise ValueError(child.get('error') or 'incomplete campaign')
             validate(name, child, profile == 'weekly')
+            if name == 'maintenance':
+                prior = {}
+                if repair:
+                    for event in entry['history']:
+                        for filename, digest in event.get('cycles', {}).items():
+                            path = reports/event['run']/event['job']/filename
+                            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                                raise ValueError(f'archived cycle changed: {path}')
+                            if filename in event.get('invalid_cycles', []):
+                                if repair['resolution'] != 'instrumentation-repaired':
+                                    raise ValueError('invalid archived cycle needs an instrumentation repair')
+                                row.setdefault('invalid_cycles', []).append(str(path))
+                                continue
+                            prior[path] = digest
+                row['confirmed'] = confirm_admission(dest, child, prior)
+                row['rechecked_cycles'] = [str(p) for p in prior]
+            for case, delta in data['property_deltas'].get(name, {}).items():
+                if delta['status'] != 'ok':
+                    raise ValueError(f'incomplete property delta: {case}: {delta["reason"]}')
+                revised = (delta.get('review_required') and not delta.get('restored')) or delta['removed'] or any(
+                    r['relation'] != 'equivalent' for r in delta['invariants'].values())
+                if revised:
+                    signature = data['review_keys'][name]
+                    if signature not in approvals and signature != data.get('repair', {}).get('review_key'):
+                        raise ValueError(f'property delta requires review: {case}')
+                    row['approved_review'] = signature
             if archived:
                 if child.get('rechecked') != archived:
                     raise ValueError('missing archived replay')
@@ -701,7 +936,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['check', 'changed', 'nightly', 'weekly', 'findings', 'repair'])
     parser.add_argument('--finding')
-    parser.add_argument('--resolution', choices=['model-repaired', 'fixed', 'false-positive'])
+    parser.add_argument('--resolution', choices=['model-repaired', 'instrumentation-repaired', 'property-revised', 'fixed', 'false-positive'])
     parser.add_argument('--reason')
     parser.add_argument('--base', help='Git commit to compare with the current worktree')
     parser.add_argument('--plan', action='store_true', help='show selection without running tests')

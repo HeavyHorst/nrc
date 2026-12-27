@@ -15,7 +15,8 @@ import crash_probes
 from executor_probes import instrument_executor
 from group_probes import instrument_groups
 from model_coverage import audit, sensitivity, write_results
-from model_hunts import HUNTS, bfs, controls, hunt
+from model_hunts import CAMPAIGNS, HUNTS, bfs, controls, hunt
+from property_sources import contracts
 from run_mutation_audit import mutate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -734,6 +735,11 @@ def implementation_control(work, spec, output, runner, command, env):
         path = work / 'workspace_db/commands.odin'
         old, new = 'frame^ = {audience, scope,', 'frame^ = {audience, scope + 1,'
         fault = 'shift_scope'
+    elif model == 'admission':
+        path = work / 'workspace_db/executor_linux.odin'
+        old = 'remaining = repeat_remaining\n\t\t\t\tif rejection != nil do rejection^ = .Connection_Limit'
+        new = old.replace('.Connection_Limit', '.Worker_Limit')
+        fault = 'wrong_budget_owner'
     elif model == 'stream_return':
         path = work / 'sqlite_task_commands.odin'
         old, new = 'if frame.audience == .Requester {', 'if frame.audience != .Requester {'
@@ -748,6 +754,16 @@ def implementation_control(work, spec, output, runner, command, env):
     folder.mkdir()
     path.write_text(mutate(path.read_text(), dict(name=fault, old=old, new=new)))
     subprocess.run(command, cwd=work, env=dict(env, NRC_EXECUTOR_TRACES=str(folder)), timeout=300, check=True)
+    if model == 'admission':
+        mode = CASES[model].index('bytes')
+        logs, _ = merge(folder, mode, model)
+        refused, = [e for e in logs[2] if e['op'] == 'attempt' and e['job'] == 2]
+        if refused['accepted'] or refused['status'] != 3:
+            raise RuntimeError('Missing repeat-writer byte refusal attributed to the worker')
+        check(runner, spec, folder, mode, logs, negative=fault)
+        refused['status'] = 2
+        check(runner, spec, folder, mode, logs)
+        return {fault: ['bytes']}
     if model == 'sqlite_transactions':
         for mode, name in enumerate(TRANSACTIONS):
             original = CASES['sqlite_executor'].index(name)
@@ -989,6 +1005,8 @@ def main():
     with campaign_report(ROOT, args.model.replace('_', '-'), args) as (work, output, report):
         model = work / 'test/model_check' / args.model
         spec = model / 'spec'
+        if args.model == 'sqlite_executor' or args.model in CAMPAIGNS:
+            report['contracts'] = contracts(work, args.model, cases)
         write_results(spec, output, report)
         instrument(work, model)
         traces = output / 'traces'

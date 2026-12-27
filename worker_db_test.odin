@@ -603,6 +603,21 @@ worker_db_test_task_handler :: proc(t: ^testing.T, c: ^NRC_Connection) {
 
 @(test)
 test_worker_db_monitor_byte_retry :: proc(t: ^testing.T) {
+	// The regular regression stops at the first release. The model campaign
+	// supplies a closed Admission cycle, including the client refill.
+	Step :: struct {action: string, used: int}
+	trace :: #config(NRC_ADMISSION_TRACE, "")
+	steps := []Step{{"Init", 2}, {"Tick", 2}, {"Drain", 1}}
+	arena: virtual.Arena
+	assert(virtual.arena_init_growing(&arena) == nil)
+	defer virtual.arena_destroy(&arena)
+	when trace != "" {
+		data, read_err := os.read_entire_file(trace, context.allocator)
+		if !testing.expect(t, read_err == nil) do return
+		defer delete(data)
+		steps = nil
+		if !testing.expect(t, json.unmarshal(data, &steps, allocator = virtual.arena_allocator(&arena)) == nil && len(steps) > 0) do return
+	}
 	old_td := new(Server_Thread); old_td^ = td
 	td = {}; defer {td = old_td^; free(old_td)}
 	td.backing_allocator = context.allocator
@@ -618,10 +633,13 @@ test_worker_db_monitor_byte_retry :: proc(t: ^testing.T) {
 	paths := [1]cstring{strings.clone_to_cstring(name)}; defer delete(paths[0])
 	base := size_of(db.Completion) + size_of(db.Order_Stream)
 	// Each write carries one byte each for workspace, title and creator.
-	writer_budget := 2 * (base + 3)
+	slots := steps[0].used == 48
+	capacity := slots ? 48 : 8
+	writer_budget := (slots ? 96 : 2) * (base + 3)
 	for reserve in ([2]int{0, mem.Megabyte}) {
+		if slots && reserve != 0 do continue
 		e, start_err := db.start_executor(
-			paths[:], 1, 8, writer_budget + reserve, base, context.allocator,
+			paths[:], 1, capacity, writer_budget + reserve, base, context.allocator,
 			create_databases = true, command_handler = sqlite_execute_command, read_reserved_bytes = reserve,
 		)
 		if !testing.expect_value(t, start_err, .None) do return
@@ -635,39 +653,66 @@ test_worker_db_monitor_byte_retry :: proc(t: ^testing.T) {
 			worker_db_detach()
 		}
 		worker_db_test_count = 0
-		for id in u64(1) ..= 2 {
-			write := db.Request {
-				operation = .Create_Task, request_id = id, ordering_key = id, workspace = "w",
-				task = {conv_id = pr.WORKSPACE_DATA_ID, title = []byte{'x'}, created_by = []byte{'a'}},
-			}
-			if !testing.expect(t, db.submit(port, write)) do return
-			td.database.pending[id] = {callback = worker_db_test_callback}
-			td.database.next_request = id
-		}
-		testing.expect_value(t, port.writer_charged_bytes, writer_budget)
-		worker_db_monitor_maintenance()
-		testing.expect(t, td.database.monitor_retry && !td.database.monitor_pending && port.in_flight == 2)
-		// Stop immediately after the first final release. No second tick or
-		// second writer release can mask a missed admission here.
 		start := clock.now_monotonic()
-		for {
-			if first, ok := db.receive(port); ok {
-				testing.expect(t, first.request.request_id == 1 && first.result.status == sql.OK)
-				worker_db_release(first, td.database.pending[1])
-				break
+		released := 0
+		for step in steps {
+			switch step.action {
+			case "Init", "Refill":
+				for port.in_flight < step.used {
+					id := td.database.next_request + 1
+					write := db.Request {
+						operation = .Create_Task, request_id = id, ordering_key = id, workspace = "w",
+						task = {conv_id = pr.WORKSPACE_DATA_ID, title = []byte{'x'}, created_by = []byte{'a'}},
+					}
+					if !testing.expect(t, db.submit(port, write)) do return
+					td.database.pending[id] = {callback = worker_db_test_callback}
+					td.database.next_request = id
+				}
+			case "Tick":
+				worker_db_monitor_maintenance()
+			case "Drain":
+				for port.in_flight > step.used {
+					if time.diff(start, clock.now_monotonic()) > 10 * time.Second do testing.fail_now(t, "Writer timed out")
+					job, ok := db.receive(port)
+					if !ok {time.sleep(time.Millisecond); continue}
+					released += 1
+					testing.expect(t, job.request.request_id == u64(released) && job.request.operation == .Create_Task && job.result.status == sql.OK && !job.result.command.more)
+					worker_db_release(job, td.database.pending[job.request.request_id])
+					if td.database.monitor_pending do break
+				}
+			case "Retry":
+				// The retry Tick is synchronous inside worker_db_release. Observe
+				// its rejection counter below; never inject another timer here.
+			case:
+				testing.fail_now(t, "Unknown admission step")
 			}
-			if time.diff(start, clock.now_monotonic()) > 5 * time.Second do testing.fail_now(t, "First writer timed out")
-			time.sleep(time.Millisecond)
+			admitted := td.database.monitor_pending
+			writers := port.in_flight - int(admitted)
+			testing.expect(t, port.in_flight == port.writer_in_flight && port.in_flight == len(td.database.pending))
+			testing.expect_value(t, port.writer_charged_bytes, writers * (base + 3) + int(admitted) * base)
+			testing.expect_value(t, port.charged_bytes, port.writer_charged_bytes)
+			when trace != "" {
+				fmt.printfln("ADMISSION %d %s %d %d %d %d %d", reserve, step.action, port.in_flight, released,
+					db.metrics_snapshot(port).counters[.Rejected_Worker], int(td.database.monitor_retry), int(admitted))
+			}
+			if admitted do break
+			testing.expect_value(t, writers, step.used)
+			testing.expect(t, step.action == "Init" || td.database.monitor_retry)
 		}
-		if !testing.expect(t, td.database.monitor_pending && !td.database.monitor_retry, "maintenance missed first byte release") do return
-		testing.expect_value(t, port.writer_charged_bytes, writer_budget - 3)
-		testing.expect_value(t, port.in_flight, 2)
+		admitted := td.database.monitor_pending
+		when trace == "" {
+			testing.expect(t, admitted && !td.database.monitor_retry && released == 1 && port.in_flight == 2, "maintenance missed first byte release")
+		}
+		remaining := port.in_flight - int(admitted)
+		if !admitted do worker_db_begin_shutdown() // Do not create extra retry opportunities during cleanup.
 		for len(td.database.pending) > 0 {
 			_ = worker_db_drain()
-			if time.diff(start, clock.now_monotonic()) > 5 * time.Second do testing.fail_now(t, "Maintenance timed out")
+			if time.diff(start, clock.now_monotonic()) > 10 * time.Second do testing.fail_now(t, "Maintenance timed out")
 		}
-		testing.expect(t, worker_db_test_count == 1 && worker_db_test_results[0].status == sql.OK)
-		testing.expect(t, td.database.monitor_due[0] != {} && !td.database.monitor_pending)
+		testing.expect_value(t, worker_db_test_count, remaining)
+		for result in worker_db_test_results[:worker_db_test_count] do testing.expect(t, result.status == sql.OK)
+		testing.expect(t, (td.database.monitor_due[0] != {}) == admitted && !td.database.monitor_pending)
+		testing.expect_value(t, db.metrics_snapshot(port).counters[.Errors], u64(0))
 		testing.expect(t, port.charged_bytes == 0 && port.writer_charged_bytes == 0)
 	}
 }

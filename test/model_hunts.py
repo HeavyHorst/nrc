@@ -5,7 +5,16 @@ import re
 import subprocess
 import sys
 
+import admission_contract
+import group_commit_contract
+import stream_return_contract
 from run_mutation_audit import mutate
+
+
+CAMPAIGNS = {'admission': admission_contract, 'group_commit': group_commit_contract,
+             'stream_return': stream_return_contract}
+ACTION_CHECKS = {'Restored', 'Admission', 'Delivery'}
+TEMPORAL_CHECKS = {'SocketProgress', 'DatabaseProgress', 'Progress', 'Drain', 'Returns'}
 
 
 # Mode, trigger, obligation at the trigger, and optional response under MC's fairness.
@@ -49,19 +58,32 @@ def bfs(runner, module, cfg, output, name, violation=None):
                                  '--config', str(config), '--heap', '256m', '--log', str(log)],
                                 cwd=module.parent, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
     text = log.read_text()
-    if violation == 'Restored' and 'PROPERTY Restored' in cfg.splitlines():
-        if result.returncode != 13 or 'Action property Restored is violated' not in text:
-            raise RuntimeError(f'Expected lost retry: {log}')
-        return dict(action=violation)
-    if violation in ('SocketProgress', 'DatabaseProgress', 'Progress', 'Drain'):
+    if violation in ACTION_CHECKS and f'PROPERTY {violation}' in cfg.splitlines():
+        if result.returncode != 13 or f'Action property {violation} is violated' not in text:
+            raise RuntimeError(f'Expected action violating {violation}: {log}')
+        witness = dict(action=violation)
+    elif violation in TEMPORAL_CHECKS:
         if result.returncode != 13 or f'Temporal property {violation} was violated' not in text:
             raise RuntimeError(f'Expected cycle violating {violation}: {log}')
-        return dict(cycle=violation)
-    if violation:
+        witness = dict(cycle=violation)
+    elif violation:
         if result.returncode != 12 or f'Invariant {violation} is violated' not in text:
             raise RuntimeError(f'Expected witness for {violation}: {log}')
-        states = json.loads(Path(str(log) + '.trace.json').read_text())['counterexample']['state']
-        return dict(witness_steps=len(states)-1, invariant=violation)
+        witness = dict(invariant=violation)
+    if violation:
+        if module.parent.parent.name in CAMPAIGNS and name.startswith('mutant_'):
+            trace = json.loads(Path(str(log) + '.trace.json').read_text())['counterexample']
+            states, actions = trace['state'], trace['action']
+            steps = len(states)-1
+            if (steps < 1 or len(actions) != steps + int('cycle' in witness)
+                    or any(edge[0] != states[i] or edge[2] != states[i+1] for i, edge in enumerate(actions[:steps]))
+                    or ('cycle' in witness and (actions[-1][0] != states[-1] or actions[-1][2] not in states))):
+                raise RuntimeError(f'Broken counterexample for {violation}: {log}')
+            witness['witness_steps'] = steps
+        elif 'invariant' in witness:
+            states = json.loads(Path(str(log) + '.trace.json').read_text())['counterexample']['state']
+            witness['witness_steps'] = len(states)-1
+        return witness
     stats = re.search(r'([\d,]+) distinct states found, 0 states left on queue', text)
     depth = re.search(r'depth of the complete state graph search is (\d+)', text)
     if result.returncode or not stats or not depth or 'Model checking completed. No error has been found.' not in text:
@@ -90,16 +112,21 @@ def hunt(runner, spec, output, cases):
 
 # Each control changes one transition, never the invariant that should catch it.
 # The original bounded configuration must have finished before this runs.
+EXECUTOR_FAULTS = [
+    (0, 'base', 'seq[j] = finished[Key(j)]+1', 'TRUE', 'ExecutionFIFO'),
+    (0, 'base', 'seq[j] = received[Key(j)]+1', 'TRUE', 'ResponseFIFO'),
+    (0, 'base', r'Lane(j) # 1 \/ (\A k \in 1..(i-1) : Lane(pending[k]) # 1)', 'TRUE', 'WriterOrder'),
+    (2, 'base', r'~(Lane(j) = 1 /\ Lane(1) = 1 /\ Streaming)', 'TRUE', 'WriterHold'),
+    (1, 'base', 'IF More(j) THEN credits ELSE credits-1', 'credits-1', 'CreditBalance'),
+    (3, 'base', "failed' = (Mode = 3)", "failed' = FALSE", 'Terminal'),
+    (0, 'base', r'active[Lane(j)] = 0 /\ Ready(j)', r'FALSE /\ Ready(j)', 'CanRetry'),
+]
 FAULTS = {
     'sqlite_crash': (3, 'base', '!.history = s.pending', '!.history = @', 'Atomic'),
     'sqlite_rollback': (0, 'base', '!.frames = @ \\ s.failed', '!.frames = @', 'NoFailedAck'),
     'sqlite_transactions': (0, 'base', "![j] = committed'", '![j] = committed', 'Prefix'),
-    'sqlite_executor': (0, 'base', 'seq[j] = finished[Key(j)]+1', 'TRUE', 'ExecutionFIFO'),
-    'group_commit': (1, 'base', '!.frames = IF s.rc # OK THEN @ \\ {j} ELSE @', '!.frames = @', 'AtomicResults'),
     'concurrent_groups': (2, 'base', '!.credits = IF More(j) THEN @ ELSE @-1', '!.credits = @-1', 'Credits'),
-    'admission': (0, 'base', '!.bytes = @-Charge(j)', '!.bytes = @', 'Balance'),
     'fairness': (0, 'base', '!.cursor[Lane(i)] = other', '!.cursor[Lane(i)] = i', 'Bound'),
-    'stream_return': (0, 'base', '!.pops = @+1', '!.pops = @+2', 'Ownership'),
     'wakeup': (0, 'base', '!.pending = FALSE', '!.pending = @', 'NoLostWake'),
     'rearm': (0, 'base', '!.q = @ \\ {j}', '!.q = @', 'Ownership'),
     'budget': (0, 'base', '!.credits = @-1', '!.credits = @', 'Accounting'),
@@ -112,6 +139,10 @@ FAULTS = {
 def controls(runner, spec, output):
     results = {}
     faults = [FAULTS[spec.parent.name]] if spec.parent.name in FAULTS else []
+    if spec.parent.name in CAMPAIGNS:
+        faults.extend(CAMPAIGNS[spec.parent.name].FAULTS)
+    if spec.parent.name == 'sqlite_executor':
+        faults.extend(EXECUTOR_FAULTS)
     if spec.parent.name == 'sqlite_crash':
         faults.append((3, 'base', 's.receipt = 0', 'TRUE', 'AtMostOnce'))
     if spec.parent.name == 'fairness':
@@ -131,7 +162,7 @@ def controls(runner, spec, output):
         cfg = (spec/'MC.cfg').read_text().split('INVARIANT')[0].replace('Mode = 0', f'Mode = {mode}')
         source.write_text(mutate(original, dict(name=violation, old=old, new=new)))
         try:
-            kind = 'PROPERTY ' if violation in ('Progress', 'Drain', 'Restored') else 'INVARIANT '
+            kind = 'PROPERTY ' if violation in ACTION_CHECKS | TEMPORAL_CHECKS else 'INVARIANT '
             results[violation] = bfs(runner, spec/'MC.tla', cfg+kind+violation+'\n',
                                      output, 'mutant_'+violation, violation)
         finally:
