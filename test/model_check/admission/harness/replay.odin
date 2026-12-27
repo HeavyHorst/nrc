@@ -27,11 +27,12 @@ test_admission_replay :: proc(t: ^testing.T) {
 	plan: struct {
 		mode, slots, budget, reserved_bytes: int,
 		attempts:                            []Attempt,
+		releases:                            []int,
 	}
 	arena: virtual.Arena
 	assert(virtual.arena_init_growing(&arena) == nil)
 	defer virtual.arena_destroy(&arena)
-	data, err := os.read_entire_file(#config(NRC_REPLAY_PLAN, ""), context.allocator)
+	data, err := os.read_entire_file(#config(NRC_REPLAY_PLAN, "inputs.json"), context.allocator)
 	if !testing.expect(t, err == nil) do return
 	defer delete(data)
 	if !testing.expect(t, json.unmarshal(data, &plan, allocator = virtual.arena_allocator(&arena)) == nil) do return
@@ -60,16 +61,25 @@ test_admission_replay :: proc(t: ^testing.T) {
 		1024 * 1024 - size_of(Completion) - size_of(Order_Stream) - 1,
 		context.allocator,
 		command_handler = replay_command,
+		read_reserved_requests = plan.mode == 5 ? 1 : 0,
 		read_reserved_bytes = plan.reserved_bytes,
 	)
 	if !testing.expect_value(t, start_err, .None) do return
 	defer destroy_executor(e)
 	p := &e.ports[0]
-	for step in plan.attempts do admission_attempt(p, scenario, step.job)
+	burst := plan.mode == 5 ? 6 : len(plan.attempts)
+	for step in plan.attempts[:burst] do admission_attempt(p, scenario, step.job)
 	sync.one_shot_event_signal(&replay_gate)
-	finish_submissions(p)
 	held: Admission_Held
-	for _ in 0 ..< p.in_flight do admission_receive(p, &held)
+	if plan.mode == 5 {
+		for _ in 0 ..< p.in_flight do admission_receive(p, &held)
+		for id in plan.releases do admission_release(p, &held, id)
+		admission_attempt(p, scenario, 7)
+	}
+	finish_submissions(p)
+	remaining := p.in_flight
+	for job in held do if job != nil do remaining -= 1
+	for _ in 0 ..< remaining do admission_receive(p, &held)
 	for job, id in held do if job != nil do admission_release(p, &held, id)
 	join_executor(e)
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)

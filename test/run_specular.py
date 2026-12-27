@@ -14,7 +14,14 @@ import tempfile
 import cyclic_simulation
 import deep_simulation
 import group_replay
+import incremental_model
 import io_intervals
+import real_coverage
+import run_cascade_model
+import run_graph_model
+import run_monitor_model
+import run_retained_model
+import run_system_model
 import stream_intervals
 import executor_replay
 import progress_checks
@@ -40,6 +47,8 @@ APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'sh
 ALL = SIM | LINUX | APP
 
 EXTRA_INPUTS = {
+    'test/incremental_model.py': {'maintenance'},
+    'test/run_graph_model.py': {'graph', 'cascade'},
     'test/io_intervals.py': io_intervals.MODELS,
     'test/stream_intervals.py': {'sqlite_streams'},
     'test/model_check/duplex/harness/peer.odin': io_intervals.MODELS,
@@ -50,10 +59,20 @@ EXTRA_INPUTS = {
     'test/progress_checks.py': {'admission', 'group_commit'},
 }
 
+APPLICATION_CHECKS = {
+    'system': run_system_model, 'graph': run_graph_model, 'cascade': run_cascade_model,
+    'monitoring': run_monitor_model, 'retained': run_retained_model,
+}
+
 # Application timeboxes supplement the scenario replays, not every internal step.
 INTERVAL_CASES = {
     **{name: (dict.fromkeys(CASES[name], 2), io_intervals.CONTROLS) for name in io_intervals.MODELS},
     'sqlite_streams': ({'sqlite_streams': 17}, stream_intervals.CONTROLS),
+    'system': ({f'system{i}': 8 for i in range(1, 5)}, {'timing', 'result', 'prefix'}),
+    'monitoring': ({'incident3': 5, 'incident4': 5}, {'response', 'final', 'timing'}),
+    'retained': ({'retained5': 3, 'expiry': 3, 'retained6': 6, 'retained8': 6}, {'response', 'final', 'timing'}),
+    'graph': ({'graphRace': 4}, {'reply', 'state', 'time'}),
+    'cascade': ({'cascadeRace': 5}, {'reply', 'state', 'time'}),
     'maintenance': ({'mixed': 6}, {'late', 'partial', 'cursor'}),
     'shared_shard': ({'shared1': 15, 'shared2': 15}, {'timing', 'retry', 'receipt'}),
     'optimistic': ({'optimisticRace': 8}, {'guard', 'receipt', 'state', 'time'}),
@@ -79,7 +98,7 @@ MODULES = {
     'multi_client': 'Boundary Cascade Clients Envelope Graph Guarded Mutations Optimistic Repeat Unversioned',
     'monitoring': 'Monitor MonitorCommit MonitorLease MonitorOverflow MonitorRace', 'retained': 'Retained',
     'system': 'System', 'shared_shard': 'Shared Load',
-    'maintenance': 'Maintenance Pressure Admission Blend Flow',
+    'maintenance': 'Maintenance Pressure Admission Blend Flow Update',
     **{name: 'MC Match base' for name in LINUX},
     'admission': 'MC Match base ProgressMC', 'group_commit': 'MC Match base ProgressMC',
     'fairness': 'MC Match base Deep',
@@ -114,9 +133,13 @@ def inventory(root):
         raise ValueError('Review Specular inventory: ' + ', '.join(str(p.relative_to(root)) for p in sorted(mismatch)))
     if PRIMARY.keys() != ALL - {'sqlite_executor', 'maintenance', *CAMPAIGNS}:
         raise ValueError('Review campaign source contracts')
+    if real_coverage.APPLICATION.keys() != APP:
+        raise ValueError('Review application action coverage')
     for name in ALL:
         rules = contracts(root, name, CASES.get(name))
         if name in APP:
+            if not dict(real_coverage.model_actions(name)):
+                raise ValueError(f'{name}: missing application actions')
             configs = app_configs(name, lambda path: (root/path).read_text())
             if name != 'maintenance' and not rules.keys() <= set(configs[PRIMARY[name][0]].split()):
                 raise ValueError(f'{name}: guarantee missing from search')
@@ -128,7 +151,7 @@ def affected(path):
         return EXTRA_INPUTS[path]
     if path == 'test/admission_replay.py':
         return {'maintenance'}
-    if path in ('test/property_sources.py', 'test/property_delta.py'):
+    if path in ('test/property_sources.py', 'test/property_delta.py', 'test/real_coverage.py'):
         return ALL
     for name in CAMPAIGNS:
         if path == f'test/{name}_contract.py':
@@ -184,8 +207,8 @@ QUESTIONS = {
 
 def model_sources(name):
     sources = [command(name)[0]]
-    sources.extend(path for path, campaigns in EXTRA_INPUTS.items() if name in campaigns)
-    sources.extend(['test/property_sources.py', 'test/property_delta.py'])
+    sources.extend(path for path, campaigns in EXTRA_INPUTS.items() if name in campaigns and path not in sources)
+    sources.extend(['test/property_sources.py', 'test/property_delta.py', 'test/real_coverage.py'])
     if name in CAMPAIGNS:
         sources.append(f'test/{name}_contract.py')
     if name in LINUX:
@@ -517,6 +540,7 @@ def changes(root, base, *, failure=None, folder=None, only=None):
             signature = json.dumps([name, origin['tree'], files, verdicts], sort_keys=True)
             reviews[name] = hashlib.sha256(signature.encode()).hexdigest()
         return dict(commit=commit, tree=tree, clean=tree == git('rev-parse', commit+'^{tree}').strip(),
+                    pressure_inputs=[incremental_model.inputs(git, ref) for ref in (before, tree)],
                     property_deltas=deltas, delta_base=origin, review_keys=reviews, base_tree=before,
                     base=base, paths=paths, affected=sorted(selected), review=review,
                     model_review=model_review(git, before, tree, paths, review))
@@ -562,6 +586,12 @@ def save(folder, data):
         for case, counts in row.get('intervals', {}).items():
             lines.append(f"- {key}/{case}: {counts['calls']} calls, {counts['overlaps']}/{counts['pairs']} pairs overlapped, "
                          f"{counts['controls']} altered histories rejected.")
+    lines += ['', '## Real action coverage', '',
+              'Only passed jobs count. Target: 90% per model. A missing measurement is not a pass.', '']
+    for key, row in data['jobs'].items():
+        if row['status'] == 'passed' and 'real_coverage' in row:
+            audit = row['real_coverage']
+            lines.append(f"- {key}: {audit['headline']}. See [action evidence and gaps]({key}/real-coverage.json).")
     lines += ['', '## Executor checks', '']
     for key, row in data['jobs'].items():
         if row['status'] != 'passed':
@@ -576,6 +606,14 @@ def save(folder, data):
         if 'executor_replay' in row:
             for rule, step in row['executor_replay'].items():
                 lines.append(f'- {key}/{rule}: only the mutated executor reproduced the violation at attempt {step}.')
+            orders = row['release_orders']
+            lines.append(f"- {key}: replayed {orders['orders']} release orders, {orders['divergences']} mutant differences, "
+                         f"{len(orders['regressions'])} minimal reproductions.")
+        if 'incremental' in row:
+            change = row['incremental']
+            lines.append(f"- {key}/Pressure: {change['disposition']}. {change['reason']}.")
+            if 'checks' in change:
+                lines.append('  Full, focused and open views passed. The late retry violated FirstRelease.')
         if 'worker_plan' in row:
             lines.append(f"- {key}: worker actions per TLC plan: {row['worker_plan']}. Each altered result was rejected.")
         if 'samples' in row:
@@ -1134,6 +1172,8 @@ def run(root, reports, profile, base, only, repair=None):
                 io_intervals.recheck(dest, name, CASES[name], child['intervals'])
             if name == 'sqlite_streams':
                 stream_intervals.recheck(dest, child['intervals'][name])
+            if name in APPLICATION_CHECKS:
+                APPLICATION_CHECKS[name].recheck(dest, child['intervals'])
             if name in {*CAMPAIGNS, *CONTENTION}:
                 check_actions(name, child)
             if name in CONTENTION:
@@ -1151,6 +1191,8 @@ def run(root, reports, profile, base, only, repair=None):
                 row.update(progress=len(child['progress']['fair']), stalled=child['progress']['starvation']['stalled'])
             if name == 'admission':
                 confirm_executor(dest, child['executor_replay'])
+                executor_replay.validate_orders(dest/'release_orders', child['release_orders'])
+                row['release_orders'] = {k: child['release_orders'][k] for k in ('orders', 'divergences', 'regressions')}
                 row['executor_replay'] = {rule: case['divergence'] for rule, case in child['executor_replay'].items()}
             if name == 'fairness':
                 deep = child['deep_simulation']
@@ -1174,6 +1216,9 @@ def run(root, reports, profile, base, only, repair=None):
                                 continue
                             prior[path] = digest
                 row['confirmed'] = confirm_admission(dest, child, prior)
+                row['incremental'] = incremental_model.run(root, dest, data)
+                if row['incremental']['disposition'] == 'REVIEW_REQUIRED':
+                    raise ValueError('Pressure source requires review: '+row['incremental']['reason'])
                 row['rechecked_cycles'] = [str(p) for p in prior]
             for case, delta in data['property_deltas'].get(name, {}).items():
                 if delta['status'] != 'ok':
@@ -1198,10 +1243,14 @@ def run(root, reports, profile, base, only, repair=None):
                 row['contention'] = child['contention']
             if name == 'fairness':
                 row['rolling'] = rolling_summary(child['cases'])
+            audit = real_coverage.audit(name, child, dest)
+            (dest/'real-coverage.json').write_text(json.dumps(audit, indent=2)+'\n')
+            row['real_coverage'] = {k: v for k, v in audit.items() if k != 'actions'}
             row.update(status='passed', metrics=values)
             if data['clean']:
                 row['last_pass'] = data['commit']
-        except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, IndexError) as error:
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, IndexError,
+                subprocess.SubprocessError) as error:
             row['error'] = str(error)
         if row['status'] == 'failed':
             record(folder, data, key)

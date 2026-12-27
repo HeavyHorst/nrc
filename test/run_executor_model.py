@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -517,6 +518,8 @@ def check(runner, spec, output, mode, logs, negative=False, witness=None, label=
     path = output / (name + '.ndjson')
     path.write_text(''.join(json.dumps(log) + '\n' for log in logs))
     env['JSON'] = str(path)
+    inputs = [path] if witness is None else [path, witness]
+    digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     log = output / (name + '.log')
     with (output / (name + '.runner')).open('w') as stream:
         result = subprocess.run([sys.executable, '-B', runner, 'check', str(module),
@@ -529,6 +532,12 @@ def check(runner, spec, output, mode, logs, negative=False, witness=None, label=
         ok = result.returncode == 0 and 'Model checking completed. No error has been found.' in text
     if not ok:
         raise RuntimeError(f'Unexpected TLC result for {name}: {log}')
+    if not negative:
+        if any(hashlib.sha256(p.read_bytes()).hexdigest() != digests[p.name] for p in inputs):
+            raise ValueError(f'{name}: TLC inputs changed during execution')
+        receipt = output / (name + '.log.run.json')
+        digests[receipt.name] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        (output / (name + '.inputs.json')).write_text(json.dumps(digests)+'\n')
     stats = next(line for line in reversed(text.splitlines()) if 'states generated,' in line)
     print(name, stats, flush=True)
     if config == 'Search' and not negative:
@@ -1214,7 +1223,10 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--model', choices=CASES, default='sqlite_executor')
     parser.add_argument('--recheck-from', nargs='+', action='append', default=[], metavar='DIR_OR_TRACE')
+    parser.add_argument('--replay-order', metavar='INPUTS_JSON', help='only replay this admission order and its subsequences')
     args = parser.parse_args()
+    if args.replay_order is not None and (args.model != 'admission' or args.recheck_from):
+        parser.error('--replay-order requires --model admission without --recheck-from')
     cases = CASES[args.model]
     test = {'sqlite_executor': 'test_executor_timeboxes', 'group_commit': 'test_group_timeboxes',
             'sqlite_crash': 'test_crash_recovery',
@@ -1235,6 +1247,11 @@ def main():
         traces = output / 'traces'
         traces.mkdir()
         env = dict(os.environ, HEGEL_LIBHEGEL_PATH=pinned_hegel(ROOT, work), NRC_EXECUTOR_TRACES=str(traces))
+        if args.replay_order is not None:
+            runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
+            report['release_orders'] = executor_replay.explore_orders(work, output, runner, env, args.replay_order)
+            report['status'] = 'passed'
+            return
         package, prefix = ('.', 'main') if args.model in ('stream_return', 'budget', 'event_loop', 'starvation', 'close_reuse') else ('workspace_db', 'workspace_db')
         if args.model in ('duplex', 'recovery'):
             package = prefix = 'nbio'
@@ -1513,6 +1530,7 @@ def main():
             report['progress'] = progress_checks.run(runner, spec, output)
         if args.model == 'admission':
             report['executor_replay'] = executor_replay.replay(work, output)
+            report['release_orders'] = executor_replay.explore_orders(work, output, runner, env)
         if args.model == 'fairness':
             report['deep_simulation'] = deep_simulation.run(runner, spec, output)
         if args.model in cyclic_simulation.MODELS:

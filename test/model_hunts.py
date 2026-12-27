@@ -15,7 +15,7 @@ from run_mutation_audit import mutate
 CAMPAIGNS = {'admission': admission_contract, 'group_commit': group_commit_contract,
              'concurrent_groups': concurrent_groups_contract,
              'stream_return': stream_return_contract}
-ACTION_CHECKS = {'Restored', 'Admission', 'Delivery'}
+ACTION_CHECKS = {'Restored', 'Admission', 'Delivery', 'Discharge'}
 TEMPORAL_CHECKS = {'SocketProgress', 'DatabaseProgress', 'Progress', 'Drain', 'Returns'}
 
 

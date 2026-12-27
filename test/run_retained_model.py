@@ -6,9 +6,123 @@ import subprocess
 from pathlib import Path
 
 from campaign_report import campaign_report
+from interval_replay import check_intervals, recheck_intervals
 from model_hunts import bfs
 from run_browser_recovery import ROOT, CFG, vector
 from run_mutation_audit import mutate
+
+
+RETAINED = r'''
+\* Two membership bits followed by the durable message IDs in sequence order.
+RECURSIVE Page(_,_)
+Page(v,n) == IF n=0 THEN <<>> ELSE <<n,v[n+2]>> \o Page(v,n-1)
+Apply(v,e) ==
+    LET cid == e[4]
+        high == Len(v)-2
+        result == SubSeq(e,5,Len(e))
+    IN CASE cid=62 -> IF v[1]=1 /\ result= <<cid>> THEN {[v EXCEPT ![1]=0]} ELSE {}
+         [] cid \in {12,14} -> IF v[Writer]=1 /\ e[6]=high+1 THEN {Append(v,e[5])} ELSE {}
+         [] cid \in {63,64} -> IF result= <<v[cid-62]>> THEN {v} ELSE {}
+         [] OTHER -> LET before == e[5]
+                         last == IF before=0 THEN high ELSE before-1
+                         user == IF cid=54 THEN 2 ELSE 1
+                         reply == IF v[user]=0 THEN <<0>> ELSE <<before,high>> \o Page(v,last)
+                     IN IF result=reply THEN {v} ELSE {}
+Accept(v) == Len(v)=Len(Initial)+1 /\ v[2]=1
+'''
+
+
+EXPIRY = r'''
+\* Expiring sealed segments advances the floor without renumbering the tail.
+Initial == 0
+Messages == <<41,2,3,4,55>>
+RECURSIVE Visible(_,_)
+Visible(f,n) == IF n=f THEN <<>> ELSE <<n,Messages[n]>> \o Visible(f,n-1)
+Apply(f,e) ==
+    IF e[4]=0 THEN IF f=0 /\ e[5]=Len(Messages)-1 THEN {e[5]} ELSE {}
+    ELSE IF SubSeq(e,5,Len(e))= <<0,Len(Messages)>> \o Visible(f,Len(Messages)) THEN {f} ELSE {}
+Accept(f) == f=4
+'''
+
+
+def retained_inputs(output):
+    for case in (5, 6, 8):
+        name = f'retained{case}'
+        rows = json.loads((output / f'{name}.json').read_text())
+        room = case == 5
+        if room:
+            rows, expiry = rows[:3], rows[3:]
+            if ([(r[0], r[3]) for r in expiry] != [(3, 53), (4, 0), (5, 51)]
+                    or len(expiry[1]) != 5 or expiry[0][1] < rows[2][2]
+                    or expiry[2][1] < max(r[2] for r in expiry[:2])):
+                raise ValueError('wrong expiry requests or restart boundary')
+            bad = {k: [r.copy() for r in expiry] for k in ('response', 'final', 'timing')}
+            bad['response'][1][4] -= 1
+            bad['final'][2].extend([4, 4])  # resurrected by extending retention
+            bad['timing'][0][1:3] = [expiry[1][2], expiry[2][1]]
+            yield 'expiry', expiry, EXPIRY, bad, 0, None
+        initial = [1, 1, 41, 2, 3] if room else [1, 1, 1]
+        writer = 2 if case == 6 else 1  # Bob vs another device of the departing Alice
+        requests = [(1, 52), (2, 14), (3, 51)] if room else [
+            (1, 62), (2, 12), (3, 52), (4, 63), (5, 64), (5, 54)]
+        final = 2 if room else 3
+        if ([(r[0], r[3]) for r in rows] != requests or rows[1][4:5] != [4 if room else 2]
+                or len(rows[1]) != 6 or rows[-1][4] != 0 or (room and rows[0][4] != 3)
+                or max(r[1] for r in rows[:final]) >= min(r[2] for r in rows[:final])
+                or min(r[1] for r in rows[final:]) < max(r[2] for r in rows[:final])):
+            raise ValueError(f'{name}: wrong requests or restart boundary')
+        bad = {k: [r.copy() for r in rows] for k in ('response', 'final', 'timing')}
+        bad['response'][1][5] += 1
+        bad['final'][-1][-1] += 1
+        if room:
+            # A snapshot taken after append cannot report the old high water.
+            bad['timing'][0][1:3] = [rows[1][2], rows[2][1]]
+        else:
+            # A read finishing before leave cannot be denied.
+            bad['timing'][2][1:3] = [rows[2][1], rows[0][1]]
+        model = f'Initial == {vector(initial)}\nWriter == {writer}\n'+RETAINED
+        yield name, rows, model, bad, initial, writer
+
+
+def recheck(output, intervals):
+    for name, rows, model, bad, initial, writer in retained_inputs(output):
+        evidence = intervals[name]
+        states = [initial]
+        for index in evidence['order']:
+            row = rows[index-1]
+            cid, result = row[3], row[4:]
+            state = states[-1]
+            if name == 'expiry':
+                if cid == 0:
+                    state = 4
+                    expected = [state]
+                else:
+                    expected = [0, 5]
+                    for seq, msg in reversed(list(enumerate([41, 2, 3, 4, 55], 1))):
+                        if seq > state:
+                            expected.extend([seq, msg])
+            elif cid == 62:
+                state = [0, *state[1:]]
+                expected = [cid]
+            elif cid in (12, 14):
+                if not state[writer-1]:
+                    raise ValueError(f'{name}: send after leaving')
+                state = [*state, result[0]]
+                expected = [result[0], len(state)-2]
+            elif cid in (63, 64):
+                expected = [state[cid-63]]
+            elif not state[int(cid == 54)]:
+                expected = [0]
+            else:
+                before = 3 if cid == 52 else 0
+                expected = [before, len(state)-2]
+                for seq in range(len(state)-2, 0, -1):
+                    if not before or seq < before:
+                        expected.extend([seq, state[seq+1]])
+            if expected != result:
+                raise ValueError(f'{name}: wrong reply for {cid}')
+            states.append(state)
+        recheck_intervals(output, 'retained/spec', name, rows, model, bad, evidence, states)
 
 
 def observe(work, output):
@@ -33,6 +147,9 @@ model_mark :: proc(name: string) {
     if os.write_entire_file(name, nil) != nil do panic("model marker")
 }
 model_resume_sync :: proc() {
+    if model_reader != nil && model_reader.correlation_id == 53 && os.exists("expire") {
+        model_release()
+    }
     if model_sync != nil && !os.exists("hold-sync") {
         store := model_sync
         model_sync = nil
@@ -75,6 +192,12 @@ model_release :: proc() {
         }''')
     insert(path, 'retained_history_finish :: proc(ctx: ^Retained_History_Context) {', '''
         retain := ctx.correlation_id == 53
+        if retain && !os.exists("expire") {
+            assert(ctx.holds_store_reader)
+            model_reader = ctx
+            model_mark("pinned-expiry")
+            return
+        }
         target := ctx.store
         maintenance_time: i64
         defer {
@@ -98,7 +221,7 @@ model_release :: proc() {
         }''')
     # The production reader guard must return before the next statement.
     insert(path, 'if store.frozen != nil do return true', '''
-        pinned := model_reader != nil && model_reader.store == store && os.exists("rotate")
+        pinned := model_reader != nil && model_reader.correlation_id == 52 && model_reader.store == store && os.exists("rotate")
         defer {
             if pinned {
                 model_mark("blocked-roll")
@@ -143,6 +266,8 @@ def check(work, output, report):
     model = spec / 'Retained.tla'
     trace = spec / 'Trace.tla'
     report.update(replays={}, negative={}, mutants={}, hunts={})
+    for name, rows, reference, bad, _, _ in retained_inputs(output):
+        check_intervals(runner, spec, output, report, name, rows, reference, bad)
     for case in range(1, 9):
         events = json.loads((output / f'chat{case}.json').read_text())
         if events[0] != [0, case]:

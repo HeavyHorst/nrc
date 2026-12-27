@@ -49,6 +49,15 @@ func TestRetainedModel(t *testing.T) {
 			}()
 			events := [][]uint64{{0, uint64(scenario)}}
 			record := func(row ...uint64) { events = append(events, row) }
+			epoch := time.Now()
+			now := func() uint64 { return uint64(time.Since(epoch)) }
+			var calls [][]uint64
+			// A refused attempt must not lengthen the interval of a later success.
+			retried := make(map[uint64]uint64)
+			finish := func(owner, start, cid uint64, reply ...uint64) {
+				start = max(start, retried[cid])
+				calls = append(calls, append([]uint64{owner, start, now(), cid}, reply...))
+			}
 			dial := func(user string) *websocket.Conn {
 				c, _, err := websocket.DefaultDialer.Dial(wsURLForWorkspace("model-chat"), mustAuthHeader(t, user))
 				if err != nil {
@@ -118,6 +127,7 @@ func TestRetainedModel(t *testing.T) {
 						}
 						t.Logf("retry overloaded send %d", cid)
 						time.Sleep(10 * time.Millisecond)
+						retried[uint64(cid)] = now()
 						send(c, p.C_SendMessageV2, payloads[cid])
 						continue
 					}
@@ -155,7 +165,7 @@ func TestRetainedModel(t *testing.T) {
 				}
 				send(c, p.C_ListMessagesBefore, b)
 			}
-			page := func(c *websocket.Conn, before uint64, cid uint32) {
+			page := func(c *websocket.Conn, before uint64, cid uint32) []uint64 {
 				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
 					msg := mustReadProtocolMessage(t, c)
 					if msg.Opcode == p.S_AckSendMessage {
@@ -167,6 +177,7 @@ func TestRetainedModel(t *testing.T) {
 							t.Fatalf("history: %+v %v", e, err)
 						}
 						time.Sleep(10 * time.Millisecond)
+						retried[uint64(cid)] = now()
 						request(c, before, cid)
 						continue
 					}
@@ -201,12 +212,12 @@ func TestRetainedModel(t *testing.T) {
 						}
 						row = append(row, m.Sequence, uint64(id))
 					}
-					record(row...)
-					return
+					return row
 				}
 				t.Fatal("missing history")
+				return nil
 			}
-			history := func(c *websocket.Conn) { request(c, 0, 51); page(c, 0, 51) }
+			history := func(c *websocket.Conn) { request(c, 0, 51); record(page(c, 0, 51)...) }
 			restart := func() {
 				server.killAndWait(t)
 				delete(env, "NRC_MODEL_EXIT")
@@ -242,6 +253,7 @@ func TestRetainedModel(t *testing.T) {
 				if scenario != 7 {
 					mark("hold-peer")
 				}
+				writeStart := now()
 				post(writer, 2, 12, "body-2")
 				if scenario != 7 {
 					wait("admitted")
@@ -250,9 +262,11 @@ func TestRetainedModel(t *testing.T) {
 					ack(bob, 12)
 					wait("sealed-1")
 				}
+				readStart := now()
 				request(device, 0, 52)
 				wait("reading")
 				record(13)
+				leaveStart := now()
 				send(alice, p.C_LeaveDM, p.EncodeLeaveDMWithCorrelation(room, 62))
 				left, err := p.DecodeDMLeft(mustReadUntilOpcode(t, alice, p.S_DMLeft, 32))
 				if err != nil || left.ConvID != room || left.CorrelationID != 62 {
@@ -260,7 +274,9 @@ func TestRetainedModel(t *testing.T) {
 				}
 				record(7)
 				if scenario != 7 {
+					finish(1, leaveStart, 62, uint64(left.CorrelationID))
 					ack(writer, 12)
+					finish(2, writeStart, 12, 2, events[len(events)-1][2])
 				}
 				denied := func(c *websocket.Conn, op uint16, cid uint32) {
 					t.Helper()
@@ -296,6 +312,9 @@ func TestRetainedModel(t *testing.T) {
 					denied(c, p.C_SubscribeConvsV2, 31)
 				}
 				denied(device, p.C_ListMessagesBefore, 52)
+				if scenario != 7 {
+					finish(3, readStart, 52, 0) // DM access denied
+				}
 				checkLeft(device)
 				checkLeft(alice)
 				if scenario == 8 {
@@ -304,20 +323,32 @@ func TestRetainedModel(t *testing.T) {
 				record(14)
 				restart()
 				alice = dial("alice")
+				listStart := now()
 				send(alice, p.C_ListDMs, p.EncodeListDMsWithCorrelation(63))
 				list, err := p.DecodeDMList(mustReadUntilOpcode(t, alice, p.S_DMList, 32))
 				if err != nil || list.CorrelationID != 63 {
 					t.Fatalf("list: %+v %v", list, err)
 				}
 				record(8, uint64(len(list.Entries)))
+				if scenario != 7 {
+					finish(4, listStart, 63, uint64(len(list.Entries)))
+				}
 				checkLeft(alice)
 				bob = dial("bob")
+				listStart = now()
 				send(bob, p.C_ListDMs, p.EncodeListDMsWithCorrelation(64))
 				other, err := p.DecodeDMList(mustReadUntilOpcode(t, bob, p.S_DMList, 32))
 				if err != nil || other.CorrelationID != 64 || len(other.Entries) != 1 || other.Entries[0].ConvID != room || other.Entries[0].Username != "alice" {
 					t.Fatalf("peer list: %+v %v", other, err)
 				}
 				record(15, uint64(len(other.Entries)))
+				if scenario != 7 {
+					finish(5, listStart, 64, uint64(len(other.Entries)))
+					subscribe(bob)
+					peerRead := now()
+					request(bob, 0, 54)
+					finish(5, peerRead, 54, page(bob, 0, 54)[1:]...)
+				}
 				bob.Close()
 				// A second restart makes the offline rejoin independent of presence timing.
 				restart()
@@ -390,21 +421,29 @@ func TestRetainedModel(t *testing.T) {
 					reader := dial("alice")
 					subscribe(reader)
 					mark("rotate")
+					readStart := now()
 					request(reader, 3, 52)
 					wait("reading")
 					record(13)
+					writeStart := now()
 					post(alice, 4, 14, "body-4")
 					wait("blocked-roll")
 					record(18)
-					page(reader, 3, 52)
+					record(page(reader, 3, 52)...)
+					finish(1, readStart, 52, events[len(events)-1][1:]...)
 					ack(alice, 14)
+					finish(2, writeStart, 14, 4, events[len(events)-1][2])
 					wait("sealed-3")
 					record(5)
 				}
 				restart()
 				alice = dial("alice")
 				subscribe(alice)
+				begin := now()
 				history(alice)
+				if scenario == 5 {
+					finish(3, begin, 51, events[len(events)-1][1:]...)
+				}
 				observer = dial("observer")
 				subscribe(observer)
 				if scenario == 4 {
@@ -428,11 +467,17 @@ func TestRetainedModel(t *testing.T) {
 					post(alice, 55, 19, "body-55")
 					ack(alice, 19)
 					wait("sealed-4")
+					readStart := now()
 					request(alice, 0, 53)
+					wait("pinned-expiry")
+					expireStart := now()
+					mark("expire")
 					wait("blocked-retain")
 					record(20)
-					page(alice, 0, 53)
+					record(page(alice, 0, 53)...)
+					finish(3, readStart, 53, events[len(events)-1][1:]...)
 					wait("retained")
+					finish(4, expireStart, 0, 4) // marker emitted only after four segments were removed
 					record(21)
 					server.stop(t)
 					env["NRC_MESSAGE_RETENTION"] = "5m"
@@ -446,7 +491,18 @@ func TestRetainedModel(t *testing.T) {
 					restart()
 					alice = dial("alice")
 					subscribe(alice)
+					begin = now()
 					history(alice)
+					finish(5, begin, 51, events[len(events)-1][1:]...)
+				}
+			}
+			if len(calls) > 0 {
+				data, err := json.Marshal(calls)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(out, fmt.Sprintf("retained%d.json", scenario)), data, 0600); err != nil {
+					t.Fatal(err)
 				}
 			}
 			data, err := json.Marshal(events)

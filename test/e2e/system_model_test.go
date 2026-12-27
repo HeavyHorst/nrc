@@ -40,6 +40,9 @@ func TestSystemModel(t *testing.T) {
 			}
 			events := [][]int{{0, scenario}}
 			record := func(row ...int) { events = append(events, row) }
+			origin := time.Now()
+			now := func() int { return int(time.Since(origin)) }
+			var calls [][]int
 			type lane struct {
 				shard, cut              int
 				ws                      string
@@ -47,6 +50,8 @@ func TestSystemModel(t *testing.T) {
 				replaced                bool
 				tasks                   map[int]p.Task
 				rows                    map[int]string
+				pending                 [4][]int
+				snapshots               int
 			}
 			lanes := []*lane{{shard: 40}, {shard: 21}}
 			for i, l := range lanes {
@@ -91,6 +96,10 @@ func TestSystemModel(t *testing.T) {
 			send := func(l *lane, k, round int) {
 				b, err := p.EncodeTaskCreateWithOperationID(0, title(l, k), "concurrent multi-client fault mutation", 1, "", nil, uint32(10*round+k), [16]byte{1, 15: byte(k)})
 				check(err)
+				if round == 0 && k > 1 {
+					l.pending[k] = []int{10*l.shard + k, now(), 0, l.shard, k, 0}
+					calls = append(calls, l.pending[k])
+				}
 				check(sendFaultCampaignMessage(writer(l, k), p.C_CreateTask, b))
 				record(2, l.shard, 10*round+k)
 			}
@@ -116,12 +125,16 @@ func TestSystemModel(t *testing.T) {
 				c := writer(l, k)
 				mustSetReadDeadline(t, c, 10*time.Second)
 				m, err := readFaultCampaignMessage(c)
+				stop := now()
 				check(err)
 				if m.Opcode != p.S_TaskCreated {
 					t.Fatalf("expected ACK, got %d", m.Opcode)
 				}
 				a, err := p.DecodeTaskCreated(m.Data)
 				check(err)
+				if call := l.pending[k]; call != nil && call[2] == 0 {
+					call[2], call[5] = stop, int(a.CorrelationID)
+				}
 				record(3, l.shard, int(a.CorrelationID), remember(l, *a.Task))
 			}
 			// Record every creation before the pong, including unexpected replay broadcasts.
@@ -159,7 +172,12 @@ func TestSystemModel(t *testing.T) {
 			}
 			snapshot := func(l *lane, list bool) {
 				path := filepath.Join(dir, "data", "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", l.shard), "workspace.sqlite3")
+				start := now()
 				rows := systemRows(t, path, l.ws)
+				l.snapshots++
+				if l.snapshots == 2 || l.snapshots == 3 {
+					calls = append(calls, []int{l.shard, start, now(), l.shard, 0, len(rows)})
+				}
 				for i, row := range rows {
 					k := i + 1
 					if row.Title != title(l, k) || row.Key != k || l.rows[k] != "" && l.rows[k] != row.Body {
@@ -238,6 +256,11 @@ func TestSystemModel(t *testing.T) {
 			crash := scenario >= 3
 			if crash {
 				server.killAndWait(t)
+				// Bound unresolved calls at process exit, never at the retry ACK.
+				stop := now()
+				for _, l := range lanes {
+					l.pending[2][2], l.pending[3][2] = stop, stop
+				}
 				if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 					t.Fatal("expected killed process")
 				}
@@ -260,6 +283,7 @@ func TestSystemModel(t *testing.T) {
 						ack(l, 2)
 					} else {
 						wait(fmt.Sprintf("stale-%d", l.shard))
+						l.pending[2][2] = now()
 						record(13, l.shard)
 					}
 					ack(l, 3)
@@ -282,6 +306,7 @@ func TestSystemModel(t *testing.T) {
 				}
 			}
 			writeOperationTrace(t, fmt.Sprintf("system%d", scenario), events)
+			writeOperationTrace(t, fmt.Sprintf("system%d-calls", scenario), calls)
 		})
 	}
 }

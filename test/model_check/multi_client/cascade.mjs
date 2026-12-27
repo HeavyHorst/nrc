@@ -182,8 +182,28 @@ async function run(mode, cut = 0) {
   }
   if (mode === 'commit' || mode === 'rollback') {
     row.batch = batch(workspace,ids,mode === 'rollback');
-  } else if (mode === 'race') {
+  } else if (mode === 'pipeline') {
     [row.sent,row.deleteCid] = await Promise.all([write([0,1]),remove()]);
+  } else if (mode === 'race') {
+    const origin = process.hrtime.bigint();
+    row.intervals = [];
+    const measure = async (owner,call) => {
+      const span = [owner,Number(process.hrtime.bigint()-origin)];
+      row.intervals.push(span);
+      const result = await call();
+      span.push(Number(process.hrtime.bigint()-origin));
+      return result;
+    };
+    // Wait for each callback separately, not just sendPacket or the join.
+    const edit = i => measure(1,() => a.evaluate(i => new Promise(resolve => {
+      const finish = reply => { replies.push(reply); resolve(cid); };
+      const options = {onSuccess:d => finish([d.correlationId,1]),onError:d => finish([d.correlationId,0,d.message])};
+      const cid = i === 0 ? NRCAssets.sendUpdateAsset(0n,parentId,'Edited','Edited',1,0,options)
+        : NRCAssets.sendCreateAssetComment(0n,docId,'Grandchild',options);
+    }),i));
+    const edits = async () => [await edit(0),await edit(1)];
+    [row.sent,row.deleteCid] = await Promise.all([edits(),measure(2,remove)]);
+    row.reads = await Promise.all(pages.map((p,i) => measure(i+1,() => p.evaluate(() => refreshGraph()))));
   } else {
     if (mode === 'split') {
       row.sent = await write([0]);
@@ -272,5 +292,6 @@ if (process.argv[2] === 'unversioned') {
   for (const cut of [1,2,3,4,5,0]) rows.push(await run('delete',cut));
   for (const mode of ['late','after','split','race','commit','rollback']) rows.push(await run(mode));
   rows.push(await run('commit',1));
+  rows.push(await run('pipeline'));
   await writeFile(trace,JSON.stringify(rows)+'\n');
 } finally { await browser.close(); }

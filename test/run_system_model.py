@@ -6,9 +6,73 @@ from pathlib import Path
 import subprocess
 
 from campaign_report import campaign_report
+from interval_replay import check_intervals, recheck_intervals
 from model_hunts import bfs
 from run_browser_recovery import ROOT, CFG, vector
 from run_mutation_audit import mutate
+
+
+def system_intervals(output, case):
+    rows = json.loads((output / f'system{case}-calls.json').read_text())
+    if [(owner, shard, key) for owner, _, _, shard, key, _ in rows] != [
+            (10*s+k if k else s, s, k) for k in (2, 3, 0, 0) for s in (40, 21)]:
+        raise ValueError('unexpected system calls')
+    if not (max(r[1] for r in rows[:4]) < rows[4][1] < rows[4][2] <= rows[5][1]
+            and rows[5][2] < min(r[2] for r in rows[:4])
+            and all(rows[i][2] <= rows[6+i%2][1] for i in range(4))):
+        raise ValueError('system calls did not span both held snapshots')
+    # A cut after commit makes key 2 durable even without an ACK. The queued
+    # peer cannot pass the held writer before a crash. Reads see a prefix.
+    model = f'Run == {case}\n' + r'''
+Initial == [a |-> 1, b |-> 1]
+Apply(v,e) ==
+    LET s == e[4]
+        k == e[5]
+        n == IF s=40 THEN v.a ELSE v.b
+        ack == IF Run>=3 \/ (Run=2 /\ k=2) THEN 0 ELSE k
+        durable == Run<3 \/ (k=2 /\ s=(IF Run=3 THEN 40 ELSE 21))
+    IN IF k=0 THEN (IF e[6]=n THEN {v} ELSE {})
+       ELSE IF e[6] # ack THEN {}
+       ELSE IF ~durable THEN {v}
+       ELSE IF k # n+1 THEN {}
+       ELSE IF s=40 THEN {[v EXCEPT !.a=k]} ELSE {[v EXCEPT !.b=k]}
+Accept(v) == TRUE
+'''
+    timing, result, prefix = ([r.copy() for r in rows] for _ in range(3))
+    # Move the read of a committed prefix before invocation, or force a
+    # successful write to return before the read of the unchanged prefix.
+    if case == 1:
+        timing[0][2] = rows[4][1]
+    else:
+        i = int(case == 4)
+        timing[4+i][1:3] = [0, rows[i][1]]
+    result[0][5] = 2 if not rows[0][5] else 0
+    prefix[-1][5] -= 1
+    return rows, model, dict(timing=timing, result=result, prefix=prefix)
+
+
+def recheck(output, intervals):
+    for case in range(1, 5):
+        name = f'system{case}'
+        evidence = intervals[name]
+        calls, model, bad = system_intervals(output, case)
+        states = [dict(a=1, b=1)]
+        for index in evidence['order']:
+            _, _, _, shard, key, observed = calls[index-1]
+            lane = 'a' if shard == 40 else 'b'
+            state = states[-1].copy()
+            if key:
+                replied = case == 1 or (case == 2 and key == 3)
+                if observed != (key if replied else 0):
+                    raise ValueError(f'{name}: wrong completion')
+                if case <= 2 or (key == 2 and (case, shard) in ((3, 40), (4, 21))):
+                    state[lane] += 1
+                    if key != state[lane]:
+                        raise ValueError(f'{name}: non-prefix write')
+            elif observed != state[lane]:
+                raise ValueError(f'{name}: inconsistent snapshot')
+            states.append(state)
+        recheck_intervals(output, 'system/spec', name, calls, model, bad, evidence, states)
 
 
 def instrument(work):
@@ -100,6 +164,7 @@ Missing == ~(Done /\ cursor=Len(Log))
         if rows[0] != [0, case]:
             raise ValueError(f'wrong system schedule {case}')
         replay(f'system{case}', rows, 'replays')
+        check_intervals(runner, spec, output, report, f'system{case}', *system_intervals(output, case))
         i = rows.index([4, 21, 0, 3])
         replay(f'foreign{case}', rows[:i] + [[4, 40, 0, 3]] + rows[i+1:])
         replay(f'missing{case}', rows[:i] + rows[i+1:])

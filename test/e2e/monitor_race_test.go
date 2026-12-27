@@ -66,15 +66,20 @@ func TestMonitorRace(t *testing.T) {
 			}
 			// Start both writers together and join both before reading either reply.
 			// Reply positions name the sockets, not the server's serialization order.
+			epoch := time.Now()
+			now := func() int { return int(time.Since(epoch)) }
+			var starts [2]int
+			var calls [][]int
 			race := func(x *websocket.Conn, left []byte, y *websocket.Conn, right []byte) {
 				start := make(chan struct{})
 				results := make(chan error, 2)
-				write := func(c *websocket.Conn, data []byte) {
+				write := func(i int, c *websocket.Conn, data []byte) {
 					<-start
+					starts[i] = now()
 					results <- c.WriteMessage(websocket.BinaryMessage, data)
 				}
-				go write(x, left)
-				go write(y, right)
+				go write(0, x, left)
+				go write(1, y, right)
 				close(start)
 				if first, second := <-results, <-results; first != nil || second != nil {
 					t.Fatalf("race writes: %v / %v", first, second)
@@ -174,12 +179,28 @@ func TestMonitorRace(t *testing.T) {
 			restart()
 			status(10, current)
 			// Revision fences even exact retries. Sequence survives the edit.
+			finish := func(c *websocket.Conn, owner, cid, seq, revision, value int) int {
+				reply := result(c, uint32(cid), uint64(seq))
+				calls = append(calls, []int{owner, starts[owner-1], now(), cid, seq, revision, value, reply})
+				return reply
+			}
 			race(a, run(11, 2, original, 3), b, run(12, 2, current, 4))
-			record(1, result(a, 11, 2), result(b, 12, 2))
+			record(1, finish(a, 1, 11, 2, 1, 3), finish(b, 2, 12, 2, 2, 4))
 			status(13, current)
 			race(a, run(14, 3, current, 5), b, run(15, 3, current, 5))
-			record(1, result(a, 14, 3), result(b, 15, 3))
+			record(1, finish(a, 1, 14, 3, 2, 5), finish(b, 2, 15, 3, 2, 5))
+			begin := now()
 			status(16, current)
+			if n >= 3 {
+				calls = append(calls, append([]int{3, begin, now(), 16}, rows[len(rows)-1][1:]...))
+				data, err := json.Marshal(calls)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(out, fmt.Sprintf("incident%d.json", n)), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			data, err := json.Marshal(rows)
 			if err != nil {
 				t.Fatal(err)

@@ -9,9 +9,34 @@ import tempfile
 
 from browser_fixture import local_server
 from campaign_report import campaign_report
+from interval_replay import check_intervals, recheck_intervals
 from model_hunts import bfs
 from run_browser_recovery import CFG, ROOT, vector
 from run_mutation_audit import mutate
+
+
+def gate_race(work, workspace, first, second):
+    # In the disposable graph/cascade servers, require both competing writes
+    # to reach admission before either executes. Do not prescribe the winner.
+    executor = work/'workspace_db/executor_linux.odin'
+    anchor = 'published = true\n\tif rejection != nil do rejection^ = .None'
+    condition = f'request.workspace == "{workspace}" && (request.opcode == .{first} || request.opcode == .{second})'
+    source = mutate(executor.read_text(), dict(name='race admission', old=anchor, new=anchor+f'''
+    if {condition} {{
+        marker := request.opcode == .{first} ? "race-one" : "race-two"
+        if os.write_entire_file(marker, nil) != nil do panic("race admission")
+    }}'''))
+    start = 'execute_group :: proc(store: ^Store, port: ^Worker_Lane, first: ^Completion) {'
+    executor.write_text(mutate(source, dict(name='race gate', old=start, new=start+f'''
+    request := first.request
+    if {condition} && !os.exists("both-admitted") {{
+        for _ in 0..<8000 {{
+            if os.exists("race-one") && os.exists("race-two") do break
+            time.sleep(time.Millisecond)
+        }}
+        if !os.exists("race-one") || !os.exists("race-two") do panic("missing racing writer")
+        if os.write_entire_file("both-admitted", nil) != nil do panic("race marker")
+    }}''')))
 
 
 def persisted(tmp, rows):
@@ -25,8 +50,16 @@ def persisted(tmp, rows):
                     'SELECT body FROM history WHERE workspace=? AND entity_kind=2 AND entity_id=? ORDER BY id', (key, root))]
                 actions = [(h['action'], h['actorName']) for h in history]
                 if actions != [('created', 'writer1'), ('updated', 'writer1'),
-                               ('deleted' if row['action'] == 2 else 'updated', 'writer2')]:
+                               ('updated' if row['action'] == 1 else 'deleted', 'writer2')]:
                     raise ValueError(actions)
+                if row['action'] == 3:
+                    deleted = [h for body, in db.execute(
+                        'SELECT body FROM history WHERE workspace=? ORDER BY id', (key,))
+                        for h in [json.loads(body)] if h['action'] == 'deleted']
+                    if [(h['entityType'], h['entityId']) for h in deleted] != [
+                            (kind, str(row['ids'][i])) for kind, i in [('edge', 3), ('asset', 2), ('asset', 0)]]:
+                        raise ValueError(deleted)
+                    row['edgeActor'] = {'writer1': 1, 'writer2': 2}[deleted[0]['actorName']]
                 assets = {i: fields for i, *fields in db.execute(
                     'SELECT id,asset_type,parent_type,parent_id,preview FROM assets WHERE workspace=?', (key,))}
                 edges = db.execute('SELECT id,source_type,source_id,target_type,target_id,relation FROM edges WHERE workspace=?', (key,)).fetchall()
@@ -52,7 +85,70 @@ def observations(row):
     return events + [[row['cut'], *row['writer']['state'], *row['peer']['state'], *row['db']]]
 
 
+def race_intervals(row):
+    spans = row['intervals']
+    if (row['action'] != 3 or row['cut'] != 3 or [s[0] for s in spans] != [1,2,1,2]
+            or max(s[1] for s in spans[:2]) >= min(s[2] for s in spans[:2])
+            or max(s[2] for s in spans[:2]) >= min(s[1] for s in spans[2:])):
+        raise ValueError('graph race barriers')
+    edge, root = row['replies']
+    if (not edge[0] or not root[0] or root[1:] != [row['ids'][0]]
+            or edge[1:] not in ([row['ids'][3]], [0, 'Edge not found'])):
+        raise ValueError(row['replies'])
+    rows = [spans[0]+[1,int(bool(edge[1]))], spans[1]+[2,int(bool(root[1]))]]
+    rows.extend(s+[0,*read] for s,read in zip(spans[2:],row['reads'],strict=True))
+    model = r'''
+Initial == [root |-> 2, child |-> 1, edge |-> 1, actor |-> 0]
+View(v) == <<v.root,v.child,v.child,v.edge,v.edge,v.edge,1>>
+Apply(v,e) ==
+    CASE e[4]=1 -> IF e[5]#v.edge THEN {} ELSE IF v.edge=0 THEN {v}
+                   ELSE {[v EXCEPT !.edge=0, !.actor=1]}
+      [] e[4]=2 -> IF e[5]#1 \/ v.root=0 THEN {}
+                   ELSE {[v EXCEPT !.root=0, !.child=0, !.edge=0, !.actor=IF v.edge=1 THEN 2 ELSE @]}
+      [] e[4]=0 -> IF SubSeq(e,5,Len(e)) = <<v.edge>> \o View(v) THEN {v} ELSE {}
+''' + rf'''Accept(v) == View(v) = {vector(row['db'])} /\ v.actor={row['edgeActor']}
+'''
+    bad = {name:[r.copy() for r in rows] for name in ('reply','state','time')}
+    bad['reply'][0][-1] ^= 1
+    bad['state'][-1][-2] ^= 1  # dangling target adjacency
+    winner = 0 if edge[1] else 1
+    bad['time'][1-winner][1:3] = [0, rows[winner][1]]
+    return rows, model, bad
+
+
+def recheck(output, intervals):
+    raw = json.loads((output/'traces.json').read_text())[-1]
+    race = json.loads((output/'observed.json').read_text())[-1]
+    if (race != dict(raw, db=race['db'], history=race['history'], edgeActor=race['edgeActor'])
+            or raw['workspace'] != 'graph-base-3-3'
+            or race['history'] != [['created','writer1'],['updated','writer1'],['deleted','writer2']]):
+        raise ValueError('graph race trace or history changed')
+    evidence = intervals['graphRace']
+    calls, model, bad = race_intervals(race)
+    states = [dict(root=2, child=1, edge=1, actor=0)]
+    for index in evidence['order']:
+        _, _, _, op, *result = calls[index-1]
+        state = states[-1].copy()
+        if op == 1:
+            if result != [state['edge']]:
+                raise ValueError('unexpected edge deletion result')
+            if state['edge']:
+                state.update(edge=0, actor=1)
+        elif op == 2:
+            if result != [1] or not state['root']:
+                raise ValueError('unexpected endpoint deletion result')
+            state.update(root=0, child=0, edge=0, actor=state['actor'] or 2)
+        elif result != [0,0,0,0,0,0,0,1]:
+            raise ValueError('stale graph read after deletion')
+        states.append(state)
+    if race['db'] != [0,0,0,0,0,0,1] or states[-1]['actor'] != race['edgeActor']:
+        raise ValueError('graph storage mismatch')
+    recheck_intervals(output, 'multi_client/spec', 'graphRace', calls, model, bad, evidence, states)
+
+
 def check(runner, spec, output, rows, report):
+    rows, race = rows[:-1], rows[-1]
+    check_intervals(runner, spec, output, report, 'graphRace', *race_intervals(race))
     trace = spec / 'GraphTrace.tla'
 
     def replay(name, logs, reject=False):
@@ -113,11 +209,15 @@ def main():
         suite = work / 'test/model_check/multi_client'
         runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], text=True).strip()
         (work / 'node_modules').symlink_to(ROOT / 'node_modules', target_is_directory=True)
+        gate_race(work, 'graph-base-3-3', 'C_DeleteEdge', 'C_DeleteAsset')
         with tempfile.TemporaryDirectory() as tmp, local_server(tmp, output / 'fixture.log') as (_, env):
             env.update(NRC_BROWSER_TRACE=str(output / 'traces.json'))
             subprocess.run(['node', suite / 'graph.mjs'], env=env, check=True, timeout=180)
             rows = json.loads((output / 'traces.json').read_text())
+            if len(list(Path(tmp).rglob('both-admitted'))) != 1:
+                raise ValueError('graph race did not reach admission')
             persisted(tmp, rows)
+            (output / 'observed.json').write_text(json.dumps(rows,indent=2))
             report['sqlite'] = {r['workspace']: [r['db'], r['history']] for r in rows}
             report['client_mutants'] = {}
             for name, old, new, failure in [

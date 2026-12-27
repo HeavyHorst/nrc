@@ -6,9 +6,78 @@ from pathlib import Path
 import subprocess
 
 from campaign_report import campaign_report, pinned_hegel
+from interval_replay import check_intervals, recheck_intervals
 from model_hunts import bfs
 from run_browser_recovery import CFG, ROOT, vector
 from run_mutation_audit import mutate
+
+
+INCIDENT = r'''
+\* Sequence, measurement, failure streak, incident open, last applied revision.
+Apply(v,e) ==
+    IF e[4]=16 THEN IF SubSeq(e,5,Len(e))=SubSeq(v,1,4) THEN {v} ELSE {}
+    ELSE LET seq == e[5]
+             rev == e[6]
+             value == e[7]
+             fresh == rev=2 /\ seq=v[1]+1
+             duplicate == rev=2 /\ seq=v[1] /\ value=v[2] /\ rev=v[5]
+             count == IF rev=v[5] THEN v[3]+1 ELSE 1
+             result == IF fresh THEN 1 ELSE IF duplicate THEN 2 ELSE 0
+         IN IF result#e[8] THEN {}
+            ELSE IF fresh THEN {<<seq,value,count,IF count>=2 THEN 1 ELSE v[4],rev>>}
+            ELSE {v}
+Accept(v) == v[1]=3 /\ v[5]=2
+'''
+
+
+def incident_inputs(output):
+    # Ordered setup: in 3 the old evaluator committed sequence 2 before
+    # the edit. In 4 the edit won, leaving either sequence-1 measurement.
+    for n in (3, 4):
+        name = f'incident{n}'
+        rows = json.loads((output / f'{name}.json').read_text())
+        setup = json.loads((output / f'race{n}.json').read_text())
+        initial = [2, 3, 2, 0, 1] if n == 3 else [1, setup[2][2], 1, 0, 1]
+        if (initial[1] not in ({3} if n == 3 else {1, 4}) or setup[-5] != [2, *initial[:4]]
+                or [len(r) for r in rows] != [8]*5 or [r[0] for r in rows] != [1, 2, 1, 2, 3]
+                or [r[3:7] for r in rows[:4]] != [[11, 2, 1, 3], [12, 2, 2, 4], [14, 3, 2, 5], [15, 3, 2, 5]]
+                or rows[4][3] != 16 or setup[-1] != [2, *rows[4][4:]]
+                or any(setup[i] != [1, rows[j][7], rows[j+1][7]] for i, j in ((-4, 0), (-2, 2)))
+                or any(max(a[1], b[1]) >= min(a[2], b[2]) for a, b in (rows[:2], rows[2:4]))
+                or min(r[1] for r in rows[2:4]) < max(r[2] for r in rows[:2])
+                or rows[4][1] < max(r[2] for r in rows[:4])):
+            raise ValueError(f'{name}: inconsistent incident requests or observations')
+        bad = {k: [r.copy() for r in rows] for k in ('response', 'final', 'timing')}
+        bad['response'][0][7] = 2  # stale revision replayed
+        bad['final'][4][7] ^= 1
+        # Make the replay finish before the first application starts.
+        winner = 2 if rows[2][7] == 1 else 3
+        bad['timing'][winner][1:3] = [rows[5-winner][2], rows[4][1]]
+        yield name, rows, 'Initial == '+vector(initial)+'\n'+INCIDENT, bad, initial
+
+
+def recheck(output, intervals):
+    for name, rows, model, bad, initial in incident_inputs(output):
+        evidence = intervals[name]
+        states = [initial]
+        for index in evidence['order']:
+            row = rows[index-1]
+            state = states[-1]
+            if row[3] == 16:
+                if row[4:] != state[:4]:
+                    raise ValueError(f'{name}: wrong final incident status')
+            else:
+                seq, rev, value, reply = row[4:]
+                if rev == 2 and seq == state[0]+1:
+                    count = state[2]+1 if state[4] == rev else 1
+                    state = [seq, value, count, int(count >= 2 or state[3]), rev]
+                    expected = 1
+                else:
+                    expected = 2 if rev == 2 == state[4] and state[:2] == [seq, value] else 0
+                if reply != expected:
+                    raise ValueError(f'{name}: wrong run result')
+            states.append(state)
+        recheck_intervals(output, 'monitoring/spec', name, rows, model, bad, evidence, states)
 
 
 def observe(work, output, pattern):
@@ -23,6 +92,8 @@ def check(work, output, report):
     model = spec / 'Monitor.tla'
     trace = spec / 'Trace.tla'
     report.update(replays={}, negative={}, hunts={}, mutants={})
+    for name, rows, reference, bad, _ in incident_inputs(output):
+        check_intervals(runner, spec, output, report, name, rows, reference, bad)
 
     def replay(name, events, negative=False, module='Monitor'):
         log = '<<' + ','.join(map(vector, events)) + '>>'

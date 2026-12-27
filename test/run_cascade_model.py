@@ -9,8 +9,10 @@ import tempfile
 
 from browser_fixture import local_server
 from campaign_report import campaign_report
+from interval_replay import check_intervals, recheck_intervals
 from model_hunts import bfs
 from run_browser_recovery import CFG, ROOT, vector
+from run_graph_model import gate_race
 from run_mutation_audit import mutate
 
 
@@ -49,11 +51,12 @@ def observations(row):
     root, control, peer, parent, direct, child, deep, doc = row['ids']
     extra = row.get('extra')
     sent = row.get('sent', [])
-    if mode in ('late', 'after', 'split', 'race'):
+    if mode in ('late', 'after', 'split', 'race', 'pipeline'):
         if len(set(sent)) != 2 or not all(sent):
             raise ValueError(sent)
     k = sum(h[2] == 'updated' and h[0] == 'asset' for h in row['history']) + int(bool(extra))
-    if k not in {'late': [2], 'split': [1], 'race': [0, 1, 2]}.get(mode, [0]) or bool(extra) != (k == 2):
+    allowed = {'late': [2], 'split': [1], 'race': [0, 1, 2], 'pipeline': [0, 1, 2]}
+    if k not in allowed.get(mode, [0]) or bool(extra) != (k == 2):
         raise ValueError((mode, k, extra))
     expected = []
     for i, cid in enumerate(sent):
@@ -108,13 +111,77 @@ def observations(row):
         yield events + [[*client['state'], *db]]
 
 
+def race_intervals(row):
+    spans = row['intervals']
+    if ([s[0] for s in spans] != [1,2,1,1,2]
+            or max(s[1] for s in spans[:2]) >= min(s[2] for s in spans[:2])
+            or max(s[2] for s in spans[:3]) >= min(s[1] for s in spans[3:])):
+        raise ValueError('cascade race barriers')
+    edit, create = row['replies']
+    rows = [spans[0]+[1,edit[1]], spans[1]+[2,int(bool(row['deleteCid']))], spans[2]+[3,create[1]]]
+    rows.extend(s+[0,*read] for s,read in zip(spans[3:],row['reads'],strict=True))
+    # Seed: task, control, peer, comment, two links, child and document.
+    # Deleting the task removes six records plus any newly added grandchild.
+    db = [len(row[k]) for k in ('tasks','assets','edges','history')]
+    model = r'''
+Initial == [live |-> 1, edited |-> 0, extra |-> 0, history |-> 8]
+View(v) == LET x == v.live IN <<x,x,x,x,x,1,1,0,x,x,x,x,x,x,x,v.edited,v.extra>>
+Apply(v,e) ==
+    CASE e[4]=0 -> IF SubSeq(e,5,Len(e))=View(v) THEN {v} ELSE {}
+      [] e[4]=2 -> IF e[5]#1 \/ v.live=0 THEN {}
+                   ELSE {[live |-> 0, edited |-> 0, extra |-> 0, history |-> v.history+6+v.extra]}
+      [] e[4] \in {1,3} -> IF e[5]#v.live THEN {} ELSE IF v.live=0 THEN {v}
+                           ELSE IF e[4]=1 THEN {[v EXCEPT !.edited=1, !.history=@+1]}
+                           ELSE {[v EXCEPT !.extra=1, !.history=@+1]}
+''' + rf'''Accept(v) == <<1+v.live,1+3*v.live+v.extra,2*v.live,v.history>> = {vector(db)}
+'''
+    bad = {name:[r.copy() for r in rows] for name in ('reply','state','time')}
+    bad['reply'][2][-1] ^= 1
+    bad['state'][-1][4+14] ^= 1  # stale nested document
+    winner = 0 if edit[1] else 1
+    bad['time'][1-winner][1:3] = [0, rows[winner][1]]
+    return rows, model, bad
+
+
+def recheck(output, intervals):
+    raw, = (r for r in json.loads((output/'traces.json').read_text()) if r['mode'] == 'race')
+    race, = (r for r in json.loads((output/'observed.json').read_text()) if r['mode'] == 'race')
+    if (race != dict(raw, **{k:race[k] for k in ('tasks','assets','edges','history')})
+            or raw['workspace'] != 'cascade-base-race-0'):
+        raise ValueError('cascade race trace changed')
+    list(observations(race))  # Revalidate IDs, callbacks and the full SQLite event sequence.
+    evidence = intervals['cascadeRace']
+    calls, model, bad = race_intervals(race)
+    states = [dict(live=1, edited=0, extra=0, history=8)]
+    for index in evidence['order']:
+        _, _, _, op, *result = calls[index-1]
+        state = states[-1].copy()
+        if op == 0:
+            if result != [0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0]:
+                raise ValueError('stale cascade read after deletion')
+        elif result != [state['live']]:
+            raise ValueError('unexpected cascade reply')
+        elif op == 2:
+            state['history'] += 6 + state['extra']
+            state.update(live=0, edited=0, extra=0)
+        elif state['live']:
+            state['edited' if op == 1 else 'extra'] = 1
+            state['history'] += 1
+        states.append(state)
+    if len(race['history']) != states[-1]['history']:
+        raise ValueError('cascade storage mismatch')
+    recheck_intervals(output, 'multi_client/spec', 'cascadeRace', calls, model, bad, evidence, states)
+
+
 def check(runner, spec, output, rows, report):
     schedules = [('delete', i) for i in [1,2,3,4,5,0]]
     schedules += [(m,0) for m in ('late','after','split','race','commit','rollback')]
-    schedules.append(('commit',1))
+    schedules += [('commit',1), ('pipeline',0)]
     if [(r['mode'], r['cut']) for r in rows] != schedules:
         raise ValueError('missing cascade schedule')
     logs = [log for row in rows for log in observations(row)]
+    race, = (row for row in rows if row['mode'] == 'race')
+    check_intervals(runner, spec, output, report, 'cascadeRace', *race_intervals(race))
     trace = spec / 'CascadeTrace.tla'
 
     def replay(name, cases, reject=False):
@@ -171,12 +238,15 @@ def main():
         runner = subprocess.check_output(['bash','test/fetch_specular_lite.sh'], text=True).strip()
         (work / 'node_modules').symlink_to(ROOT / 'node_modules', target_is_directory=True)
         instrument(work)
+        gate_race(work, 'cascade-base-race-0', 'C_UpdateAsset', 'C_DeleteTask')
         with tempfile.TemporaryDirectory() as tmp, local_server(tmp, output / 'fixture.log') as (_, env):
             binary = Path(tmp) / 'nrc'
             subprocess.run(['go','-C','cli','build','-o',binary,'./cmd/nrc'],check=True)
             env.update(NRC_TEST_CLI=str(binary), NRC_BROWSER_TRACE=str(output / 'traces.json'))
             subprocess.run(['node',suite / 'cascade.mjs'],env=env,check=True,timeout=180)
             rows = json.loads((output / 'traces.json').read_text())
+            if len(list(Path(tmp).rglob('both-admitted'))) != 1:
+                raise ValueError('cascade race did not reach admission')
             persisted(tmp, rows)
             (output / 'observed.json').write_text(json.dumps(rows,indent=2))
             env.update(NRC_BROWSER_TRACE=str(output / 'survivor.json'))

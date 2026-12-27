@@ -78,6 +78,31 @@ async function run(action, cut) {
     return { start, end:snapshot() };
   }),n);
   const steps = await release(cut);
+  if (action === 3) {
+    // Both sockets have the complete graph. Compete for the same edge,
+    // directly and through deletion of its endpoint.
+    await a.evaluate(() => { window.pauseGraph = false; });
+    const origin = process.hrtime.bigint(), intervals = [];
+    const measure = async (i,fn) => {
+      const span = [i+1,Number(process.hrtime.bigint()-origin)];
+      intervals.push(span);
+      const result = await pages[i].evaluate(fn);
+      span.push(Number(process.hrtime.bigint()-origin));
+      return result;
+    };
+    const replies = await Promise.all([
+      measure(0,() => rpc(o => NRCEdges.sendDeleteEdge(0n,linkId,o))
+        .then(d => [d.correlationId,Number(d.edgeId)],d => [d.correlationId,0,d.message])),
+      measure(1,() => rpc(o => NRCAssets.sendDeleteAsset(0n,rootId,o)).then(d => [d.correlationId,Number(d.assetId)])),
+    ]);
+    const reads = await Promise.all(pages.map((_,i) => measure(i,async () => {
+      const {edges} = await NRCEdges.requestAllEdges(0n);
+      return [edges.length,...snapshot()];
+    })));
+    assert.deepEqual(errors,[]);
+    await Promise.all(pages.map(p => p.context().close()));
+    return {workspace,ids,action,cut,intervals,replies,reads};
+  }
   await b.evaluate(action => rpc(o => action === 1 ? edit('Rev3',o) : NRCAssets.sendDeleteAsset(0n,rootId,o)).then(() => true),action);
   await a.waitForFunction(action => logFrames.some(([op,id]) => op === (action === 1 ? 141 : 142) && id === Number(rootId) &&
     logFrames.some(([kind,,corr]) => kind === op && !corr)),action);
@@ -108,5 +133,6 @@ async function run(action, cut) {
 try {
   const rows = [];
   for (const action of [2,1]) for (const cut of [0,1,2,3]) rows.push(await run(action,cut));
+  rows.push(await run(3,3));
   await writeFile(trace,JSON.stringify(rows)+'\n');
 } finally { await browser.close(); }

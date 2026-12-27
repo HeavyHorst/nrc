@@ -27,6 +27,8 @@ class SuiteTests(unittest.TestCase):
         self.source.write_text('UPDATE incidents SET state = 1')
         self.runner = self.root / 'test/run_monitor_model.py'
         self.runner.parent.mkdir()
+        # This disposable child exercises suite bookkeeping, not a TLC installation.
+        self.enterContext(patch('run_specular.run_monitor_model.recheck'))
         self.runner.write_text('''import json, subprocess, sys
 from pathlib import Path
 dest = Path(sys.argv[-1])
@@ -34,7 +36,11 @@ dest.mkdir()
 def rev(ref):
     return subprocess.check_output(['git', 'rev-parse', ref], text=True).strip()
 search = dict(exhausted=True, distinct=4)
+interval = dict(rows=[[1,1,4], [2,2,5], [1,6,8], [2,7,9], [3,10,11]],
+                order=[1,2,3,4,5], overlaps=2, pairs=8,
+                negative=dict.fromkeys(['response','final','timing'], search))
 report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=rev('HEAD^{tree}'),
+              intervals=dict.fromkeys(['incident3', 'incident4'], interval),
               replays={str(i): dict(witness_steps=2) for i in range(13)}, search=search,
               stages=dict.fromkeys(['Commit', 'Lease', 'Overflow', 'Race'], search),
               mutants=dict(fault=dict(witness_steps=3)), negative=dict(receipt=search))
@@ -199,6 +205,8 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         cfg.write_text("CFG = 'INIT Init\\nNEXT Next\\n'")
         source = "from run_browser_recovery import CFG\nbfs(runner, model, CFG + 'INVARIANTS Deleted Fresh\\n', output, 'search')"
         runner.write_text(source)
+        # Cascade shares Graph's admission gate, but owns its search config.
+        (self.root/command('cascade')[0]).write_text(source.replace('Deleted Fresh', 'Atomic'))
         self.commit()
         runner.write_text(source.replace(' Fresh', ''))
         self.commit()
@@ -377,6 +385,20 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         with self.assertRaisesRegex(ValueError, 'order'):
             validate('optimistic', report, True)
 
+    def test_pressure_review_cannot_advance_baseline(self):
+        runner = self.root/command('maintenance')[0]
+        runner.write_text(self.runner.read_text().replace("campaign='monitoring'", "campaign='maintenance'"))
+        self.commit()
+        review = dict(disposition='REVIEW_REQUIRED', reason='unrecognized worker')
+        with patch('run_specular.validate'), patch('run_specular.confirm_admission', return_value={}), \
+                patch('run_specular.incremental_model.run', return_value=review):
+            self.assertEqual(run(self.root, self.reports, 'nightly', None, ['maintenance']), 1)
+        job = json.loads(next(self.reports.glob('*/summary.json')).read_text())['jobs']['maintenance']
+        self.assertEqual(job['incremental'], review)
+        self.assertIn('requires review', job['error'])
+        self.assertNotIn('last_pass', job)
+        self.assertEqual(history(self.root, self.reports, 'nightly', None), (None, {}))
+
     def test_baseline(self):
         first = self.git('rev-parse', 'HEAD')
         self.source.unlink()
@@ -403,7 +425,7 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         search['exhausted'] = False
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             validate('lifecycle', report, True)
-        with self.assertRaises(KeyError):
+        with self.assertRaisesRegex(ValueError, 'missing interval histories'):
             validate('monitoring', dict(histories=3), False)
 
     def test_asymmetric_sweeps_require_a_duration_margin(self):
@@ -492,7 +514,8 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             report = json.loads(sorted(self.reports.glob('*/summary.json'))[-1].read_text())
             self.assertEqual(report['profile'], 'focused')
             self.assertTrue(report['baseline_missing'])
-            self.assertEqual(report['jobs']['monitoring']['evidence_class'], 'projected-scenario')
+            self.assertEqual(report['jobs']['monitoring']['evidence_class'], 'scenario-with-intervals')
+            self.assertEqual(report['jobs']['repeat']['evidence_class'], 'projected-scenario')
             self.assertEqual(report['jobs']['sqlite_executor']['evidence_class'], 'interval-linearization')
             for name in ('sqlite_crash', 'lifecycle'):
                 self.assertEqual(report['jobs'][name]['evidence_class'], 'serial-observation')

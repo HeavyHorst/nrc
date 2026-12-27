@@ -1,0 +1,581 @@
+"""Real trace coverage, independent of exploration and matcher sensitivity.
+
+Run after run_specular.validate on the same successful child. A mapping is
+an allow-list, not a default: recording more fields cannot promote an action.
+"""
+from pathlib import Path
+import hashlib
+import json
+import re
+
+from group_replay import receipt
+from model_coverage import inventory, sensitivity
+from model_hunts import HUNTS
+from property_sources import model_folder
+from run_executor_model import CASES, CONTENTION, TRANSACTIONS, contention_cases, merge, transaction_logs
+from run_model_check import ACTIONS
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Named alternatives of Action/Step/Next, not just the events in Obs. Expand
+# Records.Common in both instantiations. Split inline dispatches by operation,
+# not by request argument. Keep silent actions (e.g. Boundary.Sample).
+RECORDS = 'Prepare Lose Peer Retry Execute Finish'
+APPLICATION = {
+    'asset_recovery': {'MC': 'Lookup Commit Kill Receive', 'Writes': 'Recover Retry'},
+    'backup': {'BackupPublish': 'Select Discover Reserve Stop Resume Verify Publish',
+               'BackupRestore': 'Choose Interrupt Extract StartServices Refuse Reupload Confirm Retry Download',
+               'RestoreGate': 'Choose Descriptor Archives References Stage Retry Restart'},
+    'browser_recovery': {'MC': 'Upload Save Create Store Reconcile Link StoreEdge Finish Restart Resume Late'},
+    'browser_storage': {'BrowserStorage': 'FirstCreate FirstLink Kill Sweep Restart MissingHead LoseRename FileRefusal DirRefusal CLI Download Finish RemoveActive Restore TabHead Send Create Reconcile Link'},
+    'cli_recovery': {'Recovery': 'Publish Checkpoint Forward Execute Reply Finish Crash Discard Quarantine Peer Resume',
+                     'Assets': RECORDS, 'Tickets': RECORDS,
+                     'MultiFile': 'SaveA SaveB Checkpoint Kill Fault Refuse Restore Resume Commit',
+                     'Retries': 'Acquire Checkpoint Forward Compete Kill Remove Rendezvous Submit Probe Execute Cleanup',
+                     'Combined': 'Begin Commit Restart Interrupt Kill Submit Apply Cleanup'},
+    'proxy_gc': {'ProxyGC': 'Stage Rename Grant RaceCommit Checkpoint Commit Observe RefuseServer RefuseProxy Sweep Resume MissingSource Republish Retry Shutdown FinalSweep',
+                 'StorageRetry': 'Rename Grant LoseHTTP Publish LoseRename Refuse Confirm Commit KillServer KillProxy Sweep Restart MissingSource Restore Finish',
+                 'DurableUpload': 'BeginUpload Success Fail Reply Retry PowerLoss',
+                 'GCCrashes': 'Prepare Stop Retry Repeat',
+                 'Staging': 'Recover PreviewStep Partial Stop Sweep Age Purge Repeat'},
+    'multi_tab': {'Comments': 'Restart Read Ack Stale Store Write',
+                  'Contest': 'Reopen Save', 'Files': 'Upload Resume Create Reply Check Send Link Deliver Clear'},
+    'multi_client': {'Clients': 'Write Mark10 Mark11 Mark12 Mark13 Mark14 Mark15 Mark16 Mark17 Mark18',
+                     'Mutations': 'Commit Broadcast Deliver Read'},
+    'graph': {'Graph': 'Read Remote Ack'},
+    'cascade': {'Cascade': 'Stage Publish Deliver Close Ready Reload'},
+    'repeat': {'Repeat': 'Send Close Ready Refresh Delete'},
+    'boundary': {'Boundary': 'Cut Complete Peer Retry Sample Read Conflict'},
+    'optimistic': {'Optimistic': 'Peer Save First Second Retry Merge Replay'},
+    'guarded': {'Guarded': 'First Contend Fresh Replay'},
+    'envelope': {'Envelope': 'Attempt'},
+    'unversioned': {'Unversioned': 'Write'},
+    'monitoring': {'Monitor': 'Choose Sample Inspect Initial Claim Kill Conflict ValueConflict Repeat After Ack Other AckRetry Close StaleRun StaleAck Closed ClosedStatus Wrong Settle Restart Retry Replay Survived Snapshot Drain Reactivated Opened Again Active Second Previous',
+                   'MonitorCommit': 'Crash Inspect Retry Verify', 'MonitorLease': 'Claim Settle',
+                   'MonitorOverflow': 'Fill Old Drain Routes Claim Delayed Page Interrupt Ack',
+                   'MonitorRace': 'Choose Pair Status Restart'},
+    'retained': {'Retained': 'Choose Pair Stage Follow Write Sync Exit Primary Follower Seal AppendRoom Pin Block Release Index Hold Peer Leave Deny Restart List Partner Offline ReadBack Observe Retry Conflict Shrink Snapshot Expire Reopen Config Expand'},
+    'shared_shard': {'Shared': 'Choose Collect Stage Cut Snapshot Quiet Boundary Reply Observe Read',
+                     'Load': 'Admit Refuse Dispatch Collect Audit'},
+    'maintenance': {'Maintenance': 'Choose Audit Queue Gate Inspect Commit Kill Reply Scan',
+                    'Pressure': 'Admit Refuse Dispatch Collect Drain', 'Admission': 'Tick Drain Refill',
+                    'Blend': 'Admit Reject Tick Read StillFull Dispatch Retry Collect Extra Audit',
+                    'Flow': 'ChooseMode Chunk Queue Read Cut Return StartGroup Commit Drain Deliver Restart Recover'},
+    'system': {'System': 'Choose route send gate peer queued quiet held disconnect commit reply observe snapshot list Boundary'},
+}
+
+# A scenario output is a lead for the next instrumentation pass, not proof
+# that the transitions TLC inserted between two snapshots actually emitted.
+GAPS = {
+    'asset_recovery': 'Recovery snapshots and result IDs do not trace the receipt lookup, allocated ID and row/history changes at each write.',
+    'backup': 'Archive, extraction and readiness summaries do not emit each intermediate operation with its files, generation and journal state.',
+    'browser_recovery': 'Need events at journal, receipt and edge changes; final browser counters cannot identify the silent steps.',
+    'browser_storage': 'Need per-tab journal, grant and server row/edge state at each operation, not the end-of-run tuple or HTTP interval alone.',
+    'cli_recovery': 'Need CLI lock, checkpoint, pending journal and durable receipt changes at the action, not a projected recovery history.',
+    'proxy_gc': 'Need live file, grant, lock and journal state at each syscall or retry; final masks and post-crash samples do not establish each transition.',
+    'multi_tab': 'Need storage slot and per-tab pending/send state at each callback, not only projected browser observations.',
+    'multi_client': 'Need the commit rank and both cache revisions at the actual write, merge or delivery, not projected title pairs.',
+    'graph': 'Need per-action DB, remote revision, cache and callback state; projected client observations do not establish all writes.',
+    'cascade': 'Need the pending cascade, graph and recipient state at the actual stage, publication and delivery boundaries.',
+    'repeat': 'Need per-operation pending, graph, peer and retry state; reload snapshots do not trace all intermediate changes.',
+    'boundary': 'Need receipt, history and cache state at the action; the reader snapshot is silent and final state cannot supply it.',
+    'optimistic': 'Need revision, draft, receipt and merge state at each transition; competing call intervals do not observe internal writes.',
+    'guarded': 'First compares only kind, pair, winner, phase and outcome; value, revision, history and receipt writes are not compared there.',
+    'unversioned': 'Need a complete correlated task response with both SQLite snapshots and history.',
+    'envelope': 'Obs compares only liveness and cardinalities for rev, files and saved receipts, not revisions, file identities and saved guards.',
+    'monitoring': 'Need queue, lease, revision and receipt changes at the implementing handler; status samples and request outcomes alone do not establish them.',
+    'retained': 'Need append, sync, membership and pin state at each handler; the replay explicitly allows silent WAL transitions.',
+    'shared_shard': 'Need per-workspace jobs, rows, receipt and queue changes at each transition, not only bundle and call results.',
+    'maintenance': 'Need cursor, budget, queue and graph changes at their implementing sites; schedule, page and interval results alone are insufficient.',
+    'system': 'Need lane owner, pending, committed and replacement state at the transition; the replay permits silent commits.',
+    'lifecycle': 'Simulator queues and callback records: need transport pins, sends and real error/close callbacks.',
+    'sqlite_completion': 'Simulated inboxes: need real EOF/reuse, frame counts and callback generations.',
+    'sqlite_streams': 'Test spool, simulated inboxes and literal counts: need real chunk delivery, cancellation and callback readings.',
+}
+
+CHOICE = 'Only chooses the scenario or input parameters.'
+CHECK = 'Terminal harness assertion; only advances the model completion marker.'
+EXCLUDED = {
+    'BackupPublish.Select': CHOICE, 'BackupRestore.Choose': CHOICE, 'RestoreGate.Choose': CHOICE,
+    'Monitor.Choose': CHOICE, 'MonitorRace.Choose': CHOICE, 'Retained.Choose': CHOICE,
+    'Shared.Choose': CHOICE, 'System.Choose': CHOICE, 'Maintenance.Choose': CHOICE, 'Flow.ChooseMode': CHOICE,
+    'DurableUpload.PowerLoss': 'External storage may lose unsynced names; no NRC transition.',
+    'Staging.Age': 'Passage of the quarantine retention interval.',
+    'MultiFile.Fault': 'External source/blob perturbation; the actual refusal and recovery stay in scope.',
+    'Assets.Lose': 'External reply loss.', 'Tickets.Lose': 'External reply loss.',
+    'StorageRetry.LoseHTTP': 'External HTTP reply loss and test snapshot.',
+    'Maintenance.Gate': 'Test barrier before commit; no implementation state change.',
+    'Blend.Audit': CHECK,
+}
+
+# Only controller observations with no product operation are excluded here.
+# In particular real SQL reads, failed operations and shutdown remain in scope.
+LINUX_EXCLUDED = {
+    'check': CHECK, 'wal': 'Controller classifies a copied file; not the SQLite recovery operation.',
+    'sample': 'Harness-only nonblocking readiness sample, distinct from the real wait.',
+    'start': 'Opens the fixture sweep gate, not the executor scan.',
+}
+
+# Mapping to the actual reading, not the TLA+ prediction. The corresponding
+# field names come from model_coverage.inventory and must survive replay.
+GROUP = {
+    'submit': 'Worker submit: assigned sequence and port.in_flight.',
+    'seal': 'Successful continuation scan returned nil. Only the model writer program counter advances.',
+    'finalize': 'store.odin finalize_slices return code -> rc.',
+    'rollback': 'SQLite rollback: task mask and get_autocommit -> staged set cleared.',
+}
+WAKE = {
+    'claim clear': 'Atomic exchange returns old pending. The exchange fixes the new bit by definition; another owner can immediately change it.',
+    'drain': 'Non-semaphore eventfd read returns the counter and atomically clears it.',
+    'scan': 'Actual ready decision from the merge list or spsc.can_pop; scan cursor is model control flow.',
+}
+PORT = {
+    'fill': 'Filled port: in-flight jobs, writers, reads and charged bytes at admission.',
+    'refill': 'Replacement submission: request lane and port in-flight count.',
+}
+READINGS = {
+    'sqlite_crash': {'stage replay': 'Task ID from savepoint release or receipt -> pending.',
+                     'publish': 'Actual pushed completion ID -> queued.',
+                     'recover': 'SQLite reopen: task, history and receipt counts and both sequence floors.'},
+    'sqlite_rollback': {'commit reject rollback': 'SQLite result, autocommit and task mask -> failed/staged/rows; real FK, CHECK, RAISE, WAL or authorizer failure.',
+                        'discard': 'SQLite close return and writer handle presence.',
+                        'snapshot reread': 'Task mask at first and repeated SQLite SELECT -> reader view.',
+                        'retry release': 'Port pending credits plus assigned sequence or remaining keys and writers.',
+                        'receive': 'Delivered result fields and order.received after await_completion.'},
+    'sqlite_executor': {'submit': 'Assigned job sequence, key and port.in_flight after submit.',
+                        'take': 'Selected job, key and sequence -> active lane; writes is the model history of selected writers.',
+                        'execute': 'execute_job status and SQL task counts on both sides of the aggregate.',
+                        'finish': 'Atomic readback of order.finished with the selected key and sequence.',
+                        'release': 'Held job result and measured port.in_flight after release.'},
+    'sqlite_transactions': {'execute': 'execute_job key, sequence and result; SQLite task counts and ID masks at both reads -> committed and views; history records serialization only.'},
+    'group_commit': GROUP,
+    'concurrent_groups': {**GROUP, 'snapshot reread': 'SQLite count inside the same R5 transaction -> samples.'},
+    'admission': {'write': 'put_task return code at the contended write.',
+                  'release': 'admission_sample reads port and per-key outstanding slots, writer counts and charged bytes after release.'},
+    'fairness': {'refuse': 'Actual submit refusal code and port credits; retry is model history of failed offers.'},
+    'stream_return': {'exit': 'Executor took all_closed return; exits is only a model set of return events.'},
+    'wakeup': {**WAKE, 'closed decision': 'Executor idle pass: actual all_closed and rescan decision.',
+               'exit': 'Executor took all_closed return; exits is only a model set of return events.'},
+    'rearm': WAKE,
+    'budget': PORT, 'event_loop': PORT,
+    'starvation': {'fill': PORT['fill'], 'submit': 'Single request lane and measured port.in_flight.'},
+    'duplex': {'select recycle': 'duplex_event: actual CQ depths, bid, ring tail, produced, consumed and pool leases -> tx, rx, free and held.'},
+    'recovery': {'submit resubmit': 'recv_provided submission: actual handle identity, kernel, queued and live counts.',
+                 'first second empty aborted ack late': 'recovery_cqe uses kernel result and bid (including real ENOBUFS, ECANCELED and ENOENT), queue depths, ring counters and leases.',
+                 'success error': 'Actual callback result and identity, queue depths, last class, returned buffers and leases after dispatch.'},
+    'close_reuse': {},
+}
+
+BLOCKED = {
+    'sqlite_crash': 'Need the actual returned task, durable row/history/receipt changes or volatile queue reset at this cut; process death alone is not a post-state sample.',
+    'sqlite_rollback': 'Need a direct post-operation reading of the staged output and writer/reader state, not a test marker or later check.',
+    'sqlite_executor': 'Need the post-store frontier or queue/list ownership at the transfer, not only the job and credit sample.',
+    'group_commit': 'Need group membership, durable changes or transferred result ownership at the transition; fixture frames and later reads are insufficient.',
+    'concurrent_groups': 'Need live batch, spool and queue ownership at transfer; prepared fixture frames are not proof of those writes.',
+    'admission': 'Need the closed bit or actual pending/posted/held ownership after the operation, not just counts.',
+    'fairness': 'Need per-queue backlog, held job, cursor or closed state at the transition; visit counters alone are insufficient.',
+    'stream_return': 'Need actual pending, client, spool and stop state at the handoff; synthetic frames and counts do not establish ownership.',
+    'wakeup': 'Need actual queue/list or wait state at the operation. A successful write changes an observable fd, not just ghost state.',
+    'rearm': 'Need the post-operation queue/list or fd state at the handoff; an event label or ID alone is insufficient.',
+    'duplex': 'Need the actual remaining callback budget or individual dispatch boundary; sends are coalesced and turn markers are driver events.',
+    'recovery': 'Need an emitted implementation transition, not a classification inferred from absent callback or a test callback count.',
+    'close_reuse': 'reuse_sample compares the harness reuse_parsed counter on every event. Need production parser and callback state, not a shadow count.',
+}
+for campaign in ('budget', 'event_loop', 'starvation'):
+    BLOCKED[campaign] = 'Need live list, lane and budget state at the transition; callback counts and readiness alone do not establish all writes.'
+
+
+def checked_run(folder, stem, module, cfg, invariant):
+    """Cross-check the TLC invocation, process outcome and runner's final receipt."""
+    if not all((folder/f'{stem}.{suffix}').is_file() for suffix in ('log', 'log.run.json', 'runner', 'cfg')):
+        raise ValueError(f'{stem}: missing runner receipt or configuration')
+    log = receipt(folder, stem, module+'.tla', invariant)
+    record = json.loads((folder/f'{stem}.log.run.json').read_text())
+    args = record['command']
+    reports = [json.loads(line) for line in (folder/f'{stem}.runner').read_text().splitlines()]
+    # Archives can move. The paths recorded at launch must agree with one
+    # another, not necessarily with the current directory of the archive.
+    base = Path(args[-2]).parent / stem
+    start = dict(log=str(base)+'.log', receipt=str(base)+'.log.run.json')
+    if ('tlc2.TLC' not in args or args[-6:-3] != ['-dumptrace', 'json', str(base)+'.log.trace.json']
+            or reports != [start, dict(start, exit_code=record['exit_code'])]
+            or (folder/f'{stem}.cfg').read_text() != cfg):
+        raise ValueError(f'{stem}: inconsistent runner receipt or configuration')
+    return log
+
+
+def connected(folder, stem, module, action):
+    trace = json.loads((folder/f'{stem}.log.trace.json').read_text())['counterexample']
+    states, edges = trace['state'], trace.get('action')
+    if not edges or len(states) != len(edges)+1:
+        raise ValueError(f'{stem}: incomplete counterexample')
+    for i, (left, step, right) in enumerate(edges):
+        if (left != states[i] or right != states[i+1] or left[0] != i+1 or right[0] != i+2
+                or step['name'] != action or step['location']['module'] != module):
+            raise ValueError(f'{stem}: disconnected or wrong transition at {i+1}')
+    return [s for _, s in states]
+
+
+def endpoints(name, mode, first, last):
+    """Check model start markers and Done separately from exhausting the trace."""
+    a, b = first.get('s', first), last.get('s', last)
+    if name == 'sqlite_transactions':
+        return not a['history'] and set(b['history']) == {1, 2, 3, 4} and a['trial'] == b['trial'] == 0
+    if name == 'sqlite_executor':
+        return (a['phase'] == ['new']*4 and b['phase'] == ['done']*4
+                and b['credits'] == 0 and len(b['delivered']) == 4)
+    if name == 'stream_return':
+        return not a['joined'] and b['joined'] and not b['credits'] and set(b['phase']) == {'done'}
+    if name == 'sqlite_crash':
+        return a['phase'] == 'ready' and b['phase'] == 'done'
+    if name == 'recovery':
+        return not a['done'] and 5 in b['done'] and not b['live']
+    if name == 'duplex':
+        return (first['turn'] == 1 and last['turn'] > 16 and b['phase'] == 'fill'
+                and not b['rx'] and not b['tx'] and b['free'] == [0, 1] and b['held'] == 2)
+    if name in ('budget', 'rearm'):
+        return a['pc'] == ('new' if name == 'budget' else 'drain') and b['pc'] == 'done'
+    if name in ('event_loop', 'starvation'):
+        if a['d']['pc'] != 'new' or b['d']['pc'] != 'done':
+            return False
+        if name == 'event_loop':
+            return b['l']['phase'] == 'end'
+        return b['turn'] == 18 and not b['x']['carry'] and b['sent'] == 16384 and b['d']['released'] == 63+15*(mode+1)
+    if a['checked'] is not False or b['checked'] is not True:
+        return False
+    if name == 'admission':
+        return not b['slots'] and not b['bytes']
+    if name == 'fairness':
+        return not any(b['q']) and not b['spool']
+    if name == 'group_commit':
+        return b['writer'] == 'idle' and b['reader'] == 'done'
+    if name == 'concurrent_groups':
+        return b['writer'] == 'idle' and not b['reader'] and not b['credits']
+    return name in ('close_reuse', 'sqlite_rollback', 'wakeup')
+
+
+def accepted(name, mode, folder, case, label, logs, fields):
+    """Join raw owner events to the exact positive search and temporal replay."""
+    search = folder / f'Search_{label}'
+    trace = folder / f'Trace_{label}'
+    common = ROOT/'test/model_check/sqlite_executor/spec'
+    cfg = (common/'Search.cfg').read_text().replace('Mode = 0', f'Mode = {mode}')
+    search_log = checked_run(folder, search.name, 'Trace', cfg, 'NoMatch')
+    cfg = (common/'Trace.cfg').read_text().replace('Mode = 0', f'Mode = {mode}')
+    if mode == HUNTS[name][0]:
+        cfg += '\nPROPERTY TriggerReached\n'
+    replay = checked_run(folder, trace.name, 'Audit', cfg, None)
+    for stem in (search, trace):
+        recorded = [json.loads(line) for line in stem.with_suffix('.ndjson').read_text().splitlines()]
+        if json.dumps(logs, sort_keys=True) != json.dumps(recorded, sort_keys=True):
+            raise ValueError(f'{label}: replay differs from emitted events')
+    tx = name == 'sqlite_transactions'
+    states = connected(folder, search.name, 'Trace', 'Consume' if tx else 'Advance')
+    # The trace module binds Advance to Witness and requires <>Complete.
+    # Reconstruct that module, including sensitivity assertions, but not the
+    # independent hunt expression (it can differ across archived revisions).
+    spec = common.parent.parent/name/'spec' if tx else common
+    counts = {}
+    for lane in logs:
+        for event in lane:
+            op = event['op']
+            if op not in fields or not (fields[op] | {'job'}) <= event.keys():
+                raise ValueError(f'{label}: missing fields for {op}')
+            counts[op] = counts.get(op, 0)+1
+    if not counts or counts != case['actions']:
+        raise ValueError(f'{label}: replay counts differ from emitted events')
+    source = (spec/'Trace.tla').read_text().replace('MODULE Trace', 'MODULE Audit')
+    anchor = '    /\\ Matches(t,e,j)'
+    source = source.replace(anchor, anchor+'\n'+sensitivity(name, logs))
+    archived = (folder/'Audit.tla').read_text()
+    stats = case.get('replay')
+    if (source != re.sub(r'^TriggerReached == <>\(.*\)\n', '', archived, flags=re.M)
+            or not stats or stats not in replay.splitlines()
+            or f', {len(states):,} distinct states found, 0 states left on queue.' not in stats
+            or f'The depth of the complete state graph search is {len(states)}.' not in replay
+            or 'Finished checking temporal properties' not in replay):
+        raise ValueError(f'{label}: incomplete temporal replay or altered witness consumer')
+    # A witness advances one owner's cursor by one on every transition.
+    pc = [1] * len(logs)
+    witness = [json.loads(line) for line in search.with_suffix('.witness.ndjson').read_text().splitlines()]
+    printed = [list(map(int, row.split(','))) for row in re.findall(r'^/\\ pc = <<([\d, ]+)>>$', search_log, re.M)]
+    if [pc, *witness] != [s['pc'] for s in states] or printed != [pc, *witness]:
+        raise ValueError(f'{label}: incomplete replay witness or search mismatch')
+    for after in witness:
+        delta = [b-a for a, b in zip(pc, after, strict=True)]
+        if any(type(x) is not int for x in after) or delta.count(1) != 1 or delta.count(0) != len(pc)-1:
+            raise ValueError(f'{label}: invalid replay cursor')
+        pc = after
+    if pc != [len(lane)+1 for lane in logs] or not endpoints(name, mode, states[0], states[-1]):
+        raise ValueError(f'{label}: incomplete replay witness')
+    for stem in (search, trace):
+        inputs = [stem.with_suffix('.ndjson'), stem.with_suffix('.log.run.json')]
+        if stem == trace:
+            inputs.append(search.with_suffix('.witness.ndjson'))
+        recorded = json.loads(stem.with_suffix('.inputs.json').read_text())
+        if recorded != {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}:
+            raise ValueError(f'{label}: changed TLC inputs or receipt')
+    return counts
+
+
+def linux(name, child, dest):
+    fields = inventory(name)
+    paths = {op: [] for op in fields}
+    readings = {op: source for ops, source in READINGS[name].items() for op in ops.split()}
+    if not readings.keys() <= fields.keys():
+        raise ValueError(f'{name}: stale provenance mapping')
+    labels = list(enumerate(CASES[name]))
+    if name in CONTENTION:
+        labels.extend(contention_cases(name))
+    for trial, (mode, label) in enumerate(labels):
+        # Never accept arbitrary extra keys, counterfactuals, mutant traces or
+        # archived rechecks supplied in the child as fresh fixture evidence.
+        if label not in child['cases']:
+            continue
+        logs, _ = merge(dest/'traces', trial, name)
+        observed = accepted(name, mode, dest, child['cases'][label], label, logs, fields)
+        if name == 'sqlite_crash' and not (dest/f'traces/{trial}-1.log').read_text().endswith('returncode=-9\n'):
+            raise ValueError(f'{label}: missing SIGKILL')
+        for op in observed:
+            paths[op].append(f'Trace_{label}.ndjson')
+        if name == 'sqlite_executor' and label in TRANSACTIONS:
+            tx = 'sqlite_transactions'
+            accepted(tx, TRANSACTIONS.index(label), dest/'transactions', child['transactions']['cases'][label], label,
+                     transaction_logs(logs), inventory(tx))
+            paths.setdefault('transactions.execute', []).append(f'transactions/Trace_{label}.ndjson')
+    if name == 'sqlite_executor':
+        paths.setdefault('transactions.execute', [])
+        fields['transactions.execute'] = inventory('sqlite_transactions')['execute']
+        readings['transactions.execute'] = READINGS['sqlite_transactions']['execute']
+    for op, traces in paths.items():
+        area = 'sqlite_transactions' if op == 'transactions.execute' else name
+        row = dict(fields=sorted(fields[op]), traces=traces,
+                   instrumentation=f'test/model_check/{area}/spec/instrumentation-spec.md')
+        if op in LINUX_EXCLUDED:
+            row.update(status='excluded', reason=LINUX_EXCLUDED[op])
+        elif op in readings and traces:
+            event_only = op in ('seal', 'exit')
+            if event_only == bool(fields[op]):
+                raise ValueError(f'{name}/{op}: review changed observation inventory')
+            row.update(status='event only' if event_only else 'covered', source=readings[op])
+        else:
+            reason = BLOCKED[name] if traces else 'No accepted positive trace emitted this action.'
+            if name == 'admission' and op == 'attempt':
+                reason = 'Counter is the driver’s predicted cost, not the accepted charge read from the job.'
+            if name == 'rearm' and op == 'refill':
+                reason = 'cycle_submit emits the requested ID, not the actual replacement identity read back after submit.'
+            if name == 'recovery' and op == 'cancel':
+                reason = 'The submission counters do not sample the target op.cancelled flag.'
+            if name == 'sqlite_crash' and op == 'receive':
+                reason = 'The received ID does not measure the post-pop queue state.'
+            row.update(status='not covered', reason=reason)
+        yield op, row
+
+
+def application_path(dest, stem, evidence, module, data):
+    cfg = 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
+    checked_run(dest, stem, module, cfg, 'Missing')
+    states = connected(dest, stem, module, 'Match' if module == 'Trace' else 'Step')
+    wrapper = (dest/f'{stem}.tla').read_text()
+    # These three raw f-string templates interpolate only the collected Log.
+    # Check the actual matching guard and completion property, not a data
+    # substring that would also survive replacing Missing with FALSE.
+    campaign = 'retained' if module == 'Trace' else module.removesuffix('Trace').lower()
+    source = (ROOT/f'test/run_{campaign}_model.py').read_text()
+    template, = re.findall(rf"rf'''(---- MODULE {module} ----\n.*?)'''", source, re.S)
+    expected = template.replace('{log}', '<<'+data+'>>') if campaign == 'retained' else template.replace('{data}', data)
+    if (evidence.get('invariant') != 'Missing' or evidence.get('witness_steps') != len(states)-1
+            or wrapper != expected):
+        raise ValueError(f'{stem}: incomplete or different baseline projection')
+    return states
+
+
+def written_events(name, states, logs):
+    """Bind each raw vector to the matching Obs' on its consuming Step edge."""
+    guarded = name == 'guarded'
+    initial = states[0]['s']
+    if not logs or initial['phase'] != 0 or len(states) != sum(map(len, logs))+len(logs):
+        raise ValueError(f'{name}: incomplete write witness')
+    offset = 0
+    for i, log in enumerate(logs, 1):
+        start = states[offset]
+        if start['i'] != i or start['s'] != initial or (guarded and start['j'] != 1):
+            raise ValueError(f'{name}: invalid history reset at {i}')
+        for j, event in enumerate(log, 1):
+            before = states[offset]['s']
+            offset += 1
+            after = states[offset]
+            s = after['s']
+            if guarded:
+                # First, three Contends, optional Fresh (only if still live), Replay.
+                phase = before['phase']+1
+                if phase == 5 and not before['rev']:
+                    phase = 6
+                observed = [s['kind'], s['pair'], s['winner'], s['phase'], s['ok']]
+                if phase != 1:
+                    observed += [s['value'], s['history'], *(int(k in s['receipts']) for k in (1, 2, 3)),
+                                 s['extra'], s['rev']]
+                if after['j'] != j+1 or (phase == 6 and before['rev'] != 0):
+                    raise ValueError(f'{name}: invalid action at {i}/{j}')
+            else:
+                phase = j
+                observed = [s['mode'], s['actor'], s['ok'],
+                            *(s['row'][k] for k in ('name', 'body', 'color', 'priority', 'status')), s['commits']]
+            if after['i'] != i or s['phase'] != phase or observed != event:
+                raise ValueError(f'{name}: wrong consuming step at {i}/{j}')
+        if states[offset]['s']['phase'] != (6 if guarded else 2):
+            raise ValueError(f'{name}: unfinished history {i}')
+        offset += 1  # reset edge between histories
+
+
+def writes(name, child, dest):
+    """Only credit operations with an actual correlated response and DB read.
+
+    Rebuild the compared vectors from the raw observations, not TLC state.
+    The witness certifies consumption, never supplies a field.
+    """
+    from run_browser_recovery import vector
+    from run_guarded_model import project as guarded
+    from run_unversioned_model import project as unversioned
+
+    stem, project = ('guarded', guarded) if name == 'guarded' else ('baseline', unversioned)
+    rows = json.loads((dest/'baseline.json').read_text())
+    logs = [project(r) for r in rows]
+    data = ',\n'.join('<<'+','.join(map(vector, case))+'>>' for case in logs)
+    states = application_path(dest, stem, child['replay'], name.title()+'Trace', data)
+    if len(logs) != child['histories']:
+        raise ValueError(f'{name}: incomplete or different baseline projection')
+    written_events(name, states, logs)
+    result = {}
+    for i, (row, log) in enumerate(zip(rows, logs)):
+        if name == 'guarded':
+            # Skip race snapshots and lossy revision bucketing of live rows.
+            # Phase one only compares five fields. A real deletion makes the
+            # absent target directly observable in the following SQLite read.
+            if row['order'] == 'race':
+                continue
+            for event in log[1:]:
+                if event[-1] != 0:
+                    continue
+                action = {2: 'Contend', 3: 'Contend', 4: 'Contend', 5: 'Fresh', 6: 'Replay'}[event[3]]
+                result.setdefault('Guarded.'+action, dict(status='covered',
+                    source='run_guarded_model.project: CLI reply and immediate SQLite read after deletion; absent row, history, receipt IDs and leaked records. Phase is schedule only.',
+                    fields='ok value rev history receipts extra'.split(), traces=[f'baseline.json[{i}] phase {event[3]}']))
+        elif row['mode'] == 1:
+            # Full task rows, no placeholders for missing document fields.
+            result.setdefault('Unversioned.Write', dict(status='covered',
+                source='run_unversioned_model.project: correlated frames, SQLite middle/end task fields and history length. Mode and actor are inputs; phase is schedule only.',
+                fields='ok name body color priority status commits'.split(), traces=[f'baseline.json[{i}]']))
+    return result
+
+
+def retained(child, dest):
+    """Use only emitted ACK frames and the measured process exit, not silent WAL steps."""
+    from run_browser_recovery import vector
+
+    result = {}
+    for label, evidence in child['replays'].items():
+        if not re.fullmatch('chat[1-8]', label):
+            continue
+        events = json.loads((dest/f'{label}.json').read_text())
+        data = ','.join(map(vector, events))
+        states = application_path(dest, label, evidence, 'Trace', data)
+        run = int(label[-1])
+        if (not events or events[0] != [0, run] or states[0]['cursor'] != 0 or states[0]['s']['pc'] != 'start'
+                or states[-1]['cursor'] != len(events) or states[-1]['s']['pc'] != 'done'):
+            raise ValueError(f'{label}: incomplete retained replay')
+        for left, right in zip(states, states[1:]):
+            i = left['cursor']
+            before, after = left['s'], right['s']
+            event = after['event']
+            if (after['run'] != run or right['cursor'] != i+bool(event)
+                    or (event and (i >= len(events) or event != events[i]))):
+                raise ValueError(f'{label}: wrong consuming step at {i}')
+            if not event:
+                continue
+            if event[:2] in ([1, 11], [1, 15]):
+                action = 'Primary' if event[1] == 11 else 'Follower'
+                next_pc = {3: 'restart', 4: 'followerPage', 5: 'append', 6: 'hold', 7: 'peer', 8: 'hold'}
+                boundary = ('ack', next_pc.get(run)) if action == 'Primary' else ('follower', 'ack')
+                if ((before['pc'], after['pc']) != boundary or event[2:] != [1]
+                        or (action == 'Follower' and run != 4) or set(after['acked']) != set(before['acked']) | {1}):
+                    raise ValueError(f'{label}: wrong {action} edge at {i}')
+                fields = ['ClientReqID', 'AssignedSeq']
+                source = 'test/e2e/retained_model_test.go: decoded ACK identity and sequence; acked is the model history of these frames.'
+            elif event in ([4, 81], [4, 82]):
+                if before['pc'] != 'exit' or after['pc'] != 'restart' or event[1] != 80+run:
+                    raise ValueError(f'{label}: wrong Exit edge at {i}')
+                action, fields = 'Exit', ['ExitCode']
+                source = 'run_retained_model.observe injects os.exit at the WAL cut; the Go parent records ProcessState.ExitCode.'
+            else:
+                continue
+            row = result.setdefault('Retained.'+action, dict(status='covered', fields=fields, source=source, traces=[]))
+            row['traces'].append(f'{label}.json[{i}]')
+    return result
+
+
+def model_actions(name):
+    """Locate each obligation in its TLA source, including inline alternatives.
+
+    Report literal write sites as review leads only. EXCEPT is not a complete
+    write-set analysis (helpers and record replacements also change state).
+    Never infer a reading, or an event-only exemption, from this scan.
+    """
+    for module, names in APPLICATION[name].items():
+        area = 'Records' if module in ('Tickets', 'Assets') else module
+        path = model_folder(name)+area+'.tla'
+        source = (ROOT/path).read_text()
+        definitions = dict(re.findall(r'^(\w+)(?:\([^\n]*?\))?\s*==([^\n]*(?:\n[ \t]+[^\n]*)*)', source, re.M))
+        for action in names.split():
+            op = module+'.'+action
+            operator = action
+            if module == 'System' and action.islower():
+                operator = 'Step'
+            elif module == 'Clients' and action.startswith('Mark'):
+                operator = 'Mark'
+            elif module == 'MonitorLease' or (module in ('GCCrashes', 'Staging') and action not in definitions):
+                operator = 'Action'
+            body = definitions[operator]
+            if operator == 'Step' and module == 'System':
+                body = body.split(f'x.pc="{action}" ->')[1].split('[]')[0]
+            sites = set(re.findall(r'!\.(\w+)|\b(\w+)\s*\'\s*(?:=|\\in)', body))
+            yield op, dict(status='excluded' if op in EXCLUDED else 'not covered',
+                           reason=EXCLUDED.get(op, GAPS[name]), model=path, operator=operator,
+                           direct_writes=sorted({a or b for a, b in sites} - {'s'}))
+
+
+def audit(name, child, dest):
+    """Return a JSON ledger for an already validated child, without modifying its archive."""
+    if child.get('status') != 'passed':
+        raise ValueError(f'{name}: incomplete campaign')
+    if name in CASES:
+        actions = dict(linux(name, child, dest))
+    elif name in ACTIONS:
+        events = child['models'][name]['coverage']['events']
+        actions = {op: dict(status='not covered', reason=GAPS[name],
+                            traces=sorted({f'{name}/traces/{p}' for label in labels.split() for p in events[label]}))
+                   for op, labels in ACTIONS[name].items()}
+    else:
+        actions = dict(model_actions(name))
+        readings = {}
+        if name in ('guarded', 'unversioned'):
+            readings = writes(name, child, dest)
+        elif name == 'retained':
+            readings = retained(child, dest)
+        for op, reading in readings.items():
+            actions[op].pop('reason')
+            actions[op].update(reading)
+    missing = sorted(op for op, row in actions.items() if row['status'] == 'not covered')
+    sampled = sum(row['status'] == 'covered' for row in actions.values())
+    event_only = sum(row['status'] == 'event only' for row in actions.values())
+    reached = sampled + event_only
+    denominator = reached + len(missing)
+    below = reached * 10 < denominator * 9
+    headline = f'Real coverage: {reached}/{denominator} ({100*reached/denominator:.1f}%)'
+    if event_only:
+        headline += f'; {sampled}/{denominator} without event-only actions'
+    if below:
+        headline += ' - below the 90% target'
+    return dict(reached=reached, denominator=denominator, missing=missing, sampled=sampled,
+                event_only=event_only, below_target=below, headline=headline, actions=actions)
