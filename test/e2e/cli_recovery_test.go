@@ -27,6 +27,26 @@ import (
 
 const recoveryID = "0123456789abcdef0123456789abcdef"
 
+// Read the on-disk entry while the proxy holds the CLI at a request boundary.
+func recoverySample(t *testing.T, home, event string, state operationState) []any {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(home, ".config/nrc/recovery-v1/*", recoveryID+".pending"))
+	if err != nil || len(paths) > 1 {
+		t.Fatalf("journal paths: %v %v", paths, err)
+	}
+	var entry struct {
+		ID                 [16]byte
+		Confirmed, Uploads []json.RawMessage
+	}
+	if len(paths) == 1 {
+		data, err := os.ReadFile(paths[0])
+		if err != nil || len(data) <= 32 || sha256.Sum256(data[32:]) != [32]byte(data[:32]) || json.Unmarshal(data[32:], &entry) != nil || fmt.Sprintf("%x", entry.ID) != recoveryID || len(entry.Confirmed)+len(entry.Uploads) != 1 {
+			t.Fatal("bad task checkpoint")
+		}
+	}
+	return []any{event, len(paths), len(entry.Confirmed), state.TaskRev, state.Tasks, state.Files, state.Receipts}
+}
+
 type recoveryProbe struct {
 	command    func(...string) *exec.Cmd
 	db, source string
@@ -145,6 +165,22 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		return true
 	}
 	var posts, attempts, changedHandshakes atomic.Int32
+	measure := cut == 6 && peer == 1 && probe == nil && os.Getenv("NRC_OPERATION_TRACE_DIR") != ""
+	boundaries := make(chan string)
+	proceed := make(chan struct{})
+	hold := func(event string) {
+		if !measure || stopped.Load() {
+			return
+		}
+		select {
+		case boundaries <- event:
+			select {
+			case <-proceed:
+			case <-barrier.Done():
+			}
+		case <-barrier.Done():
+		}
+	}
 	var changedScope atomic.Bool
 	var dropAck atomic.Uint32
 	var gate atomic.Pointer[retryGate]
@@ -192,6 +228,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 				return
 			}
 			posts.Add(1)
+			hold("published")
 			if stop(2) || gate.Load().hold(1, nil) {
 				return
 			}
@@ -265,6 +302,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 					t.Error("excess recovery writes")
 					return
 				}
+				hold("request")
 				if stop(3) || gate.Load().hold(2, data) || (cut == 0 && dropAck.CompareAndSwap(uint32(protocol.C_Operation), 0)) {
 					return
 				}
@@ -346,6 +384,26 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	var samples [][]any
+	if measure {
+		for len(samples) < 2 {
+			select {
+			case event := <-boundaries:
+				row := recoverySample(t, home, event, readOperationState(t, db, "1"))
+				if event == "published" {
+					got, err := os.ReadFile(filepath.Join(dir, fileID))
+					if err != nil || !bytes.Equal(got, body) {
+						t.Fatal("unreadable publication")
+					}
+					row = append(row, posts.Load(), len(got))
+				}
+				samples = append(samples, row)
+				proceed <- struct{}{}
+			case err := <-done:
+				t.Fatalf("attach exited before sample: %v %s", err, log.String())
+			}
+		}
+	}
 	if phase != "" {
 		waitForCommitBoundary(t, reached, phase)
 	} else {
@@ -354,6 +412,9 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		case err := <-done:
 			t.Fatalf("attach exited before cut: %v\n%s", err, log.String())
 		}
+	}
+	if measure {
+		samples = append(samples, recoverySample(t, home, "heldAck", readOperationState(t, db, "1")))
 	}
 	if cut == 3 && peer == 1 {
 		for _, action := range []string{"retry", "discard"} {
@@ -380,6 +441,9 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		AND mime_type=CAST('application/octet-stream' AS BLOB) AND uploaded_at>0)`, fileID, filename, len(body))
 	committed := cut >= 5
 	before := readOperationState(t, db, "1")
+	if measure {
+		samples = append(samples, recoverySample(t, home, "killed", before))
+	}
 	if committed {
 		if before.Receipts != 1 || before.Files != 1 || before.History != 2 || before != readOperationState(t, db, attachment) {
 			t.Fatalf("missing committed attachment: %+v", before)
@@ -431,6 +495,9 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		mustReadUntilOpcode(t, c, protocol.S_TaskDeleted, 12)
 		afterPeer = readOperationState(t, db, `NOT EXISTS(SELECT 1 FROM tasks)`)
 	}
+	if measure {
+		samples = append(samples, recoverySample(t, home, "edited", afterPeer))
+	}
 	// Simulate the active blob disappearing during offline attachment GC.
 	removed := 0
 	if (cut == 3 && peer == 0) || (cut == 5 && peer == 2) {
@@ -449,6 +516,10 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		}
 	}
 	out, err := command("recovery", "retry", recoveryID).CombinedOutput()
+	if measure {
+		samples = append(samples, recoverySample(t, home, "returned", readOperationState(t, db, "1")))
+		writeOperationTrace(t, "journal", samples)
+	}
 	pending := list()
 	final := readOperationState(t, db, "1")
 	var result struct {

@@ -233,10 +233,12 @@ a receipt. `sqlite_execute_operation` checks for a receipt before validating
 the version, so repeating the winning operation after an explicit merge
 returns the original ID without publishing another change.
 
-`Optimistic.tla` ranks the observed SQLite timestamps. The matcher checks
-exact 64-bit guards, transaction IDs, result bytes, history, subscriber
-updates and final reads before projecting them to ranks. One model step
-represents one serialized patch. The race does not require overlapping
+`Optimistic.tla` ranks SQLite revisions by history length after checking
+timestamp order, exact 64-bit guards, transaction IDs, result bytes,
+subscriber updates and final reads. Each ordered patch compares the resulting
+body, format, revision rank and receipt identities. In the race the first
+reply has no intermediate database sample, so it cannot earn direct credit.
+One model step represents one serialized patch. The race does not require overlapping
 SQLite calls. The client mutant removes the body comparison in a temporary
 checkout and must reproduce the original overwrite. These checks cover
 the note content editor and guarded AssetPatch requests, not unguarded
@@ -263,9 +265,9 @@ in `sqlite_transactions.odin` and the asset planner in `sqlite_transaction_recor
 reject missing records and mismatched nonzero versions. The outer operation
 receipt lookup runs first, so a committed retry can succeed after deletion.
 
-`Guarded.tla` explores both serialization orders. The first observation uses
-the winning CLI result. In forced orders the matcher compares SQLite before
-and after the losing request. In races it first samples after both replies.
+`Guarded.tla` explores both serialization orders. In forced orders the first
+observation compares the winning CLI result and the SQLite state before the
+losing request. In races it checks only the winning reply until both finish.
 Later snapshots follow each retry, batch and fresh delete. The matcher checks
 history, receipt bytes, target IDs and the untouched description or payload.
 The task planner can advance the task ID counter before rejecting a stale

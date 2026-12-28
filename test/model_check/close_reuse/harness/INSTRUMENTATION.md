@@ -20,7 +20,8 @@ close callback. No operation overwrites an occupied descriptor.
 | `failed`, `autocommit` | Old connection is closing or has submitted close |
 | `own_writes`, `writer_bytes` | Receive handle present, logical cleanup recorded |
 | `credits`, `frames`, `own_bytes` | nbio leases, queued SQEs, operations in kernel |
-| `bytes`, `counter`, `sequence` | Parser calls, buffers consumed and produced |
+| `bytes`, `counter`, `sequence` | Accumulated input bytes, buffers consumed and produced |
+| `rows_before`, `rows_after`, `ids_after` | Buffered and ordinary callback depths, replacement pins |
 
 The fixture also checks callback context, payload, active-set membership,
 replacement identity and distinct bytes in both directions. It does not

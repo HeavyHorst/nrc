@@ -39,10 +39,10 @@ Replay == /\ s.phase=6
 Action == Peer \/ Save \/ First \/ Second \/ Retry \/ Merge \/ Replay
 Next == Action \/ UNCHANGED s
 Done == s.phase=5
-Observation == CASE s.event=1 -> <<1,s.mode,s.body,s.html>>
+Observation == CASE s.event=1 -> <<1,s.mode,s.ok>>
                  [] s.event=2 -> <<2,s.sent,s.ok,s.dirty>>
                  [] s.event=3 -> <<3,s.winner,s.ok>>
-                 [] OTHER -> <<s.event,s.ok,s.rev,s.body>>
+                 [] OTHER -> <<s.event,s.ok>>
 Final == <<s.rev,s.body,s.html,Bit(1 \in s.receipts),Bit(2 \in s.receipts),Bit(3 \in s.receipts)>>
 Draft == Done /\ s.mode \in {1,2,4} => s.dirty=1 /\ s.ok=0 /\ s.rev=2
 Metadata == Done /\ s.mode=3 => s.ok=1 /\ s.body=2 /\ s.html=1

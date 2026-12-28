@@ -2,6 +2,8 @@
 EXTENDS base
 Mask(rows) == (IF 1 \in rows THEN 1 ELSE 0) + (IF 2 \in rows THEN 2 ELSE 0)
             + (IF 3 \in rows THEN 4 ELSE 0) + (IF 4 \in rows THEN 8 ELSE 0)
+RECURSIVE MembersInOrder(_)
+MembersInOrder(q) == IF q = <<>> THEN 0 ELSE Head(q)*10^(Len(q)-1) + MembersInOrder(Tail(q))
 Matches(t,e,j) ==
     /\ t = (IF e.op \in {"submit","receive","release","check"} THEN 3 ELSE Lane(j))
     /\ t = 3 => e.credits = s'.credits
@@ -21,6 +23,13 @@ Matches(t,e,j) ==
         /\ e.found => e.task_id = j-4
         /\ e.more = (j = 3 /\ s'.spool \in {"prepared","live","returned"} /\ s'.chunk = 1)
     /\ e.op \in {"finalize","commit","resolve"} => e.status = s'.rc
+    /\ e.op = "commit" => (e.counter = Mask(s'.rows \cup s'.staged) /\ e.autocommit = (s'.rc = 0))
+    /\ e.op = "resolve" => e.own_slots = MembersInOrder(s'.groups[Len(s'.groups)])
+    /\ e.op = "publish" => e.own_slots = 1
+    /\ e.op = "release" =>
+        /\ e.own_writes = Cardinality({k \in Jobs \ s'.released : Key(k) = Key(j)})
+        /\ e.own_slots = (IF Mode # 2 THEN 0 ELSE IF 3 \in s'.released THEN 2
+                          ELSE IF s'.chunk = 2 \/ s'.spool = "returned" THEN 1 ELSE 0)
     /\ e.op = "rollback" => (e.counter = Mask(s'.rows) /\ e.autocommit)
     /\ e.op = "resolve" => (e.counter = Len(s'.batch) /\ e.autocommit)
     /\ e.op = "check" => e.counter = Mask(s'.rows)

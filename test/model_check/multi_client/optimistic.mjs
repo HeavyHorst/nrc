@@ -229,6 +229,7 @@ async function compete(open,order) {
     });
   },{i,fresh});
   const replies = [];
+  let between = null;
   if (order === 'race') {
     replies.push(...await Promise.all([write(0),write(1)]));
     assert.equal(globSync(`${TMPDIR}/**/both-admitted`).length,1);
@@ -236,6 +237,7 @@ async function compete(open,order) {
   else {
     const i = order === 'first' ? 0 : 1;
     replies[i] = await write(i);
+    between = snapshot(workspace);
     replies[1-i] = await write(1-i);
   }
   const streams = [];
@@ -276,7 +278,7 @@ async function compete(open,order) {
     },readback));
     await p.context().close();
   }
-  return {order,seed,first,refused,merged,db,replies,clients,streams,intervals,rebase};
+  return {order,seed,between,first,refused,merged,db,replies,clients,streams,intervals,rebase};
 }
 
 async function deleteControl(open, kind, stale) {

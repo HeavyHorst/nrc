@@ -11,6 +11,8 @@ from campaign_report import campaign_report
 from run_browser_recovery import ROOT
 from run_cli_recovery import check
 from run_mutation_audit import mutate
+from run_proxy_gc_model import proxy_trace
+from storage_evidence import match
 
 
 def instrument(work):
@@ -54,6 +56,15 @@ if __name__ == '__main__':
         durable_upload.collect(work, output)
         gc_crashes.collect(work, output)
         binary = instrument(work)
+        cli = work/'cli/cmd/nrc/recovery.go'
+        anchor = 'var resp *protocol.Message\n\tif p.Revision != 0'
+        cli.write_text(mutate(cli.read_text(), dict(name='pending before submit', old=anchor, new='''
+        if path := os.Getenv("MEASURE_PENDING"); path != "" {
+            if err := os.WriteFile(path, nil, 0600); err != nil { panic(err) }
+            var release [1]byte
+            if _, err := os.Stdin.Read(release[:]); err != nil { panic(err) }
+        }
+        ''' + anchor)))
         subprocess.run(['go', 'test', '-race', '-timeout=20m', '-count=1', '-run', '^TestProxyGC$', '-v', '.'],
                        cwd=work/'test/e2e', check=True, env=dict(os.environ,
                        NRC_OPERATION_TRACE_DIR=str(output), NRC_PUBLICATION_PROXY=str(binary)))
@@ -61,4 +72,5 @@ if __name__ == '__main__':
             results = report['staging' if family == 'Staging' else family] = {}
             check(runner, spec, output, results, family)
         check(runner, spec, output, report, 'ProxyGC')
+        match('proxy_gc', runner, spec, output, report, proxy_trace)
         report['status'] = 'passed'

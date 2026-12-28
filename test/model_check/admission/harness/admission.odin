@@ -4,6 +4,7 @@ import pr "../protocol"
 import sql "../sqlite"
 import "core:c"
 import "core:os"
+import "core:sync"
 import "core:testing"
 
 admission_command :: proc(store: ^Store, request: ^Request, output: ^Command_Output) -> c.int {
@@ -38,6 +39,7 @@ admission_stream :: proc(store: ^Store, request: ^Request, output: ^Command_Outp
 
 admission_sample :: proc(p: ^Worker_Port, event: Probe_Event) {
 	e := event
+	e.autocommit = sync.atomic_load(&p.closed)
 	e.bytes = p.charged_bytes
 	e.writers = p.writer_in_flight
 	e.writer_bytes = p.writer_charged_bytes
@@ -95,6 +97,8 @@ admission_receive :: proc(p: ^Worker_Port, held: ^Admission_Held) {
 	job := await_completion(p)
 	e := probe_begin("receive", job)
 	e.start = start
+	e.counter = job.order.received
+	e.write = job.lane == 0
 	assert(held[e.job] == nil)
 	held[e.job] = job
 	admission_sample(p, e)

@@ -1,4 +1,71 @@
-"""Additional snapshot-only probes for the single-port executor campaign."""
+"""Additional snapshot-only probes for the single-port executor campaigns."""
+
+
+def instrument_handoffs(work, model):
+    """Run after the campaign's existing probes in the disposable checkout."""
+    if model.name not in ('sqlite_executor', 'group_commit', 'concurrent_groups', 'admission', 'stream_return'):
+        return
+    path = work / 'workspace_db/executor_linux.odin'
+    source = path.read_text()
+
+    def replace(anchor, replacement, count=1):
+        nonlocal source
+        if source.count(anchor) != count:
+            raise RuntimeError(f'{model.name} handoff probe needs review: {anchor}')
+        source = source.replace(anchor, replacement)
+
+    # Only the producer advances head. Do not inspect a transferred job, or
+    # assume the consumer hasn't already released the slot when we sample it.
+    for job, event, count in [('job', 'send_event', 2), ('completed', 'event', 1)]:
+        if job == 'completed' and model.name not in ('group_commit', 'concurrent_groups'):
+            continue
+        push = f'pushed := spsc.try_push(port.completions, {job})'
+        replace(push, f'''ring := port.completions
+            head := sync.atomic_load(&ring.head.value)
+            {push}
+            {event}.own_slots = (sync.atomic_load(&ring.head.value) - head + len(ring.data)) % len(ring.data)''', count)
+    if model.name in ('group_commit', 'concurrent_groups'):
+        replace('op = "resolve", job = probe_first,', '''op = "resolve", job = probe_first,
+             own_slots = group_members(jobs[:count]),''')
+        path.write_text(source)
+        path = work / 'workspace_db/store.odin'
+        source = path.read_text()
+        # Don't artificially extend the COMMIT overlap window with the reads.
+        replace('if jobs > 0 do probe_end(0, {op = "commit", job = probe_first, start = commit_start, status = rc})',
+                '''if jobs > 0 {
+            stop := probe_now()
+            append(&probe_logs[0], Probe_Event{op = "commit", job = probe_first,
+                start = commit_start, stop = stop, status = rc,
+                counter = probe_mask(store), autocommit = sql.get_autocommit(store.db) != 0})
+        }''')
+    if model.name == 'stream_return':
+        replace('probe_end(lane, ret, port.streaming)', '''ret.found = spsc.can_pop(port.returns)
+            probe_end(lane, ret, port.streaming)''')
+        replace('ret.start = pop; probe_end(lane, ret)', '''ret.start = pop
+            ret.own_slots = sync.atomic_load(&port.returns.tail.value)
+            ret.found = job.result.command.spool.open
+            probe_end(lane, ret)''')
+        replace('ev.start = scan; probe_end(lane, ev)', '''ev.start = scan
+            ev.own_slots = sync.atomic_load(&port.requests.tail.value)
+            for item := port.head; item != nil; item = item.next do ev.own_slots -= 1
+            probe_end(lane, ev)''')
+        path.write_text(source)
+        path = work / 'worker_db.odin'
+        source = path.read_text()
+        replace('received.start = receive_start;', '''received.start = receive_start
+            received.own_slots = sync.atomic_load(&port.lanes[0].completions.tail.value)
+            received.found = received.job in state.pending
+            ''')
+        replace('import "core:strings"', 'import "core:strings"\nimport "core:sync"')
+        replace('ev.counter = u64(len(state.pending));', '''ev.counter = u64(len(state.pending))
+            ev.own_slots = sync.atomic_load(&port.lanes[0].returns.head.value)
+            ev.accepted = ev.job in state.pending
+            ''')
+        replace('op = "stop", start = stop', '''op = "stop", start = stop, found = td.database.stopping,
+            accepted = sync.atomic_load(&td.database.port.closed)''')
+        replace('op = "detach", start = detach', '''op = "detach", start = detach,
+            found = td.database.port != nil, counter = u64(len(td.database.pending))''')
+    path.write_text(source)
 
 
 def instrument_executor(work, model):
@@ -28,19 +95,29 @@ def instrument_executor(work, model):
         frontier := probe_begin("finish", job)
         frontier.counter = sync.atomic_load(&job.order.finished)
         probe_end(lane, frontier)''')
-    replace('job, ok := spsc.try_pop(lane.completions); if !ok do break', '''job, ok := spsc.try_pop(lane.completions)
+    replace('job, ok := spsc.try_pop(lane.completions); if !ok do break', '''ring := lane.completions
+            tail := sync.atomic_load(&ring.tail.value)
+            job, ok := spsc.try_pop(lane.completions)
             if !ok {
                 id := lane.completions == port.lanes[0].completions ? 1 : 2
-                probe_end(2, {op = "empty", start = pop_start, job = u64(id)}, port.in_flight)
+                probe_end(2, {op = "empty", start = pop_start, job = u64(id),
+                    found = ring.head_cached.value != sync.atomic_load(&ring.tail.value)}, port.in_flight)
                 break
             }''')
+    replace('probe_end(2, pop, port.in_flight)\n\t\t\tappend_job(&port.head, &port.tail, job)', '''
+            append_job(&port.head, &port.tail, job)
+            pop.own_slots = (sync.atomic_load(&ring.tail.value) - tail + len(ring.data)) % len(ring.data)
+            pop.own_bytes = probe_pending(port)
+            probe_end(2, pop, port.in_flight)''')
     replace('previous: ^Completion\n\twriter_blocked := false', '''scan_start := probe_now()
         previous: ^Completion
         writer_blocked := false''')
-    replace('selected.counter = job.order.received;', 'selected.start = scan_start; selected.counter = job.order.received;')
+    replace('selected.counter = job.order.received;', '''selected.start = scan_start
+        selected.own_bytes = probe_pending(port)
+        selected.counter = job.order.received;''')
     replace('previous = job\n\t}\n\treturn nil, false', '''previous = job
         }
-        probe_end(2, {op = "miss", start = scan_start}, port.in_flight)
+        probe_end(2, {op = "miss", start = scan_start, own_bytes = probe_pending(port), found = writer_blocked}, port.in_flight)
         return nil, false''')
     path.write_text(source)
 

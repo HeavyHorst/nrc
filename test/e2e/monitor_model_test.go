@@ -4,14 +4,83 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/gorilla/websocket"
 	p "github.com/heavyhorst/nrc/protocol-go"
 )
+
+// No other request is in flight. Read the committed rows before issuing the
+// next request, including after errors and retries that should change nothing.
+func monitorStorage(t *testing.T, dir string) []int {
+	t.Helper()
+	path := filepath.Join(dir, "data", "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", xxhash.Sum64String("monitor-model")%256), "workspace.sqlite3")
+	data, err := exec.Command("python3", "-I", "-c", `
+import json, sqlite3, sys
+from pathlib import Path
+db = sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro', uri=True)
+db.row_factory = sqlite3.Row
+db.execute('BEGIN')
+def num(x): return int.from_bytes(x, 'big')
+def rows(table, tail=''):
+    result = list(db.execute('SELECT * FROM monitor_'+table+' '+tail))
+    assert all(r['workspace']==b'monitor-model' for r in result)
+    return result
+def status(obj): return {'firing':1,'recovered':2,'removed':3}[obj['status']]
+def ack(obj): return int(bool(obj.get('acknowledged_by')))
+inst, runs = rows('instances'), rows('runs')
+state = [0]*6
+if inst or runs:
+    i, = inst
+    r, = runs
+    assert r['sequence']==i['sequence'] and r['monitor_id']==i['monitor_id'] and i['identity']==b'disk'
+    revision, = db.execute('SELECT updated_at FROM assets WHERE id=?',(r['monitor_id'],)).fetchone()
+    assert r['receipt'][:8]==r['monitor_id'] and r['revision']==revision
+    # Retiring advances the acceptance fence without rewriting the old run.
+    prior = num(r['receipt'][8:16])
+    assert (prior < revision if i['retired'] else prior == revision)
+    state = [num(i['sequence']),i['observation'],i['failures'],i['missing'],num(i['episode']),i['retired']]
+episodes = rows('episodes','ORDER BY episode')
+assert len(episodes)==state[4]
+first = [0,0]
+for ordinal, episode in enumerate(episodes, 1):
+    preview, = db.execute('SELECT preview FROM assets WHERE id=?',(episode['incident_id'],)).fetchone()
+    obj = json.loads(preview)
+    assert num(episode['episode'])==int(obj['episode'])==ordinal
+    assert episode['instance_id']==i['id'] and bool(episode['closed_at'])==(status(obj)!=1)
+    if ordinal==1:
+        first = [status(obj),ack(obj)]
+    else:
+        assert status(obj)==1 and not ack(obj)
+queue = []
+lease = 0
+for d in rows('deliveries','ORDER BY id'):
+    assert d['route']==b'ops' and d['stream']==1 and not d['dead']
+    obj = json.loads(d['body'])['incident']
+    assert d['generation']==d['attempts']==int(d['lease_until']>0)
+    if d['generation']:
+        assert not queue and d['actor']==b'checker'
+        lease = d['generation']
+    queue.append(status(obj)+2*ack(obj))
+settled = 0
+receipts = rows('delivery_receipts')
+if receipts:
+    receipt, = receipts
+    assert receipt['action']==2 and receipt['generation']==1 and receipt['route']==b'ops'
+    settled = num(receipt['id'])
+print(json.dumps(state+first+[lease,settled,len(queue)]+queue))
+`, path).CombinedOutput()
+	var row []int
+	if err != nil || json.Unmarshal(data, &row) != nil {
+		t.Fatalf("monitor snapshot: %v %s", err, data)
+	}
+	return row
+}
 
 // The model consumes observations rather than the intended outcome of each request.
 func TestMonitoringModel(t *testing.T) {
@@ -36,7 +105,21 @@ func TestMonitoringModel(t *testing.T) {
 			}
 			evaluator, operator := dial("checker"), dial("operator")
 			events := [][]int{{0, n}}
-			record := func(row ...int) { events = append(events, row) }
+			var storage [][]int
+			claims := make(map[uint64]int)
+			record := func(row ...int) {
+				events = append(events, row)
+				snapshot := monitorStorage(t, dir)
+				// The model counts FIFO settlements. Database IDs can have gaps.
+				if id := uint64(snapshot[9]); id != 0 {
+					ordinal, ok := claims[id]
+					if !ok {
+						t.Fatalf("receipt for unclaimed delivery %d", id)
+					}
+					snapshot[9] = ordinal
+				}
+				storage = append(storage, snapshot)
+			}
 			bit := func(b bool) int {
 				if b {
 					return 1
@@ -91,6 +174,7 @@ func TestMonitoringModel(t *testing.T) {
 				t.Fatalf("create: %+v %v", created, err)
 			}
 			id, rev := created.Asset.AssetID, created.Asset.UpdatedAt
+			storage = append(storage, monitorStorage(t, dir))
 			var instance, first uint64
 			var acknowledged int64
 			checkAck := func(by, at string, expected bool) {
@@ -192,6 +276,9 @@ func TestMonitoringModel(t *testing.T) {
 				}
 				event := 0
 				if d.State == 2 {
+					if deliveryID := number(d.ID); claims[deliveryID] == 0 {
+						claims[deliveryID] = len(claims) + 1
+					}
 					var payload struct {
 						ID       string `json:"incident_id"`
 						Incident incident
@@ -322,6 +409,13 @@ func TestMonitoringModel(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(out, fmt.Sprintf("monitor%d.json", n)), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			data, err = json.Marshal(storage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(out, fmt.Sprintf("outbox%d.json", n)), data, 0600); err != nil {
 				t.Fatal(err)
 			}
 		})

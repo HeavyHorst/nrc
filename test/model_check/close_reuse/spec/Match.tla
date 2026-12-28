@@ -56,6 +56,10 @@ Matches(t,e,j) ==
     /\ e.writers = Bit(e.more) /\ e.own_slots = Bit(e.found)+Bit(s'.fd = "new")
     /\ e.own_writes = Bit(s'.state = "open") /\ e.writer_bytes = Bit(s'.cleaned)
     /\ e.bytes = s'.parsed /\ e.counter = s'.recycled /\ e.sequence = 2+s'.recycled
+    /\ e.ids_after = 0
+    /\ e.rows_before = Bit(Data /\ s'.rx \in {"selected","ready"})
+    /\ e.rows_after = Bit(s'.cancel = "ready") + Bit(~Data /\ s'.rx = "ready")
+                       + Bit(s'.state = "submitted" /\ s'.fd # "old")
     /\ e.credits = Leases(s') /\ e.own_bytes = Bit(s'.rx = "kernel")
     /\ e.frames = Bit(s'.cancel = "queued")+Bit(s'.state = "submitted" /\ s'.fd = "old")
 ====

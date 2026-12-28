@@ -22,6 +22,69 @@ import (
 	protocol "github.com/heavyhorst/nrc/protocol-go"
 )
 
+// Only for a stopped writer (SIGSTOP or exited). Opening the original through
+// SQLite, even for SELECT, could recover it before attachment-gc sees it.
+func readStoppedPublication(t *testing.T, db, effect string) operationState {
+	t.Helper()
+	copyDB := filepath.Join(t.TempDir(), "workspace.sqlite3")
+	read := func(suffix string) ([]byte, bool) {
+		data, err := os.ReadFile(db + suffix)
+		if suffix != "" && os.IsNotExist(err) {
+			return nil, false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data, true
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		before, present := read(suffix)
+		defer func() {
+			after, exists := read(suffix)
+			if present != exists || !bytes.Equal(before, after) {
+				t.Fatalf("publication probe changed %s%s", db, suffix)
+			}
+		}()
+		// SQLite must rebuild its own WAL index, not reuse the crashed one.
+		if present && suffix != "-shm" {
+			if err := os.WriteFile(copyDB+suffix, before, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return readOperationState(t, copyDB, effect)
+}
+
+func TestStoppedPublicationPreservesWAL(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "workspace.sqlite3")
+	// Leave the only receipt in the WAL. A normal connection close would
+	// checkpoint it and invalidate the fixture.
+	out, err := exec.Command("python3", "-I", "-c", `
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute('PRAGMA journal_mode=WAL').fetchone()==('wal',)
+for table in ('tasks','assets','edges','history','operation_receipts','task_attachments','asset_attachments'):
+    db.execute('CREATE TABLE '+table+'(id,updated_at,value)')
+db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+db.execute('INSERT INTO operation_receipts VALUES(1,2,3)')
+db.commit()
+os._exit(0)
+`, db).CombinedOutput()
+	if err != nil {
+		t.Fatalf("create WAL fixture: %v %s", err, out)
+	}
+	wal, err := os.ReadFile(db + "-wal")
+	if err != nil || len(wal) == 0 {
+		t.Fatalf("missing fixture WAL: %v", err)
+	}
+	if got := readStoppedPublication(t, db, "1"); got.Receipts != 1 {
+		t.Fatal("probe missed WAL receipt")
+	}
+	if after, err := os.ReadFile(db + "-wal"); err != nil || !bytes.Equal(after, wal) {
+		t.Fatal("probe changed the original WAL")
+	}
+}
+
 func TestProxyGC(t *testing.T) {
 	if os.Getenv("NRC_PUBLICATION_PROXY") == "" {
 		t.Skip("run via test/run_proxy_gc.py")
@@ -144,10 +207,23 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 			t.Fatalf("expected SIGKILL: %v", err)
 		}
 	}
+	direct := cut >= 5 && barrier == ""
+	gate := func(cmd *exec.Cmd, env string) io.WriteCloser {
+		cmd.Env = append(cmd.Env, env)
+		pipe, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pipe
+	}
+	var publication, submission io.WriteCloser
 	launch := func(barrier string) *exec.Cmd {
 		cmd := exec.Command(os.Getenv("NRC_PUBLICATION_PROXY"), "-test.run=^TestPublicationProxy$")
 		cmd.Dir = dir
 		cmd.Env = []string{"NRC_JWT_SECRET=" + e2eJWTSecret, "CUT=" + barrier, "LISTEN=" + addr, fmt.Sprintf("BACKEND=http://127.0.0.1:%d", serverPort)}
+		if direct && barrier != "" {
+			publication = gate(cmd, "MEASURE=1")
+		}
 		log := start(cmd)
 		deadline := time.Now().Add(5 * time.Second)
 		for {
@@ -201,6 +277,9 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	var logs []*bytes.Buffer
 	for _, id := range ids {
 		cmd := command(t.TempDir(), "file", "upload", source, "--recoverable", "--operation-id", id)
+		if direct {
+			submission = gate(cmd, "MEASURE_PENDING="+filepath.Join(dir, "checkpoint.ready"))
+		}
 		clients = append(clients, cmd)
 		logs = append(logs, start(cmd))
 	}
@@ -221,19 +300,81 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	retry := func() *exec.Cmd { return command(home, "recovery", "retry", recoveryID) }
 	posts := func() int { return len(read(filepath.Join(dir, "posts"))) }
 	locks, blocked, replayed, confirmed := 0, 0, 0, 0
+	var samples [][]int
+	sample := func(action int) {
+		if !direct {
+			return
+		}
+		staged, copies := glob(files, ".upload-[0-9]*"), glob(files, ".quarantine/batch-*", fileID)
+		for _, path := range append(staged, copies...) {
+			if present(path, body) != 1 {
+				t.Fatal(path)
+			}
+		}
+		pending, saved := len(journal(home)), 0
+		if pending != 0 {
+			saved, _ = checkpoint()
+		}
+		alive := func(cmd *exec.Cmd) int {
+			if cmd.ProcessState != nil {
+				return 0
+			}
+			if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+				t.Fatal(err)
+			}
+			return 1
+		}
+		var state operationState
+		if server.exited || action == 5 || action == 6 { // Commit barrier holds SIGSTOP until SIGKILL.
+			state = readStoppedPublication(t, db, "1")
+		} else {
+			state = readOperationState(t, db, "1")
+		}
+		samples = append(samples, []int{action, len(staged), present(blob, body), present(grant, []byte(operationWorkspace)),
+			pending, saved, posts(), state.Receipts, state.Files, len(copies), locks, blocked, replayed, alive(server.cmd), alive(proxy)})
+	}
+	release := func(pipe io.WriteCloser, name string, action int) {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			_, err := os.Stat(filepath.Join(dir, name+".ready"))
+			if err == nil {
+				break
+			}
+			if !os.IsNotExist(err) || time.Now().After(deadline) {
+				t.Fatalf("waiting for %s: %v", name, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		sample(action)
+		if _, err := pipe.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if direct {
+		release(publication, "temp", 1)
+		release(publication, "blob", 2)
+		release(publication, "grant", 3)
+		release(submission, "checkpoint", 4)
+	}
 	crashCommit := func(client *exec.Cmd, phase string) {
 		waitForCommitBoundary(t, reached, phase)
 		waitRecoveryStop(t, server.cmd)
+		if phase == "after" {
+			sample(5)
+		}
 		kill(client)
+		sample(6)
 		gc("requires exclusive storage access")
 		locks++
 		server.killAndWait(t)
 		if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			t.Fatal("server not killed")
 		}
+		sample(7)
 		gc("Attachment store is in use")
 		locks++
 		kill(proxy)
+		sample(8)
 	}
 	var prefix []int
 	var saved []byte
@@ -350,6 +491,7 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	}
 	if cut >= 5 {
 		gc("")
+		sample(9)
 		server = startServerInWorkDirWithEnv(t, dir, nil)
 	}
 	quarantine := glob(files, ".quarantine/batch-*", fileID)
@@ -365,6 +507,7 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	}
 	if stage != "race" {
 		proxy = launch("")
+		sample(10)
 		if cut >= 5 {
 			if err := os.Remove(source); err != nil {
 				t.Fatal(err)
@@ -379,9 +522,19 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 				t.Fatalf("missing source: %v %s", err, out)
 			}
 			blocked++
+			sample(11)
 			write(source, body)
 		}
-		out, err := retry().CombinedOutput()
+		cmd := retry()
+		if direct && stage == "before" {
+			submission = gate(cmd, "MEASURE_PENDING="+filepath.Join(dir, "replacement.ready"))
+		}
+		log := start(cmd)
+		if direct && stage == "before" {
+			release(submission, "replacement", 12)
+		}
+		err := cmd.Wait()
+		out := log.Bytes()
 		var result struct {
 			ID        uint64
 			Operation string
@@ -413,8 +566,10 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	if present(blob, body) != 1 || present(grant, []byte(operationWorkspace)) != 1 || pending != 0 {
 		t.Fatal("incomplete recovery before final GC")
 	}
+	sample(13)
 	server.killAndWait(t)
 	kill(proxy)
+	sample(14)
 	var sweep []int
 	if stage == "temp" || stage == "grant-temp" {
 		paths, payload, scope := temps, body, "blob"
@@ -477,8 +632,12 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	} else {
 		gc("")
 	}
-	if state != readOperationState(t, db, strings.Join(predicates, " AND ")) {
+	if state != readStoppedPublication(t, db, strings.Join(predicates, " AND ")) {
 		t.Fatal("offline sweep changed File records")
+	}
+	if direct {
+		sample(15)
+		writeOperationTrace(t, fmt.Sprintf("publication%d", cut), samples)
 	}
 	proxy = launch("")
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/files/" + fileID)

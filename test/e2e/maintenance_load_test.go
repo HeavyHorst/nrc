@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,13 +49,16 @@ func TestMaintenanceLoad(t *testing.T) {
 	}()
 	seedMaintenance(t, 0, 1)
 	ws := mustFindE2EWorkspaceForLogicalShard(t, "pressure-hot", 0)
-	audit := func(total, stale int) {
+	audit := func(total, stale int) []int {
 		t.Helper()
 		path := filepath.Join(dir, "data/sharded-00000000000000000001/shard_000/workspace.sqlite3")
 		out, err := exec.Command("python3", "../model_check/maintenance/snapshot.py", path, "1", fmt.Sprint(p.C_CreateTask), ws, fmt.Sprint(total), fmt.Sprint(stale)).CombinedOutput()
 		if err != nil {
 			t.Fatalf("pressure snapshot: %v %s", err, out)
 		}
+		var row []int
+		check(json.Unmarshal(out, &row))
+		return row
 	}
 	var clients [slots]*websocket.Conn
 	for i := range clients {
@@ -133,7 +137,9 @@ func TestMaintenanceLoad(t *testing.T) {
 		}
 	}
 	wait("drained-%d", total)
-	audit(acks, 1)
+	sites := maintenanceReadings(t, dir, "credit", "group", "drained")
+	sites["snapshot"] = [][]int{audit(acks, 1)}
+	writeOperationTrace(t, "pressure-sites", sites)
 	record(7, acks, 0)
 	writeOperationTrace(t, "pressure", events)
 }

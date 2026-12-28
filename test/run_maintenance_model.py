@@ -81,7 +81,12 @@ def instrument(work):
     maintenance_mark(fmt.bprintf(buf[:], "page-%d-%d-%d-%d-%d-%d", maintenance_page, req.shard,
         req.monitor_cursor, req.monitor_through, result.monitor_cursor, result.monitor_through))''')
     end = 'worker_db_submit_monitor_maintenance()\n}\n\n// Presence batches'
-    replace(worker, end, '''worker_db_submit_monitor_maintenance()
+    replace(worker, end, '''if os.exists("rotate") {
+        maintenance_mark(fmt.bprintf(buf[:], "published-%d-%d-%d-%d-%d-%d-%d-%d", maintenance_page,
+            req.request_id, req.shard, state.monitor_cursors[req.shard], state.monitor_through[req.shard],
+            state.monitor_shard, maintenance_tick, state.monitor_budget))
+    }
+    worker_db_submit_monitor_maintenance()
     if !state.monitor_pending {
         maintenance_mark(fmt.bprintf(buf[:], "idle-%d-%d", maintenance_page, maintenance_tick))
     }
@@ -90,6 +95,13 @@ def instrument(work):
 // Presence batches''')
     executor = 'workspace_db/executor_linux.odin'
     replace(executor, 'import "core:os"', 'import "core:os"\nimport "core:fmt"')
+    publish = 'published = true\n\tif rejection != nil do rejection^ = .None'
+    replace(executor, publish, publish + '''
+    if os.exists("collect") && os.exists("mixed") {
+        buf: [96]byte
+        if os.write_entire_file(fmt.bprintf(buf[:], "queued-%d-%d-%d-%d", port.writer_in_flight,
+            request.request_id, request.shard, request.operation_id[15]), nil) != nil {panic("queue marker")}
+    }''')
     start = 'execute_group :: proc(store: ^Store, port: ^Worker_Lane, first: ^Completion) {'
     replace(executor, start, '''maintenance_hold :: proc(name: string) {
         for _ in 0..<30000 {
@@ -115,6 +127,14 @@ def instrument(work):
         maintenance_hold("before")
     }
     ''' + commit + '''
+    if mixed || (os.exists("rotate") && first.request.operation == .Monitor_Maintenance) {
+        stale, sr := scalar(store, "SELECT count(*) FROM monitor_instances WHERE freshness=3")
+        graphs, gr := scalar(store, "SELECT count(*) FROM edges")
+        if rc != sql.OK || sr != sql.OK || gr != sql.OK do panic("maintenance commit reading")
+        buf: [128]byte
+        if os.write_entire_file(fmt.bprintf(buf[:], "durable-%d-%d-%d-%d-%d-%d-%d", first.request.request_id,
+            first.request.shard, count, rc, sql.get_autocommit(store.db), stale, graphs), nil) != nil {panic("commit marker")}
+    }
     if mixed {
         if rc != sql.OK || sql.get_autocommit(store.db) == 0 do panic("commit")
         if os.write_entire_file("at-after", nil) != nil do panic("after")
@@ -237,6 +257,7 @@ def main():
         instrument_load(work)
         instrument_mix(work)
         observe(work, output)
+        report['maintenance_readings'] = 1
         executor = work/'workspace_db/executor_linux.odin'
         source = executor.read_text()
         guard = 'if lane == 0 && port.streaming != 0 do continue\n\t\t\tjob := take_lane_job(port)'

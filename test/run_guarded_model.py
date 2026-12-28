@@ -172,7 +172,7 @@ def project(row):
             op[field] = f'Edit {i}'
         require(call['request']==dict(operation_id=key(2+i),operations=[op]), 'guard or target')
     args = [['task','asset'].index(kind)+1,['UU','UD','DD'].index(pair)+1,w+1]
-    log = [args+[1,outcomes[w]]]
+    log = []
     expected = start['receipts'].copy()
     expected[key(w+2)] = receipt(writes[w]['request']['operations'][0]['op'])
     history = start['history'].copy()
@@ -193,6 +193,11 @@ def project(row):
         log.append(args+[phase,ok,value,len(state['history']),
                          *(int(key(n) in state['receipts']) for n in (2,3,5)),extra,2 if records else 0])
 
+    if order == 'race':
+        require(row['between'] is None, 'race has no intermediate sample')
+        log.append(args+[1,outcomes[w]])
+    else:
+        observe(1,outcomes[w],row['between'])
     observe(2,outcomes[1-w],first)
     retry, batch, *rest = row['steps']
     require(retry[0]['request']==writes[1-w]['request'], 'stale retry identity')
@@ -246,7 +251,7 @@ EXTENDS Guarded
 VARIABLE i,j
 Log == <<{data}>>
 Start == Init /\ i=1 /\ j=1
-Seen == IF s.phase=1 THEN SubSeq(Obs,1,5) ELSE Obs
+Seen == IF s.phase=1 /\ Len(Log[i][1])=5 THEN SubSeq(Obs,1,5) ELSE Obs
 Match == s.phase=6 /\ j=Len(Log[i])+1
 Step == \/ Action /\ UNCHANGED i /\ j<=Len(Log[i]) /\ Seen'=Log[i][j] /\ j'=j+1
         \/ Match /\ i<Len(Log) /\ s'=Initial /\ i'=i+1 /\ j'=1
@@ -259,7 +264,8 @@ Missing == ~(i=Len(Log) /\ Match)
 
     report['replay'] = replay('guarded',logs)
     report['negative'] = {}
-    for name,case,index,col in [('double',1,1,4),('resurrection',9,2,5),('prefix',24,3,10),
+    for name,case,index,col in [('firstReceipt',9,0,8),('firstRevision',9,0,11),
+                                ('double',1,1,4),('resurrection',9,2,5),('prefix',24,3,10),
                                 ('receipt',19,-1,9),('duplicate',30,-1,6),('missingAck',3,-1,4)]:
         bad = [step.copy() for step in logs[case]]
         bad[index][col] ^= 1

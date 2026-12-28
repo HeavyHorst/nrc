@@ -2,6 +2,7 @@ package main
 
 import "core:c"
 import "core:os"
+import "core:sync"
 import "core:sync/chan"
 import "core:testing"
 import "core:time"
@@ -44,6 +45,8 @@ stream_callback :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completio
 	worker_db_complete_command(c, correlation, job)
 	if c != nil do e.own_slots = send_queue_len(c) - requests
 	if stream_peer != nil do e.writers = send_queue_len(stream_peer) - events
+	e.accepted = e.job in td.database.pending
+	e.write = td.database.stopping
 	if e.job == 1 {
 		worker_db_test_count += 1
 		e.counter = u64(job.result.command.frames[0].payload[0])
@@ -77,7 +80,9 @@ stream_drop :: proc(client: ^^NRC_Connection, id: u64) {
 		}
 	}
 	if id == 2 do unsubscribe_from_conversation(client^, 0)
+	handle := client^.handle
 	connection_test_uninstall(client^)
+	e.found = connection_get_by_handle(handle) != nil
 	client^ = nil
 	db.probe_end(2, e, td.database.port.in_flight)
 }
@@ -106,6 +111,10 @@ stream_run :: proc(t: ^testing.T, client: ^^NRC_Connection) {
 			start = db.probe_now(),
 		}
 		assert(worker_db_submit(c, {operation = .Command, opcode = .C_ListDMs}, u32(i + 41), stream_callback))
+		e.job = td.database.next_request
+		pending, ok := td.database.pending[e.job]
+		e.found = ok && pending.handle == c.handle && pending.correlation == u32(i + 41)
+		e.own_slots = sync.atomic_load(&td.database.port.lanes[0].requests.head.value)
 		db.probe_end(2, e, td.database.port.in_flight)
 	}
 	if STREAM_DROP_FIRST != 0 {
@@ -139,6 +148,9 @@ stream_join :: proc(executor: ^db.Executor, path: cstring) {
 		start = db.probe_now(),
 	}
 	p := &executor.ports[0]
+	e.own_slots = p.lanes[0].streaming
+	e.bytes = p.charged_bytes
+	e.found = td.database.port != nil
 	assert(p.charged_bytes == 0 && p.lanes[0].streaming == 0 && len(p.orders) == 0)
 	store, rc := db.open(path)
 	assert(rc == sql.OK)

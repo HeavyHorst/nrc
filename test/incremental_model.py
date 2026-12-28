@@ -38,6 +38,8 @@ ORIGINAL = (OLD_WORKER, OLD_EXECUTOR, TIMER, '8a449b9b51d010acfd56e393a5ac771156
 SLOTS = (RETRY_WORKER, OLD_EXECUTOR, TIMER, RETRY_FIXTURE, '81d566b692a5cb5bf1a3ea7f43ff8f0f67a1cc41')
 BYTES = (RETRY_WORKER, '1b7a231a903e20435ef12ceee223f1ea8516a150', TIMER, RETRY_FIXTURE,
          '433451e5e791200104c11e930a8bfeefe6d0b6f1')
+# The same gates and workload now record worker credits and the final DB read.
+READINGS = (*BYTES[:3], 'fbd3eede8d60e1974e44b69dc93559511857f7c7', 'b8fa81edda245952031ef302c96c00272ee876cc')
 OLD_PRESSURE = '52b8a050040f01d7e06a4548df614e98896b6f49'
 PRESSURE = 'bc0811c433877fbce7b9159d265034f8f9835016'
 
@@ -50,7 +52,7 @@ def inputs(git, tree):
 def decision(old, new):
     """Only decide a reviewed projection. Unknown transitions require review."""
     before, after = (tuple(tree.get(path) for path in SOURCES) for tree in (old, new))
-    if (before not in {ORIGINAL, SLOTS, BYTES} or after not in {SLOTS, BYTES}
+    if (before not in {ORIGINAL, SLOTS, BYTES, READINGS} or after not in {SLOTS, BYTES, READINGS}
             or old.get(REFERENCE) not in {OLD_PRESSURE, PRESSURE} or new.get(REFERENCE) != PRESSURE):
         return dict(disposition='REVIEW_REQUIRED', reason='unrecognized Pressure source/reference transition',
                     repair=None)
@@ -59,6 +61,8 @@ def decision(old, new):
         reason = 'd4d85608: retry before the next completion, not after the group and socket refill'
     elif old[EXECUTOR] != new[EXECUTOR]:
         reason = '48 small writes saturate slots, not bytes; either frame charge fits after release'
+    elif before != after:
+        reason = 'credit and snapshot probes preserve the Pressure admission and release schedule'
     else:
         reason = 'worker, executor, caller and fixture blobs identical at the Pressure boundary'
     repair = not changed and old[REFERENCE] != new[REFERENCE]

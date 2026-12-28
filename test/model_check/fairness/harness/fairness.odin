@@ -44,6 +44,18 @@ fair_end :: proc(port: ^Worker_Lane, lane: int) {
 	if fair_remaining[lane] == 0 do return
 	fair_remaining[lane] -= int(fair_event.counter)
 	fair_event.more = port.streaming != 0
+	// A visit may drain the SPSC ring into a private list without executing
+	// those jobs. Subtract the list from the consumer cursor, modulo the ring.
+	q := port.requests
+	n := len(q.data)
+	consumed := sync.atomic_load(&q.tail.value)
+	for job := port.head; job != nil; job = job.next do consumed -= 1
+	if fair_rolling {
+		// The producer can race us. Its cursor is sampled at enqueue instead.
+		fair_event.own_slots = (consumed + n) % n
+	} else {
+		fair_event.own_slots = (sync.atomic_load(&q.head.value) - consumed + n) % n
+	}
 	assert(len(probe_logs[lane]) < cap(probe_logs[lane]))
 	probe_end(lane, fair_event)
 	if fair_mode >= 5 && fair_event.job % 2 == 0 {
@@ -91,6 +103,7 @@ fair_command :: proc(store: ^Store, request: ^Request, output: ^Command_Output) 
 fair_return :: proc(port: ^Worker_Port, job: ^Completion) {
 	e := probe_begin("return", job)
 	release_completion(port, job)
+	e.own_slots = sync.atomic_load(&port.lanes[0].returns.head.value)
 	probe_end(2, e, port.in_flight)
 }
 
@@ -101,7 +114,9 @@ fair_refill :: proc(peer: ^Worker_Port, queue: int) {
 	for i in 4 ..= 6 {
 		assert(submit(peer, {workspace = "w", operation = .Command, opcode = .C_ListDMs, request_id = base + u64(i)}))
 	}
-	probe_end(2, {op = "refill", job = u64(queue), start = start}, peer.in_flight)
+	q := peer.lanes[0].requests
+	depth := sync.atomic_load(&q.head.value) - sync.atomic_load(&q.tail.value)
+	probe_end(2, {op = "refill", job = u64(queue), start = start, own_slots = depth}, peer.in_flight)
 	chan.send(fair_gate, true)
 	for i in 4 ..= 6 {
 		job := await_completion(peer)
@@ -119,10 +134,20 @@ Fair_Producer :: struct {
 fair_enqueue :: proc(producer: ^Fair_Producer, r: Request) {
 	start := probe_now()
 	assert(submit(producer.port, r))
+	lane := read_eligible(r) ? 1 : 0
+	head := sync.atomic_load(&producer.port.lanes[lane].requests.head.value)
 	stop := probe_now()
 	append(
 		&probe_logs[2 + producer.index],
-		Probe_Event{op = "enqueue", job = r.request_id / 100, sequence = r.request_id, start = start, stop = stop, credits = producer.port.in_flight},
+		Probe_Event {
+			op = "enqueue",
+			job = r.request_id / 100,
+			sequence = r.request_id,
+			start = start,
+			stop = stop,
+			credits = producer.port.in_flight,
+			own_slots = head,
+		},
 	)
 }
 
@@ -228,6 +253,7 @@ fair_run_port :: proc(producer: ^Fair_Producer) {
 		assert(job.result.status == sql.OK && !job.result.delivery_failed && !job.result.command.more)
 		fair_received.job = queue
 		fair_received.sequence = job.request.request_id
+		fair_received.counter = job.order.received
 		fair_received.credits = p.in_flight
 		append(&probe_logs[tid], fair_received)
 		// Run freely on either side of a burst of paired releases.
@@ -242,10 +268,20 @@ fair_run_port :: proc(producer: ^Fair_Producer) {
 		}
 		start := probe_now()
 		release_completion(p, job)
+		outstanding := 0
+		if order, ok := p.orders[u64(lane)]; ok do outstanding = order.outstanding
 		stop := probe_now()
 		append(
 			&probe_logs[tid],
-			Probe_Event{op = "release", job = queue, sequence = fair_received.sequence, start = start, stop = stop, credits = p.in_flight},
+			Probe_Event {
+				op = "release",
+				job = queue,
+				sequence = fair_received.sequence,
+				start = start,
+				stop = stop,
+				credits = p.in_flight,
+				own_slots = outstanding,
+			},
 		)
 		if refill do fair_enqueue(producer, requests[lane])
 		if fair_mode >= 5 && n % 2 == 1 && n < 2 * FAIR_SWEEPS {
@@ -254,7 +290,7 @@ fair_run_port :: proc(producer: ^Fair_Producer) {
 			if fair_mode == 8 && round == FAIR_SWEEPS {
 				before := probe_now()
 				finish_submissions(p)
-				probe_end(tid, {op = "close", job = u64(producer.index + 1), start = before}, p.in_flight)
+				probe_end(tid, {op = "close", job = u64(producer.index + 1), start = before, found = sync.atomic_load(&p.closed)}, p.in_flight)
 				requests[0].request_id += 1
 				fair_refuse(producer, requests[0], .Unavailable)
 			}

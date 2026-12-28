@@ -18,6 +18,13 @@ join. Thread 1 owns writes, 2 owns reads and 3 owns the port.
 | miss | 443-454 | scan found no eligible result, `job` is zero |
 | release | 459-484 | capture identity before release and credits afterwards |
 
+`own_slots` measures the producer head advance on publish and consumer tail
+advance on pop, modulo ring length. The worker samples `own_bytes` after
+appending a popped job, after unlinking a selected job and on a failed scan.
+It packs the worker's entire merge list in decimal order (IDs 1 through 4).
+`empty.found` compares cached head to tail from the failed pop rather than
+resampling a racing producer. `miss.found` reads the scan's writer barrier.
+
 Every job event checks the full ordering key as a decimal string. Job 4 uses
 `4294967297`, the same slot as job 1 with a different generation. The store and
 readback have separate intervals because the other lane can advance the same

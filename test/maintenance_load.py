@@ -25,7 +25,13 @@ def instrument_load(work):
 
     insert('marker', 'import "core:time"', '''
 
-@(thread_local) pressure_last_writer, pressure_released: int
+@(thread_local) pressure_last_writer, pressure_released, pressure_sequence: int
+pressure_credit :: proc(kind: int, request: Request, used: int) {
+    pressure_sequence += 1
+    buf: [96]byte
+    pressure_mark(fmt.bprintf(buf[:], "credit-%d-%d-%d-%d-%d", pressure_sequence, kind,
+        request.request_id, request.operation_id[14], used))
+}
 pressure_writer :: proc(r: Request) -> bool {
     return r.operation == .Create_Task && r.operation_id[15] == 201 && os.exists("pressure")
 }
@@ -36,6 +42,7 @@ pressure_mark :: proc(name: string) {
     insert('full', 'budget_reason := "connection_slots"\n\tdefer {', '''
         if request.operation == .Monitor_Maintenance && os.exists("pressure") && rejection^ != .None {
             if request.shard != 0 || rejection^ != .Worker_Limit || budget_reason != "writer_slots" do panic("unexpected timer refusal")
+            pressure_credit(2, request, port.writer_in_flight)
             if os.remove("active") != nil do panic("disarm timer")
             buf: [64]byte
             pressure_mark(fmt.bprintf(buf[:], "full-%d-%d", pressure_last_writer, port.writer_in_flight))
@@ -44,7 +51,9 @@ pressure_mark :: proc(name: string) {
     if request.operation == .Monitor_Maintenance && charge != size_of(Completion) + size_of(Order_Stream) {
         panic("maintenance must fit the smallest writer credit")
     }
+    if request.operation == .Monitor_Maintenance && os.exists("pressure") do pressure_credit(3, request, port.writer_in_flight)
     if pressure_writer(request) {
+        pressure_credit(1, request, port.writer_in_flight)
         if request.shard != 0 do panic("unexpected writer shard")
         pressure_last_writer = int(request.operation_id[14])
         buf: [64]byte
@@ -52,6 +61,7 @@ pressure_mark :: proc(name: string) {
     }''')
     insert('release', 'port.writer_in_flight -= 1', '''
             if os.exists("pressure") && (pressure_writer(job.request) || job.request.operation == .Monitor_Maintenance) {
+                pressure_credit(job.request.operation == .Monitor_Maintenance ? 6 : 5, job.request, port.writer_in_flight)
                 pressure_released += 1
                 n := job.request.operation == .Monitor_Maintenance ? 49 : int(job.request.operation_id[14])
                 if n != pressure_released do panic("writer release out of order")

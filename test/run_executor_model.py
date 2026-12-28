@@ -19,7 +19,7 @@ import group_replay
 import io_intervals
 import executor_replay
 import progress_checks
-from executor_probes import instrument_executor
+from executor_probes import instrument_executor, instrument_handoffs
 from group_probes import instrument_groups
 from model_coverage import audit, sensitivity, write_results
 from model_hunts import CAMPAIGNS, HUNTS, bfs, controls, hunt
@@ -1398,6 +1398,7 @@ def main():
             report['contracts'] = contracts(work, args.model, cases)
         write_results(spec, output, report)
         instrument(work, model)
+        instrument_handoffs(work, model)
         traces = output / 'traces'
         traces.mkdir()
         env = dict(os.environ, HEGEL_LIBHEGEL_PATH=pinned_hegel(ROOT, work), NRC_EXECUTOR_TRACES=str(traces))
@@ -1434,6 +1435,17 @@ def main():
             # Corrupt only the implementation reading, leaving the request,
             # aggregate balances and subsequent delivery intact.
             reading = {('admission', 'bytes'): ('attempt', 'charge'),
+                       ('admission', 'stream_pressure'): ('close', 'autocommit'),
+                       ('admission', 'connection_bytes'): ('publish', 'own_slots'),
+                       ('fairness', 'full_ports'): ('visit', 'own_slots'),
+                       ('fairness', 'spool_first'): ('return', 'own_slots'),
+                       ('fairness', 'loaded_shutdown'): ('close', 'found'),
+                       ('group_commit', 'deferred_fk'): ('commit', 'counter'),
+                       ('group_commit', 'constraint'): ('resolve', 'own_slots'),
+                       ('concurrent_groups', 'held_stream'): ('release', 'own_slots'),
+                       ('concurrent_groups', 'rollback_stream'): ('resolve', 'own_slots'),
+                       ('close_reuse', 'late_data'): ('ready', 'rows_before'),
+                       ('stream_return', 'live'): ('submit', 'found'),
                        ('rearm', 'refill'): ('refill', 'counter'),
                        ('recovery', 'cancel_error'): ('cancel', 'cancelled'),
                        ('sqlite_crash', 'after_receive'): ('receive', 'queue_empty')}.get((args.model, name))

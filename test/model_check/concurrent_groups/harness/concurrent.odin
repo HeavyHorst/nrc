@@ -4,6 +4,7 @@ import pr "../protocol"
 import sql "../sqlite"
 import "core:c"
 import "core:os"
+import "core:sync"
 import "core:sync/chan"
 import "core:testing"
 
@@ -50,6 +51,8 @@ concurrent_command :: proc(store: ^Store, request: ^Request, output: ^Command_Ou
 concurrent_release :: proc(p: ^Worker_Port, job: ^Completion) {
 	event := probe_begin("release", job)
 	release_completion(p, job)
+	if order, ok := p.orders[event.key]; ok do event.own_writes = order.outstanding
+	event.own_slots = sync.atomic_load(&p.lanes[0].returns.head.value)
 	probe_end(2, event, p.in_flight)
 }
 

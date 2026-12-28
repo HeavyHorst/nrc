@@ -8,6 +8,7 @@ import tempfile
 
 from browser_fixture import local_server
 from campaign_report import campaign_report
+import client_evidence
 from model_hunts import bfs
 from run_mutation_audit import mutate
 
@@ -25,6 +26,7 @@ def check(runner, spec, output, report):
     rows = json.loads((output / 'traces.json').read_text())
     if [row['observation'][0] for row in rows] != list(range(6)):
         raise ValueError('Missing browser cut')
+    report['client_evidence'] = client_evidence.match('browser_recovery', runner, spec, output)
     report['replays'] = {}
     trace = spec / 'Trace.tla'
     for i, row in enumerate(rows):

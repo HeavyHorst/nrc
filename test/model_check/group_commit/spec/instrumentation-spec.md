@@ -15,6 +15,13 @@ the last result fields before transfer. Source lines refer to `workspace_db/`.
 | finish, publish | executor_linux.odin:573,714,929-930 | full result before atomic store and push |
 | observe, check | harness/group.odin | mask of tasks 1, 2 and 3 on a second connection |
 
+Immediately after timing COMMIT, read the task mask and autocommit on the
+writer before any rollback. Failed deferred constraints leave the staged
+rows visible there. At resolve `own_slots` packs the live `jobs[:count]`
+request IDs in decimal order. At publish it measures the SPSC producer head
+advance modulo ring length. On release `own_writes` is the surviving order's
+outstanding count (zero for an absent order). Never read a transferred job.
+
 The observer reads while the second handler waits, then after join. Neither
 window admits concurrent writes. The stage interval begins at entry to the
 savepoint call and ends after the handler prepares its first frame. The execute

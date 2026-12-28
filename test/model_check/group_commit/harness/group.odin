@@ -13,6 +13,11 @@ probe_first: u64
 @(thread_local)
 probe_stage_start: i64
 
+group_members :: proc(jobs: []^Completion) -> (ids: int) {
+	for job in jobs do ids = 10 * ids + int(job.request.request_id)
+	return
+}
+
 group_frame :: proc(output: ^Command_Output, size: int, id: u64) -> c.int {
 	body, rc := command_frame(output, size, .Subscribers, id)
 	if rc == sql.OK {
@@ -156,6 +161,7 @@ CREATE TRIGGER force_rollback BEFORE INSERT ON fault_rollback BEGIN SELECT RAISE
 			job := await_completion(p)
 			event := probe_begin("release", job)
 			release_completion(p, job)
+			if order, ok := p.orders[event.key]; ok do event.own_writes = order.outstanding
 			probe_end(2, event, p.in_flight)
 		}
 		join_executor(e)

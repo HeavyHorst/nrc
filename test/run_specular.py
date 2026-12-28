@@ -48,6 +48,13 @@ ALL = SIM | LINUX | APP
 
 EXTRA_INPUTS = {
     'test/incremental_model.py': {'maintenance'},
+    'test/maintenance_evidence.py': {'maintenance'},
+    'test/client_evidence.py': {'browser_recovery', 'cli_recovery'},
+    'test/run_browser_model.py': {'browser_recovery'},
+    'test/run_cli_model.py': {'cli_recovery'},
+    'test/storage_evidence.py': {'proxy_gc', 'monitoring'},
+    'test/run_proxy_gc_model.py': {'proxy_gc'},
+    'test/executor_probes.py': {'sqlite_executor', 'admission', 'stream_return', 'group_commit', 'concurrent_groups'},
     'test/run_graph_model.py': {'graph', 'cascade'},
     'test/io_intervals.py': io_intervals.MODELS,
     'test/stream_intervals.py': {'sqlite_streams'},
@@ -217,7 +224,7 @@ def model_sources(name):
         if name not in {'sqlite_crash', 'duplex', 'recovery'}:
             sources.append('test/model_check/sqlite_executor/harness/probe.odin')
         sources += {
-            'sqlite_executor': ['test/model_check/sqlite_transactions/', 'test/executor_reference.py', 'test/executor_probes.py'],
+            'sqlite_executor': ['test/model_check/sqlite_transactions/', 'test/executor_reference.py'],
             'sqlite_crash': ['test/crash_probes.py'], 'group_commit': ['test/group_probes.py'],
             'concurrent_groups': ['test/group_probes.py', 'test/model_check/group_commit/harness/'],
             'rearm': ['test/model_check/wakeup/harness/'], 'recovery': ['test/model_check/duplex/harness/'],
@@ -923,6 +930,10 @@ def validate(name, child, weekly):
     families = {'backup': MODULES['backup'].split(), 'multi_client': ['', 'mixed'],
                 'cli_recovery': ['', 'Assets', 'Tickets', 'MultiFile', 'Retries', 'Combined'],
                 'proxy_gc': ['', 'DurableUpload', 'GCCrashes', 'StorageRetry', 'staging']}
+    if name in ('monitoring', 'proxy_gc') and not child.get('storage'):
+        raise ValueError('missing transition-local storage evidence')
+    if name == 'maintenance' and child.get('maintenance_readings') != 1:
+        raise ValueError('missing maintenance site readings')
     for family in families.get(name, ['']):
         block = child[family] if family else child
         replays = block['replays'].values() if 'replays' in block else [block['replay']]

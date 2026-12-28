@@ -10,6 +10,23 @@ from interval_replay import check_intervals, recheck_intervals
 from model_hunts import bfs
 from run_browser_recovery import CFG, ROOT, vector
 from run_mutation_audit import mutate
+from storage_evidence import match
+
+
+def monitor_trace(data):
+    return rf'''---- MODULE MonitorTrace ----
+EXTENDS Monitor
+VARIABLE cursor
+Log == <<{data}>>
+Start == Init /\ cursor=0
+Disk == <<s.seq,s.obs,s.failures,s.missing,s.episode,s.retired,s.first,s.ack,
+          IF s.leased THEN 1 ELSE 0,s.settled,Len(s.queue)>> \o s.queue
+Step == \/ /\ cursor<Len(Log) /\ Action /\ cursor'=cursor+1
+           /\ s'.event=Log[cursor+1][1] /\ Disk'=Log[cursor+1][2]
+        \/ UNCHANGED <<s,cursor>>
+Missing == ~(Done /\ cursor=Len(Log))
+====
+'''
 
 
 INCIDENT = r'''
@@ -123,6 +140,7 @@ Missing == ~(Done /\ cursor=Len(Log))
             raise ValueError(f'incomplete monitor scenario {n}')
         histories[n] = events
         replay(f'monitor{n}', events)
+    match('monitoring', runner, spec, output, report, monitor_trace)
 
     # Match each concrete execution before exploring alternative orderings.
     stages = {

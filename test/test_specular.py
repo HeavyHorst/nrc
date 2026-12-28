@@ -31,6 +31,7 @@ class SuiteTests(unittest.TestCase):
         # This disposable child exercises suite bookkeeping, not a TLC installation.
         self.enterContext(patch('run_specular.run_monitor_model.recheck'))
         self.enterContext(patch('run_specular.real_coverage.monitor_commit', return_value={}))
+        self.enterContext(patch('storage_evidence.proven', return_value={}))
         self.runner.write_text('''import json, subprocess, sys
 from pathlib import Path
 dest = Path(sys.argv[-1])
@@ -42,6 +43,7 @@ interval = dict(rows=[[1,1,4], [2,2,5], [1,6,8], [2,7,9], [3,10,11]],
                 order=[1,2,3,4,5], overlaps=2, pairs=8,
                 negative=dict.fromkeys(['response','final','timing'], search))
 report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=rev('HEAD^{tree}'),
+              storage={'outbox1': search},
               intervals=dict.fromkeys(['incident3', 'incident4'], interval),
               replays={str(i): dict(witness_steps=2) for i in range(13)}, search=search,
               stages=dict.fromkeys(['Commit', 'Lease', 'Overflow', 'Race'], search),

@@ -15,6 +15,10 @@ at finish, publish, receive and release: R6 must return task 2 and R7 task 3.
 The same frame checks apply as in the group probes, with 700 bytes per frame.
 The second W3 chunk uses scope 33 and payload byte 193 instead of 3 and 163.
 Replay checks the actual frame at each publication, receipt and release.
+As in the group probes, compare COMMIT mask and autocommit, ordered batch
+membership at resolve, producer head advance at publication and remaining
+order slots on release. `release.own_slots` also reads the writer's return
+cursor: only the successful W3 spool yields two returns.
 
 Wait for W2 and W3 delivery before letting R5 return. Hold the first live chunk
 until R6 completes. Check committed IDs from another connection after join.

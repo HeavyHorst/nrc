@@ -8,7 +8,7 @@ import { chromium } from "playwright";
 const { NRC_CUSTOMERS_TEST_URL: url, NRC_BROWSER_TRACE: trace, NRC_BROWSER_SCREEN: screen } = process.env;
 if (!url || !trace) throw new Error("Set NRC_CUSTOMERS_TEST_URL and NRC_BROWSER_TRACE");
 
-async function exercise(cut, events) {
+async function exercise(cut, events, journalSteps) {
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), "nrc-recovery-"));
   const workspace = `recovery-${Date.now()}-${cut}`;
   const title = `Service agreement ${cut}`;
@@ -128,16 +128,70 @@ async function exercise(cut, events) {
       }
       await openTask(first);
       await instrument(first, 2);
+      // Read back actual mutations under the application's Web Lock. Observe
+      // the operation ID in the submitted frame independently of the slot.
+      async function observe(page) {
+        await page.evaluate(() => {
+          window.changes = [];
+          window.sampleSlot = (op, key, wire = {}) => {
+            const entries = journal();
+            changes.push({ op, count: entries.length,
+              stored: entries.length ? JSON.parse(entries[0][1]).operationId : null, key, ...wire });
+          };
+          for (const method of ["setItem", "removeItem"]) {
+            const original = Storage.prototype[method];
+            Storage.prototype[method] = function (name, ...args) {
+              const result = original.call(this, name, ...args);
+              if (this === localStorage && name.startsWith("nrc:pending:v1:")) sampleSlot(method);
+              return result;
+            };
+          }
+          const send = ws.send.bind(ws);
+          ws.send = packet => {
+            send(packet);
+            if (!(packet instanceof ArrayBuffer) || packet.byteLength < 20) return;
+            const view = new DataView(packet);
+            if (view.getUint16(0) === 81 && view.getUint16(18) === 30)
+              sampleSlot("send", [...new Uint8Array(packet, 2, 16)], { correlation: view.getUint32(packet.byteLength - 4) });
+          };
+          // Replay carries the request correlation, not the operation ID.
+          // Read the slot synchronously before dispatch can remove it.
+          const receive = ws.onmessage;
+          ws.onmessage = function (event) {
+            const view = new DataView(event.data);
+            if (view.getUint16(0) === 186) {
+              const { opcode, originOpcode, correlationId } = NRCFrames.decodeServerFrame(view);
+              sampleSlot("replay", undefined, { opcode, originOpcode, correlation: correlationId });
+            }
+            receive.call(this, event);
+          };
+        });
+      }
+      await observe(first);
       await first.fill("#taskCommentInput", "\nService restored");
       assert.deepEqual(await first.evaluate(() => journal()), [], "no unsubmitted draft stored");
       await first.click("#taskCommentSend");
       await first.waitForFunction(() => window.atCut);
       const saved = await first.evaluate(() => journal());
       assert.equal(saved.length, 1);
+      journalSteps.push(...await first.evaluate(() => changes));
       await context.close();
       events.push(2);
       const page = await launch();
       await instrument(page, 0);
+      await observe(page);
+      await page.evaluate(() => {
+        sampleSlot("reopened");
+        const read = NRCRecovery.read;
+        NRCRecovery.read = name => {
+          const record = read(name);
+          if (record?.operationId) {
+            sampleSlot("restore", record.operationId);
+            NRCRecovery.read = read;
+          }
+          return record;
+        };
+      });
       await openTask(page);
       const before = await page.evaluate(() => journal());
       assert.deepEqual(before, saved);
@@ -157,6 +211,8 @@ async function exercise(cut, events) {
       assert.deepEqual(comments, [[id, "Service restored"]]);
       assert.deepEqual(creates.map(s => s.reply), [140, 186]);
       assert.equal(creates[0].key, Buffer.from(JSON.parse(saved[0][1]).operationId).toString("hex"));
+      journalSteps.push(...await page.evaluate(() => changes));
+      assert.deepEqual(journalSteps.filter(s => s.op === "send").map(s => Buffer.from(s.key).toString("hex")), creates.map(s => s.key));
       assert.deepEqual(errors, []);
       return [cut, uploads.length, creates.length, new Set(creates.map(s => s.key)).size, links.length,
         new Set(links.map(s => s.key)).size, comments.length, 0, before.length, await page.evaluate(() => journal().length)];
@@ -344,8 +400,8 @@ async function exercise(cut, events) {
 const rows = [];
 for (const cut of process.argv.includes("--edge-only") ? [5] : [0, 1, 2, 3, 4, 5]) {
   console.log(`Browser restart cut ${cut}`);
-  const events = [];
-  const observation = await exercise(cut, events);
-  rows.push({ events, observation });
+  const events = [], journalSteps = [];
+  const observation = await exercise(cut, events, journalSteps);
+  rows.push({ events, observation, journalSteps });
 }
 await fs.writeFile(trace, JSON.stringify(rows) + "\n");

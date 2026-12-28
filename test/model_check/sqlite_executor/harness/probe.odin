@@ -42,6 +42,15 @@ probe_contended: bool
 probe_two_waves: bool
 probe_arrivals: int
 
+// Four single-digit request IDs. Preserve order and duplicates, not just depth.
+probe_pending :: proc(port: ^Worker_Port) -> (ids: int) {
+	for job := port.head; job != nil; job = job.next {
+		assert(ids < 1000)
+		ids = 10 * ids + int(job.request.request_id)
+	}
+	return
+}
+
 probe_now :: proc() -> i64 {
 	if probe_batch || probe_contended {
 		// Both lanes need the same timebase even when threads migrate.

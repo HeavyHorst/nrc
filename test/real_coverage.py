@@ -81,7 +81,7 @@ GAPS = {
     'repeat': 'Need per-operation pending, graph, peer and retry state; reload snapshots do not trace all intermediate changes.',
     'boundary': 'Need receipt, history and cache state at the action; the reader snapshot is silent and final state cannot supply it.',
     'optimistic': 'Need revision, draft, receipt and merge state at each transition; competing call intervals do not observe internal writes.',
-    'guarded': 'First compares only kind, pair, winner, phase and outcome; value, revision, history and receipt writes are not compared there.',
+    'guarded': 'Require a correlated reply and immediate SQLite observation, without inferring an intermediate state in a race.',
     'unversioned': 'Need a complete correlated task response with both SQLite snapshots and history.',
     'envelope': 'Obs compares only liveness and cardinalities for rev, files and saved receipts, not revisions, file identities and saved guards.',
     'monitoring': 'Need queue, lease, revision and receipt changes at the implementing handler; status samples and request outcomes alone do not establish them.',
@@ -123,6 +123,10 @@ GROUP = {
     'submit': 'Worker submit: assigned sequence and port.in_flight.',
     'seal': 'Successful continuation scan returned nil. Only the model writer program counter advances.',
     'finalize': 'store.odin finalize_slices return code -> rc.',
+    'commit': 'Writer task mask and SQLite autocommit immediately after COMMIT, outside the timed call.',
+    'resolve': 'Ordered request IDs in jobs[:count], group size, result and SQLite autocommit.',
+    'publish': 'Completion-ring producer head advance and result identity captured before transfer.',
+    'release': 'Remaining order.outstanding and port credits after release. Concurrent groups also read the return-ring head.',
     'rollback': 'SQLite rollback: task mask and get_autocommit -> staged set cleared.',
 }
 WAKE = {
@@ -148,15 +152,42 @@ READINGS = {
                         'take': 'Selected job, key and sequence -> active lane; writes is the model history of selected writers.',
                         'execute': 'execute_job status and SQL task counts on both sides of the aggregate.',
                         'finish': 'Atomic readback of order.finished with the selected key and sequence.',
+                        'publish': 'Producer head advance modulo completion ring length and pre-transfer result identity.',
+                        'pop': 'Consumer tail advance and ordered worker merge-list IDs after append.',
+                        'empty': 'Failed pop: cached producer head compared with consumer tail for this lane.',
+                        'miss': 'Ordered merge-list IDs and writer_blocked after the unsuccessful scan.',
+                        'receive': 'Selected job, received frontier and remaining ordered merge-list IDs after unlink.',
                         'release': 'Held job result and measured port.in_flight after release.'},
     'sqlite_transactions': {'execute': 'execute_job key, sequence and result; SQLite task counts and ID masks at both reads -> committed and views; history records serialization only.'},
     'group_commit': GROUP,
     'concurrent_groups': {**GROUP, 'snapshot reread': 'SQLite count inside the same R5 transaction -> samples.'},
     'admission': {'write': 'put_task return code at the contended write.',
+                  'publish': 'Completion-ring producer head advance and pre-transfer identity, lane and chunk result.',
+                  'receive': 'Returned lane, sequence and order.received, port and per-key balances.',
+                  'close': 'Atomic port.closed after finish_submissions, with slot and byte balances.',
                   'attempt': 'Submitted job.charge at request handoff (zero denotes no handoff observed), submit result, port and per-key balances. The candidate counter is input only.',
                   'release': 'admission_sample reads port and per-key outstanding slots, writer counts and charged bytes after release.'},
-    'fairness': {'refuse': 'Actual submit refusal code and port credits; retry is model history of failed offers.'},
-    'stream_return': {'exit': 'Executor took all_closed return; exits is only a model set of return events.'},
+    'fairness': {'refuse': 'Actual submit refusal code and port credits; retry is model history of failed offers.',
+                 'enqueue': 'Request-ring producer head and port credits after submit.',
+                 'visit': 'Lane, consumer tail less private list length, handler IDs and stream state; fixed batches also read producer head. Cursor and skips are model history.',
+                 'receive': 'Returned lane, request ID and order.received while held by worker.',
+                 'release': 'Remaining lane order.outstanding and port credits after release.',
+                 'close': 'Atomic port.closed and live credits after finish_submissions.',
+                 'refill': 'Gated peer request-ring head minus tail and port credits.',
+                 'return': 'Return-ring head, pre-transfer chunk flag and remaining credits.'},
+    'stream_return': {'exit': 'Executor took all_closed return; exits is only a model set of return events.',
+                      'submit': 'Assigned request ID, pending handle and correlation, request-ring head and credits.',
+                      'take': 'Selected job and request tail less remaining private lane-list length.',
+                      'publish': 'Completion-ring head advance and pre-transfer result identity.',
+                      'receive': 'Completion tail, pending membership and held result.',
+                      'callback': 'Recipient, pending membership, stopping state, marker and both send-queue deltas.',
+                      'release': 'Pending membership and size, port credits and return-ring head.',
+                      'consume': 'Return-ring tail, open spool and chunk state at pop.',
+                      'dispose': 'Lane streaming count and return-ring readiness after cleanup.',
+                      'disconnect': 'Generation lookup after uninstall and queued frame lengths, headers and marker order before removal.',
+                      'stop': 'Stopping flag and atomic port.closed after finish_submissions.',
+                      'detach': 'Worker port absence, pending-map size and detached credits.',
+                      'join': 'Streaming count, charged bytes, port attachment, credits and independent SQLite task IDs.'},
     'wakeup': {**WAKE, 'closed decision': 'Executor idle pass: actual all_closed and rescan decision.',
                'exit': 'Executor took all_closed return; exits is only a model set of return events.'},
     'rearm': {**WAKE, 'refill': 'Replacement job.lane and job.request.request_id copied at the request push, plus port.in_flight after submit.'},
@@ -167,7 +198,8 @@ READINGS = {
                  'cancel': 'Target op.cancelled read inside cancel_recv_provided, with submission, kernel and live counts.',
                  'first second empty aborted ack late': 'recovery_cqe uses kernel result and bid (including real ENOBUFS, ECANCELED and ENOENT), queue depths, ring counters and leases.',
                  'success error': 'Actual callback result and identity, queue depths, last class, returned buffers and leases after dispatch.'},
-    'close_reuse': {},
+    'close_reuse': {'arm ready detach collect unpin ack data error physical reuse reclaim':
+                    'reuse_sample: live accumulator bytes, buffered and ordinary callback depths, replacement pins, old state, FD validity, connection and I/O counts, leases and buffer recycling. Callback sites distinguish receive outcomes.'},
 }
 
 BLOCKED = {
@@ -183,7 +215,6 @@ BLOCKED = {
     'rearm': 'Need the post-operation queue/list or fd state at the handoff; an event label or ID alone is insufficient.',
     'duplex': 'Need the actual remaining callback budget or individual dispatch boundary; sends are coalesced and turn markers are driver events.',
     'recovery': 'Need an emitted implementation transition, not a classification inferred from absent callback or a test callback count.',
-    'close_reuse': 'reuse_sample compares the harness reuse_parsed counter on every event. Need production parser and callback state, not a shadow count.',
 }
 for campaign in ('budget', 'event_loop', 'starvation'):
     BLOCKED[campaign] = 'Need live list, lane and budget state at the transition; callback counts and readiness alone do not establish all writes.'
@@ -386,7 +417,7 @@ def application_path(dest, stem, evidence, module, data):
         if campaign == 'monitor':
             expected = expected.replace('{module}', 'MonitorCommit').replace('{schedule}', 'TRUE')
     else:
-        expected = template.replace('{values}' if campaign in ('graph', 'cascade') else '{data}', data)
+        expected = template.replace('{values}' if campaign in ('graph', 'cascade', 'optimistic') else '{data}', data)
     if (evidence.get('invariant') != 'Missing' or evidence.get('witness_steps') != len(states)-1
             or wrapper != expected):
         raise ValueError(f'{stem}: incomplete or different baseline projection')
@@ -415,7 +446,7 @@ def written_events(name, states, logs):
                 if phase == 5 and not before['rev']:
                     phase = 6
                 observed = [s['kind'], s['pair'], s['winner'], s['phase'], s['ok']]
-                if phase != 1:
+                if phase != 1 or len(event) != 5:
                     observed += [s['value'], s['history'], *(int(k in s['receipts']) for k in (1, 2, 3)),
                                  s['extra'], s['rev']]
                 if after['j'] != j+1 or (phase == 6 and before['rev'] != 0):
@@ -453,14 +484,13 @@ def writes(name, child, dest):
     for i, (row, log) in enumerate(zip(rows, logs)):
         if name == 'guarded':
             # Skip race snapshots and lossy revision bucketing of live rows.
-            # Phase one only compares five fields. A real deletion makes the
-            # absent target directly observable in the following SQLite read.
+            # A real deletion makes the absent target directly observable.
             if row['order'] == 'race':
                 continue
-            for event in log[1:]:
+            for event in log:
                 if event[-1] != 0:
                     continue
-                action = {2: 'Contend', 3: 'Contend', 4: 'Contend', 5: 'Fresh', 6: 'Replay'}[event[3]]
+                action = {1: 'First', 2: 'Contend', 3: 'Contend', 4: 'Contend', 5: 'Fresh', 6: 'Replay'}[event[3]]
                 result.setdefault('Guarded.'+action, dict(status='covered',
                     source='run_guarded_model.project: CLI reply and immediate SQLite read after deletion; absent row, history, receipt IDs and leaked records. Phase is schedule only.',
                     fields='ok value rev history receipts extra'.split(), traces=[f'baseline.json[{i}] phase {event[3]}']))
@@ -469,6 +499,55 @@ def writes(name, child, dest):
             result.setdefault('Unversioned.Write', dict(status='covered',
                 source='run_unversioned_model.project: correlated frames, SQLite middle/end task fields and history length. Mode and actor are inputs; phase is schedule only.',
                 fields='ok name body color priority status commits'.split(), traces=[f'baseline.json[{i}]']))
+    return result
+
+
+def optimistic(child, dest):
+    from run_browser_recovery import vector
+    from run_optimistic_model import competition, editor, history
+
+    rows = json.loads((dest/'baseline.json').read_text())[:8]
+    if ([r.get('mode', r.get('order')) for r in rows] !=
+            ['body','format','metadata','late','first','second','race','delayed'] or child['histories'] != len(rows)):
+        raise ValueError('optimistic: missing schedules')
+    logs = [editor(r) if 'mode' in r else competition(r) for r in rows]
+    data = ',\n'.join('<<'+','.join(map(vector, log))+'>>' for log in logs)
+    states = application_path(dest, 'optimistic', child['replay'], 'OptimisticTrace', data)
+    if len(states) != len(rows)+sum(map(len, logs)):
+        raise ValueError('optimistic: incomplete replay')
+    result = {}
+    offset = 0
+    for i, (row, log) in enumerate(zip(rows, logs), 1):
+        seed = row['seed']
+        if (seed['body'] != 'Original' or seed['preview'] != {'title':'Plan','format':'markdown'} or
+                seed['history'] != history(seed['id']) or seed['receipts'] or
+                states[offset] != dict(i=i, j=1, s=states[0]['s']) or states[offset]['s']['phase'] != 0):
+            raise ValueError('optimistic: wrong initial observation')
+        for j, event in enumerate(log, 2):
+            offset += 1
+            step = states[offset]
+            s = step['s']
+            n = event[0]
+            observed = [n, *{1:[s['mode']], 2:[s['sent']], 3:[s['winner']]}.get(n, []), s['ok']]
+            if n == 2:
+                observed.append(s['dirty'])
+            if not (n == 3 and row['order'] == 'race'):
+                observed.extend([s['rev'], s['body'], s['html'], *(int(k in s['receipts']) for k in (1,2,3))])
+            if (step['i'] != i or step['j'] != j or s['event'] != n or s['phase'] != (1,5,2,3,4,6,5)[n-1]
+                    or observed != event):
+                raise ValueError(f'optimistic: wrong consuming step at {i}/{j}')
+            if row.get('order') == 'race':
+                continue
+            op = 'Optimistic.'+('Peer','Save','First','Second','Retry','Merge','Replay')[n-1]
+            fields = ['ok','rev','body','html','receipts']
+            if n == 2:
+                fields += ['sent','dirty']
+            if n == 3:
+                fields.append('winner')
+            reading = result.setdefault(op, dict(status='covered', fields=fields, traces=[],
+                source='optimistic.mjs: correlated browser outcome and SQLite payload, format, revision rank and receipt identities after each ordered operation. Save also checks the sent guard and editor dirty state.'))
+            reading['traces'].append(f'baseline.json[{i-1}] event {n}')
+        offset += 1
     return result
 
 
@@ -700,13 +779,27 @@ def audit(name, child, dest):
         readings = {}
         if name in ('guarded', 'unversioned'):
             readings = writes(name, child, dest)
+        elif name == 'optimistic':
+            readings = optimistic(child, dest)
         elif name == 'retained':
             readings = retained(child, dest)
-        elif name == 'monitoring':
-            readings = monitor_commit(child, dest)
+        elif name in ('monitoring', 'proxy_gc'):
+            from storage_evidence import proven
+            readings = proven(name, child, dest)
+            if name == 'monitoring':
+                readings.update(monitor_commit(child, dest))
+        elif name in ('browser_recovery', 'cli_recovery'):
+            import client_evidence
+            readings = client_evidence.readings(name, child, dest)
+        elif name == 'maintenance':
+            from maintenance_evidence import maintenance
+            readings = maintenance(child, dest)
         elif name in ('graph', 'cascade'):
             readings = browser_graph(name, child, dest)
         for op, reading in readings.items():
+            if (actions[op]['status'] != 'not covered' or reading['status'] != 'covered'
+                    or not reading['fields'] or not reading['source'] or not reading['traces']):
+                raise ValueError(f'{op}: missing action evidence or excluded transition')
             actions[op].pop('reason')
             actions[op].update(reading)
     missing = sorted(op for op, row in actions.items() if row['status'] == 'not covered')

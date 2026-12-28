@@ -14,6 +14,15 @@ import (
 var publishers sync.WaitGroup
 
 func publicationBarrier(stage string) {
+	if os.Getenv("MEASURE") == "1" && (stage == "temp" || stage == "blob" || stage == "grant") {
+		if err := os.WriteFile(stage+".ready", nil, 0600); err != nil {
+			panic(err)
+		}
+		var release [1]byte
+		if _, err := os.Stdin.Read(release[:]); err != nil {
+			panic(err)
+		}
+	}
 	if os.Getenv("CUT") == "hold-reply" && stage == "grant" {
 		if err := os.WriteFile("reply-ready", nil, 0600); err != nil {
 			panic(err)

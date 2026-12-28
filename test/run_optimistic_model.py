@@ -57,10 +57,12 @@ def editor(row):
                 preview['tags']==['shared'] and preview['format'] in ('markdown','html'), 'peer metadata')
     require(result['draft'] == 'Local draft' and result['format'] == ('html' if mode==3 else 'markdown'), 'draft')
     sent = 0
+    local = None
     if result['patches']:
         packet, = result['patches']
         sent = [seed['stamp'],peer['stamp']].index(packet['guard'])+1
         expected = receipt(packet,asset)
+        local = expected
         require(result['results']==[response(packet,expected,db!=peer)], 'editor result')
     else:
         require(not result['results'], 'unsolicited result')
@@ -71,9 +73,11 @@ def editor(row):
                 db['fields']==peer['fields']+[['preview','payload']] and
                 db['receipts'] == sorted(peer['receipts']+[expected],key=lambda r:r['op']), 'editor commit')
     body = ['Original','Peer text','Local draft']
-    return [[1,mode,body.index(peer['body']),int(peer['preview']['format']=='html')],
-            [2,sent,['FAILED','SAVED'].index(result['status']),int(result['dirty'])],
-            [len(db['history']),body.index(db['body']),int(db['preview']['format']=='html'),int(db!=peer),1,0]]
+    def snapshot(state):
+        return [len(state['history']),body.index(state['body']),int(state['preview']['format']=='html'),
+                int(local in state['receipts']),int(saved in state['receipts']),0]
+    return [[1,mode,int(row['peerPackets']['results'][0][3]==0)]+snapshot(peer),
+            [2,sent,['FAILED','SAVED'].index(result['status']),int(result['dirty'])]+snapshot(db)]
 
 
 VERSIONS = ['Original','Draft 1','Draft 2','Draft 1 + merged','Draft 2 + merged']
@@ -85,6 +89,7 @@ def competition(row):
     replies = row['replies']
     w = ['Draft 1','Draft 2'].index(first['body'])
     require(row['order'] in ('race',['first','second'][w]), 'forced order')
+    require(row['between']==(None if row['order']=='race' else first), 'second writer changed SQLite')
     require(first == row['refused'] and merged == db and int(seed['stamp']) < int(first['stamp']) < int(db['stamp']),
             'stale retry or receipt replay changed SQLite')
     require(first['history'] == history(asset,w+1) and merged['history'] == history(asset,w+1,2-w) and
@@ -119,9 +124,13 @@ def competition(row):
     receipts.sort(key=lambda r:r['op'])
     require(first['receipts'] == receipts[:1] and db['receipts'] == receipts, 'receipt identity')
     def event(n, slot, state):
-        return [n,replies[slot][1],len(state['history']),VERSIONS.index(state['body'])]
-    return [[3,w+1,replies[w][1]],event(4,1-w,first),event(5,2,row['refused']),event(6,3,merged),event(7,4,db),
-            [len(db['history']),VERSIONS.index(db['body']),0,int(w==0),int(w==1),1]]
+        prefix = [3,w+1,replies[w][1]] if n==3 else [n,replies[slot][1]]
+        if state is None:
+            return prefix  # No intermediate SQLite observation during a race.
+        keys = {r['op'] for r in state['receipts']}
+        return prefix+[len(state['history']),VERSIONS.index(state['body']),int(state['preview']['format']=='html'),
+                       *(int(f'{k:02X}'*16 in keys) for k in (1,2,3))]
+    return [event(3,w,row['between']),event(4,1-w,first),event(5,2,row['refused']),event(6,3,merged),event(7,4,db)]
 
 
 def race_intervals(row):
@@ -221,8 +230,9 @@ EXTENDS Optimistic
 VARIABLE i,j
 Log == <<{values}>>
 Start == Init /\ i=1 /\ j=1
-Match == Done /\ j=Len(Log[i]) /\ Final=Log[i][j]
-Step == \/ Action /\ UNCHANGED i /\ j<Len(Log[i]) /\ Observation'=Log[i][j] /\ j'=j+1
+Seen == IF s.event=3 /\ Len(Log[i][1])=3 THEN Observation ELSE Observation \o Final
+Match == Done /\ j=Len(Log[i])+1
+Step == \/ Action /\ UNCHANGED i /\ j<=Len(Log[i]) /\ Seen'=Log[i][j] /\ j'=j+1
         \/ Match /\ i<Len(Log) /\ s'=Initial /\ i'=i+1 /\ j'=1
         \/ UNCHANGED <<s,i,j>>
 Missing == ~(i=Len(Log) /\ Match)
@@ -235,10 +245,11 @@ Missing == ~(i=Len(Log) /\ Match)
     report['replay'] = replay('optimistic',logs)
     bad, = json.loads((output/'mutant.json').read_text())
     wrong = editor(bad)
-    require(wrong == [logs[0][0],[2,2,1,0],[3,2,0,1,1,0]], 'expected stale draft overwrite')
+    require(wrong == [logs[0][0],[2,2,1,0,3,2,0,1,1,0]], 'expected stale draft overwrite')
     report['client_mutant'] = replay('overwrite',[wrong],True)
     report['negative'] = {}
-    for name,case,step,col in [('draft',0,1,3),('format',1,2,2),('saved',2,1,2),('late',3,1,2),
+    for name,case,step,col in [('draft',0,1,3),('format',1,1,6),('saved',2,1,2),('late',3,1,2),
+                               ('peerReceipt',0,0,-2),('winnerRevision',4,0,3),('mergeReceipt',5,3,-1),
                                ('stale',4,1,1),('retry',5,2,1),('receipt',6,-1,-1),('replay',5,4,1)]:
         wrong = [v.copy() for v in logs[case]]
         wrong[step][col] ^= 1

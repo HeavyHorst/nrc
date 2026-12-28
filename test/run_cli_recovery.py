@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 import browser_storage_contract
+import client_evidence
 import durable_upload
 import gc_crashes
 import storage_retry
@@ -239,6 +240,7 @@ if __name__ == '__main__':
         subprocess.run(['go', 'test', '-count=1', '-run', '^TestCLIRecovery$', '.'], cwd=work/'test/e2e',
                        env=dict(os.environ, NRC_OPERATION_TRACE_DIR=str(output)), check=True)
         spec = work/'test/model_check/cli_recovery/spec'
+        report['client_evidence'] = client_evidence.match('cli_recovery', runner, spec, output)
         check(runner, spec, output, report, 'Recovery')
         for family in ('Assets', 'Tickets', 'MultiFile', 'Retries', 'Combined'):
             report[family] = {}

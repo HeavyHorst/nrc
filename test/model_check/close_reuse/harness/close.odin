@@ -1,6 +1,7 @@
 package main
 
 import "clock"
+import "core:container/queue"
 import "core:net"
 import "core:os"
 import "core:sys/linux"
@@ -32,27 +33,34 @@ reuse_sample :: proc(stream: int, op: string, start: i64) {
 	_, err := linux.fcntl_getfd(linux.Fd(reuse_old.sock), linux.F_GETFD)
 	assert(err == .NONE || err == .EBADF)
 	e := db.Probe_Event {
-		op        = op,
-		start     = start,
-		found     = old != nil,
-		accepted  = err == .NONE,
-		more      = active != nil,
-		write     = active != nil && active.handle != reuse_old.handle,
-		writers   = td.connection_count,
-		own_slots = td.retained_connection_count,
-		bytes     = reuse_parsed,
-		counter   = td.io.pbuf_ring.consumed,
-		sequence  = td.io.pbuf_ring.produced,
-		frames    = int(td.io.ios_queued),
-		own_bytes = int(td.io.ios_in_kernel),
+		op          = op,
+		start       = start,
+		found       = old != nil,
+		accepted    = err == .NONE,
+		more        = active != nil,
+		write       = active != nil && active.handle != reuse_old.handle,
+		writers     = td.connection_count,
+		own_slots   = td.retained_connection_count,
+		rows_before = i64(queue.len(td.io.buffered_recvs)),
+		rows_after  = i64(queue.len(td.io.completed)),
+		counter     = td.io.pbuf_ring.consumed,
+		sequence    = td.io.pbuf_ring.produced,
+		frames      = int(td.io.ios_queued),
+		own_bytes   = int(td.io.ios_in_kernel),
 	}
 	if old != nil {
+		e.bytes = old.receive_accumulator.used
 		e.job = u64(old.pending_io)
 		e.failed = old.state == .Closing
 		e.autocommit = old.state == .Close_Submitted
 		e.own_writes = old.recv_completion != nil ? 1 : 0
 		e.writer_bytes = old.logical_cleanup_done ? 1 : 0
 	}
+	if active != nil && active != old {
+		e.bytes += active.receive_accumulator.used
+		e.ids_after = i64(active.pending_io)
+	}
+	assert(reuse_parsed == 0)
 	db.probe_end(stream, e, nbio.num_waiting(&td.io))
 }
 

@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -14,6 +16,34 @@ import (
 	"github.com/gorilla/websocket"
 	p "github.com/heavyhorst/nrc/protocol-go"
 )
+
+// Preserve the actual worker/executor markers separately from the projected
+// scenario events. The first field is the local sequence or request ID.
+func maintenanceReadings(t *testing.T, dir string, prefixes ...string) map[string][][]int {
+	t.Helper()
+	readings := make(map[string][][]int)
+	for _, prefix := range prefixes {
+		paths, err := filepath.Glob(filepath.Join(dir, prefix+"-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := make([][]int, 0, len(paths))
+		for _, path := range paths {
+			var row []int
+			for _, field := range strings.Split(filepath.Base(path), "-")[1:] {
+				n, err := strconv.Atoi(field)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row = append(row, n)
+			}
+			rows = append(rows, row)
+		}
+		slices.SortFunc(rows, slices.Compare[[]int])
+		readings[prefix] = rows
+	}
+	return readings
+}
 
 func checkMaintenancePages(t *testing.T, dir string, count int) {
 	t.Helper()
@@ -278,6 +308,7 @@ func TestMaintenanceModel(t *testing.T) {
 				snapshot(0, 65, names...)
 			}
 			writeOperationTrace(t, fmt.Sprintf("maintenance%d", scenario), events)
+			writeOperationTrace(t, fmt.Sprintf("maintenance%d-sites", scenario), maintenanceReadings(t, dir, "queued", "durable", "published"))
 		})
 	}
 }
