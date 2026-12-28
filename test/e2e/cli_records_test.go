@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	protocol "github.com/heavyhorst/nrc/protocol-go"
@@ -105,7 +106,43 @@ func checkRecordRetry(t *testing.T, p recoveryProbe, ticket bool, kind, cut, pee
 	} else {
 		p.drop.Store(uint32(ack))
 	}
-	out, err := p.command(append(args, "--recoverable", "--operation-id", id)...).CombinedOutput()
+	initial := p.command(append(args, "--recoverable", "--operation-id", id)...)
+	var steps [][]any
+	var observe func(string, []byte)
+	if kind == 2 && cut == 2 && peer == 1 {
+		observe = func(event string, frame []byte) {
+			pending, saved, lock := cliDisk(t, initial.Dir, id)
+			state := readOperationState(t, p.db, fmt.Sprintf("EXISTS(SELECT 1 FROM assets WHERE id=x'%016x')", target))
+			var ids [][]json.RawMessage
+			if json.Unmarshal([]byte(state.Identities), &ids) != nil {
+				t.Fatal("bad receipt inventory")
+			}
+			count := 0
+			for _, row := range ids[2] {
+				var r []any
+				if json.Unmarshal(row, &r) != nil {
+					t.Fatal("bad receipt")
+				}
+				if r[1] == strings.ToUpper(id) {
+					count++
+				}
+			}
+			if event == "ack" {
+				switch binary.BigEndian.Uint16(frame) {
+				case ack:
+					event = "fresh"
+				case protocol.S_OperationReplay:
+					r, err := protocol.DecodeOperationReplay(frame[2:])
+					if err != nil || r.Opcode != op || r.EntityID == 0 {
+						t.Fatal("wrong replay")
+					}
+					event = "replay"
+				}
+			}
+			steps = append(steps, []any{event, pending, saved, lock, count, state.Assets - seed.Assets, state.AssetRev})
+		}
+	}
+	out, err := p.tap.run(initial, observe)
 	if err == nil || p.drop.Load() != 0 || pending() != 1 {
 		t.Fatalf("did not interrupt %v: %v %s", args, err, out)
 	}
@@ -183,6 +220,9 @@ func checkRecordRetry(t *testing.T, p recoveryProbe, ticket bool, kind, cut, pee
 	if prior != cut-1 || cut == 1 && before != seed {
 		t.Fatalf("unexpected state at cut: %+v", before)
 	}
+	if observe != nil {
+		observe("lost", nil)
+	}
 	after := before
 	if peer != 0 {
 		if peer == 1 {
@@ -204,7 +244,18 @@ func checkRecordRetry(t *testing.T, p recoveryProbe, ticket bool, kind, cut, pee
 		}
 		after = readOperationState(t, p.db, predicate)
 	}
-	out, err = p.command("recovery", "retry", id).CombinedOutput()
+	if observe != nil {
+		observe("edited", nil)
+	}
+	out, err = p.tap.run(p.command("recovery", "retry", id), observe)
+	if observe != nil {
+		observe("exit", nil)
+		name := "Assets"
+		if ticket {
+			name = "Tickets"
+		}
+		writeOperationTrace(t, name+"Steps", steps)
+	}
 	if !bytes.Equal(original, wire()) {
 		t.Fatal("retry changed the operation bytes")
 	}

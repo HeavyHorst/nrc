@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -63,8 +64,9 @@ func TestStoppedPublicationPreservesWAL(t *testing.T) {
 import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 assert db.execute('PRAGMA journal_mode=WAL').fetchone()==('wal',)
-for table in ('tasks','assets','edges','history','operation_receipts','task_attachments','asset_attachments'):
-    db.execute('CREATE TABLE '+table+'(id,updated_at,value)')
+for table in ('tasks','assets','edges','history','task_attachments','asset_attachments'):
+    db.execute('CREATE TABLE '+table+'(id,updated_at,file_id)')
+db.execute('CREATE TABLE operation_receipts(opcode,operation_id,fingerprint)')
 db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 db.execute('INSERT INTO operation_receipts VALUES(1,2,3)')
 db.commit()
@@ -208,6 +210,8 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 		}
 	}
 	direct := cut >= 5 && barrier == ""
+	measuring := barrier != ""
+	syncPath := filepath.Join(dir, "sync-status")
 	gate := func(cmd *exec.Cmd, env string) io.WriteCloser {
 		cmd.Env = append(cmd.Env, env)
 		pipe, err := cmd.StdinPipe()
@@ -221,7 +225,10 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 		cmd := exec.Command(os.Getenv("NRC_PUBLICATION_PROXY"), "-test.run=^TestPublicationProxy$")
 		cmd.Dir = dir
 		cmd.Env = []string{"NRC_JWT_SECRET=" + e2eJWTSecret, "CUT=" + barrier, "LISTEN=" + addr, fmt.Sprintf("BACKEND=http://127.0.0.1:%d", serverPort)}
-		if direct && barrier != "" {
+		if measuring {
+			cmd.Env = append(cmd.Env, "SYNC_BLOB="+filepath.Join("files", fileID), "SYNC_GRANT="+strings.TrimPrefix(grant, dir+"/"))
+		}
+		if direct && barrier != "" || measuring && (barrier == "temp" || barrier == "blob" || barrier == "grant") {
 			publication = gate(cmd, "MEASURE=1")
 		}
 		log := start(cmd)
@@ -273,21 +280,37 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	if stage == "race" {
 		ids = append(ids, "abcdef0123456789abcdef0123456789")
 	}
+	waitReady := func(name string) {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			_, err := os.Stat(filepath.Join(dir, name+".ready"))
+			if err == nil {
+				return
+			}
+			if !os.IsNotExist(err) || time.Now().After(deadline) {
+				t.Fatalf("waiting for %s: %v", name, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	var clients []*exec.Cmd
 	var logs []*bytes.Buffer
-	for _, id := range ids {
+	for i, id := range ids {
 		cmd := command(t.TempDir(), "file", "upload", source, "--recoverable", "--operation-id", id)
 		if direct {
 			submission = gate(cmd, "MEASURE_PENDING="+filepath.Join(dir, "checkpoint.ready"))
 		}
 		clients = append(clients, cmd)
 		logs = append(logs, start(cmd))
+		if stage == "race" {
+			waitReady(fmt.Sprintf("temp%d", i+1))
+		}
 	}
 	home := clients[0].Dir
 	journal := func(home string) []string { return glob(home, ".config/nrc/recovery-v1/*/*.pending") }
-	checkpoint := func() (int, []byte) {
+	readPending := func(home, id string) (int, []byte) {
 		paths := journal(home)
-		if len(paths) != 1 || filepath.Base(paths[0]) != recoveryID+".pending" {
+		if len(paths) != 1 || filepath.Base(paths[0]) != id+".pending" {
 			t.Fatal(paths)
 		}
 		data := read(paths[0])
@@ -297,12 +320,14 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 		}
 		return len(entry.Confirmed), data
 	}
+	checkpoint := func() (int, []byte) { return readPending(home, recoveryID) }
 	retry := func() *exec.Cmd { return command(home, "recovery", "retry", recoveryID) }
 	posts := func() int { return len(read(filepath.Join(dir, "posts"))) }
-	locks, blocked, replayed, confirmed := 0, 0, 0, 0
+	locks, blocked, replayed, confirmed, refusals := 0, 0, 0, 0, 0
+	var syncLog []byte
 	var samples [][]int
 	sample := func(action int) {
-		if !direct {
+		if !direct && !measuring && stage != "race" {
 			return
 		}
 		staged, copies := glob(files, ".upload-[0-9]*"), glob(files, ".quarantine/batch-*", fileID)
@@ -311,9 +336,14 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 				t.Fatal(path)
 			}
 		}
-		pending, saved := len(journal(home)), 0
-		if pending != 0 {
-			saved, _ = checkpoint()
+		pending, saved, pendingMask := 0, 0, 0
+		for i, cmd := range clients {
+			if len(journal(cmd.Dir)) != 0 {
+				n, _ := readPending(cmd.Dir, ids[i])
+				pending++
+				pendingMask |= 1 << i
+				saved += n
+			}
 		}
 		alive := func(cmd *exec.Cmd) int {
 			if cmd.ProcessState != nil {
@@ -325,26 +355,45 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 			return 1
 		}
 		var state operationState
-		if server.exited || action == 5 || action == 6 { // Commit barrier holds SIGSTOP until SIGKILL.
+		if server.exited || action == 5 || action == 6 && direct || action == 17 || action == 21 {
 			state = readStoppedPublication(t, db, "1")
 		} else {
 			state = readOperationState(t, db, "1")
 		}
-		samples = append(samples, []int{action, len(staged), present(blob, body), present(grant, []byte(operationWorkspace)),
-			pending, saved, posts(), state.Receipts, state.Files, len(copies), locks, blocked, replayed, alive(server.cmd), alive(proxy)})
+		row := []int{action, len(staged), present(blob, body), present(grant, []byte(operationWorkspace)),
+			pending, saved, posts(), state.Receipts, state.Files, len(copies), locks, blocked, replayed, alive(server.cmd), alive(proxy)}
+		if measuring {
+			status, err := os.ReadFile(syncPath)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(status, syncLog) {
+				t.Fatal("sync log truncated")
+			}
+			code, err := strconv.Atoi("0" + string(status[len(syncLog):]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncLog = status
+			stagedReceipt := 0
+			if !server.exited && action != 5 && present(reached, []byte("before:0")) == 1 {
+				stagedReceipt = 1
+			}
+			row = append(row, code, stagedReceipt, refusals)
+		}
+		if stage == "race" {
+			mask := 0
+			for i, id := range ids {
+				if strings.Contains(state.Identities, strings.ToUpper(id)) {
+					mask |= 1 << i
+				}
+			}
+			row = append(row, pendingMask, mask)
+		}
+		samples = append(samples, row)
 	}
 	release := func(pipe io.WriteCloser, name string, action int) {
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			_, err := os.Stat(filepath.Join(dir, name+".ready"))
-			if err == nil {
-				break
-			}
-			if !os.IsNotExist(err) || time.Now().After(deadline) {
-				t.Fatalf("waiting for %s: %v", name, err)
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		waitReady(name)
 		sample(action)
 		if _, err := pipe.Write([]byte{1}); err != nil {
 			t.Fatal(err)
@@ -356,14 +405,36 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 		release(publication, "grant", 3)
 		release(submission, "checkpoint", 4)
 	}
+	if measuring {
+		for i, name := range []string{"temp", "blob", "grant"} {
+			release(publication, name, i+1)
+			if name == barrier {
+				break
+			}
+		}
+	}
 	crashCommit := func(client *exec.Cmd, phase string) {
-		waitForCommitBoundary(t, reached, phase)
+		waitForCommitBoundary(t, reached, "before")
 		waitRecoveryStop(t, server.cmd)
+		if measuring {
+			if locks == 0 {
+				sample(17) // Published, receipt staged on the writer.
+			} else {
+				sample(21) // HEAD sync succeeded, receipt staged again.
+			}
+		}
 		if phase == "after" {
+			if err := server.cmd.Process.Signal(syscall.SIGCONT); err != nil {
+				t.Fatal(err)
+			}
+			waitForCommitBoundary(t, reached, phase)
+			waitRecoveryStop(t, server.cmd)
 			sample(5)
 		}
 		kill(client)
-		sample(6)
+		if direct {
+			sample(6)
+		}
 		gc("requires exclusive storage access")
 		locks++
 		server.killAndWait(t)
@@ -386,6 +457,7 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 		kill(client)
 		kill(proxy)
 		server.killAndWait(t)
+		sample(16)
 		temps := glob(files, ".upload-*")
 		for _, path := range temps {
 			present(path, body)
@@ -410,6 +482,7 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 			t.Fatal("first recovery did not checkpoint publication")
 		}
 		gc("")
+		sample(9)
 		server = startServerInWorkDirWithEnv(t, dir, env)
 		first := readOperationState(t, db, "1")
 		copies := glob(files, ".quarantine/batch-*", fileID)
@@ -422,13 +495,14 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 		}
 		// Lose the replacement after rename, while only its name is visible.
 		proxy = launch("renamed")
+		sample(10)
 		client = retry()
 		start(client)
 		waitRecoveryStop(t, proxy)
 		kill(client)
 		kill(proxy)
 		visible := present(blob, body)
-		refusals := 0
+		sample(18)
 		for _, fault := range []string{"confirm-file", "confirm-directory"} {
 			proxy = launch(fault)
 			out, err := retry().CombinedOutput()
@@ -442,6 +516,7 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 			}
 			confirmed = count
 			refusals++
+			sample(18 + refusals)
 		}
 		prefix = append(prefix, visible, posts(), confirmed, refusals)
 		proxy = launch("")
@@ -451,16 +526,30 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	}
 	var entities []uint64
 	if stage == "race" {
+		sample(1)
 		for i, cmd := range clients {
+			// Both complete temps exist. Release just one publisher at a time
+			// through rename, workspace grant, CLI acknowledgement and cleanup.
+			for j, name := range []string{"temp", "blob", "grant"} {
+				key := fmt.Sprintf("%s%d", name, i+1)
+				waitReady(key)
+				if j > 0 {
+					sample(j + 1)
+				}
+				write(filepath.Join(dir, key+".release"), nil)
+			}
 			var result struct{ ID uint64 }
 			if err := cmd.Wait(); err != nil || json.Unmarshal(logs[i].Bytes(), &result) != nil || result.ID == 0 {
 				t.Fatalf("publisher: %v %s", err, logs[i])
 			}
 			entities = append(entities, result.ID)
+			sample(16)
 		}
 		if entities[0] == entities[1] {
 			t.Fatal("distinct File operations collapsed")
 		}
+		sample(6)
+		sample(10)
 	} else {
 		if cut <= 3 {
 			waitRecoveryStop(t, proxy)
@@ -492,6 +581,11 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	if cut >= 5 {
 		gc("")
 		sample(9)
+		if measuring {
+			if err := os.Remove(reached); err != nil {
+				t.Fatal(err)
+			}
+		}
 		server = startServerInWorkDirWithEnv(t, dir, nil)
 	}
 	quarantine := glob(files, ".quarantine/batch-*", fileID)
@@ -526,11 +620,11 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 			write(source, body)
 		}
 		cmd := retry()
-		if direct && stage == "before" {
+		if cut == 5 {
 			submission = gate(cmd, "MEASURE_PENDING="+filepath.Join(dir, "replacement.ready"))
 		}
 		log := start(cmd)
-		if direct && stage == "before" {
+		if cut == 5 {
 			release(submission, "replacement", 12)
 		}
 		err := cmd.Wait()
@@ -566,10 +660,14 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 	if present(blob, body) != 1 || present(grant, []byte(operationWorkspace)) != 1 || pending != 0 {
 		t.Fatal("incomplete recovery before final GC")
 	}
-	sample(13)
+	if stage != "race" {
+		sample(13)
+	}
 	server.killAndWait(t)
 	kill(proxy)
-	sample(14)
+	if !measuring {
+		sample(14)
+	}
 	var sweep []int
 	if stage == "temp" || stage == "grant-temp" {
 		paths, payload, scope := temps, body, "blob"
@@ -589,7 +687,9 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 		sources := func() int { return present(path, payload) + 2*present(other, partial) }
 		sweep = []int{cut, active, sources()}
 		var first string
-		observe := func() {
+		var readings [][]int
+		eligible := 0
+		observe := func(step int) {
 			copies := glob(files, ".upload-quarantine", "*")
 			mask := 0
 			for _, copy := range copies {
@@ -611,33 +711,48 @@ func publicationHistory(t *testing.T, cli, lib, stage string, cut int, barrier s
 			if present(blob, body) != 1 || present(grant, []byte(operationWorkspace)) != 1 || present(control, []byte("keep")) != 1 {
 				t.Fatal("sweep changed published or unrelated data")
 			}
-			sweep = append(sweep, sources(), mask)
+			src := sources()
+			readings = append(readings, []int{step, src, mask, eligible})
+			if step != 1 && step != 3 && step != 6 {
+				sweep = append(sweep, src, mask)
+			}
 		}
+		observe(1)
 		if out, err := collector().CombinedOutput(); err != nil || !bytes.Contains(out, []byte("upload staging: quarantine=2 ")) {
 			t.Fatalf("dry run: %v %s", err, out)
 		}
-		observe()
+		observe(2)
 		cmd := collector("--apply")
 		cmd.Env = append(os.Environ(), "NRC_STOP_STAGING=1")
 		start(cmd)
 		waitRecoveryStop(t, cmd)
+		observe(3)
 		kill(cmd)
-		observe()
+		observe(4)
 		gc("")
-		observe()
-		for range 2 {
-			gc("", "--retention-days", "0")
-			observe()
+		observe(5)
+		if out, err := collector("--retention-days", "0").CombinedOutput(); err != nil || !bytes.Contains(out, []byte(" expire=2\n")) {
+			t.Fatalf("expiry preview: %v %s", err, out)
 		}
+		eligible = 1
+		observe(6)
+		for i := range 2 {
+			gc("", "--retention-days", "0")
+			observe(7 + i)
+		}
+		writeOperationTrace(t, fmt.Sprintf("staging%d", cut), readings)
 	} else {
 		gc("")
 	}
 	if state != readStoppedPublication(t, db, strings.Join(predicates, " AND ")) {
 		t.Fatal("offline sweep changed File records")
 	}
-	if direct {
+	if direct || stage == "race" {
 		sample(15)
 		writeOperationTrace(t, fmt.Sprintf("publication%d", cut), samples)
+	}
+	if measuring {
+		writeOperationTrace(t, fmt.Sprintf("retry-%s-%s", barrier, stage), samples)
 	}
 	proxy = launch("")
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/files/" + fileID)

@@ -99,9 +99,10 @@ class ApplicationCoverage(unittest.TestCase):
         self.paths['chat5'] = [dict(cursor=i, s=dict(pc=pc, event=events[i-1] if i else [], run=5,
                                                     rows=[41, 2, 3, 4, 55], floor=4, synced=5))
                                for i, pc in enumerate(['start', 'stage', 'long', 'done'])]
-        result = self.audit('retained')
-        self.assertEqual(result['actions']['Retained.ReadBack']['traces'], ['chat5.json[2]'])
-        self.assertIn('Retained.Expire', result['missing'])
+        child = dict(replays=dict.fromkeys(self.paths))
+        result = real.retained(child, self.dest)
+        self.assertEqual(result['Retained.ReadBack']['traces'], ['chat5.json[2]'])
+        self.assertNotIn('Retained.Expire', result)
         self.paths['chat5'][2]['s']['rows'][-1] = 44
         with self.assertRaisesRegex(ValueError, 'ReadBack'):
-            self.audit('retained')
+            real.retained(child, self.dest)

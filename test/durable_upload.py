@@ -24,13 +24,31 @@ def contract():
     return expected, fields, invariants, mutations
 
 
-def attempt(binary, directory, log, cut=0, fault=0):
+def paths(directory):
     body, workspace = b'durable fixture', b'storage'
     name = 'att_' + hashlib.sha256(body).hexdigest()[:32]
     root = directory/'files'
     access = root/'.workspace-access'
     grant = access/name/hashlib.sha256(workspace).hexdigest()
     blob = root/name
+    return body, workspace, root, access, grant, blob
+
+
+def attempt(binary, directory, log, cut=0, fault=0):
+    body, workspace, root, _, grant, blob = paths(directory)
+
+    def visible():
+        names = 0
+        for bit, path, expected in [(1, blob, body), (2, grant, workspace)]:
+            if path.exists():
+                if path.read_bytes() != expected:
+                    raise ValueError(f'incomplete publication: {path}')
+                names |= bit
+        if list(root.rglob('.upload-*')):
+            raise ValueError(f'staging residue: {log}')
+        return names
+
+    initial = visible()
     command = ['strace', '-f', '-qq', '-yy', '-s', '512', '-o', log,
                '-e', 'trace=write,fsync,renameat,rename,renameat2', '-e', 'signal=none']
     if fault in (1, 2, 4, 5):
@@ -44,18 +62,29 @@ def attempt(binary, directory, log, cut=0, fault=0):
     lines = output.splitlines()
     if len(lines) != 3 or lines[0] != 'reply' or lines[2] != 'PASS':
         raise ValueError(output)
-    status, ident = json.loads(lines[1])
-    if (status, ident) not in ((200, name), (500, '')):
-        raise ValueError(output)
-    events, failed, partial, replied = [], [], 0, False
-    staged = {}
-    for line in log.read_text().splitlines():
-        if 'write(1<' in line and '"reply\\n"' in line:
-            replied = True
+    log.with_suffix('.disk.json').write_text(json.dumps([str(directory), initial, visible(), *json.loads(lines[1])]))
+    return observation(log, cut, fault)[0]
+
+
+def observation(log, cut=0, fault=0):
+    directory, initial, names, status, ident = json.loads(log.with_suffix('.disk.json').read_text())
+    directory = Path(directory)
+    body, workspace, root, access, grant, blob = paths(directory)
+    if (status, ident) not in ((200, blob.name), (500, '')):
+        raise ValueError(log)
+    error = 'ENOSPC' if fault in (1, 4) else 'EIO'
+    events, failed, partial, stdout = [], [], 0, []
+    staged, references = {}, {}
+    for number, line in enumerate(log.read_text().splitlines(), 1):
+        if 'write(1<' in line:
+            match = re.search(r'write\(1<[^>]+>, (".*"), (\d+)\) = (\d+)$', line)
+            if not match or match[2] != match[3] or len(json.loads(match[1])) != int(match[2]):
+                raise ValueError(line)
+            stdout.append(json.loads(match[1]))
             continue
         if str(root) not in line and '"files/' not in line:
             continue
-        if replied or failed:
+        if stdout or failed:
             raise ValueError(f'unexpected storage activity: {line}')
         if re.search(r'\brename(?:at2?)?\(', line):
             op = 7 if '.workspace-access/' in line else 3
@@ -69,7 +98,9 @@ def attempt(binary, directory, log, cut=0, fault=0):
             path = Path(match[2])
             if match[1] == 'write':
                 op = {root: 1, grant.parent: 5}[path.parent]
-                if not re.fullmatch(r'\.upload-\d+', path.name) or staged.setdefault(op, path) != path:
+                payload = body[partial:] if op == 1 else workspace
+                if (not re.fullmatch(r'\.upload-\d+', path.name) or staged.setdefault(op, path) != path
+                        or f'>, "{payload.decode()}", {len(payload)})' not in line):
                     raise ValueError(line)
             elif path == root:
                 op = 10 if 9 in events else 4
@@ -79,6 +110,7 @@ def attempt(binary, directory, log, cut=0, fault=0):
                 op = {root: 2, grant.parent: 6}[path.parent]
                 if path != staged.get(op-1, blob if op == 2 else grant):
                     raise ValueError(f'sync of wrong file: {line}')
+        references[op] = f'{log.name}:{number}'
         if ' = -1 ' in line:
             if fault == 0 or (fault == 3 and 'EFBIG' not in line) or (
                     fault != 3 and (error not in line or '(INJECTED)' not in line)):
@@ -91,17 +123,10 @@ def attempt(binary, directory, log, cut=0, fault=0):
             if not line.endswith(f' = {size}'):
                 raise ValueError(line)
             events.append(op)
-    if not replied or failed != ([cut] if cut else []) or events != sorted(set(events)):
+    if (stdout != ['reply\n', f'[{status},"{ident}"]\n', 'PASS\n'] or failed != ([cut] if cut else [])
+            or events != sorted(set(events))):
         raise ValueError((log, events, failed, cut))
-    names = 0
-    for bit, path, expected in [(1, blob, body), (2, grant, workspace)]:
-        if path.exists():
-            if path.read_bytes() != expected:
-                raise ValueError(f'incomplete publication: {path}')
-            names |= bit
-    if list(root.rglob('.upload-*')):
-        raise ValueError(f'staging residue: {log}')
-    return [sum(1 << (n-1) for n in events), int(status == 200), names, partial]
+    return [sum(1 << (n-1) for n in events), int(status == 200), names, partial], initial, events, failed, directory, references
 
 
 def collect(work, output):

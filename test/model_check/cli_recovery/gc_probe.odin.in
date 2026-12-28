@@ -4,6 +4,7 @@ import "core:os"
 import "core:sys/linux"
 
 gc_cut :: proc(point: string) {
+	if len(os.args) == 5 do _ = linux.kill(linux.getpid(), .SIGSTOP)
 	if os.args[1] == point do _ = linux.kill(linux.getpid(), .SIGKILL)
 }
 

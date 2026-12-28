@@ -125,21 +125,40 @@ def recheck(output, intervals):
         recheck_intervals(output, 'retained/spec', name, rows, model, bad, evidence, states)
 
 
-def observe(work, output):
+def instrument(work):
     def insert(file, anchor, extra):
         target = work / file
         target.write_text(mutate(target.read_text(), dict(name=file, old=anchor, new=anchor+'\n'+extra)))
 
     path = work / 'retained_message_handlers.odin'
     source = path.read_text()
+    source = mutate(source, dict(name='format', old='import "core:mem"', new='import "core:mem"\nimport "core:fmt"'))
     for cut, anchor in enumerate(('_ = nrc_io_append_wal(store.wal.file,',
                                     'resume_durable_outboxes(&store.durability_waiters)'), 1):
         gate = f'''model_exit := os.get_env_alloc("NRC_MODEL_EXIT", context.allocator)
-        if model_exit == "{cut}" do os.exit({80+cut})
+        if model_exit == "{cut}" {{
+            model_site("exit", {80+cut}, store.high_water, store.wal.buffered_record_count, store.wal.durable_record_count)
+            os.exit({80+cut})
+        }}
         delete(model_exit)
         '''
+        if cut == 2:
+            gate = '''model_site("sync", store.high_water, snapshot.record_count, store.wal.durable_record_count, store.wal.pending_bytes)
+        ''' + gate
         source = mutate(source, dict(name='exit', old=anchor, new=gate+anchor))
     path.write_text(source + '''
+// All observations belong to the single worker owning the isolated shard.
+@(thread_local) model_order: u64
+model_site :: proc(site: string, key: u64, fields: ..u64) {
+    name, data: [256]byte
+    file := fmt.bprintf(name[:], "site-%s-%d", site, key)
+    identity := os.get_env_alloc("NRC_MODEL_IDENTITY", context.allocator)
+    defer delete(identity)
+    model_order += 1
+    n := len(fmt.bprintf(data[:], "%s %d ", identity, model_order))
+    for value in fields do n += len(fmt.bprintf(data[n:], "%d ", value))
+    if os.exists(file) || os.write_entire_file(file, data[:n]) != nil do panic("model site")
+}
 @(thread_local) model_reader: ^Retained_History_Context
 @(thread_local) model_peer: ^Retained_Dedup_Context
 @(thread_local) model_sync: ^Message_Store
@@ -153,6 +172,7 @@ model_resume_sync :: proc() {
     if model_sync != nil && !os.exists("hold-sync") {
         store := model_sync
         model_sync = nil
+        model_site("resumed", store.high_water, u64(store.fsync_in_flight), store.wal.durable_record_count)
         retained_message_fsync_complete(store, .NONE)
     }
 }
@@ -174,26 +194,48 @@ model_release :: proc() {
     insert(path, 'if store == nil || !store.fsync_in_flight do return', '''
         if err == .NONE && os.exists("hold-sync") {
             model_sync = store
+            model_site("due", store.high_water, u64(store.fsync_in_flight), store.wal.durable_record_count)
             model_mark("sync-due")
             return
         }''')
     insert('worker.odin', 'worker_finish_callback_wave :: proc() -> (did_work, ok: bool) {', 'model_resume_sync()')
-    insert(path, 'model_exit := os.get_env_alloc("NRC_MODEL_EXIT", context.allocator)\n        if model_exit == "2" do os.exit(82)',
+    insert(path, 'os.exit(82)\n        }',
            'if os.exists("sync-due") do model_mark("synced")')
     insert(path, 'store.pending_dedup[key] = pending_index', '''
+        model_site("stage", ctx.message.sequence, u64(ctx.correlation_id), u64(ctx.message.client_message_id[0]),
+                   store.wal.buffered_record_count, u64(len(store.pending_appends)), store.high_water)
         if ctx.correlation_id == 11 && os.exists("hold-primary") {
             model_mark("staged")
             return true
         }''')
-    insert(path, 'primary := &store.pending_appends[pending_index]', '''
+    insert(path, 'append(&store.pending_appends, Message_Pending_Append{ctx = ctx, sequence = primary.sequence, duplicate = true})', '''
         if ctx.correlation_id == 15 && os.exists("hold-primary") {
+            follower := store.pending_appends[len(store.pending_appends)-1]
+            model_site("follow", u64(ctx.correlation_id), follower.sequence, u64(follower.duplicate),
+                       u64(ctx.message.client_message_id[0]), store.wal.buffered_record_count, u64(len(store.pending_appends)))
             model_mark("follower")
             retained_message_schedule_store_flush(store)
         }''')
+    insert(path, '_ = retained_message_finish_staged_batch(store, write_ok)', '''
+        if write_ok {
+            model_site("write", store.high_water, store.wal.record_count, store.wal.durable_record_count,
+                       u64(len(store.pending_appends)), store.wal.buffered_record_count, u64(store.wal.pending_bytes > 0))
+        }''')
+    insert(path, 'if result == .Appended || result == .Duplicate {\n\t\tctx.message.sequence = sequence', '''
+        model_site("result", u64(ctx.correlation_id), sequence, u64(ctx.message.client_message_id[0]),
+                   u64(result == .Appended), u64(ctx.message.sender_principal == "bob"), u64(model_peer != nil))''')
+    insert(path, 'delete(ctx.workspace); delete(ctx.specs); delete(ctx.active_specs); delete(ctx.frozen_specs); retained_history_clear_record_batch(ctx)', '''
+        if ctx.correlation_id == 52 || ctx.correlation_id == 53 {
+            model_site("release", u64(ctx.correlation_id), u64(ctx.holds_store_reader), u64(ctx.store.async_readers))
+        }''')
     insert(path, 'retained_history_finish :: proc(ctx: ^Retained_History_Context) {', '''
+        if ctx.correlation_id == 51 && ctx.store.retention == 5*time.Minute {
+            model_site("config", 51, u64(ctx.store.retention))
+        }
         retain := ctx.correlation_id == 53
         if retain && !os.exists("expire") {
             assert(ctx.holds_store_reader)
+            model_site("pin", 53, u64(ctx.store.async_readers), ctx.high_water, u64(len(ctx.messages)))
             model_reader = ctx
             model_mark("pinned-expiry")
             return
@@ -215,6 +257,7 @@ model_release :: proc() {
         }
         if ctx.correlation_id == 52 && !os.exists("reading") {
             assert(ctx.holds_store_reader && ctx.store.async_readers > 0 && len(ctx.messages) > 0)
+            model_site("pin", 52, u64(ctx.store.async_readers), ctx.high_water, u64(len(ctx.messages)))
             model_reader = ctx
             model_mark("reading")
             return
@@ -224,6 +267,7 @@ model_release :: proc() {
         pinned := model_reader != nil && model_reader.correlation_id == 52 && model_reader.store == store && os.exists("rotate")
         defer {
             if pinned {
+                model_site("block", 52, u64(store.async_readers), u64(len(store.segments)), u64(store.rotation_pending))
                 model_mark("blocked-roll")
                 model_release()
             }
@@ -231,21 +275,43 @@ model_release :: proc() {
     insert(path, 'if store.async_readers != 0 do return true',
            'assert(!pinned, "rotation passed the pinned reader")')
     insert('message_store_runtime.odin', 'if remove_count == 0 do return true', '''
-        if store.async_readers > 0 && remove_count == 4 do model_mark("blocked-retain")''')
+        if store.async_readers > 0 && remove_count == 4 {
+            model_site("block", 53, u64(store.async_readers), u64(remove_count), u64(store.lifecycle_in_flight))
+            model_mark("blocked-retain")
+        }''')
     insert('message_store_runtime.odin', 'if store.async_readers > 0 do return true', 'assert(store.async_readers == 0)')
-    insert('storage_lifecycle.odin', 's.total_bytes = plan.store.total_bytes; s.purge_floor_ns = plan.store.purge_floor_ns',
-           'if removed == 4 do model_mark("retained")')
+    insert('storage_lifecycle.odin', 'removed := len(s.segments) - len(plan.store.segments)',
+           'model_last_removed := s.segments[removed-1].last_seq')
+    insert('storage_lifecycle.odin', 's.total_bytes = plan.store.total_bytes; s.purge_floor_ns = plan.store.purge_floor_ns', '''
+        model_site("expire", model_last_removed, u64(removed), u64(len(s.segments)), u64(s.async_readers), s.high_water)
+        if removed == 4 do model_mark("retained")''')
     insert('storage_lifecycle.odin', 's.seal_phase = .Published', '''
+        model_site("seal", descriptor.last_seq, descriptor.first_seq, u64(len(s.segments)))
         marks := [5]string{"", "sealed-1", "sealed-2", "sealed-3", "sealed-4"}
         if descriptor.last_seq <= 4 do model_mark(marks[descriptor.last_seq])''')
     insert(path, '\n\tctx.counts_connection_io = true', '''
         if ctx.correlation_id == 12 && os.exists("hold-peer") {
             model_peer = ctx
+            model_site("hold", 12, u64(ctx.message.client_message_id[0]), u64(ctx.message.sender_principal == "bob"), u64(ctx.io_ctx.pinned))
             model_mark("admitted")
             return
         }''')
-    insert('sqlite_dms.odin', '// Finish the membership pass before issuing the first success frame.',
-           'if !adding do model_release()')
+    insert('sqlite_dms.odin', '// Finish the membership pass before issuing the first success frame.', '''
+        model_site("membership", u64(correlation), u64(is_user_in_dm(ws, "alice", state.id)),
+                   u64(is_user_in_dm(ws, "bob", state.id)), u64(is_user_online(ws, "bob")))
+        if !adding do model_release()''')
+    insert('message_store_runtime.odin', 'initialized = written', '''
+        if written && store.shard == int(shard_for_workspace(transmute([]byte)string("model-chat"))) {
+            model_site("open", 0, store.high_water, store.wal.durable_record_count, u64(len(store.pending_appends)),
+                       u64(len(store.segments)), u64(store.retention))
+        }''')
+    insert('message_store_runtime.odin', 'c.store.high_water = m.sequence', '''
+        model_site("recovered", m.sequence, u64(m.client_message_id[0]))''')
+
+
+def observe(work, output):
+    instrument(work)
+    path = work / 'retained_message_handlers.odin'
     subprocess.run(['go', 'test', '-count=1', '-run', '^TestRetainedModel$', '-v', '.'],
                    cwd=work/'test/e2e', env=dict(os.environ, NRC_RETAINED_TRACE=str(output)), check=True)
 
@@ -260,33 +326,37 @@ model_release :: proc() {
                    cwd=work/'test/e2e', env=dict(os.environ, NRC_RETAINED_TRACE=str(mutant)), check=True)
 
 
+def controls(output, case, events):
+    tag, replacement = {1: (3, []), 2: (4, [[4,82],[1,11,1]]), 3: (1, [[1,11,2]]),
+                        4: (9, [[1,23,1],[9]]), 5: (18, []), 6: (8, [[8,1]]),
+                        7: (15, [[15,0]]), 8: (12, [])}[case]
+    i = next(i for i, event in enumerate(events) if event[0] == tag)
+    j = max(j for j, event in enumerate(events) if event[0] == 2)
+    result = {'wrong': events[:j] + [events[j][:-1] + [events[j][-1]+1]] + events[j+1:],
+              'boundary': events[:i] + replacement + events[i+1:]}
+    if case == 2:
+        changed = json.loads((output / 'rebroadcast/chat2.json').read_text())
+        if events[-1] != [19, 0] or changed != events[:-1] + [[19, 1]]:
+            raise ValueError('expected exactly one extra replay broadcast')
+        result['rebroadcast'] = changed
+    if case == 4:
+        result['suffix'] = events + [[1,21,1]]
+    return result
+
+
 def check(work, output, report):
     runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
     spec = work / 'test/model_check/retained/spec'
     model = spec / 'Retained.tla'
     trace = spec / 'Trace.tla'
-    report.update(replays={}, negative={}, mutants={}, hunts={})
+    report.update(replays={}, negative={}, mutants={}, hunts={}, retained_evidence={'version': 2, 'runs': 8})
     for name, rows, reference, bad, _, _ in retained_inputs(output):
         check_intervals(runner, spec, output, report, name, rows, reference, bad)
     for case in range(1, 9):
         events = json.loads((output / f'chat{case}.json').read_text())
         if events[0] != [0, case]:
             raise ValueError(f'wrong scenario {case}')
-        tag, replacement = {1: (3, []), 2: (4, [[4,82],[1,11,1]]), 3: (1, [[1,11,2]]),
-                            4: (9, [[1,23,1],[9]]), 5: (18, []), 6: (8, [[8,1]]),
-                            7: (15, [[15,0]]), 8: (12, [])}[case]
-        i = next(i for i, event in enumerate(events) if event[0] == tag)
-        j = max(j for j, event in enumerate(events) if event[0] == 2)
-        controls = {'wrong': events[:j] + [events[j][:-1] + [events[j][-1]+1]] + events[j+1:],
-                    'boundary': events[:i] + replacement + events[i+1:]}
-        if case == 2:
-            changed = json.loads((output / 'rebroadcast/chat2.json').read_text())
-            if events[-1] != [19, 0] or changed != events[:-1] + [[19, 1]]:
-                raise ValueError('expected exactly one extra replay broadcast')
-            controls['rebroadcast'] = changed
-        if case == 4:
-            controls['suffix'] = events + [[1,21,1]]
-        for kind, rows in {'chat': events, **controls}.items():
+        for kind, rows in {'chat': events, **controls(output, case, events)}.items():
             negative = kind != 'chat'
             name = f'{kind}{case}'
             log = '<<' + ','.join(map(vector, rows)) + '>>'

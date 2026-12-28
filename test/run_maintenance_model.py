@@ -9,7 +9,7 @@ import subprocess
 from admission_replay import replay as replay_admission
 from campaign_report import campaign_report
 from interval_replay import check_intervals
-from maintenance_load import instrument_load, check_load
+from maintenance_load import instrument_load, instrument_ledger, check_load
 from maintenance_mix import instrument_mix, check_mix
 from model_hunts import bfs
 from property_sources import contracts
@@ -81,7 +81,7 @@ def instrument(work):
     maintenance_mark(fmt.bprintf(buf[:], "page-%d-%d-%d-%d-%d-%d", maintenance_page, req.shard,
         req.monitor_cursor, req.monitor_through, result.monitor_cursor, result.monitor_through))''')
     end = 'worker_db_submit_monitor_maintenance()\n}\n\n// Presence batches'
-    replace(worker, end, '''if os.exists("rotate") {
+    replace(worker, end, '''{
         maintenance_mark(fmt.bprintf(buf[:], "published-%d-%d-%d-%d-%d-%d-%d-%d", maintenance_page,
             req.request_id, req.shard, state.monitor_cursors[req.shard], state.monitor_through[req.shard],
             state.monitor_shard, maintenance_tick, state.monitor_budget))
@@ -93,6 +93,13 @@ def instrument(work):
 }
 
 // Presence batches''')
+    attach = 'td.database.port = port'
+    replace(worker, attach, attach + '''
+    if os.exists("at-before") {
+        buf: [96]byte
+        maintenance_mark(fmt.bprintf(buf[:], "reset-%d-%d-%d-%d-%d", td.database.monitor_cursors[0],
+            td.database.monitor_cursors[1], td.database.monitor_cursors[2], td.database.monitor_through[0], port.in_flight))
+    }''')
     executor = 'workspace_db/executor_linux.odin'
     replace(executor, 'import "core:os"', 'import "core:os"\nimport "core:fmt"')
     publish = 'published = true\n\tif rejection != nil do rejection^ = .None'
@@ -127,6 +134,12 @@ def instrument(work):
         maintenance_hold("before")
     }
     ''' + commit + '''
+    if os.exists("at-before") && !mixed && first.request.operation == .Monitor_Maintenance {
+        stale, sr := scalar(store, "SELECT count(*) FROM monitor_instances WHERE freshness=3")
+        if rc != sql.OK || sr != sql.OK || count != 1 || sql.get_autocommit(store.db) == 0 do panic("scan commit")
+        buf: [96]byte
+        if os.write_entire_file(fmt.bprintf(buf[:], "scanned-%d-%d", first.request.request_id, stale), nil) != nil do panic("scan marker")
+    }
     if mixed || (os.exists("rotate") && first.request.operation == .Monitor_Maintenance) {
         stale, sr := scalar(store, "SELECT count(*) FROM monitor_instances WHERE freshness=3")
         graphs, gr := scalar(store, "SELECT count(*) FROM edges")
@@ -243,7 +256,41 @@ def check_admission(work, output, report):
     for name in ('saturation', 'byte_saturation'):
         actions = json.loads((output/f'{name}.log.trace.json').read_text())['counterexample']['action']
         report[name]['actions'] = [[src[1]['used'], action['name'], dst[1]['used']] for src, action, dst in actions]
-    replay_admission(work, output, report)
+    # Sample the synchronous release *before* the retry, not just the combined
+    # transition visible to the harness. Restore the fixture before the E2Es.
+    worker, fixture = work/'worker_db.odin', work/'worker_db_test.odin'
+    original, harness = worker.read_text(), fixture.read_text()
+    release = 'db.release_completion(td.database.port, job)'
+    mark = 'fmt.printfln("ADMISSION %d %s %d %d %d %d %d"'
+    try:
+        worker.write_text(mutate(original, dict(name='release_sample', old=release,
+            new=release+'\n\tif retry do admission_sample("Release")')))
+        fixture.write_text(mutate(harness, dict(name='worker_sample', old=mark,
+            new='admission_sample(step.action)\n                '+mark))+'''
+admission_sample :: proc(action: string) {
+    s := &td.database
+    p := s.port
+    e := p.executor
+    fmt.printfln("CREDIT %s %d %d %d %d %d %d %d %d %d %d %d %d", action, e.read_reserved_bytes,
+        e.capacity, e.byte_budget, e.max_result_bytes, p.writer_in_flight, p.writer_charged_bytes,
+        len(s.pending), int(s.monitor_retry), int(s.monitor_pending), s.monitor_budget,
+        s.next_request, db.metrics_snapshot(p).counters[.Rejected_Worker])
+}
+''')
+        replay_admission(work, output, report)
+    finally:
+        worker.write_text(original)
+        fixture.write_text(harness)
+
+    from maintenance_evidence import admission_rows, admission_wrapper
+    matches = report['admission_matches'] = {}
+    trace = admission.parent/'AdmissionTrace.tla'
+    for stem, rows in admission_rows(output).items():
+        for name, events in [(stem, rows), (stem+'_late', rows[:-1]+[rows[1]])]:
+            cfg, wrapper = admission_wrapper(stem, events)
+            trace.write_text(wrapper)
+            (output/f'{name}.tla').write_text(wrapper)
+            matches[name] = bfs(runner, trace, cfg, output, name, 'Missing' if name == stem else None)
 
 
 def main():
@@ -256,6 +303,7 @@ def main():
         instrument(work)
         instrument_load(work)
         instrument_mix(work)
+        instrument_ledger(work)
         observe(work, output)
         report['maintenance_readings'] = 1
         executor = work/'workspace_db/executor_linux.odin'

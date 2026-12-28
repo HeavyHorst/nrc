@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 from run_mutation_audit import mutate
 
@@ -45,7 +46,9 @@ def build(work, binary):
             (8, 'stats.purged_bytes += bytes'),
             (10, 'if apply && os.remove_all(batch_dir) != nil {delete(batch_dir); return false}')]:
         lines = anchor.split('\n')
-        lines.insert(1, f'gc_cut("{cut}")')
+        # The restore tail and pre-marker path have no separate model edge.
+        guard = {3: 'if len(os.args) != 5 do ', 5: 'if total == 0 do '}.get(cut, '')
+        lines.insert(1, guard+f'gc_cut("{cut}")')
         text = mutate(text, dict(name=f'GC cut {cut}', old=anchor, new='\n'.join(lines)))
     try:
         server.write_text(mutate(entry, dict(name='probe entry', old='main :: proc() {',
@@ -72,15 +75,39 @@ def history(binary, root, cut, peer, output):
     root.mkdir()
     for key, data in BLOBS.items():
         (root/key).write_bytes(data)
+    capture = (cut, peer) in {(2, 0), (4, 1), (7, 1)}
+    samples = []
 
-    def sweep(point=0, live=peer, expired=False):
+    def sweep(point=0, live=peer, expired=False, prepare=False):
         cmd = [binary, str(point), FIRST if live else '-', 'expired' if expired else 'young']
         if point == 9:
             # Interrupt the real os.remove_all after three of four unlinks. Directory
             # order varies; at least one blob and one metadata file must be gone.
             cmd = ['strace', '-o', output/f'purge-{peer}.log', '-e', 'trace=unlinkat',
                    '-e', 'inject=unlinkat:signal=SIGKILL:error=EINTR:when=4', *cmd]
-        rc = subprocess.run(cmd, cwd=root, timeout=30).returncode
+        if capture and prepare:
+            # Stop after every individual move, manifest, marker, copy chunk,
+            # sync and restore rename. Observe again after the actual SIGKILL.
+            with subprocess.Popen([*cmd, 'measure'], cwd=root) as proc:
+                try:
+                    deadline = time.monotonic()+30
+                    while time.monotonic() < deadline:
+                        pid, status = os.waitpid(proc.pid, os.WUNTRACED | os.WNOHANG)
+                        if not pid:
+                            time.sleep(.005)
+                        elif os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP:
+                            samples.append([1, *observe(), 0])
+                            proc.send_signal(signal.SIGCONT)
+                        else:
+                            rc = proc.returncode = os.waitstatus_to_exitcode(status)
+                            break
+                    else:
+                        raise TimeoutError(cmd)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+        else:
+            rc = subprocess.run(cmd, cwd=root, timeout=30).returncode
         if rc not in ([-signal.SIGKILL] if point else [0, 2]):
             raise ValueError(f'GC {cut}/{peer} point={point} unexpected exit {rc}')
         return int(rc == 2)
@@ -100,7 +127,7 @@ def history(binary, root, cut, peer, output):
                 expected = BLOBS[path.name]
             elif data is not None and path.name.startswith('.upload-') and path.parent == Path('.'):
                 staging += 1 if len(data) < len(BLOBS[FIRST]) else 2
-                expected = BLOBS[FIRST][:65536] if cut == 5 else BLOBS[FIRST]
+                expected = BLOBS[FIRST][:65536] if len(data) < len(BLOBS[FIRST]) else BLOBS[FIRST]
             elif path.parent == Path('.upload-quarantine'):
                 expected = BLOBS[FIRST][:65536] if cut == 5 else BLOBS[FIRST]
             elif path in (BATCH, BATCH.parent, Path('.upload-quarantine')):
@@ -113,16 +140,18 @@ def history(binary, root, cut, peer, output):
             raise ValueError('empty batch left behind')
         return active, entries, staging
 
-    if cut > 4 and sweep(live=0):
+    if cut > 4 and sweep(live=0, prepare=True):
         raise ValueError('initial quarantine refused')
-    sweep(cut, peer if cut > 4 else 0, cut >= 8)
+    sweep(cut, peer if cut > 4 else 0, cut >= 8, prepare=True)
     stopped = snapshot()
     row = [cut, peer, *observe()]
+    samples.append([2, *row[2:], 0])
     leftovers = {Path('.upload-quarantine')/(STAMP+'-blob'+p.name): data
                  for p, data in stopped.items() if p.name.startswith('.upload-') and data is not None}
     for attempt, expired in enumerate((False, True, True)):
         blocked = sweep(expired=expired)
         active, entries, staging = observe()
+        samples.append([3+int(attempt == 2), active, entries, staging, blocked])
         held = {p: data for p, data in snapshot().items() if p.parent == Path('.upload-quarantine')}
         if held != ({} if expired else leftovers):
             raise ValueError(f'GC {cut}/{peer}: wrong restore staging retention')
@@ -135,6 +164,8 @@ def history(binary, root, cut, peer, output):
             if previous != snapshot():
                 raise ValueError(f'GC {cut}/{peer}: repeat changed files')
             row.append(blocked)
+    if capture:
+        (output/f'collector{cut}.json').write_text(json.dumps(samples))
     return row
 
 

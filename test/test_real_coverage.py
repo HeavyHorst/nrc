@@ -122,6 +122,8 @@ class EvidenceTests(unittest.TestCase):
         (self.dest/f'{stem}.runner').write_text(json.dumps(start)+'\n'+json.dumps(dict(start, exit_code=code)))
 
     def test_negative_control_requires_its_own_wrapper_and_receipt(self):
+        self.dest = self.dest/'controls'
+        self.dest.mkdir()
         cfg = 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
         self.receipt('saved_guard', 'EnvelopeTrace', 0, cfg)
         (self.dest/'saved_guard.log').write_text('Model checking completed. No error has been found.\n'
@@ -133,6 +135,15 @@ class EvidenceTests(unittest.TestCase):
         real.checked_control(*args)
         log = self.dest/'saved_guard.log'
         text = log.read_text()
+        from model_hunts import replay_receipt
+        receipt = self.dest/'saved_guard.replay.json'
+        receipt.write_text(json.dumps(replay_receipt(self.dest, 'saved_guard', wrapper)))
+        real.audit_replays(self.dest)
+        # A different successful control may have identical graph statistics.
+        log.write_text('another invocation\n'+text)
+        real.checked_control(*args)
+        with self.assertRaisesRegex(ValueError, 'replay receipt'):
+            real.audit_replays(self.dest)
         for invalid in (text.replace('0 states', '10 states'), text.split('depth')[0], text.replace('4 distinct', '5 distinct')):
             log.write_text(invalid)
             with self.assertRaises(ValueError):
@@ -181,19 +192,18 @@ class EvidenceTests(unittest.TestCase):
         states = [dict(cursor=i, s=dict(pc=pc, event=events[i-1] if i and pc != 'exit' else [], run=int(i>0)))
                   for i, pc in zip([0, 1, *range(1, 10)], pcs, strict=True)]
         self.trace('chat1', 'Trace', 'Match', states)
-        result = real.audit('retained', child, self.dest)
-        self.assertEqual(result['reached'], 1)
-        self.assertEqual(result['actions']['Retained.Exit']['fields'], ['ExitCode'])
-        self.assertIn('Retained.Stage', result['missing'])
+        result = real.retained(child, self.dest)
+        self.assertEqual(set(result), {'Retained.Exit'})
+        self.assertEqual(result['Retained.Exit']['fields'], ['ExitCode'])
         states[3]['s']['pc'] = 'done'
         self.trace('chat1', 'Trace', 'Match', states)
         with self.assertRaisesRegex(ValueError, 'wrong Exit edge'):
-            real.audit('retained', child, self.dest)
+            real.retained(child, self.dest)
         states[3]['s']['pc'] = 'restart'
         states[2]['cursor'] = 2
         self.trace('chat1', 'Trace', 'Match', states)
         with self.assertRaisesRegex(ValueError, 'wrong consuming step'):
-            real.audit('retained', child, self.dest)
+            real.retained(child, self.dest)
 
     def test_intermediate_write_is_checked_even_when_terminal_matches(self):
         logs = [[[1, 2, 1, 3, 1, 3, 128, 0, 1], [1, 1, 1, 3, 1, 4, 128, 0, 2]]]

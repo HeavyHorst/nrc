@@ -42,7 +42,8 @@ func (g *retryGate) hold(at int, data []byte) bool {
 func waitRecoveryStop(t *testing.T, cmd *exec.Cmd) {
 	t.Helper()
 	path := fmt.Sprintf("/proc/%d/status", cmd.Process.Pid)
-	deadline := time.Now().Add(5 * time.Second)
+	// The collector can still be starting alongside other live campaigns.
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		status, err := os.ReadFile(path)
 		if err != nil {
@@ -51,8 +52,8 @@ func waitRecoveryStop(t *testing.T, cmd *exec.Cmd) {
 		if bytes.Contains(status, []byte("\nState:\tT (stopped)")) {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("process %d did not stop", cmd.Process.Pid)
+		if bytes.Contains(status, []byte("\nState:\tZ")) || time.Now().After(deadline) {
+			t.Fatalf("process %d did not stop: %s", cmd.Process.Pid, status)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -143,6 +144,26 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 		return data, len(j.Confirmed)
 	}
 	busy := 0
+	var steps [][]any
+	measure := first == 2 && (p.crash == nil && copies == 0 && (second == 1 || second == 3) || p.crash != nil && !p.crash.serverFirst)
+	sample := func(event string, cmd *exec.Cmd) {
+		if !measure {
+			return
+		}
+		pending, saved, locked := cliDisk(t, cmd.Dir, id)
+		active := 0
+		if data, err := os.ReadFile(blob); err == nil && bytes.Equal(data, body) {
+			active = 1
+		} else if !os.IsNotExist(err) {
+			t.Fatal("bad active File")
+		}
+		row := []any{event, pending, saved, locked, p.posts.Load() - startPosts, active, busy}
+		if event != "serverKilled" { // Do not reopen SQLite ahead of server restart.
+			state := readOperationState(t, p.db, "1")
+			row = append(row, state.Receipts-seed.Receipts, state.Files-seed.Files)
+		}
+		steps = append(steps, row)
+	}
 	checkLocked := func(owner *exec.Cmd, final bool) {
 		t.Helper()
 		before, saved := journal(owner.Dir)
@@ -186,6 +207,7 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 		var response []byte
 		if at >= 4 {
 			p.crash.wait()
+			sample(map[int]string{4: "precommit", 5: "committed"}[at], cmd)
 			if p.crash.serverFirst {
 				// The CLI must not consume EOF and exit normally before its kill.
 				if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
@@ -201,8 +223,10 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 			case err := <-done:
 				t.Fatalf("exited before cut %d: %v %s", at, err, log.String())
 			}
+			sample(map[int]string{1: "post", 2: "wire", 3: "ack"}[at], cmd)
 			if cmd != create {
 				checkLocked(cmd, false)
+				sample("busy", cmd)
 			}
 		}
 		if err := cmd.Process.Kill(); err != nil {
@@ -212,9 +236,11 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 			t.Fatal("CLI was not killed")
 		}
 		_, saved := journal(cmd.Dir)
+		sample("cliKilled", cmd)
 		if at >= 4 {
 			if order == 0 {
 				p.crash.kill()
+				sample("serverKilled", cmd)
 			}
 			p.crash.restart()
 			state := readOperationState(t, p.db, "1")
@@ -252,6 +278,7 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 			t.Fatal(err)
 		}
 		removed = 1
+		sample("removed", create)
 	}
 	saved2, receipt2 := interrupt(retry(), second)
 	if p.crash != nil && (receipt2 != second-4 || saved2 != 1) {
@@ -269,6 +296,8 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 		}
 		other.Env = []string{"HOME=" + other.Dir}
 		commands = append(commands, other)
+		sample("reopened", create)
+		sample("copy", other)
 	}
 	g := &retryGate{2, make(chan []byte, 2), make(chan struct{}), true}
 	p.gate.Store(g)
@@ -278,6 +307,29 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 		}
 	}()
 	logs := make([]bytes.Buffer, len(commands))
+	var firstWire, firstAck *retryGate
+	// For the sampled two-home run, identify each client without changing its
+	// frame. Still hold both writes before forwarding and both replies before
+	// cleanup. Other schedules retain their original unconstrained race.
+	if measure && copies == 1 {
+		firstWire = &retryGate{2, make(chan []byte, 1), make(chan struct{}), true}
+		firstAck = &retryGate{3, make(chan []byte, 1), make(chan struct{}), true}
+		p.gate.Store(firstWire)
+	}
+	var owner *retryGate
+	if measure && copies == 0 {
+		owner = &retryGate{6, make(chan []byte, 1), make(chan struct{}), false}
+		p.gate.Store(owner)
+	}
+	waitFrame := func(gate *retryGate) []byte {
+		select {
+		case frame := <-gate.arrived:
+			return frame
+		case <-time.After(10 * time.Second):
+			t.Fatal("retry rendezvous timed out")
+			return nil
+		}
+	}
 	for i, cmd := range commands {
 		cmd.Stdout, cmd.Stderr = &logs[i], &logs[i]
 		if err := cmd.Start(); err != nil {
@@ -289,40 +341,105 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 				cmd.Wait()
 			}
 		}()
-	}
-	for range commands {
-		select {
-		case frame := <-g.arrived:
-			if !bytes.Equal(frame, original) || !bytes.Equal(<-p.writes, original) {
-				t.Fatal("different final request")
+		if owner != nil {
+			waitFrame(owner)
+			sample("owner", cmd)
+			p.gate.Store(g)
+			close(owner.release)
+		}
+		if firstWire != nil && i == 0 {
+			if !bytes.Equal(waitFrame(firstWire), original) || !bytes.Equal(<-p.writes, original) {
+				t.Fatal("different first request")
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("retry rendezvous timed out")
+			p.gate.Store(g)
+			checkLocked(cmd, true)
+			sample("submit0", cmd)
 		}
 	}
-	for _, cmd := range commands {
+	for i := range commands {
+		if firstWire != nil && i == 0 {
+			continue
+		}
+		if !bytes.Equal(waitFrame(g), original) || !bytes.Equal(<-p.writes, original) {
+			t.Fatal("different final request")
+		}
+		if firstWire == nil {
+			sample("submit0", commands[i])
+		}
+	}
+	for i, cmd := range commands {
+		if firstWire != nil && i == 0 {
+			continue
+		}
 		checkLocked(cmd, true)
+		if firstWire != nil {
+			sample("submit1", cmd)
+		} else {
+			sample("probe", cmd)
+		}
 	}
 	checkDB()
 	acks := &retryGate{3, make(chan []byte, 2), make(chan struct{}), true}
+	observeAck := func(frame []byte, cmd *exec.Cmd) {
+		if !measure {
+			return
+		}
+		switch binary.BigEndian.Uint16(frame) {
+		case protocol.S_AssetCreated:
+			a, err := protocol.DecodeAssetCreated(frame[2:])
+			if err != nil || a.Asset.AssetID == 0 {
+				t.Fatal("invalid fresh File ACK")
+			}
+			entity = a.Asset.AssetID
+			sample("fresh", cmd)
+		case protocol.S_OperationReplay:
+			r, err := protocol.DecodeOperationReplay(frame[2:])
+			if err != nil || r.EntityID == 0 || r.Opcode != protocol.C_CreateAsset || entity != 0 && entity != r.EntityID {
+				t.Fatal("invalid File replay")
+			}
+			entity = r.EntityID
+			sample("replay", cmd)
+		default:
+			t.Fatal("unexpected File ACK")
+		}
+		checkDB()
+	}
+	if firstWire != nil {
+		p.gate.Store(firstAck)
+		firstWire.drop = false
+		close(firstWire.release)
+		observeAck(waitFrame(firstAck), commands[0])
+	}
 	p.gate.Store(acks)
 	g.drop = false
 	close(g.release)
-	for range commands {
-		select {
-		case <-acks.arrived:
-		case <-time.After(10 * time.Second):
-			t.Fatal("final acknowledgement timed out")
+	for i, cmd := range commands {
+		if firstWire != nil && i == 0 {
+			continue
 		}
+		observeAck(waitFrame(acks), cmd)
 	}
-	for _, cmd := range commands {
-		checkLocked(cmd, true)
+	if firstAck == nil {
+		for _, cmd := range commands {
+			checkLocked(cmd, true)
+			sample("probe", cmd)
+		}
+		p.gate.Store(nil)
+		acks.drop = false
+		close(acks.release)
 	}
-	p.gate.Store(nil)
-	acks.drop = false
-	close(acks.release)
 	fresh, replays, pending := 0, 0, 0
 	for i, cmd := range commands {
+		if firstAck != nil {
+			checkLocked(cmd, true)
+			gate := firstAck
+			if i == 1 {
+				gate = acks
+				p.gate.Store(nil)
+			}
+			gate.drop = false
+			close(gate.release)
+		}
 		var result struct {
 			Operation string
 			ID        uint64
@@ -346,6 +463,10 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 			t.Fatal(err)
 		}
 		pending += len(entries)
+		sample(fmt.Sprintf("exit%d", i), cmd)
+	}
+	if measure {
+		writeOperationTrace(t, fmt.Sprintf("Retry%dSteps", second), steps)
 	}
 	if data, err := os.ReadFile(blob); err != nil || !bytes.Equal(data, body) || len(p.writes) != 0 {
 		t.Fatal("bad final upload or extra write")

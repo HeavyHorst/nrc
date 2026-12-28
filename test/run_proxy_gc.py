@@ -24,14 +24,12 @@ def instrument(work):
         moved = true''')))
     proxy = work / 'services/auth/tailscale-proxy'
     source = proxy / 'main.go'
-    text = mutate(source.read_text(), dict(name='confirm-directory', old='return dir.Sync()',
-                  new='if os.Getenv("CUT") == "confirm-directory" && dir.Name() == fileStoragePath { return syscall.EIO }; return dir.Sync()'))
-    text = mutate(text, dict(name='confirm-file', old='if file.Sync() != nil ||', new='''if func() error {
-        if os.Getenv("CUT") == "confirm-file" && file.Name() == filepath.Join(fileStoragePath, fileID) {
-            return syscall.EIO
-        }
-        return file.Sync()
-    }() != nil ||'''))
+    text = source.read_text()
+    for anchor, replacement in [('return dir.Sync()', 'return measuredSync(dir, "directory")'),
+                                ('if file.Sync() != nil ||', 'if measuredSync(file, "confirm") != nil ||'),
+                                ('return true, f.Sync()', 'return true, measuredSync(f, "reuse")'),
+                                ('err = f.Sync()', 'err = measuredSync(f, "temp")')]:
+        text = mutate(text, dict(name=anchor, old=anchor, new=replacement))
     for stage, anchor in [('temp', 'if err := os.Rename(f.Name(), path); err != nil {'),
                           ('renamed', 'return syncUploadDirectory(dir)\n}'),
                           ('blob', 'if err := recordFileWorkspace(fileID, workspace); err != nil {'),
@@ -56,6 +54,19 @@ if __name__ == '__main__':
         durable_upload.collect(work, output)
         gc_crashes.collect(work, output)
         binary = instrument(work)
+        # For a lost post-COMMIT reply also inspect the staged receipt before
+        # COMMIT, using the existing interposer's private writer query.
+        fault = work/'test/e2e/fixtures/chronicle_commit_fault.c'
+        anchor = 'int rc = before ? SQLITE_OK : real_exec(db, sql, callback, arg, error);'
+        fault.write_text(mutate(fault.read_text(), dict(name='both commit barriers', old=anchor, new='''
+        if (after) {
+            FILE *f = fopen(reached, "w");
+            if (!f) _exit(91);
+            fprintf(f, "before:0");
+            fclose(f);
+            raise(SIGSTOP);
+        }
+        ''' + anchor)))
         cli = work/'cli/cmd/nrc/recovery.go'
         anchor = 'var resp *protocol.Message\n\tif p.Revision != 0'
         cli.write_text(mutate(cli.read_text(), dict(name='pending before submit', old=anchor, new='''

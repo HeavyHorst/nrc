@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	protocol "github.com/heavyhorst/nrc/protocol-go"
@@ -62,6 +63,8 @@ func multiFileHistory(t *testing.T, p recoveryProbe, cut, fault int) []int {
 	var attempts atomic.Int32
 	var posts [2]atomic.Int32
 	blocked, release := make(chan struct{}), make(chan struct{})
+	measure := cut == 3 && fault != 0 && os.Getenv("NRC_CLI_UPLOAD") != ""
+	firstSaved, proceed := make(chan struct{}), make(chan struct{})
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for i, fileID := range ids {
 			if r.Method == http.MethodHead && r.URL.Path == "/files/"+fileID {
@@ -79,6 +82,14 @@ func multiFileHistory(t *testing.T, p recoveryProbe, cut, fault int) []int {
 			return
 		}
 		i := order[n]
+		p.tap.hit("post"+names[i], nil)
+		var reply []byte
+		if measure && n != target {
+			reply = cliUpload(t, r, dir)
+			if reply == nil {
+				return
+			}
+		}
 		file, header, err := r.FormFile("file")
 		if err != nil {
 			t.Error(err)
@@ -91,11 +102,22 @@ func multiFileHistory(t *testing.T, p recoveryProbe, cut, fault int) []int {
 			return
 		}
 		if n != target || cut%2 == 0 {
-			if err := os.WriteFile(blobs[i], data, 0600); err != nil {
-				t.Error(err)
-				return
+			if reply == nil {
+				if err := os.WriteFile(blobs[i], data, 0600); err != nil {
+					t.Error(err)
+					return
+				}
 			}
 			posts[i].Add(1)
+			if measure && n == 0 {
+				close(firstSaved)
+				select {
+				case <-proceed:
+				case <-release:
+					return
+				}
+			}
+			p.tap.hit("saved"+names[i], nil)
 		}
 		if n == target {
 			close(blocked)
@@ -103,6 +125,10 @@ func multiFileHistory(t *testing.T, p recoveryProbe, cut, fault int) []int {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if reply != nil {
+			w.Write(reply)
+			return
+		}
 		fmt.Fprintf(w, `{"fileId":%q,"filename":%q,"size":%d,"mimeType":"application/octet-stream","uploadedAt":173}`, ids[i], names[i], len(data))
 	}))
 	defer proxy.Close()
@@ -134,19 +160,56 @@ func multiFileHistory(t *testing.T, p recoveryProbe, cut, fault int) []int {
 	select {
 	case err := <-done:
 		t.Fatalf("create exited before cut: %v %s", err, log.String())
+	case <-firstSaved:
 	case <-blocked:
 	}
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-done; err == nil || cmd.ProcessState.ExitCode() != -1 {
-		t.Fatalf("expected killed CLI: %v %s", err, log.String())
-	}
-
+	// Each upload proxy has its own scope. Remember the directory even after
+	// the retry unlinks this operation's pending entry.
 	entries, err := filepath.Glob(filepath.Join(filepath.Dir(cfg), "recovery-v1", "*", id+".pending"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("journal entries: %v %v", entries, err)
 	}
+	var steps [][]any
+	var observe func(string, []byte)
+	if measure {
+		observe = func(event string, frame []byte) {
+			pending, saved, lock := cliDiskAt(t, filepath.Dir(entries[0]), id)
+			mask := 0
+			for i, blob := range blobs {
+				data, err := os.ReadFile(blob)
+				if os.IsNotExist(err) {
+					continue
+				}
+				if err != nil || !bytes.Equal(data, bodies[i]) {
+					t.Fatal("bad active blob")
+				}
+				mask |= 1 << i
+			}
+			if event == "ack" && binary.BigEndian.Uint16(frame) != protocol.S_TaskCreated {
+				t.Fatal("wrong task ack")
+			}
+			state := readOperationState(t, p.db, "1")
+			steps = append(steps, []any{event, pending, saved, lock, posts[0].Load(), posts[1].Load(), mask, state.Receipts - before.Receipts, state.Files - before.Files})
+		}
+		observe("storeUpload", nil)
+		close(proceed)
+		select {
+		case err := <-done:
+			t.Fatalf("create exited before second POST: %v %s", err, log.String())
+		case <-blocked:
+		}
+		observe("blocked", nil)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("expected killed CLI: %v %s", err, log.String())
+	}
+	if observe != nil {
+		observe("killed", nil)
+	}
+
 	data, err := os.ReadFile(entries[0])
 	var journal struct{ Confirmed, Uploads []struct{ Path string } }
 	if err != nil || len(data) <= sha256.Size || json.Unmarshal(data[sha256.Size:], &journal) != nil {
@@ -188,12 +251,18 @@ func multiFileHistory(t *testing.T, p recoveryProbe, cut, fault int) []int {
 		if err := os.WriteFile(paths[confirmed], changed, 0600); err != nil {
 			t.Fatal(err)
 		}
+		if observe != nil {
+			observe("changed", nil)
+		}
 		out, err := p.command("recovery", "retry", id).CombinedOutput()
 		if err == nil || !bytes.Contains(out, []byte("file changed since upload preparation")) {
 			t.Fatalf("changed source not refused: %v %s", err, out)
 		}
 		checkPending()
 		refused++
+		if observe != nil {
+			observe("refused", nil)
+		}
 		if err := os.WriteFile(paths[confirmed], bodies[confirmed], 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -201,8 +270,15 @@ func multiFileHistory(t *testing.T, p recoveryProbe, cut, fault int) []int {
 		if err := os.Remove(blobs[0]); err != nil {
 			t.Fatal(err)
 		}
+		if observe != nil {
+			observe("removed", nil)
+		}
 	}
-	out, err := p.command("recovery", "retry", id).CombinedOutput()
+	out, err := p.tap.run(p.command("recovery", "retry", id), observe)
+	if observe != nil {
+		observe("exit", nil)
+		writeOperationTrace(t, fmt.Sprintf("MultiFile%dSteps", fault), steps)
+	}
 	var result struct {
 		Operation string
 		ID        uint64

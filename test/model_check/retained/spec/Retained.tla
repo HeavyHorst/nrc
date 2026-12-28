@@ -30,7 +30,9 @@ Primary == /\ s.pc="ack"
                        [] s.run=7 -> "peer" [] OTHER -> "restart",11,1)
 Follower == /\ s.pc="follower" /\ s'=Ack("ack",15,1)
 \* Later appends collapse write and sync; only the first has an internal crash cut.
+\* The probe waits for both the preceding ACK and the sealed prefix before posting again.
 AppendRoom == /\ s.pc \in {"append","fourth","fresh"}
+              /\ s.sealed=Len(s.rows)-1
               /\ LET n == Len(s.rows)+1 IN
                  s'=[Ack(CASE n=3 -> "read" [] n=4 -> "index" [] n=5 -> "shrink" [] OTHER -> "append",
                          IF n=5 THEN 19 ELSE 10+n,n)
@@ -44,11 +46,12 @@ Release == /\ s.pc="release" /\ s'=[Move("fourth", <<2,3,s.synced>> \o Page(2)) 
 Index == /\ s.pc="index" /\ s.sealed=3 /\ s'=Move("restart", <<5>>)
 Hold == /\ s.pc="hold" /\ (IF s.run=8 THEN s.alice=1 ELSE s.bob=1)
         /\ s'=[Move("read", <<12>>) EXCEPT !.pending= <<2>>]
-Peer == /\ s.pc="peer" /\ (IF s.left THEN s.pending= <<2>> ELSE s.bob=1)
+Peer == /\ s.pc="peer" /\ ~s.reading /\ (IF s.left THEN s.pending= <<2>> ELSE s.bob=1)
         /\ s'=[Ack(IF s.left THEN "deny" ELSE "read",12,2) EXCEPT !.rows=Append(@,2), !.synced=2, !.pending= <<>>]
+\* Membership publication finishes the held reader before queueing the held writer.
 Leave == /\ s.pc="leave" /\ s.reading
-         /\ s'=[Move(IF s.run=7 THEN "deny" ELSE "peer", <<7>>) EXCEPT !.alice=0, !.left=TRUE]
-Deny == /\ s.pc="deny" /\ s.alice=0 /\ s'=[Move("restart", <<14>>) EXCEPT !.reading=FALSE]
+         /\ s'=[Move(IF s.run=7 THEN "deny" ELSE "peer", <<7>>) EXCEPT !.alice=0, !.left=TRUE, !.reading=FALSE]
+Deny == /\ s.pc="deny" /\ s.alice=0 /\ ~s.reading /\ s'=Move("restart", <<14>>)
 Restart == /\ s.pc="restart"
            /\ s'=[Move(IF s.left THEN "list" ELSE "page", <<3>>) EXCEPT
                    !.rows=SubSeq(s.rows,1,s.synced), !.pending= <<>>]

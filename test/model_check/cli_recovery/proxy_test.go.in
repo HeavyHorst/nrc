@@ -5,15 +5,84 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
-var publishers sync.WaitGroup
+var publishers, renamed, granted atomic.Int32
+
+// Record only a returned Sync or an injected failure at the actual call site.
+// In particular a rename and a successful HTTP reply never count as a sync.
+func measuredSync(f *os.File, kind string) error {
+	name := f.Name()
+	cut := os.Getenv("CUT")
+	var result error
+	if (kind == "confirm" && cut == "confirm-file") || (kind == "directory" && name == fileStoragePath && cut == "confirm-directory") {
+		result = syscall.EIO
+	} else {
+		result = f.Sync()
+	}
+	blob := os.Getenv("SYNC_BLOB")
+	if blob == "" {
+		return result
+	}
+	grant := os.Getenv("SYNC_GRANT")
+	parent := filepath.Dir(grant)
+	var code byte
+	switch kind {
+	case "confirm":
+		if name == blob {
+			code = '6'
+			if result == syscall.EIO {
+				code = '7'
+			}
+		}
+	case "directory":
+		code = map[string]byte{fileStoragePath: '2', parent: '4', filepath.Dir(parent): '5'}[name]
+		if result == syscall.EIO && name == fileStoragePath {
+			code = '8'
+		}
+	case "reuse":
+		code = map[string]byte{blob: '1', grant: '3'}[name]
+	case "temp":
+		if strings.HasPrefix(filepath.Base(name), ".upload-") {
+			code = map[string]byte{fileStoragePath: '1', parent: '3'}[filepath.Dir(name)]
+		}
+	}
+	if code == 0 || (result != nil && code != '7' && code != '8') {
+		panic("unexpected sync target or error: " + name)
+	}
+	log, err := os.OpenFile("sync-status", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		panic(err)
+	}
+	if _, err := log.Write([]byte{code}); err != nil {
+		panic(err)
+	}
+	if err := log.Close(); err != nil {
+		panic(err)
+	}
+	return result
+}
 
 func publicationBarrier(stage string) {
+	if os.Getenv("CUT") == "race" && (stage == "temp" || stage == "blob" || stage == "grant") {
+		counter := map[string]*atomic.Int32{"temp": &publishers, "blob": &renamed, "grant": &granted}[stage]
+		name := stage + string('0'+counter.Add(1))
+		if err := os.WriteFile(name+".ready", nil, 0600); err != nil {
+			panic(err)
+		}
+		for {
+			if _, err := os.Stat(name + ".release"); err == nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
 	if os.Getenv("MEASURE") == "1" && (stage == "temp" || stage == "blob" || stage == "grant") {
 		if err := os.WriteFile(stage+".ready", nil, 0600); err != nil {
 			panic(err)
@@ -31,10 +100,6 @@ func publicationBarrier(stage string) {
 		if _, err := os.Stdin.Read(release[:]); err != nil {
 			panic(err)
 		}
-	}
-	if os.Getenv("CUT") == "race" && stage == "temp" {
-		publishers.Done()
-		publishers.Wait()
 	}
 	if os.Getenv("CUT") == stage {
 		if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
@@ -65,7 +130,6 @@ func TestPublicationProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishers.Add(2)
 	t.Fatal(http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if root := os.Getenv("BROWSER_CLIENT"); root != "" && r.Method == http.MethodGet && r.Header.Get("Upgrade") == "" &&
 			!strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/files/") {

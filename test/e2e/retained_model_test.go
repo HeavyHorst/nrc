@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +38,7 @@ func TestRetainedModel(t *testing.T) {
 				t.Fatalf("missing server marker %s", name)
 			}
 			env := map[string]string{"NRC_MESSAGE_RETENTION": "24h", "NRC_MESSAGE_DEDUP_WINDOW": "5m", "NRC_THREAD_COUNT": "1"}
+			env["NRC_MODEL_IDENTITY"] = fmt.Sprintf("%d 0", scenario)
 			if scenario <= 2 {
 				env["NRC_MODEL_EXIT"] = fmt.Sprint(scenario)
 			}
@@ -218,9 +221,39 @@ func TestRetainedModel(t *testing.T) {
 				return nil
 			}
 			history := func(c *websocket.Conn) { request(c, 0, 51); record(page(c, 0, 51)...) }
+			// Drain only after the process exits. Never reuse a reading across restarts,
+			// even if a retry uses the same client ID and sequence.
+			var sites []map[string][]uint64
+			collect := func() {
+				files, err := filepath.Glob(filepath.Join(dir, "site-*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				generation := map[string][]uint64{}
+				for _, file := range files {
+					data, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					key := strings.TrimPrefix(filepath.Base(file), "site-")
+					for _, field := range strings.Fields(string(data)) {
+						value, err := strconv.ParseUint(field, 10, 64)
+						if err != nil {
+							t.Fatal(err)
+						}
+						generation[key] = append(generation[key], value)
+					}
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+				}
+				sites = append(sites, generation)
+			}
 			restart := func() {
 				server.killAndWait(t)
+				collect()
 				delete(env, "NRC_MODEL_EXIT")
+				env["NRC_MODEL_IDENTITY"] = fmt.Sprintf("%d %d", scenario, len(sites))
 				env["NRC_THREAD_COUNT"] = "2"
 				server = startServerInWorkDirWithEnv(t, dir, env)
 				record(3)
@@ -482,10 +515,13 @@ func TestRetainedModel(t *testing.T) {
 					server.stop(t)
 					env["NRC_MESSAGE_RETENTION"] = "5m"
 					restart()
-					record(10)
 					alice = dial("alice")
 					subscribe(alice)
-					history(alice)
+					request(alice, 0, 51)
+					short := page(alice, 0, 51)
+					wait("site-config-51")
+					record(10)
+					record(short...)
 					env["NRC_MESSAGE_RETENTION"] = "24h"
 					server.stop(t)
 					restart()
@@ -495,6 +531,15 @@ func TestRetainedModel(t *testing.T) {
 					history(alice)
 					finish(5, begin, 51, events[len(events)-1][1:]...)
 				}
+			}
+			server.stop(t)
+			collect()
+			observations, err := json.Marshal(sites)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(out, fmt.Sprintf("sites%d.json", scenario)), observations, 0600); err != nil {
+				t.Fatal(err)
 			}
 			if len(calls) > 0 {
 				data, err := json.Marshal(calls)

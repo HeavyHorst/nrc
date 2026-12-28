@@ -1,4 +1,5 @@
 """Bounded safety hunts and non-vacuity witnesses on the unmodified MC transition relation."""
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -51,6 +52,16 @@ HUNTS = {
 }
 
 
+def replay_receipt(output, name, module):
+    files = {ext: output / f'{name}.{ext}' for ext in ('cfg', 'runner', 'log', 'log.run.json')}
+    files['tla'] = module
+    trace = output / f'{name}.log.trace.json'
+    if trace.exists():
+        files['trace'] = trace
+    return dict(stem=name, sha256={ext: hashlib.sha256(path.read_bytes()).hexdigest()
+                                  for ext, path in files.items()})
+
+
 def bfs(runner, module, cfg, output, name, violation=None):
     config = output / (name + '.cfg')
     config.write_text(cfg)
@@ -59,7 +70,13 @@ def bfs(runner, module, cfg, output, name, violation=None):
         result = subprocess.run([sys.executable, '-B', runner, 'check', str(module),
                                  '--config', str(config), '--heap', '256m', '--log', str(log)],
                                 cwd=module.parent, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
-    return bfs_result(module, cfg, log, name, violation, result.returncode)
+    evidence = bfs_result(module, cfg, log, name, violation, result.returncode)
+    # The next replay can overwrite the same module with another schedule.
+    if module.parent.parent.name in {'cli_recovery', 'maintenance', 'retained'}:
+        if 'INVARIANT Missing' not in cfg.splitlines():
+            (output / f'{name}.checked.tla').write_bytes(module.read_bytes())
+        (output / f'{name}.replay.json').write_text(json.dumps(replay_receipt(output, name, module)))
+    return evidence
 
 
 def bfs_result(module, cfg, log, name, violation, code):

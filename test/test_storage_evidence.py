@@ -1,9 +1,134 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from storage_evidence import outbox, proven, publication
+from durable_upload import observation
+from run_proxy_gc_model import collector, histories, projections, race, retry, staging, upload
+from storage_evidence import outbox, proven, proxy_readings, proxy_sample, publication
 
 
 class StorageEvidenceTests(unittest.TestCase):
+    def test_durable_failure_requires_injected_syscall_before_reply(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        log = folder/'upload.trace'
+        log.with_suffix('.disk.json').write_text('["/work", 0, 0, 500, ""]')
+        lines = [r'42 write(3</work/files/.upload-16>, "durable fixture", 15) = 15',
+                 r'42 fsync(3</work/files/.upload-16>) = -1 EIO (Input/output error) (INJECTED)',
+                 r'42 write(1<pipe:[4]>, "reply\n", 6) = 6',
+                 r'42 write(1<pipe:[4]>, "[500,\"\"]\n", 9) = 9',
+                 r'42 write(1<pipe:[4]>, "PASS\n", 5) = 5']
+        log.write_text('\n'.join(lines))
+        self.assertEqual(observation(log,2,2), ([1,0,0,0],0,[1],[2],Path('/work'),{1:'upload.trace:1',2:'upload.trace:2'}))
+        for bad in (lines[:1]+lines[2:], [lines[0],lines[2],lines[1],*lines[3:]],
+                    [lines[0],lines[1].replace('EIO','ENOSPC'),*lines[2:]]):
+            log.write_text('\n'.join(bad))
+            with self.assertRaises(ValueError):
+                observation(log,2,2)
+
+    def test_durable_directory_continuity_and_action_references(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        (folder/'DurableUpload.json').write_text('[[2,1,1,0,0,0,1023,1,3]]')
+        root = Path('/work')
+        first = ([1,0,0,0],0,[1],[2],root,{1:'first:1',2:'first:2'})
+        success = ([1023,1,3,0],0,list(range(1,11)),[],root,{i:f'retry:{i}' for i in range(1,11)})
+        with patch('durable_upload.observation', side_effect=[first,success]):
+            result = {}
+            for action, _, trace in upload(folder,2,1,set()):
+                proxy_sample(result,'DurableUpload.'+action.split('(')[0],trace)
+            self.assertEqual(result['DurableUpload.Fail']['traces'],['first:2'])
+            self.assertEqual(result['DurableUpload.Success']['fields'],['syscall','target','result'])
+        for directories, directory, names in (({root},root,0),(set(),Path('/other'),0),(set(),root,1)):
+            retry_attempt = list(success)
+            retry_attempt[1],retry_attempt[4] = names,directory
+            with patch('durable_upload.observation', side_effect=[first,retry_attempt]), self.assertRaisesRegex(ValueError,'directory'):
+                list(upload(folder,2,1,directories))
+
+    def test_restore_requires_partial_copy_sync_and_publication_before_kill(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        capture = folder/'collector7.json'
+        data = [[1,3,1,0,0],[1,2,2,0,0],[1,0,3,0,0],[1,0,4,0,0],[1,0,4,1,0],
+                [1,0,4,2,0],[1,1,4,0,0],[2,1,4,0,0],[3,1,4,0,0],[3,1,0,0,0],[4,1,0,0,0]]
+        capture.write_text(json.dumps(data))
+        (folder/'GCCrashes.json').write_text('[[7,1,1,4,0,0,1,4,0,1,0,0]]')
+        edges = list(collector(folder,7,1))
+        self.assertEqual([(s['temp'],s['active']) for _,s,_ in edges[4:7]], [(1,0),(2,0),(0,1)])
+        capture.write_text(json.dumps(data[:5]+data[6:]))
+        with self.assertRaisesRegex(ValueError, 'barrier sequence'):
+            list(collector(folder,7,1))
+
+    def test_retry_requires_both_sync_errors_before_confirmation(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        capture = folder/'retry-temp-before.json'
+        rows = [[1,1,0,0,1,0,1,0,0,0,0,0,0,1,1,0,0,0], [16,1,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0],
+                [17,1,1,1,1,1,2,0,0,0,0,0,0,1,1,1,1,0], [7,1,1,1,1,1,2,0,0,0,1,0,0,0,1,1,0,0],
+                [8,1,1,1,1,1,2,0,0,0,2,0,0,0,0,1,0,0], [9,0,0,1,1,1,2,0,0,1,2,0,0,0,0,1,0,0],
+                [10,0,0,1,1,1,2,0,0,1,2,0,0,1,1,1,0,0], [18,0,1,1,1,1,3,0,0,1,2,0,0,1,0,0,0,0],
+                [19,0,1,1,1,1,3,0,0,1,2,0,0,1,0,2,0,1], [20,0,1,1,1,1,3,0,0,1,2,0,0,1,0,3,0,2],
+                [21,0,1,1,1,1,3,0,0,1,2,0,0,1,1,4,1,2], [7,0,1,1,1,1,3,0,0,1,3,0,0,0,1,4,0,2],
+                [8,0,1,1,1,1,3,0,0,1,4,0,0,0,0,4,0,2], [9,0,0,1,1,1,3,0,0,2,4,0,0,0,0,4,0,2],
+                [10,0,0,1,1,1,3,0,0,2,4,0,0,1,1,4,0,2], [11,0,0,1,1,1,3,0,0,2,4,1,0,1,1,4,0,2],
+                [12,0,1,1,1,1,4,0,0,2,4,1,0,1,1,1,0,2], [13,0,1,1,0,0,4,1,1,2,4,1,0,1,1,1,0,2]]
+        for row, calls in zip(rows, [1,0,123452,0,0,0,0,1,7,68,62,0,0,0,0,0,123452,0], strict=True):
+            row[15] = calls
+        capture.write_text(json.dumps(rows))
+        (folder/'StorageRetry.json').write_text('[[1,1,1,0,0,0,1,2,0,1,1,3,1,2,1,4,0,2,0,1,4,0,1,0,1]]')
+        edges = list(retry(folder,1,1))
+        self.assertEqual([(a,s['synced']) for a,s,_ in edges[7:10]], [('Refuse',False),('Refuse',False),('Confirm',True)])
+        for index, calls in ((9,7),(10,6),(10,2),(16,12345)):
+            bad = [r.copy() for r in rows]
+            bad[index][15] = calls
+            capture.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, 'sync boundary'):
+                list(retry(folder,1,1))
+
+    def test_staging_barriers_and_full_archive_witness(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        samples = [[1,3,0,0],[2,3,0,0],[3,1,2,0],[4,1,2,0],[5,0,3,0],[6,0,3,1],[7,0,0,1],[8,0,0,1]]
+        (folder/'staging1.json').write_text(json.dumps(samples))
+        (folder/'Staging.json').write_text('[[1,0,3,3,0,1,2,0,3,0,0,0,0]]')
+        family, initial, _, changes = list(histories(folder))[2]
+        args = family, initial, [list(staging(folder,1))], changes
+        base, partial, purge = projections(*args)
+        key, _, wrapper, edges = base
+        (folder/f'{key}.tla').write_text(wrapper)
+        path = [dict(cursor=i,s=s) for i,s in enumerate([initial]+[e[1] for e in edges])]
+        stats = {key:dict(invariant='Missing',witness_steps=8),partial[0]:{},purge[0]:{}}
+        self.enterContext(patch('real_coverage.checked_run'))
+        connected = self.enterContext(patch('real_coverage.connected', return_value=path))
+        checked = self.enterContext(patch('real_coverage.checked_control'))
+        result = {}
+        proxy_readings(folder,stats,result,*args)
+        self.assertEqual(result['Staging.Partial']['traces'], ['staging1.json[2]'])
+        self.assertNotIn('Staging.Age', result)
+        self.assertEqual([c.args[4] for c in checked.call_args_list], [partial[2],purge[2]])
+        for i, field in ((0,'src'),(3,'q'),(4,'pc'),(6,'eligible'),(8,'log')):
+            wrong = json.loads(json.dumps(path))
+            wrong[i]['s'][field] = 999
+            connected.return_value = wrong
+            with self.assertRaisesRegex(ValueError, 'storage witness'):
+                proxy_readings(folder,stats,{},*args)
+        (folder/'staging1.json').write_text(json.dumps(samples[:2]+samples[3:]))
+        with self.assertRaisesRegex(ValueError, 'barrier sequence'):
+            list(staging(folder,1))
+
+    def test_race_uses_individual_pending_and_receipt_masks(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        samples = []
+        for i,k in enumerate([1,2,3,16,2,3,16,6,10,14,15]):
+            n = min(i//3,2)
+            mask = (1 << n)-1
+            samples.append([k,int(i<1)+int(i<4),int(i>=1),int(i>=2),2-n,0,2,n,n,0,0,0,0,
+                            int(i<9),int(i<9),3-mask,mask])
+        (folder/'ProxyGC.json').write_text('[[4,2,0,1,1,0,0,1,0,2,0,2,0,2,0,1]]')
+        (folder/'publication4.json').write_text(json.dumps(samples))
+        self.assertEqual([s['receipts'] for a,s,_ in race(folder) if a.startswith('RaceCommit')], [[1],[1,2]])
+        samples[3][-1] = 2  # Receipt for the still-blocked writer, same count.
+        (folder/'publication4.json').write_text(json.dumps(samples))
+        with self.assertRaisesRegex(ValueError, 'publisher identity'):
+            list(race(folder))
+
     def test_legacy_finals_do_not_prove_transitions(self):
         for name in ('proxy_gc', 'monitoring'):
             self.assertEqual(proven(name, {'status': 'passed'}, None), {})

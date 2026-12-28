@@ -71,6 +71,7 @@ func TestMaintenanceLoad(t *testing.T) {
 	if stats.TotalThreads != 1 || stats.ThreadID != 0 {
 		t.Fatalf("unexpected owner: %+v", stats)
 	}
+	mark("ledger")
 	mark("pressure")
 	for first := 1; first <= total; first += batch {
 		mark(fmt.Sprintf("hold-%d", first))
@@ -137,7 +138,7 @@ func TestMaintenanceLoad(t *testing.T) {
 		}
 	}
 	wait("drained-%d", total)
-	sites := maintenanceReadings(t, dir, "credit", "group", "drained")
+	sites := maintenanceReadings(t, dir, "credit", "group", "drained", "ledgerrow", "batch", "page", "published")
 	sites["snapshot"] = [][]int{audit(acks, 1)}
 	writeOperationTrace(t, "pressure-sites", sites)
 	record(7, acks, 0)

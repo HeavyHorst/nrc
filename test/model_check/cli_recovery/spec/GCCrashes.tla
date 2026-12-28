@@ -34,9 +34,10 @@ Retry(expired) ==
         q == IF b=1 THEN s.q ELSE IF expired THEN 0 ELSE s.q
     IN s'=[s EXCEPT !.pc=@+1, !.active=a, !.q=q, !.blocked=b,
                     !.temp=0, !.log=@ \o <<b,a,q>>]
+Repeat == s.pc=7 /\ s'=[s EXCEPT !.pc=8, !.again=s.blocked]
 Action == \/ Prepare \/ Stop
           \/ /\ s.pc \in 5..6 /\ Retry(s.pc=6)
-          \/ /\ s.pc=7 /\ s'=[s EXCEPT !.pc=8, !.again=s.blocked]
+          \/ Repeat
 Next == Action \/ UNCHANGED s
 Obs == <<s.cut,s.peer>> \o s.log \o <<s.again>>
 Moved == s.pc=1 => s.active= <<3,2,0>>[s.q]

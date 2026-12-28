@@ -6,6 +6,99 @@ from run_browser_recovery import CFG
 from run_mutation_audit import mutate
 
 
+def instrument_ledger(work):
+    """One worker-ordered ledger; read executor-only stream state on its lane."""
+    def after(file, anchor, code):
+        path = work/file
+        path.write_text(mutate(path.read_text(), dict(name='ledger', old=anchor, new=anchor+code)))
+
+    executor = 'workspace_db/executor_linux.odin'
+    after(executor, 'import "core:time"', '''
+@(thread_local) ledger_seq, returned_chunk_seq, released_chunk_seq: int
+ledger :: proc(port: ^Worker_Port, r: Request, kind, lane, charge: int) {
+    if !os.exists("ledger") do return
+    e := port.executor
+    ledger_seq += 1
+    op := r.operation == .Monitor_Maintenance ? 1 : r.operation == .Create_Task ? 2 : r.opcode == .C_ApplyTransaction ? 3 : 4
+    if op == 4 && r.opcode != .C_GetTasks do panic("unknown ledger request")
+    buf: [240]byte
+    pressure_mark(fmt.bprintf(buf[:], "ledgerrow-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d-%d",
+        ledger_seq, kind, r.request_id, op, r.operation_id[14], r.operation_id[15], lane, charge,
+        port.in_flight, port.writer_in_flight, port.charged_bytes, port.writer_charged_bytes,
+        e.capacity, e.read_reserved_requests, e.byte_budget, e.read_reserved_bytes, e.max_result_bytes,
+        size_of(Completion)+size_of(Order_Stream)))
+}''')
+    after(executor, 'budget_reason := "connection_slots"\n\tdefer {', '''
+        if rejection^ == .Worker_Limit && os.exists("ledger") {
+            need := size_of(Completion)+size_of(Order_Stream)+len(request.workspace)+len(request.actor)+len(request.subject)+len(request.body)
+            if request.operation == .Command do need += port.executor.max_result_bytes
+            if budget_reason != "writer_slots" && budget_reason != "writer_bytes" do panic("unexpected worker limit")
+            ledger(port, request, budget_reason == "writer_slots" ? 3 : 4, 0, need)
+        }''')
+    after(executor, 'published = true\n\tif rejection != nil do rejection^ = .None', '''
+    ledger(port, request, 1, lane, charge)''')
+    after(executor, 'job.order.writes_outstanding -= 1\n\t\t}', '''
+        ledger(port, job.request, 2, job.lane, job.charge)''')
+    after(executor, 'lane := job.lane', '''
+        if os.exists("flow") {
+            released_chunk_seq += 1
+            buf: [96]byte
+            pressure_mark(fmt.bprintf(buf[:], "releasedchunk-%d-%d-%d-%d", released_chunk_seq,
+                job.request.request_id, int(job.result.command.more), job.result.command.bytes))
+        }''')
+    after(executor, 'if job, ok := spsc.try_pop(port.returns); ok {', '''
+                if os.exists("flow") {
+                    returned_chunk_seq += 1
+                    buf: [96]byte
+                    pressure_mark(fmt.bprintf(buf[:], "chunk-%d-%d-%d-%d-%d", returned_chunk_seq,
+                        job.request.request_id, port.streaming, int(job.result.command.more), job.result.command.bytes))
+                }''')
+    after(executor, 'port.streaming -= 1', '''
+                    if os.exists("flow") {
+                        buf: [64]byte
+                        pressure_mark(fmt.bprintf(buf[:], "returned-%d", port.streaming))
+                    }''')
+    after(executor, 'count, bytes := 0, 0\n\tjob := first', '''
+    if os.exists("flow") && first.request.operation == .Create_Task {
+        buf: [64]byte
+        pressure_mark(fmt.bprintf(buf[:], "started-%d-%d", first.request.request_id, port.streaming))
+    }''')
+    after(executor, 'sync.atomic_add(&port.owner.metrics.counters[.Group_Jobs], u64(count))', '''
+    if os.exists("blend") {
+        position := 0
+        for member, i in jobs[:count] {
+            if member.request.operation == .Monitor_Maintenance do position = i+1
+        }
+        buf: [96]byte
+        pressure_mark(fmt.bprintf(buf[:], "dispatch-%d-%d-%d-%d-%d", first.request.operation_id[14],
+            first.request.request_id, count, position, bytes))
+    }''')
+    after(executor, 'if rc == sql.OK do rc = commit(store, first.request.shard, count)', '''
+    if os.exists("ledger") {
+        stale, sr := scalar(store, "SELECT count(*) FROM monitor_instances WHERE freshness=3")
+        tasks, tr := scalar(store, "SELECT count(*) FROM tasks")
+        if sr != sql.OK || tr != sql.OK || rc != sql.OK || sql.get_autocommit(store.db) == 0 do panic("ledger commit")
+        for item, i in jobs[:count] {
+            buf: [128]byte
+            pressure_mark(fmt.bprintf(buf[:], "batch-%d-%d-%d-%d-%d-%d-%d-%d", first.request.request_id,
+                i, item.request.request_id, count, bytes, stale, tasks, item.result.status))
+        }
+    }''')
+    after('worker_db.odin', 'db.release_completion(td.database.port, job)', '''
+    if os.exists("flow-group") && td.database.port.in_flight == 0 {
+        buf: [96]byte
+        p := td.database.port
+        maintenance_mark(fmt.bprintf(buf[:], "empty-%d-%d-%d-%d-%d-%d", p.in_flight, p.writer_in_flight,
+            p.charged_bytes, p.writer_charged_bytes, int(td.database.monitor_pending), len(td.database.pending)))
+    }''')
+    after('worker_db.odin', 'td.database.stopping = true', '''
+    if os.exists("flow-hold") {
+        buf: [96]byte
+        maintenance_mark(fmt.bprintf(buf[:], "stopping-%d-%d-%d", int(td.database.stopping),
+            td.database.port.writer_in_flight, int(td.database.monitor_pending)))
+    }''')
+
+
 def instrument_load(work):
     worker = work / 'worker_db.odin'
     anchor = 'state.monitor_budget -= 1'

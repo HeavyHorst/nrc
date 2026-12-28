@@ -11,12 +11,16 @@ import durable_upload
 import gc_crashes
 import storage_retry
 from campaign_report import campaign_report
-from model_hunts import bfs
+from model_hunts import bfs, bfs_result
 from run_browser_recovery import CFG, ROOT, vector
+from run_cli_model import FAMILIES
 from run_mutation_audit import mutate
 
 
-def check(runner, spec, output, report, family):
+TRACE_CFG = 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
+
+
+def contract(family):
     if family == 'Recovery':
         expected = {(a, b) for a in range(1, 7) for b in range(3)}
         fields = 'before receipt task file post pending outcome account gc'
@@ -134,24 +138,29 @@ def check(runner, spec, output, report, family):
                          ('Internal', 'IF s.kind=2', 'IF s.kind#1'),
                          ('Parent', 'Execute(Refusal,s.kind#1)', 'Execute(Refusal,FALSE)')]
 
+    controls = {family: mutations}
+    if family in ('Assets', 'Tickets'):
+        controls['Records'] = [('Once', '!.writes=@+1', '!.writes=@+2'),
+                               ('Replay', 'IF s.receipts=1', 'IF FALSE'),
+                               ('Cleanup', 'IF s.result>=3', 'IF FALSE')]
+    return expected, fields.split(), invariants, controls
+
+
+def projections(family, output):
+    expected, fields, invariants, controls = contract(family)
     filename = 'cli-recovery' if family == 'Recovery' else family
     rows = json.loads((output / (filename+'.json')).read_text())
     width = len(next(iter(expected)))
-    if len(rows) != len(expected) or {tuple(r[:width]) for r in rows
-            if len(r) == width + len(fields.split())} != expected:
+    if not isinstance(rows, list) or len(rows) != len(expected) or {tuple(r[:width]) for r in rows
+            if isinstance(r, list) and len(r) == width + len(fields)} != expected:
         raise ValueError(f'{family}: incomplete schedules or observations')
     if family == 'Retries' and any(r[9] != int((r[0], r[2]) == (2, 1)) for r in rows):
         raise ValueError('unexpected removal schedule')
-    report['histories'] = len(rows)
-    if family != 'Recovery':
-        output = output / family
-        output.mkdir()
     scenario = 'fault' if family == 'MultiFile' else 'peer'
 
-    def replay(name, log, reject=False):
-        trace = spec / 'RecoveryTrace.tla'
+    def wrapper(log):
         data = ',\n'.join(map(vector, log))
-        trace.write_text(rf'''---- MODULE RecoveryTrace ----
+        return rf'''---- MODULE RecoveryTrace ----
 EXTENDS {family}
 VARIABLE i
 Log == <<{data}>>
@@ -162,26 +171,23 @@ Step == \/ /\ i<Len(Log) /\ Action /\ UNCHANGED i
         \/ UNCHANGED <<s,i>>
 Missing == i#Len(Log)
 ====
-''')
-        (output / (name+'.tla')).write_text(trace.read_text())
-        return bfs(runner, trace, 'INIT Start\nNEXT Step\nINVARIANT Missing\n',
-                   output, name, None if reject else 'Missing')
+'''
 
-    report['replay'] = replay('baseline', rows)
+    baseline = wrapper(rows)
+    implementation = {}
     if family == 'BackupPublish':
-        report['implementation_mutants'] = {}
         for name, row in [('ignored-discovery', [2,1,1,1,1,4,1]), ('clobber', [8,1,1,1,0,4,1])]:
-            mutant = json.loads((output.parent/(name+'.json')).read_text())
+            mutant = json.loads((output/(name+'.json')).read_text())
             if mutant != [row]:
                 raise ValueError(f'{name}: unexpected publication outcome: {mutant}')
-            report['implementation_mutants'][name] = replay(name, mutant, True)
+            implementation[name] = wrapper(mutant)
     if family == 'DurableUpload':
-        mutant = json.loads((output.parent/'missing-directory-sync.json').read_text())
+        mutant = json.loads((output/'missing-directory-sync.json').read_text())
         if mutant != [[0, 0, 119, 1, 3, 0, 34, 1, 3]]:
             raise ValueError('expected only the four directory syncs to be missing from each attempt')
-        report['implementation_mutant'] = replay('missing-directory-sync', mutant, True)
-    report['negative'] = {}
-    for col, name in enumerate(fields.split(), width):
+        implementation['missing-directory-sync'] = wrapper(mutant)
+    negative = {}
+    for col, name in enumerate(fields, width):
         bad = [row.copy() for row in rows]
         if name == 'account':
             bad[0][col] = 2
@@ -190,26 +196,76 @@ Missing == i#Len(Log)
         else:
             row = next((r for r in bad if r[col]), bad[0])
             row[col] ^= 1
-        report['negative'][name] = replay(name, bad, True)
+        negative[name] = wrapper(bad)
+    return len(rows), baseline, implementation, negative, invariants, controls
+
+
+def check(runner, spec, output, report, family):
+    count, baseline, implementation, negative, invariants, controls = projections(family, output)
+    report['histories'] = count
+    if family != 'Recovery':
+        output = output / family
+        output.mkdir()
+
+    def replay(name, text, violation=None):
+        trace = spec / 'RecoveryTrace.tla'
+        trace.write_text(text)
+        (output / (name+'.tla')).write_text(text)
+        return bfs(runner, trace, TRACE_CFG, output, name, violation)
+
+    report['replay'] = replay('baseline', baseline, 'Missing')
+    if family == 'BackupPublish':
+        report['implementation_mutants'] = {k: replay(k, v) for k, v in implementation.items()}
+    if family == 'DurableUpload':
+        report['implementation_mutant'] = replay('missing-directory-sync', implementation['missing-directory-sync'])
+    report['negative'] = {k: replay(k, v) for k, v in negative.items()}
     model = spec / (family+'.tla')
     report['search'] = bfs(runner, model, CFG+f'INVARIANTS {invariants}\n', output, 'search')
     report['late'] = bfs(runner, model, CFG+'INVARIANT NoLate\n', output, 'late', 'NoLate')
     report['mutants'] = {}
 
-    def challenge(module, controls):
+    for name, mutations in controls.items():
+        module = spec / (name+'.tla')
         source = module.read_text()
         try:
-            for inv, old, new in controls:
+            for inv, old, new in mutations:
                 module.write_text(mutate(source, dict(name=inv, old=old, new=new)))
                 report['mutants'][inv] = bfs(runner, model, CFG+f'INVARIANT {inv}\n', output, inv, inv)
         finally:
             module.write_text(source)
 
-    challenge(model, mutations)
-    if family in ('Assets', 'Tickets'):
-        challenge(spec/'Records.tla', [('Once', '!.writes=@+1', '!.writes=@+2'),
-                                       ('Replay', 'IF s.receipts=1', 'IF FALSE'),
-                                       ('Cleanup', 'IF s.result>=3', 'IF FALSE')])
+
+def audit_families(name, child, dest):
+    """Rebuild the original bounded-history checks independently of the step evidence."""
+    from real_coverage import checked_control, checked_run
+
+    families = {'cli_recovery': FAMILIES,
+                'proxy_gc': ('ProxyGC', 'DurableUpload', 'GCCrashes', 'StorageRetry', 'Staging')}
+    for family in families[name]:
+        folder = dest if family == 'Recovery' else dest/family
+        block = child if family in ('Recovery', 'ProxyGC') else child['staging' if family == 'Staging' else family]
+        count, baseline, implementation, negative, invariants, controls = projections(family, dest)
+        mutants = {inv for mutations in controls.values() for inv, _, _ in mutations}
+        if (block['histories'] != count or block['negative'].keys() != negative.keys()
+                or block['mutants'].keys() != mutants or (folder/'baseline.tla').read_text() != baseline):
+            raise ValueError(f'{family}: changed history projection or controls')
+
+        def result(stem, module, cfg, violation, stats):
+            checked_run(folder, stem, module, cfg, violation)
+            actual = bfs_result(folder/f'{module}.tla', cfg, folder/f'{stem}.log', stem, violation,
+                                12 if violation else 0)
+            if actual != stats or actual.get('witness_steps', actual.get('distinct')) < 1:
+                raise ValueError(f'{family}/{stem}: inconsistent TLC statistics')
+
+        result('baseline', 'RecoveryTrace', TRACE_CFG, 'Missing', block['replay'])
+        for stem, text in negative.items():
+            checked_control(folder, stem, 'RecoveryTrace', TRACE_CFG, text, block['negative'][stem])
+        for stem, text in implementation.items():
+            checked_control(folder, stem, 'RecoveryTrace', TRACE_CFG, text, block['implementation_mutant'])
+        result('search', family, CFG+f'INVARIANTS {invariants}\n', None, block['search'])
+        result('late', family, CFG+'INVARIANT NoLate\n', 'NoLate', block['late'])
+        for inv in mutants:
+            result(inv, family, CFG+f'INVARIANT {inv}\n', inv, block['mutants'][inv])
 
 
 def client_control(work, output):
@@ -232,18 +288,28 @@ def client_control(work, output):
     return 'workspace omission detected'
 
 
+def upload_probe(work, scratch):
+    proxy = work/'services/auth/tailscale-proxy'
+    overlay = scratch/'cli-upload.json'
+    fixture = work/'test/model_check/cli_recovery/cli_upload_test.go.in'
+    overlay.write_text(json.dumps({'Replace': {str(proxy/'cli_upload_test.go'): str(fixture)}}))
+    binary = scratch/'cli-upload'
+    subprocess.run(['go', 'test', '-overlay', overlay, '-c', '-o', binary, '.'], cwd=proxy, check=True)
+    return binary
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     with campaign_report(ROOT, 'cli-recovery', parser.parse_args()) as (work, output, report):
         runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
         subprocess.run(['go', 'test', '-count=1', '-run', '^TestCLIRecovery$', '.'], cwd=work/'test/e2e',
-                       env=dict(os.environ, NRC_OPERATION_TRACE_DIR=str(output)), check=True)
+                       env=dict(os.environ, NRC_OPERATION_TRACE_DIR=str(output),
+                                NRC_CLI_UPLOAD=str(upload_probe(work, work.parent))), check=True)
         spec = work/'test/model_check/cli_recovery/spec'
         report['client_evidence'] = client_evidence.match('cli_recovery', runner, spec, output)
-        check(runner, spec, output, report, 'Recovery')
-        for family in ('Assets', 'Tickets', 'MultiFile', 'Retries', 'Combined'):
-            report[family] = {}
-            check(runner, spec, output, report[family], family)
+        for family in FAMILIES:
+            block = report if family == 'Recovery' else report.setdefault(family, {})
+            check(runner, spec, output, block, family)
         report['client_control'] = client_control(work, output)
         report['status'] = 'passed'

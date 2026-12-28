@@ -564,6 +564,20 @@ def optimistic(child, dest):
     return result
 
 
+def retained_controls(child, dest):
+    from run_browser_recovery import vector
+    from run_retained_model import controls
+
+    for run in range(1, 9):
+        events = json.loads((dest/f'chat{run}.json').read_text())
+        data = ','.join(map(vector, events))
+        wrapper = (dest/f'chat{run}.tla').read_text()
+        for kind, changed in controls(dest, run, events).items():
+            stem = f'{kind}{run}'
+            checked_control(dest, stem, 'Trace', 'INIT Start\nNEXT Step\nINVARIANT Missing\n',
+                            wrapper.replace(data, ','.join(map(vector, changed))), child['negative'][stem])
+
+
 def retained(child, dest):
     """Use decoded frames and the measured process exit, not silent WAL steps."""
     from run_browser_recovery import vector
@@ -895,10 +909,70 @@ def model_actions(name):
                            direct_writes=sorted({a or b for a, b in sites} - {'s'}))
 
 
+def audit_replays(dest):
+    from model_hunts import replay_receipt
+    for config in dest.glob('*.cfg'):
+        replay = 'INVARIANT Missing' in config.read_text().splitlines()
+        wrapper = config.with_suffix('.tla' if replay else '.checked.tla')
+        receipt_path = config.with_suffix('.replay.json')
+        if (not receipt_path.is_file() or not wrapper.is_file() or
+                json.loads(receipt_path.read_text()) != replay_receipt(config.parent, config.stem, wrapper)):
+            raise ValueError(f'{config.stem}: missing or inconsistent TLC replay receipt')
+
+
 def audit(name, child, dest):
     """Return a JSON ledger for an already validated child, without modifying its archive."""
     if child.get('status') != 'passed':
         raise ValueError(f'{name}: incomplete campaign')
+    if name in ('cli_recovery', 'proxy_gc', 'maintenance', 'retained'):
+        audit_replays(dest)
+    if name in ('cli_recovery', 'proxy_gc'):
+        from run_cli_recovery import audit_families
+        for family in APPLICATION[name]:
+            if family != 'Recovery':
+                audit_replays(dest/family)
+        audit_families(name, child, dest)
+        if name == 'cli_recovery':
+            baseline = (dest/'client-baseline.log').read_text()
+            mutant = (dest/'client-omit-workspace.log').read_text()
+            if (child['client_control'] != 'workspace omission detected' or
+                    '--- PASS: TestRecoveryCommands' not in baseline or '--- FAIL:' in baseline or
+                    '--- FAIL: TestRecoveryCommands' not in mutant or 'exposed workspace:' not in mutant):
+                raise ValueError('inconsistent CLI workspace control')
+        else:
+            from durable_upload import observation
+            first, initial, _, _, root, _ = observation(dest/'missing-directory-sync-0-0.trace')
+            retry, prior, _, _, again, _ = observation(dest/'missing-directory-sync-0-0-retry.trace')
+            if (not root.is_absolute() or '..' in root.parts or root != again or initial != 0 or prior != first[2]
+                    or retry[3] != 0 or [[0, 0, *first, *retry[:3]]] != json.loads((dest/'missing-directory-sync.json').read_text())):
+                raise ValueError('inconsistent missing-directory-sync control')
+    if name in ('retained', 'maintenance'):
+        from model_hunts import bfs_result
+        checks = dict(child['mutants'], search=child['search'])
+        if name == 'retained':
+            checks.update(child['hunts'])
+        else:
+            common = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANTS '
+            for stem, constants in [('saturation', 'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = FALSE'),
+                                    ('byte_saturation', 'BytePressure = TRUE RetryOnRelease = TRUE FrameReserve = TRUE')]:
+                cfg = common+constants+'\n'
+                run = json.loads((dest/f'{stem}.log.run.json').read_text())
+                args = run['command']
+                if ((dest/f'{stem}.cfg').read_text() != cfg or args[-3] != '-config' or
+                        Path(args[-2]).name != stem+'.cfg' or args[-1] != 'Admission.tla' or run['exit_code'] != 13 or
+                        bfs_result(dest/'Admission.tla', cfg, dest/f'{stem}.log', stem, 'Progress', 13) != {'cycle': 'Progress'}):
+                    raise ValueError(f'{stem}: invalid starvation control')
+            for label, stem in zip(('Pressure', 'Admission', 'Bytes', 'Blend', 'Flow'),
+                                   ('pressure_search', 'admission', 'bytes', 'Blend', 'Flow')):
+                checks[stem] = child['stages'][label]
+        for stem, stats in checks.items():
+            cfg = (dest/f'{stem}.cfg').read_text()
+            model = dest/f'{stem}.checked.tla'
+            module = model.read_text().split(' MODULE ')[1].split()[0]
+            violation = stats.get('invariant')
+            checked_run(dest, stem, module, cfg, violation)
+            if bfs_result(model, cfg, dest/f'{stem}.log', stem, violation, 12 if violation else 0) != stats:
+                raise ValueError(f'{stem}: inconsistent TLC results')
     readings = {}
     if name in CASES:
         actions = dict(linux(name, child, dest))
@@ -932,7 +1006,10 @@ def audit(name, child, dest):
         elif name == 'optimistic':
             readings = optimistic(child, dest)
         elif name == 'retained':
+            import retained_evidence
             readings = retained(child, dest)
+            retained_controls(child, dest)
+            readings.update(retained_evidence.readings(child, dest))
         elif name in ('monitoring', 'proxy_gc'):
             from storage_evidence import proven
             readings = proven(name, child, dest)

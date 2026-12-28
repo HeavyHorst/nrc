@@ -57,6 +57,7 @@ type recoveryProbe struct {
 	attempts   *atomic.Int32
 	gate       *atomic.Pointer[retryGate]
 	crash      *commitCrash
+	tap        *cliTap
 }
 
 type commitCrash struct {
@@ -184,6 +185,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 	var changedScope atomic.Bool
 	var dropAck atomic.Uint32
 	var gate atomic.Pointer[retryGate]
+	var tap cliTap
 	dropped := make(chan []byte, 1)
 	writes := make(chan []byte, 4)
 	token, err := buildProxyStyleJWT("writer", time.Now())
@@ -204,6 +206,10 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			body, fileID = data, fmt.Sprintf("att_%x", digest[:16])
 		}
 		if r.Method == http.MethodHead && r.URL.Path == "/files/"+fileID {
+			tap.hit("head", nil)
+			if gate.Load().hold(6, nil) {
+				return
+			}
 			http.ServeFile(w, r, filepath.Join(dir, fileID))
 			return
 		}
@@ -211,6 +217,13 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			attempts.Add(1)
 			if stop(1) {
 				return
+			}
+			var reply []byte
+			if measure && os.Getenv("NRC_CLI_UPLOAD") != "" {
+				reply = cliUpload(t, r, dir)
+				if reply == nil {
+					return
+				}
 			}
 			file, header, err := r.FormFile("file")
 			if err != nil {
@@ -223,16 +236,26 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 				t.Errorf("unexpected upload %q: %x (%v)", header.Filename, data, err)
 				return
 			}
-			if err := os.WriteFile(filepath.Join(dir, fileID), data, 0600); err != nil {
-				t.Error(err)
-				return
+			if reply == nil {
+				if err := os.WriteFile(filepath.Join(dir, fileID), data, 0600); err != nil {
+					t.Error(err)
+					return
+				}
 			}
 			posts.Add(1)
-			hold("published")
+			if reply != nil {
+				hold("storeUpload")
+			} else {
+				hold("published")
+			}
 			if stop(2) || gate.Load().hold(1, nil) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if reply != nil {
+				w.Write(reply)
+				return
+			}
 			fmt.Fprintf(w, `{"fileId":%q,"filename":%q,"size":%d,"mimeType":"application/octet-stream","uploadedAt":173}`, fileID, filename, len(data))
 			return
 		}
@@ -264,6 +287,12 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 				kind, data, err := up.ReadMessage()
 				if err != nil || (len(data) >= 2 && binary.BigEndian.Uint16(data) == protocol.S_TaskUpdated && stop(6)) {
 					return
+				}
+				if len(data) >= 2 {
+					switch binary.BigEndian.Uint16(data) {
+					case protocol.S_AssetCreated, protocol.S_AssetUpdated, protocol.S_TaskCreated, protocol.S_OperationReplay:
+						tap.hit("ack", data)
+					}
 				}
 				if cut == 0 && len(data) >= 2 && dropAck.CompareAndSwap(uint32(binary.BigEndian.Uint16(data)), 0) {
 					dropped <- data[2:]
@@ -303,6 +332,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 					return
 				}
 				hold("request")
+				tap.hit("wire", data)
 				if stop(3) || gate.Load().hold(2, data) || (cut == 0 && dropAck.CompareAndSwap(uint32(protocol.C_Operation), 0)) {
 					return
 				}
@@ -331,7 +361,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		return cmd
 	}
 	if probe != nil {
-		p := recoveryProbe{command, db, source, writes, &dropAck, dropped, &posts, &attempts, &gate, nil}
+		p := recoveryProbe{command, db, source, writes, &dropAck, dropped, &posts, &attempts, &gate, nil, &tap}
 		if phase != "" {
 			p.crash = &commitCrash{
 				serverFirst: peer == 1,
@@ -390,7 +420,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			select {
 			case event := <-boundaries:
 				row := recoverySample(t, home, event, readOperationState(t, db, "1"))
-				if event == "published" {
+				if event == "published" || event == "storeUpload" {
 					got, err := os.ReadFile(filepath.Join(dir, fileID))
 					if err != nil || !bytes.Equal(got, body) {
 						t.Fatal("unreadable publication")
@@ -427,7 +457,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err == nil || cmd.ProcessState.ExitCode() != -1 {
+	if err := <-done; err == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 		t.Fatalf("expected killed CLI, got %v: %s", err, log.String())
 	}
 	release()
@@ -475,6 +505,21 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 	if list() != 1 {
 		t.Fatal("missing pending operation after kill")
 	}
+	var offline [][]any
+	if cut == 3 && peer == 0 && os.Getenv("NRC_OPERATION_TRACE_DIR") != "" {
+		// Discard directly from the crash state, not after a failed retry.
+		copyHome := t.TempDir()
+		if err := os.CopyFS(copyHome, os.DirFS(home)); err != nil {
+			t.Fatal(err)
+		}
+		discard := command("recovery", "discard", recoveryID)
+		discard.Dir, discard.Env = copyHome, []string{"HOME=" + copyHome}
+		offline = append(offline, recoverySample(t, copyHome, "crash", before))
+		if out, err := discard.CombinedOutput(); err != nil {
+			t.Fatalf("discard: %v %s", err, out)
+		}
+		offline = append(offline, recoverySample(t, copyHome, "discard", readOperationState(t, db, "1")))
+	}
 	if peer == 0 && (cut == 1 || cut == 3) || cut == 5 && peer == 2 {
 		prior := attempts.Load()
 		changedScope.Store(true)
@@ -505,6 +550,13 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			t.Fatal(err)
 		}
 		removed = 1
+		if offline != nil {
+			if _, err := os.Stat(filepath.Join(dir, fileID)); !os.IsNotExist(err) {
+				t.Fatal("blob still present")
+			}
+			offline = append(offline, recoverySample(t, home, "removed", readOperationState(t, db, "1")))
+			writeOperationTrace(t, "offline", offline)
+		}
 		if !committed {
 			out, err := command("recovery", "retry", recoveryID).CombinedOutput()
 			if err == nil || !bytes.Contains(out, []byte("saved upload missing")) || len(writes) != 0 || list() != 1 || readOperationState(t, db, "1") != afterPeer {
@@ -515,7 +567,23 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			}
 		}
 	}
-	out, err := command("recovery", "retry", recoveryID).CombinedOutput()
+	var retrySample func(string, []byte)
+	if measure {
+		retrySample = func(event string, frame []byte) {
+			_, _, locked := cliDisk(t, home, recoveryID)
+			if locked != 1 {
+				t.Fatal("unlocked task retry")
+			}
+			if event == "ack" {
+				r, err := protocol.DecodeOperationReplay(frame[2:])
+				if binary.BigEndian.Uint16(frame) != protocol.S_OperationReplay || err != nil || r.Opcode != protocol.C_UpdateTask || r.EntityID != 1 {
+					t.Fatal("wrong task replay")
+				}
+			}
+			samples = append(samples, recoverySample(t, home, event, readOperationState(t, db, "1")))
+		}
+	}
+	out, err := tap.run(command("recovery", "retry", recoveryID), retrySample)
 	if measure {
 		samples = append(samples, recoverySample(t, home, "returned", readOperationState(t, db, "1")))
 		writeOperationTrace(t, "journal", samples)

@@ -40,6 +40,8 @@ BYTES = (RETRY_WORKER, '1b7a231a903e20435ef12ceee223f1ea8516a150', TIMER, RETRY_
          '433451e5e791200104c11e930a8bfeefe6d0b6f1')
 # The same gates and workload now record worker credits and the final DB read.
 READINGS = (*BYTES[:3], 'fbd3eede8d60e1974e44b69dc93559511857f7c7', 'b8fa81edda245952031ef302c96c00272ee876cc')
+# The worker ledger samples each charge and release without adding a scheduling gate.
+LEDGER = (*BYTES[:3], 'ffffd4080516b3e9003a483e68c702aa2503bff4', 'c2fed63da3838f474f5f88298825cdf5667a0abd')
 OLD_PRESSURE = '52b8a050040f01d7e06a4548df614e98896b6f49'
 PRESSURE = 'bc0811c433877fbce7b9159d265034f8f9835016'
 
@@ -52,7 +54,7 @@ def inputs(git, tree):
 def decision(old, new):
     """Only decide a reviewed projection. Unknown transitions require review."""
     before, after = (tuple(tree.get(path) for path in SOURCES) for tree in (old, new))
-    if (before not in {ORIGINAL, SLOTS, BYTES, READINGS} or after not in {SLOTS, BYTES, READINGS}
+    if (before not in {ORIGINAL, SLOTS, BYTES, READINGS, LEDGER} or after not in {SLOTS, BYTES, READINGS, LEDGER}
             or old.get(REFERENCE) not in {OLD_PRESSURE, PRESSURE} or new.get(REFERENCE) != PRESSURE):
         return dict(disposition='REVIEW_REQUIRED', reason='unrecognized Pressure source/reference transition',
                     repair=None)

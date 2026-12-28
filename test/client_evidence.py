@@ -7,7 +7,6 @@ import run_browser_model
 import run_cli_model
 
 CFG = 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
-DISK = 'pending checkpoint rev live files receipts'
 BROWSER = [
     (1, 'Save', 'journal saved', 'localStorage readback immediately after setItem under the origin lock'),
     (2, 'Create', 'journal saved key', 'slot and wrapped operation ID at WebSocket.send'),
@@ -16,14 +15,6 @@ BROWSER = [
     (6, 'Create', 'journal saved key', 'slot and wrapped operation ID at WebSocket.send'),
     (7, None, 'journal saved event', 'replay before dispatch, not a direct server store measurement'),
     (8, 'Finish', 'journal', 'slot cleared under the origin lock only after correlated replay with the saved ID'),
-]
-CLI = [
-    (1, None, DISK+' posts blob', 'the HTTP test server writes the blob, not the production proxy'),
-    (2, 'Checkpoint', DISK, 'confirmed uploads in checksummed journal before forwarding operation'),
-    (4, 'Execute', DISK, 'SQLite revision, attachment and receipt while first success reply is held'),
-    (6, 'Crash', DISK, 'checksummed pending file and committed SQLite receipt after SIGKILL'),
-    (7, 'Peer', DISK, 'task updated_at and attachment/receipt counts after peer edit acknowledgement'),
-    (11, 'Finish', 'pending rev live files receipts', 'pending path count at retry exit before recovery list'),
 ]
 
 
@@ -61,40 +52,13 @@ def browser_rows(row):
     return rows
 
 
-def cli_rows(steps):
-    if [s[0] for s in steps] != ['published', 'request', 'heldAck', 'killed', 'edited', 'returned']:
-        raise ValueError('wrong lost-ack sequence')
-    # Recovery.rev numbers distinct timestamp revisions in increasing order.
-    revisions = sorted({s[3] for s in steps})
-    rows = []
-    for event, pending, confirmed, rev, live, files, receipts, *extra in steps:
-        if type(rev) is not int or rev <= 0 or (event != 'published' and extra):
-            raise ValueError('invalid task sample')
-        values = [pending, confirmed, revisions.index(rev)+1, live, files, receipts]
-        if event == 'published':
-            posts, size = extra
-            if size != len(b'\x00CLI recovery\xff'):
-                raise ValueError('wrong published size')
-            values.extend([posts, int(size > 0)])
-        if event == 'returned':
-            if type(confirmed) is not int or confirmed:
-                raise ValueError('checkpoint survived cleanup')
-            del values[1]  # checkpoint is historical in Recovery after unlink
-        rows.append(values)
-    return rows
-
-
 def inputs(name, dest):
     if name == 'browser_recovery':
         raw = dest/'traces.json'
         rows = browser_rows(json.loads(raw.read_text())[4])
         return raw, rows, 'BrowserTrace', run_browser_model.wrapper, {
             'slot': (0, 0), 'restore': (3, 2), 'retryKey': (4, 2), 'earlyRemoval': (5, 0)}
-    if name != 'cli_recovery':
-        raise ValueError(name)
-    raw = dest/'journal.json'
-    rows = cli_rows(json.loads(raw.read_text()))
-    return raw, rows, 'CliTrace', run_cli_model.wrapper, {'confirmed': (1, 1), 'receipt': (2, 5), 'revision': (4, 2), 'pending': (5, 0)}
+    raise ValueError(name)
 
 
 def data(rows):
@@ -110,6 +74,8 @@ def controls(rows, faults):
 
 
 def match(name, runner, spec, dest):
+    if name == 'cli_recovery':
+        return run_cli_model.match(runner, spec, dest)
     raw, rows, module, wrapper, faults = inputs(name, dest)
     trace = spec/(module+'.tla')
     result = {'sha256': hashlib.sha256(raw.read_bytes()).hexdigest()}
@@ -121,23 +87,18 @@ def match(name, runner, spec, dest):
 
 
 def readings(name, child, dest):
-    from real_coverage import application_path, checked_run
+    from real_coverage import application_path, checked_control
     block = child['client_evidence']
+    if name == 'cli_recovery':
+        return run_cli_model.readings(block, dest)
     raw, rows, module, wrapper, faults = inputs(name, dest)
     if block['sha256'] != hashlib.sha256(raw.read_bytes()).hexdigest():
         raise ValueError('changed journal readings')
     states = application_path(dest, 'journal', block['journal'], module, data(rows))
     for stem, values in controls(rows, faults):
-        log = checked_run(dest, stem, module, CFG, None)
-        if (not block[stem].get('exhausted') or '0 states left on queue' not in log
-                or (dest/(stem+'.tla')).read_text() != wrapper(values)):
-            raise ValueError('wrong journal negative control')
-    if name == 'browser_recovery':
-        plan, prefix, path = BROWSER, 'MC.', 'traces.json[4].journalSteps'
-        pcs = 'save create write ack wait create write ack done'.split()
-    else:
-        plan, prefix, path = CLI, 'Recovery.', 'journal.json'
-        pcs = [1, 2, 3, 4, 5, 6, 7, 7, 3, 4, 6, 8]
+        checked_control(dest, stem, module, CFG, wrapper(values), block[stem])
+    plan, prefix, path = BROWSER, 'MC.', 'traces.json[4].journalSteps'
+    pcs = 'save create write ack wait create write ack done'.split()
     if [(x['i'], x['s']['pc']) for x in states] != list(enumerate(pcs)):
         raise ValueError('incomplete journal witness')
     result = {}

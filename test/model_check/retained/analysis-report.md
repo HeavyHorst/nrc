@@ -17,6 +17,32 @@ The probe checks timestamps and complete messages before reducing history to
 IDs. It retries only explicit overload or maintenance responses within a time
 limit. Those responses do not advance the model.
 
+`sitesN.json` groups worker readings by server process. In version 2 each row
+starts with the scenario, zero-based process generation and one-based worker
+ordinal. The probe collects and removes the files after each exit. The keys
+identify a sequence (`stage`, `write`, `sync`, `seal`, `recovered`, `expire`),
+a request (`result`, `follow`, `hold`, `membership`, `pin`, `release`, `block`,
+`config`) or an exit code. Case 2 records `exit-82` after applying the sync.
+Case 3 records `due-1` and `resumed-1` before applying it. `open-0` records
+the initialized shard's high water, durable active record count, pending and
+sealed counts, and retention in nanoseconds.
+
+The [archive check](../../retained_evidence.py) checks each model state and
+cursor, including steps that consume no event. It joins the append result to
+the cleared batch and the applied fsync snapshot by sequence within a process.
+It credits restart recovery of the complete row set only for empty or single-row
+shards, and credits duplicate retries from the handler result rather than the
+later broadcast count. In cases 6 and 8 the worker publishes membership, releases
+the reader and only then stages the held send. `Leave` includes the release;
+`Deny` records the client's subsequent checks. In case 7 the send completes
+before the reader is pinned. The second restart uses only recovery readings;
+the offline membership observation belongs to the later `Pair`.
+
+The probe waits for both an ACK and the previous seal before continuing. The
+worker can publish the seal while the write is in progress. The checker bounds
+that publication by the surrounding requests rather than ordering it by the ACK.
+Case 4 also allows either worker order for the two concurrent duplicate retries.
+
 `Trace.tla` must consume the full log and reach `Done`. Each negative control
 must exhaust the search without a match. The runner then checks the bounded
 model without a log, finds witnesses for both DM orders and tests whether the

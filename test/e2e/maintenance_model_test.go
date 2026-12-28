@@ -120,6 +120,7 @@ func TestMaintenanceModel(t *testing.T) {
 				return ""
 			}
 			events := [][]int{{0, scenario}}
+			var killed []int
 			record := func(row ...int) { events = append(events, row) }
 			origin := time.Now()
 			now := func() int { return int(time.Since(origin).Nanoseconds()) }
@@ -272,6 +273,7 @@ func TestMaintenanceModel(t *testing.T) {
 					if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 						t.Fatal("missing SIGKILL")
 					}
+					killed = []int{server.cmd.Process.Pid, int(server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal())}
 					for _, c := range writers {
 						mustSetReadDeadline(t, c, 2*time.Second)
 						if _, data, err := c.ReadMessage(); err == nil {
@@ -308,7 +310,11 @@ func TestMaintenanceModel(t *testing.T) {
 				snapshot(0, 65, names...)
 			}
 			writeOperationTrace(t, fmt.Sprintf("maintenance%d", scenario), events)
-			writeOperationTrace(t, fmt.Sprintf("maintenance%d-sites", scenario), maintenanceReadings(t, dir, "queued", "durable", "published"))
+			sites := maintenanceReadings(t, dir, "queued", "durable", "published", "reset", "scanned")
+			if killed != nil {
+				sites["kill"] = [][]int{append(killed, server.cmd.Process.Pid)}
+			}
+			writeOperationTrace(t, fmt.Sprintf("maintenance%d-sites", scenario), sites)
 		})
 	}
 }

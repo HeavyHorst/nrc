@@ -101,7 +101,9 @@ func TestMaintenanceBlend(t *testing.T) {
 	retry, err := p.EncodeOperation(p.C_ApplyTransaction, transaction(refused), [16]byte{1, 15: refused})
 	check(err)
 	var events [][]int
+	var receipts [][]int
 	record := func(row ...int) { events = append(events, row) }
+	mark("ledger")
 	mark("blend")
 	mark("blend-hold")
 	mark("blend-second")
@@ -164,6 +166,7 @@ func TestMaintenanceBlend(t *testing.T) {
 		if int(a.CorrelationID) != n || a.Status != p.TransactionStatusCommitted || a.FailedOperation != p.TransactionFailedNone || len(a.Results) != large {
 			t.Fatalf("wrong transaction ACK for %d: %+v", n, a)
 		}
+		receipts = append(receipts, []int{int(a.CorrelationID), int(a.Results[0].EntityID), len(a.Results)})
 		for i, result := range a.Results {
 			if result.Type != p.TransactionOpTaskCreate || result.EntityID != nextID {
 				t.Fatalf("transaction %d operation %d: expected task %d, got %+v", n, i, nextID, result)
@@ -199,6 +202,7 @@ func TestMaintenanceBlend(t *testing.T) {
 					t.Fatalf("wrong ACK for writer %d: %+v", n, a)
 				}
 				check(validateMultiClientFaultCampaignCreation(*a.Task, fmt.Sprintf("writer%d", n-1), fmt.Sprintf("blend-%d", n)))
+				receipts = append(receipts, []int{int(a.CorrelationID), int(a.Task.ID), 1})
 				nextID++
 				order++
 			}
@@ -217,6 +221,10 @@ func TestMaintenanceBlend(t *testing.T) {
 	audit(slots + 1)
 	checkMaintenancePages(t, dir, 1)
 	record(10)
+	sites := maintenanceReadings(t, dir, "ledgerrow", "dispatch", "batch", "published", "page")
+	sites["acks"] = receipts
+	sites["read"] = [][]int{{int(page.CorrelationID), len(page.Tasks)}}
+	writeOperationTrace(t, "blend-sites", sites)
 	writeOperationTrace(t, "blend", events)
 }
 

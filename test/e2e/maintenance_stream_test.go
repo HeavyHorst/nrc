@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -119,6 +120,7 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 	mustExpectServerReady(t, slow)
 	mustSubscribeWorkspaceData(t, slow)
 	// No reads from slow after the subscription barrier until the live drain.
+	mark("ledger")
 	mark("flow")
 	mark("flow-hold")
 	mark("flow-return")
@@ -148,6 +150,8 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 		t.Fatalf("read while held: %+v", list)
 	}
 	wait("flow-queued")
+	var delivered, killed, snapshots [][]int
+	oldPID := server.cmd.Process.Pid
 	record(5)
 	record(6, scenario)
 	page := func() {
@@ -161,6 +165,7 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 		if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			t.Fatal("missing SIGKILL")
 		}
+		killed = append(killed, []int{oldPID, int(server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal())})
 		checkMaintenancePages(t, dir, 0)
 		remove("flow-hold")
 		remove("flow-return")
@@ -190,6 +195,7 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 				if a.CorrelationID != uint32(i+1) || a.Task == nil || a.Task.ID != uint64(streamDependents+2+i) || a.Task.Title != fmt.Sprintf("small-%d", i+1) {
 					t.Fatalf("small write %d: %+v", i+1, a)
 				}
+				delivered = append(delivered, []int{int(a.CorrelationID), int(a.Task.ID)})
 			}
 			mustSetReadDeadline(t, slow, 30*time.Second)
 			seen := make(map[uint64]bool)
@@ -205,6 +211,7 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 					t.Fatalf("bad update id=%d duplicate=%v status=%d blocker=%d correlation=%d", task.ID, seen[task.ID], task.Status, task.BlockedBy, u.CorrelationID)
 				}
 				seen[task.ID] = true
+				delivered = append(delivered, []int{int(u.CorrelationID), int(task.ID)})
 			}
 			check(sendProtocolMessage(slow, p.C_Ping, p.EncodePing(502)))
 			mustReadUntilOpcode(t, slow, p.S_Pong, 1)
@@ -213,6 +220,7 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 		}
 	}
 	remove("flow")
+	remove("ledger")
 	server = startServerInWorkDirWithEnv(t, dir, env)
 	audit := func(writes, stale int) {
 		t.Helper()
@@ -221,6 +229,9 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 		if err != nil {
 			t.Fatalf("stream audit: %v %s", err, out)
 		}
+		var row []int
+		check(json.Unmarshal(out, &row))
+		snapshots = append(snapshots, row)
 	}
 	if scenario == 3 {
 		audit(0, 0)
@@ -234,11 +245,22 @@ func runMaintenanceStream(t *testing.T, scenario int) {
 		audit(2, 1)
 		record(10, 2, 1)
 	}
+	sites := maintenanceReadings(t, dir, "ledgerrow", "chunk", "releasedchunk", "returned", "started", "batch", "empty", "stopping", "page", "published")
+	sites["read"] = [][]int{{int(list.CorrelationID), len(list.Tasks)}}
+	sites["restart"] = [][]int{{oldPID, server.cmd.Process.Pid}}
+	sites["snapshot"] = snapshots
+	if killed != nil {
+		sites["kill"] = killed
+	}
+	if delivered != nil {
+		sites["delivery"] = delivered
+	}
+	writeOperationTrace(t, fmt.Sprintf("flow%d-sites", scenario), sites)
 	writeOperationTrace(t, fmt.Sprintf("flow%d", scenario), events)
 }
 
 const streamAudit = `
-import sqlite3, sys
+import json, sqlite3, sys
 from pathlib import Path
 path, stream, small, monitor = sys.argv[1:5]
 total, writes, stale = map(int, sys.argv[5:])
@@ -258,4 +280,5 @@ if assets != [(monitor.encode(), key(1))]: raise ValueError(assets)
 rows = db.execute('SELECT workspace,id,monitor_id,identity,sequence,freshness,failures,recoveries,has_value,incident_open FROM monitor_instances').fetchall()
 state = (3, 0) if stale else (1, 1)
 if rows != [(monitor.encode(), key(1), key(1), b'disk-0000', key(1), *state, 0, 1, 0)]: raise ValueError(rows)
+print(json.dumps([sum(t[0] == small.encode() for t in tasks), sum(r[5] == 3 for r in rows)]))
 `

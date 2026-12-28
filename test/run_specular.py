@@ -47,8 +47,10 @@ APP = WEB | STORAGE | {'asset_recovery', 'monitoring', 'retained', 'system', 'sh
 ALL = SIM | LINUX | APP
 
 EXTRA_INPUTS = {
+    'test/model_hunts.py': APP,
     'test/incremental_model.py': {'maintenance'},
     'test/maintenance_evidence.py': {'maintenance'},
+    'test/retained_evidence.py': {'retained'},
     'test/sim_evidence.py': SIM,
     'test/peer_evidence.py': {'multi_client', 'repeat'},
     'test/tab_evidence.py': {'multi_tab'},
@@ -252,7 +254,11 @@ def model_sources(name):
         sources += [f'test/model_check/cli_recovery/spec/{m}.tla' for m in modules.split()]
         if name == 'proxy_gc':
             sources += ['test/model_check/cli_recovery/'+p for p in ('durable_test.go.in', 'gc_probe.odin.in', 'proxy_test.go.in')]
-            sources += ['test/durable_upload.py', 'test/gc_crashes.py', 'test/storage_retry.py']
+            sources += ['test/durable_upload.py', 'test/gc_crashes.py', 'test/storage_retry.py',
+                        'test/e2e/proxy_gc_test.go', 'test/e2e/cli_retries_test.go']
+        else:
+            sources.append('test/model_check/cli_recovery/cli_upload_test.go.in')
+            sources += [f'test/e2e/cli_{part}_test.go' for part in ('recovery', 'recovery_steps', 'records', 'multifile', 'retries')]
     else:
         sources.append(f'test/model_check/{name}/')
     if name in STORAGE:
@@ -263,6 +269,10 @@ def model_sources(name):
         sources.append('test/model_check/multi_client/cascade.mjs')
     if name in {'maintenance', 'system', 'shared_shard'}:
         sources.append('test/e2e/maintenance_model_test.go')
+    if name == 'maintenance':
+        sources += [f'test/e2e/maintenance_{part}_test.go' for part in ('load', 'blend', 'stream')]
+    if name == 'retained':
+        sources.append('test/e2e/retained_model_test.go')
     if name == 'system':
         sources.append('test/e2e/system_model_test.go')
     if name == 'shared_shard':
@@ -954,6 +964,7 @@ def validate(name, child, weekly):
     if name in ('shared_shard', 'system') and child.get('system_readings') != 1:
         raise ValueError('missing shard site readings')
     evidence = {'multi_client': 'peer_evidence', 'repeat': 'peer_evidence', 'multi_tab': 'tab_evidence',
+                'retained': 'retained_evidence', 'cli_recovery': 'client_evidence',
                 'asset_recovery': 'recovery_evidence', 'browser_storage': 'recovery_evidence'}
     if name in evidence and not child.get(evidence[name]):
         raise ValueError(f'{name}: missing transition-local readings')
@@ -981,6 +992,19 @@ def validate(name, child, weekly):
                 raise ValueError('incomplete monitoring evidence')
         if name == 'asset_recovery':
             exhausted(block['mixed'])
+        if name == 'retained':
+            controls = {f'{kind}{i}' for kind in ('wrong', 'boundary') for i in range(1, 9)}
+            mutants = dict(early='Durable', loss='Durable', pending='Once', replay='Once',
+                           leave='Membership', expire='Retention', resurrect='Retention', pin='Pinned')
+            if (set(block['replays']) != {f'chat{i}' for i in range(1, 9)} or len(witnesses) != 8
+                    or {k: v.get('invariant') for k, v in block['mutants'].items()} != mutants
+                    or {k: v.get('invariant') for k, v in block['hunts'].items()} !=
+                       {'NoPeerFirst': 'NoPeerFirst', 'NoLeaveFirst': 'NoLeaveFirst'}
+                    or any(v.get('witness_steps', 0) < 1 for v in [*block['mutants'].values(), *block['hunts'].values()])
+                    or set(block['negative']) != controls | {'rebroadcast2', 'suffix4'}):
+                raise ValueError('incomplete retained histories or controls')
+            for result in block['negative'].values():
+                exhausted(result)
         if name == 'maintenance':
             if set(block['contracts']) != PAGES.keys() | {'saturation', 'byte_saturation'}:
                 raise ValueError('missing maintenance contract')

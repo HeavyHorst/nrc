@@ -1,0 +1,30 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"testing"
+)
+
+// The outer test holds HTTP delivery, but the proxy itself must publish the
+// CLI's multipart request and grant the workspace access to the resulting blob.
+func TestCLIUpload(t *testing.T) {
+	fileStoragePath = "."
+	workspace := os.Getenv("CLI_WORKSPACE")
+	r := httptest.NewRequest("POST", "/upload", os.Stdin)
+	r.Header.Set("Content-Type", os.Getenv("CLI_CONTENT_TYPE"))
+	w := httptest.NewRecorder()
+	storeUpload(w, r, workspace, "writer")
+	var reply UploadResponse
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.FileID == "" {
+		t.Fatalf("upload failed: %d %s", w.Code, w.Body)
+	}
+	grant, err := os.ReadFile(fileWorkspaceMarker(reply.FileID, workspace))
+	if err != nil || string(grant) != workspace {
+		t.Fatal("missing workspace grant")
+	}
+	if err := os.WriteFile("upload.json", w.Body.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
