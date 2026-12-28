@@ -10,16 +10,25 @@ Both executors wait until the worker has filled the request rings. `fill`
 records their initial write cursors, total credits and charged bytes. Both
 extra submissions must fail with `db_worker_overloaded` on a fresh handle.
 
-`publish` records the first request ID and batch width. The writer publishes
-32 then 16 results. The reader publishes one at a time. Neither initial batch
+`publish` records the first request ID, batch width and the publishing lane's
+depth before and after the pushes (`rows_before`, `rows_after`). The depth
+uses the live head and tail modulo the ring's storage length. The interval ends
+at `wake_signal` return, before sampling the depth and atomic `wake.pending`
+bit. The producer does not poll: another lane may own the eventfd write.
+Only the worker checks descriptor readiness.
+
+The writer publishes 32 then 16 results. The reader publishes one at a time. Neither initial batch
 can overlap a worker receive. Each replacement publishes before its submitting
 callback returns. These gates allow the model to treat each publication and
 the final rearm as atomic. The [rearm suite](../../rearm/modeling-brief.md)
 separately splits the pending exchange and eventfd write.
 
-`take` records callback entry. `release` records the remaining routing entries
-and credits. `wave` records callbacks in `counter`, merge depth in `frames`,
-writer and reader readiness in `write` and `more`, and `POLLIN` in `found`.
+`take` records both ring depths and walks the merge list at callback entry.
+`release` records the remaining routing entries, credits and the one-based
+production loop index in `own_slots`. Immediately after rearm, `wave` records
+the last consumed slot (zero for an empty drain) in `counter`, both ring
+depths, merge depth in `frames`, writer and reader readiness in `write` and
+`more`, the pending bit in `accepted` and `POLLIN` in `found`.
 The worker polls with timeout zero and only runs another wave if readable.
 The test checks the descriptor directly, not the network scheduler's latency.
 

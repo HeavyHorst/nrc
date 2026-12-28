@@ -24,7 +24,7 @@ authorizer returns `SQLITE_DENY` and records `SQLITE_AUTH` (23).
 The runner maps the shared probe's `trial` slot to `fault_code` for replay.
 
 After the executor joins and the observer closes, a new Python process opens
-the file read-only without the wrapper. It checks the exact task keys and an
-empty child table. The restart event records its exit status. This tests the
+the file read-only without the wrapper. It sends the task mask and child
+count through a pipe. The restart event records both and the exit status. This tests the
 database after the retry and clean close, not recovery immediately after an
 interrupted write.

@@ -16,7 +16,10 @@ Mode 8 alternates which lane receives the first submission every two rounds.
 Reader 1 and writer 3 rendezvous before their SQLite calls. Odd rounds run
 a table-free aggregate on the reader first. In the last two rounds of each
 block of 16, the writer then the reader takes a longer aggregate before its
-timed call to collect disjoint windows in both directions.
+timed call to encourage disjoint windows in both directions. Only the final
+two pairs require a particular order: first snapshot before commit, then
+commit before snapshot. The second lane waits outside its measured interval
+for the first call to finish. Both pairs stay in the overlap denominator.
 The reader must still have no snapshot on main. A separate connection verifies
 task 3, clears the table and checks it is empty before the next pair. The lanes
 and database stay warm. Mode 4 of the TLA+ model collects all witnesses in one
@@ -31,8 +34,9 @@ model and stores this replay under `transactions/contended`.
 
 Mode 10 adds two rendezvous per round on another fresh database. Writer 3
 meets reader 1, then writer 2 meets reader 4. Writer 2 depends on reader 1,
-so only writer order 32 can occur here. One round in four runs a table-free
-aggregate on each reader after rendezvous but before timing the first step.
+so only writer order 32 can occur here. Odd rounds sweep a table-free
+aggregate of up to 256 rows on each reader after rendezvous but before
+timing the first step. Even rounds start both calls without that work.
 `transactions/two_waves` has its own search, replay and controls. Mode 7
 remains the only four-job batch without a rendezvous.
 

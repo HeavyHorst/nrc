@@ -72,7 +72,7 @@ def bfs(runner, module, cfg, output, name, violation=None):
                                 cwd=module.parent, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
     evidence = bfs_result(module, cfg, log, name, violation, result.returncode)
     # The next replay can overwrite the same module with another schedule.
-    if module.parent.parent.name in {'cli_recovery', 'maintenance', 'retained'}:
+    if module.parent.parent.name in {'cli_recovery', 'maintenance', 'retained', 'monitoring'}:
         if 'INVARIANT Missing' not in cfg.splitlines():
             (output / f'{name}.checked.tla').write_bytes(module.read_bytes())
         (output / f'{name}.replay.json').write_text(json.dumps(replay_receipt(output, name, module)))

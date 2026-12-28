@@ -52,9 +52,11 @@ Matches(t,e,j) ==
     IF e.op \in {"pre","post","poll","tick"} THEN
        /\ t = 3 /\ e.credits = d'.credits
        /\ CASE e.op = "poll" -> e.found = l.fd /\ e.more = l.pending /\ e.write = (l.received < Receive)
+                                /\ e.db_ready = l'.fd /\ e.pending_ready = l'.pending
             [] e.op = "tick" -> /\ e.counter = l'.sent /\ e.frames = l'.received
+                                /\ e.batch = l'.batch /\ e.tx = Sends-l'.sent /\ e.rx = Receive-l'.received
                                 /\ e.own_slots = Sends+Receive-l'.sent-l'.received
                                 /\ e.found = l'.fd /\ e.more = l'.pending
-            [] OTHER -> e.counter = d.used /\ e.found = l'.fd
+            [] OTHER -> B!Rearmed(e) /\ e.found = l'.fd /\ e.pending_ready = l'.pending
     ELSE B!Matches(t,e,j)
 ====

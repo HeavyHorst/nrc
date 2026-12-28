@@ -60,6 +60,8 @@ EXTRA_INPUTS = {
     'test/run_browser_model.py': {'browser_recovery'},
     'test/run_cli_model.py': {'cli_recovery'},
     'test/storage_evidence.py': {'proxy_gc', 'monitoring'},
+    'test/monitor_evidence.py': {'monitoring'},
+    'test/model_check/sqlite_rollback/harness/fault.c': {'sqlite_crash', 'sqlite_rollback'},
     'test/run_proxy_gc_model.py': {'proxy_gc'},
     'test/executor_probes.py': {'sqlite_executor', 'admission', 'stream_return', 'group_commit', 'concurrent_groups'},
     'test/run_graph_model.py': {'graph', 'cascade'},
@@ -273,6 +275,9 @@ def model_sources(name):
         sources += [f'test/e2e/maintenance_{part}_test.go' for part in ('load', 'blend', 'stream')]
     if name == 'retained':
         sources.append('test/e2e/retained_model_test.go')
+    if name == 'monitoring':
+        sources += [f'test/e2e/monitor_{part}_test.go' for part in ('model', 'commit', 'race')]
+        sources += ['sqlite_monitoring_test.odin', 'sqlite_monitoring_overflow_test.odin']
     if name == 'system':
         sources.append('test/e2e/system_model_test.go')
     if name == 'shared_shard':
@@ -986,10 +991,30 @@ def validate(name, child, weekly):
         else:
             exhausted(block['search'])
         if name == 'monitoring':
-            for stage in ('Commit', 'Lease', 'Overflow', 'Race'):
-                exhausted(block['stages'][stage])
-            if len(witnesses) != 13 or 'receipt' not in block['negative']:
+            stages = {'Commit', 'Lease', 'Overflow', 'Race'}
+            cases = {f'{kind}{i}' for kind, count in dict(monitor=4, commit=2, lease=2, overflow=1, race=4).items()
+                     for i in range(1, count+1)}
+            disk = {case+'_disk' for case in cases} | {f'outbox{i}' for i in range(1, 5)}
+            rejected = {case+'_reject' for case in cases} | {'outbox1_lease', 'outbox2_receipt', 'outbox3_queue', 'outbox4_retired'}
+            controls = set('missing conflict snapshot lease revision human actor value action relabel retire inherited truncated suffix receipt'.split())
+            controls.update(f'{case}_bad' for case in 'lease1 lease2 overflow1 race1 race3 race4 commit1 commit2'.split())
+            hunts = dict.fromkeys(stages, 'Hunt') | {key: key for key in ('NoEarly', 'NoLate', 'RunFirst')}
+            mutants = dict.fromkeys(stages, 'Safety') | dict(premature='Threshold', lost='Accounting',
+                                                             duplicate='Accounting', wrong_end='FIFO', re_retire='Removed')
+            if (block['stages'].keys() != stages or block['replays'].keys() != cases
+                    or block['storage'].keys() != disk | rejected
+                    or any(block['storage'][key].get('invariant') != 'Missing'
+                           or block['storage'][key].get('witness_steps', 0) < 1 for key in disk)
+                    or len(witnesses) != len(cases) or block['negative'].keys() != controls
+                    or any(r.get('invariant') != 'Missing' for r in witnesses)
+                    or {k: v.get('invariant') for k, v in block['hunts'].items()} != hunts
+                    or {k: v.get('invariant') for k, v in block['mutants'].items()} != mutants
+                    or any(r.get('witness_steps', 0) < 1 for r in [*block['hunts'].values(), *block['mutants'].values()])):
                 raise ValueError('incomplete monitoring evidence')
+            for key in rejected:
+                exhausted(block['storage'][key])
+            for result in [*block['stages'].values(), *block['negative'].values()]:
+                exhausted(result)
         if name == 'asset_recovery':
             exhausted(block['mixed'])
         if name == 'retained':

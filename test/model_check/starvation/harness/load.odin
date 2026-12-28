@@ -29,6 +29,7 @@ load_before_tick :: proc() -> i64 {
 	if id <= budget_count || !db.budget_tick_job(id) do return 0
 	db.executor_tx.trial = (id - 65) / 2
 	db.probe_rendezvous()
+	loop_dispatch_job = id
 	return db.probe_now()
 }
 
@@ -42,7 +43,8 @@ load_after_tick :: proc(start: i64) {
 }
 
 load_drive :: proc() {
-	loop_sent, loop_received, loop_previous = 0, 0, 0
+	loop_sent, loop_received = 0, 0
+	db.budget_dispatch = 0
 	load_flags = {}
 	worker_fast_tick_budget = 0
 	assert(linux.socketpair(.UNIX, .STREAM, linux.Protocol(0), &loop_pair) == .NONE)

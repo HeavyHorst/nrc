@@ -38,10 +38,13 @@ Step(op,j) == CASE op \in {"pre","post"} -> Boundary(op,j)
                                  [] op = "fill" -> B!Fill /\ UNCHANGED x
                                  [] op = "check" -> turn = Last+1 /\ B!Check /\ UNCHANGED x
 Matches(t,e,j) == CASE e.op = "tick" -> /\ t = 3 /\ e.credits = d.credits /\ e.counter = sent' /\ e.frames = 1
+                                         /\ e.batch = x'.batch /\ e.tx = x'.carry /\ e.rx = x'.rx
                                          /\ e.own_slots = x'.carry /\ e.own_writes = x'.oldLeft
                                          /\ e.found = (x.ready > 0) /\ ~e.more
-                    [] e.op \in {"pre","post"} -> /\ t = 3 /\ e.credits = d'.credits /\ e.counter = d.used
+                    [] e.op \in {"pre","post"} -> /\ t = 3 /\ B!Rearmed(e)
+                                                   /\ e.writer_depth + e.reader_depth + e.frames = x'.ready
                                                    /\ e.found = (x'.ready > 0)
+                    [] e.op = "publish" -> B!Matches(t,e,j) /\ e.rows_after - e.rows_before = x'.ready - x.ready
                     [] e.op = "check" -> t = 3 /\ e.credits = 0 /\ e.bytes = 0 /\ e.writers = 0
                     [] e.op = "submit" -> t = 3 /\ e.credits = 1 /\ e.write = B!Writer(j)
                     [] OTHER -> B!Matches(t,e,j)

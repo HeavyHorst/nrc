@@ -1,6 +1,7 @@
 package main
 
 import "core:os"
+import "core:sync"
 import "core:sync/chan"
 import "core:sys/linux"
 import "core:testing"
@@ -11,6 +12,33 @@ import db "workspace_db"
 #assert(WORKER_DB_COMPLETION_BUDGET == 64 && SQLITE_QUEUE_CAPACITY == 64)
 budget_clients: [64]^NRC_Connection
 budget_target, budget_count: int
+budget_used: int
+budget_rearmed: db.Probe_Event
+
+budget_queues :: proc(e: ^db.Probe_Event) {
+	p := td.database.port
+	e.writer_depth = db.budget_depth(&p.lanes[0])
+	e.reader_depth = db.budget_depth(&p.lanes[1])
+	e.frames = 0
+	for job := p.head; job != nil; job = job.next do e.frames += 1
+}
+
+budget_rearm :: proc(start: i64) {
+	p := td.database.port
+	e := db.Probe_Event {
+		start   = start,
+		counter = u64(budget_used),
+	}
+	budget_queues(&e)
+	e.accepted = sync.atomic_load(&p.wake.pending)
+	e.write = spsc.can_pop(p.lanes[0].completions)
+	e.more = spsc.can_pop(p.lanes[1].completions)
+	fds := [1]linux.Poll_Fd{{fd = worker_db_wake_fd(), events = {.IN}}}
+	n, err := linux.poll(fds[:], 0)
+	assert(err == .NONE)
+	e.found = n == 1 && .IN in fds[0].revents
+	budget_rearmed = e
+}
 
 budget_wait :: proc(n: int) {
 	left := n
@@ -42,6 +70,7 @@ budget_callback :: proc(c: ^NRC_Connection, correlation: u32, job: ^db.Completio
 	assert(c == budget_clients[(budget_count - 1) % 63] && int(correlation) == budget_count)
 	assert(job.result.status == sql.OK && !job.result.command.more)
 	e.write = job.lane == 0
+	budget_queues(&e)
 	db.probe_end(2, e, td.database.port.in_flight)
 	// Only reuse a client whose previous credit has already been released.
 	id := int(td.database.next_request) + 1
@@ -95,22 +124,10 @@ budget_waves :: proc() {
 	p := td.database.port
 	budget_open()
 	for wave in 1 ..= 3 {
-		before := budget_count
 		worked, ok := worker_finish_callback_wave()
 		assert(ok && worked)
-		e := db.Probe_Event {
-			op      = "wave",
-			job     = u64(wave),
-			start   = db.probe_now(),
-			counter = u64(budget_count - before),
-		}
-		for job := p.head; job != nil; job = job.next do e.frames += 1
-		e.write = spsc.can_pop(p.lanes[0].completions)
-		e.more = spsc.can_pop(p.lanes[1].completions)
-		fds := [1]linux.Poll_Fd{{fd = worker_db_wake_fd(), events = {.IN}}}
-		n, err := linux.poll(fds[:], 0)
-		assert(err == .NONE)
-		e.found = n == 1 && .IN in fds[0].revents
+		e := budget_rearmed
+		e.op, e.job = "wave", u64(wave)
 		db.probe_end(2, e, p.in_flight)
 		if !e.found do break
 	}

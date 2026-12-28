@@ -9,7 +9,7 @@ Overlap depends on scheduling. Zero means that run exercised only a linear order
 | 1 reader | 4 | 5 | Reader returns a nonterminal chunk |
 | 2 writer | 4 | 5 | Writer finishes after the last release of job 1 |
 | 3 read failure | 4 | 5 | Second publication of job 1 reports delivery failure |
-| 4 long reader | 4 | 4 | Four `execute` events, reader runs eight aggregates and writer runs two per job |
+| 4 long reader | 4 | 4 | Four `execute` events, reader runs 32 aggregates and writer runs two per job |
 | 5 long writer | 4 | 4 | Four `execute` events with the opposite cost split |
 | 6 visible first | 4 | 4 | Writer 3 publishes before reader 1 starts its transaction |
 

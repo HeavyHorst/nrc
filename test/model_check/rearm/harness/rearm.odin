@@ -5,6 +5,16 @@ import "core:os"
 import "core:sync"
 import "core:sync/chan"
 import "core:testing"
+import "core:thread"
+
+// At most one outstanding request per lane. IDs 1..12 fit one nibble.
+cycle_pending :: proc(port: ^Worker_Port) -> (ids: int) {
+	for job := port.head; job != nil; job = job.next {
+		assert(ids < 16 && job.request.request_id > 0 && job.request.request_id <= 12)
+		ids = 16 * ids + int(job.request.request_id)
+	}
+	return
+}
 
 cycle_hold: bool
 @(thread_local)
@@ -86,20 +96,29 @@ test_rearm_timeboxes :: proc(t: ^testing.T) {
 			job, ok := receive(p)
 			start := probe_now()
 			if !ok {
-				probe_end(2, {op = "deliver", start = start}, p.in_flight)
+				probe_end(2, {op = "deliver", start = start, own_bytes = cycle_pending(p), writers = p.writer_in_flight}, p.in_flight)
 				continue
 			}
 			lane, id := job.lane, job.request.request_id
 			assert(id == next[lane] && job.result.status == sql.OK && !job.result.command.more)
 			release_completion(p, job)
-			probe_end(2, {op = "deliver", start = start, job = u64(lane + 1), counter = id}, p.in_flight)
+			probe_end(
+				2,
+				{op = "deliver", start = start, job = u64(lane + 1), counter = id, own_bytes = cycle_pending(p), writers = p.writer_in_flight},
+				p.in_flight,
+			)
 			next[lane] += 2
 			if id <= 10 do cycle_submit(p, id + 2)
 		}
 		assert(next == [2]u64{13, 14} && p.charged_bytes == 0)
 		finish_submissions(p)
+		join_at := probe_now()
 		join_executor(e)
-		probe_end(2, {op = "join", start = probe_now()}, p.in_flight)
+		joined := 0
+		for owner in e.threads {
+			if thread.is_done(owner) && .Joined in sync.atomic_load(&owner.flags) do joined += 1
+		}
+		probe_end(2, {op = "join", start = join_at, own_slots = joined, own_bytes = cycle_pending(p), bytes = p.charged_bytes}, p.in_flight)
 		rearm_completions(p)
 		wake_poll(true)
 		probe_end(2, {op = "check", start = probe_now()}, p.in_flight)

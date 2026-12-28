@@ -15,6 +15,10 @@ at finish, publish, receive and release: R6 must return task 2 and R7 task 3.
 The same frame checks apply as in the group probes, with 700 bytes per frame.
 The second W3 chunk uses scope 33 and payload byte 193 instead of 3 and 163.
 Replay checks the actual frame at each publication, receipt and release.
+The worker's selection count includes the nonterminal receipt even though
+`delivered` records only final chunks. At W3's terminal `finish`, `write`
+still reports an open spool: `free_completion` runs after the atomic store.
+After rollback the spool must already be gone at `finish`.
 As in the group probes, compare COMMIT mask and autocommit, ordered batch
 membership at resolve, producer head advance at publication and remaining
 order slots on release. `release.own_slots` also reads the writer's return

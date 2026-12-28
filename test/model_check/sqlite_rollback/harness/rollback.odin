@@ -13,7 +13,8 @@ foreign fault {
 	fault_install :: proc() -> c.int ---
 	fault_arm :: proc(db: ^sql.Database, code: c.int) -> c.int ---
 	fault_take :: proc() -> c.int ---
-	fault_restart :: proc(path: cstring) -> c.int ---
+	fault_restart :: proc(path: cstring, sample: ^byte) -> c.int ---
+	sqlite3_txn_state :: proc(db: ^sql.Database, schema: cstring) -> c.int ---
 	sqlite3_db_cacheflush :: proc(db: ^sql.Database) -> c.int ---
 }
 
@@ -36,6 +37,14 @@ failure_rows :: proc(store: ^Store) -> u64 {
 	rows, rc := scalar(store, FAILURE_ROWS)
 	assert(rc == sql.OK)
 	return u64(rows)
+}
+
+failure_output :: proc(e: ^Probe_Event, output: ^Command_Output) {
+	e.frames = output.count
+	if e.frames != 1 do return
+	frame := output.frames[0]
+	e.scope, e.audience, e.size = frame.scope, int(frame.audience), len(frame.payload)
+	if e.size == 2 do e.payload = 256 * int(frame.payload[0]) + int(frame.payload[1])
 }
 
 failure_record :: proc(lane: int, event: Probe_Event) {
@@ -98,8 +107,6 @@ failure_command :: proc(store: ^Store, r: ^Request, output: ^Command_Output) -> 
 		return sql.OK
 	}
 	start := probe_now()
-	marker, status := scalar(store, "SELECT count(*) FROM sqlite_temp_schema WHERE name='writer_marker'")
-	assert(status == sql.OK)
 	if rc := put_task(store, r.workspace, &pr.Task{id = id, status = .Todo}); rc != sql.OK do return rc
 	data, rc := command_frame(output, 2, .Requester, id)
 	assert(rc == sql.OK)
@@ -107,18 +114,18 @@ failure_command :: proc(store: ^Store, r: ^Request, output: ^Command_Output) -> 
 	if id == 1 && failure_mode != 1 && failure_mode != 2 && failure_mode != 8 && failure_mode != 9 {
 		if status := execute(store, "INSERT INTO fault_child VALUES(1)"); status != sql.OK do return status
 	}
-	failure_record(
-		0,
-		{
-			op = "stage",
-			job = id,
-			start = start,
-			frames = output.count,
-			counter = failure_rows(store),
-			found = marker == 1,
-			autocommit = sql.get_autocommit(store.db) != 0,
-		},
-	)
+	marker, status := scalar(store, "SELECT count(*) FROM sqlite_temp_schema WHERE name='writer_marker'")
+	assert(status == sql.OK)
+	stage := Probe_Event {
+		op         = "stage",
+		job        = id,
+		start      = start,
+		counter    = failure_rows(store),
+		found      = marker == 1,
+		autocommit = sql.get_autocommit(store.db) != 0,
+	}
+	failure_output(&stage, output)
+	failure_record(0, stage)
 	if id == 1 && failure_mode == 8 {
 		failure_gate()
 		assert(fault_arm(store.db, 778) == sql.OK)
@@ -132,6 +139,8 @@ failure_command :: proc(store: ^Store, r: ^Request, output: ^Command_Output) -> 
 		e.trial = int(fault_take())
 		e.autocommit = sql.get_autocommit(store.db) != 0
 		// A failed spill can leave the pager unreadable until rollback.
+		e.txn_state = sqlite3_txn_state(store.db, "main")
+		failure_output(&e, output)
 		failure_record(0, e)
 		return e.status
 	}
@@ -165,8 +174,8 @@ failure_observe :: proc(store: ^Store, id: u64) {
 	start := probe_now()
 	rows := failure_rows(store)
 	children, rc := scalar(store, "SELECT count(*) FROM fault_child")
-	assert(rc == sql.OK && children == 0)
-	failure_record(2, {op = "observe", job = id, start = start, counter = rows})
+	assert(rc == sql.OK)
+	failure_record(2, {op = "observe", job = id, start = start, counter = rows, children = int(children), autocommit = sql.get_autocommit(store.db) != 0})
 }
 
 @(test)
@@ -246,8 +255,9 @@ CREATE TRIGGER auto_fail BEFORE INSERT ON fault_auto BEGIN SELECT RAISE(ROLLBACK
 		if mode >= 8 {
 			assert(close(&observer) == sql.OK)
 			start := probe_now()
-			status := fault_restart(path)
-			failure_record(2, {op = "restart", job = 2, start = start, status = status})
+			sample: [2]byte
+			status := fault_restart(path, &sample[0])
+			failure_record(2, {op = "restart", job = 2, start = start, status = status, counter = u64(sample[0]), children = int(sample[1])})
 		}
 		failure_record(
 			2,

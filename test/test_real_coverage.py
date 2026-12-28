@@ -75,18 +75,19 @@ class EvidenceTests(unittest.TestCase):
         (self.dest/'traces').mkdir()
         # The complete close_during_drain order. Retain the cursor and Done
         # marker from each search state; this is a receipt test, not TLC.
-        order = [(2, 'publish', 1), (2, 'claim', 1), (2, 'write', 1), (0, 'drain', 0),
+        order = [(2, 'publish', 1), (2, 'claim', 1), (2, 'write', 1), (2, 'sample', 1), (0, 'drain', 0),
                  (2, 'publish', 2), (2, 'claim', 2), (1, 'exit', 2), (0, 'clear', 0),
                  (0, 'closed', 0), (0, 'decision', 0), (0, 'take', 1), (0, 'exit', 1), (2, 'check', 0)]
-        stats = '15 states generated, 14 distinct states found, 0 states left on queue.'
+        stats = '16 states generated, 15 distinct states found, 0 states left on queue.'
         case = dict(actions=Counter(op for _, op, _ in order), replay=stats)
         self.child = dict(status='passed', cases={'close_during_drain': case})
         self.events = [[], [], []]
         pc = [1, 1, 1]
         self.states = [dict(pc=pc.copy(), s=dict(checked=False))]
         for i, (lane, op, job) in enumerate(order):
-            self.events[lane].append(dict(op=op, job=job, found=i in (5, 7, 8, 9), start=2*i, stop=2*i+1,
-                                          counter=int(op in ('drain', 'check')), credits=0))
+            self.events[lane].append(dict(op=op, job=job, found=i in (0, 2, 3, 5, 6, 8, 9, 10, 11), start=2*i, stop=2*i+1,
+                                          counter=int(i in (0, 2, 3, 4, 11, 13)), credits=0,
+                                          own_slots=int(i in (0, 11)), own_bytes=0))
             pc[lane] += 1
             self.states.append(dict(pc=pc.copy(), s=dict(checked=op == 'check')))
         self.search = 'Search_close_during_drain'
@@ -96,7 +97,7 @@ class EvidenceTests(unittest.TestCase):
             cfg = (common/f'{prefix}.cfg').read_text().replace('Mode = 0', 'Mode = 5')
             self.receipt(prefix+'_close_during_drain', module, code, cfg)
         (self.dest/f'{self.replay}.log').write_text('Finished checking temporal properties\n'
-            'Model checking completed. No error has been found.\n'+stats+'\nThe depth of the complete state graph search is 14.')
+            'Model checking completed. No error has been found.\n'+stats+'\nThe depth of the complete state graph search is 15.')
         printed = ''.join('/\\ pc = <<'+', '.join(map(str, s['pc']))+'>>\n' for s in self.states)
         (self.dest/f'{self.search}.log').write_text('Invariant NoMatch is violated\n'+printed)
         self.witness = self.dest/f'{self.search}.witness.ndjson'
@@ -171,12 +172,24 @@ class EvidenceTests(unittest.TestCase):
 
     def test_event_only_is_not_every_fieldless_event(self):
         result = real.audit('wakeup', self.child, self.dest)
-        self.assertEqual((result['reached'], result['sampled'], result['event_only']), (6, 5, 1))
+        self.assertEqual((result['reached'], result['sampled'], result['event_only']), (9, 8, 1))
         self.assertIn('without event-only', result['headline'])
         self.assertEqual(result['actions']['claim']['fields'], ['found'])
-        self.assertIn('write', result['missing'])
+        self.assertEqual(result['actions']['write']['fields'], ['counter', 'found'])
         self.assertEqual(result['actions']['exit']['status'], 'event only')
         self.assertEqual(result['actions']['sample']['status'], 'excluded')
+
+    def test_write_requires_its_own_kernel_read(self):
+        sample = self.events[2][3]
+        for actor in (0, 2):
+            sample['job'] = actor
+            self.save()
+            with self.assertRaisesRegex(RuntimeError, 'post-write eventfd sample'):
+                real.merge(self.dest/'traces', 5, 'wakeup')
+        self.events[2].remove(sample)
+        self.save()
+        with self.assertRaisesRegex(RuntimeError, 'post-write eventfd sample'):
+            real.merge(self.dest/'traces', 5, 'rearm')
 
     def test_retained_fault_not_silent_wal_steps(self):
         from run_browser_recovery import vector

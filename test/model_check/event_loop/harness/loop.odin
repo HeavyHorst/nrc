@@ -1,7 +1,9 @@
 package main
 
 import "clock"
+import "core:container/queue"
 import "core:net"
+import "core:sync"
 import "core:sys/linux"
 import "core:testing"
 import "core:time"
@@ -11,8 +13,9 @@ import db "workspace_db"
 #assert(WORKER_CALLBACK_BUDGET == 1024)
 loop_pair: [2]linux.Fd
 loop_seen: [WORKER_CALLBACK_BUDGET]bool
-loop_sent, loop_received, loop_previous, loop_round: int
+loop_sent, loop_received, loop_round: int
 loop_poll_start: i64
+loop_dispatch_job: int
 
 loop_readable :: proc(fd: linux.Fd, timeout: i32 = 0) -> bool {
 	fds := [1]linux.Poll_Fd{{fd = fd, events = {.IN}}}
@@ -22,16 +25,10 @@ loop_readable :: proc(fd: linux.Fd, timeout: i32 = 0) -> bool {
 }
 
 loop_boundary :: proc(op: string) {
-	p := td.database.port
-	e := db.Probe_Event {
-		op      = op,
-		start   = db.probe_now(),
-		job     = u64(loop_round),
-		counter = u64(budget_count - loop_previous),
-	}
-	e.found = loop_readable(worker_db_wake_fd())
-	loop_previous = budget_count
-	db.probe_end(2, e, p.in_flight)
+	e := budget_rearmed
+	e.op, e.job = op, u64(loop_round)
+	e.pending_ready = loop_readable(td.my_pending_queue.wake_fd)
+	db.probe_end(2, e, td.database.port.in_flight)
 }
 
 loop_byte :: proc() {
@@ -59,6 +56,10 @@ loop_backlog :: proc(flags: []bool) {
 			assert(!flag^ && err == nil && sent == 1)
 			flag^ = true
 			loop_sent += 1
+			if loop_dispatch_job != 0 {
+				sync.atomic_store(&db.budget_dispatch, loop_dispatch_job)
+				loop_dispatch_job = 0
+			}
 		})
 		if i % 16 == 15 {
 			loop_retire()
@@ -87,6 +88,7 @@ loop_receive :: proc(ready: bool) {
 }
 
 loop_after_pre :: proc() {
+	if budget_mode == 1 do pending_queue_signal(td.my_pending_queue)
 	loop_boundary("pre")
 	if loop_round > 1 do return
 	if budget_mode == 0 || budget_mode == 1 || budget_mode == 4 do budget_open()
@@ -109,6 +111,9 @@ loop_tick_event :: proc(old: []bool = nil, start: i64 = 0, stop: i64 = 0) {
 	e.found = loop_readable(worker_db_wake_fd())
 	e.more = loop_readable(td.my_pending_queue.wake_fd)
 	e.own_slots = nbio.num_waiting(&td.io)
+	e.batch = nbio.loop_batch
+	e.tx = queue.len(td.io.completed)
+	e.rx = queue.len(td.io.buffered_recvs)
 	for seen in old do if !seen do e.own_writes += 1
 	db.probe_end(2, e, td.database.port.in_flight)
 }
@@ -119,7 +124,7 @@ loop_after_tick :: proc() {
 }
 
 loop_drive :: proc() {
-	loop_sent, loop_received, loop_previous = 0, 0, 0
+	loop_sent, loop_received = 0, 0
 	loop_seen = {}
 	worker_fast_tick_budget = 0
 	assert(linux.socketpair(.UNIX, .STREAM, linux.Protocol(0), &loop_pair) == .NONE)
@@ -127,7 +132,6 @@ loop_drive :: proc() {
 	assert(nbio.pbuf_ring_init(&td.io, 2, allocator = worker_backing_allocator()) == .NONE)
 	nbio.loop_before_poll = proc() {
 		if loop_poll_start == 0 {
-			if budget_mode == 1 do pending_queue_signal(td.my_pending_queue)
 			if budget_mode == 1 || budget_mode == 2 do loop_byte()
 		}
 		loop_poll_start = db.probe_now()
@@ -143,6 +147,8 @@ loop_drive :: proc() {
 				write = .IN in fds[0].revents,
 				more = .IN in fds[1].revents,
 				found = .IN in fds[2].revents,
+				pending_ready = loop_readable(fds[1].fd),
+				db_ready = loop_readable(fds[2].fd),
 			},
 			td.database.port.in_flight,
 		)

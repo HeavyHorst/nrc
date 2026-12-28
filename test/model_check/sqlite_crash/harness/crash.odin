@@ -12,6 +12,8 @@ foreign import crash "crash.o"
 foreign crash {
 	crash_init :: proc() -> c.int ---
 	crash_event :: proc(point: c.int, value: i64) ---
+	crash_commit :: proc(status: c.int, id: i64, autocommit: c.int) ---
+	crash_reopen :: proc(rows, history, receipts: i64, retry: c.int) ---
 	crash_receive :: proc(id: i64, empty: c.int) ---
 }
 
@@ -29,7 +31,10 @@ test_crash_recovery :: proc(t: ^testing.T) {
 	if recovering {
 		rows, status := scalar(&store, "SELECT count(*) FROM tasks")
 		assert(status == sql.OK)
-		crash_event(6, rows)
+		history, hr := scalar(&store, "SELECT count(*) FROM history")
+		receipts, rr := scalar(&store, "SELECT count(*) FROM operation_receipts")
+		assert(hr == sql.OK && rr == sql.OK)
+		crash_reopen(rows, history, receipts, c.int(cut != "-2"))
 	}
 	assert(close(&store) == sql.OK)
 	if cut == "-2" do return

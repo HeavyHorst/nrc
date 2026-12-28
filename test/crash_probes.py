@@ -1,4 +1,6 @@
 """Run the filtered Odin binary directly: the parent must distinguish SIGKILL from test failure."""
+import fcntl
+import hashlib
 import json
 import shutil
 import signal
@@ -21,7 +23,7 @@ def instrument_crash(db, model):
          '''assert(count == 1 && rc == sql.OK && first.result.status == sql.OK)
          assert(sql.get_autocommit(store.db) == 0)
          crash_event(first.result.replayed ? 7 : 0, i64(first.request.task.id))''',
-         'crash_event(3, i64(rc))'),
+         'crash_commit(rc, i64(first.request.task.id), sql.get_autocommit(store.db))'),
         ('pushed := spsc.try_push(port.completions, completed); assert(pushed)', '',
          '''crash_event(4, i64(completed.result.task.id))
          sync.atomic_store(&crash_published, true)'''),
@@ -71,54 +73,148 @@ def capture(work, env, folder, modes):
             capture_one(binary, env, folder, mode, Path(tmp))
 
 
-def capture_one(binary, env, folder, mode, cwd):
-    events = []
+def child_samples(text, generation):
+    body, separator, exit_line = text.rpartition('\nreturncode=')
+    expected = -signal.SIGKILL if generation == 1 else 0
+    if not separator or 'returncode=' in body or exit_line != f'{expected}\n':
+        raise ValueError(f'Unexpected child exit in generation {generation}')
+    ops = ('stage', 'header', 'sync', 'commit', 'publish', 'receive', 'reopen', 'replay')
+    samples = []
+    for line in body.splitlines():
+        if not line.startswith('NRC_CRASH'):
+            continue
+        prefix, point, value, *sample = line.split()
+        if prefix != 'NRC_CRASH' or len(point) != 1 or point not in '01234567':
+            raise ValueError(f'Invalid crash point: {line}')
+        op = ops[int(point)]
+        width = {'commit': 2, 'receive': 1, 'reopen': 3}.get(op, 0)
+        if len(sample) != width or (width and sample[-1] not in ('0', '1')):
+            raise ValueError(f'Invalid crash sample: {line}')
+        samples.append((op, int(value), *map(int, sample)))
+    if not samples or samples[0][0] != ('stage' if generation == 1 else 'reopen'):
+        raise ValueError(f'Missing initial crash sample in generation {generation}')
+    return samples, int(exit_line)
 
-    def record(owner, op, job, value, history=0, floor=0, history_floor=0, receipts=0, queue_empty=False):
+
+def wal_class(wal):
+    size = wal['bytes']
+    if type(size) is not int:
+        raise ValueError('Invalid WAL size')
+    if size in (0, 56):
+        return int(size == 56)
+    page = wal['page']
+    if (size < 56 or type(page) is not int or page <= 0 or (size-32) % (24+page)
+            or type(wal['commit']) is not int or wal['commit'] <= 0):
+        raise ValueError('Unexpected WAL frame length or missing commit marker')
+    return 2
+
+
+def reconstruct(folder, mode):
+    """Read only original observations, never a lane or a TLC projection."""
+    events = []
+    digests = {}
+
+    def read(suffix):
+        path = folder/f'{mode}-{suffix}'
+        data = path.read_bytes()
+        digests[path.name] = hashlib.sha256(data).hexdigest()
+        return data.decode()
+
+    def record(owner, op, job, value, history=0, floor=0, history_floor=0, receipts=0, queue_empty=False,
+               returned=0, autocommit=False, retry=False, marker=0, unlocked=False):
         events.append((owner, dict(op=op, job=job, value=value, receipts=receipts, history=history, floor=floor,
+                                   returned=returned, autocommit=autocommit, retry=retry, marker=marker, unlocked=unlocked,
                                    history_floor=history_floor, queue_empty=queue_empty, start=len(events), stop=len(events))))
 
-    def run(cut, generation):
-        proc = subprocess.run([binary], cwd=cwd, env=dict(env, NRC_CRASH_CUT=str(cut), NRC_CRASH_LEGACY=str(int(mode == 6))),
-                              capture_output=True, text=True, timeout=60)
-        raw = folder/f'{mode}-{generation}.log'
-        raw.write_text(proc.stdout+proc.stderr+f'\nreturncode={proc.returncode}\n')
-        if proc.returncode != (-signal.SIGKILL if generation == 1 else 0):
-            raise RuntimeError(f'Unexpected child exit: {raw}')
-        for line in proc.stderr.splitlines():
-            if line.startswith('NRC_CRASH '):
-                _, point, value, *sample = line.split()
-                op = ['stage', 'header', 'sync', 'commit', 'publish', 'receive', 'reopen', 'replay'][int(point)]
-                if sample not in ([['0'], ['1']] if op == 'receive' else [[]]):
-                    raise ValueError(f'Invalid crash queue sample: {line}')
-                record(2 if op in ('receive', 'reopen') else 0, op, generation, int(value), queue_empty=sample == ['1'])
-        return proc.returncode
+    def snapshot(data):
+        if (not isinstance(data, dict) or set(data) != {'value', 'floor', 'history', 'history_floor', 'receipts'}
+                or any(type(n) is not int or n < 0 for n in data.values())):
+            raise ValueError(f'{mode}: invalid SQLite snapshot')
+        return data
 
-    code = run({6: 3, 7: 5}.get(mode, mode), 1)
-    record(1, 'kill', 1, -code)
+    parent = json.loads(read('parent.json'))
+    if type(parent['unlocked']) is not bool:
+        raise ValueError(f'{mode}: invalid lock observation')
+    for generation in (1, 2):
+        samples, code = child_samples(read(f'{generation}.log'), generation)
+        for op, value, *sample in samples:
+            if op == 'sync':
+                record(0, op, generation, marker=value, **snapshot(json.loads(read(f'{generation}-sync.json'))))
+            elif op == 'commit':
+                returned, auto = sample
+                record(0, op, generation, value, returned=returned, autocommit=bool(auto))
+            elif op == 'reopen':
+                history, receipts, retry = sample
+                record(2, op, generation, value, history=history, receipts=receipts, retry=bool(retry))
+            elif op == 'receive':
+                record(2, op, generation, value, queue_empty=bool(sample[0]))
+            else:
+                record(0, op, generation, value)
+        if generation == 1:
+            record(1, 'kill', 1, -code, unlocked=parent['unlocked'])
+            record(1, 'wal', 1, wal_class(json.loads(read('wal.json'))))
+            record(1, 'recover', 1, **snapshot(parent['recover']))
+    record(1, 'check', 2, **snapshot(parent['check']))
+    lanes = [''.join(json.dumps(e)+'\n' for t, e in events if t == lane) for lane in range(3)]
+    return lanes, digests
+
+
+def audit(folder, mode):
+    try:
+        lanes, digests = reconstruct(folder, mode)
+        if json.loads((folder/f'{mode}-originals.json').read_text()) != digests:
+            raise ValueError(f'{mode}: changed crash observations')
+        for lane, expected in enumerate(lanes):
+            if (folder/f'{mode}-{lane}.ndjson').read_bytes() != expected.encode():
+                raise ValueError(f'{mode}: crash lane {lane} differs from original observations')
+    except (OSError, KeyError, TypeError) as exc:
+        raise ValueError(f'{mode}: missing or invalid crash evidence: {exc}') from exc
+
+
+def capture_one(binary, env, folder, mode, cwd):
+    def run(cut, generation):
+        child_env = dict(env, NRC_CRASH_CUT=str(cut), NRC_CRASH_LEGACY=str(int(mode == 6)))
+        proc = subprocess.run([binary], cwd=cwd, env=child_env, capture_output=True, text=True, timeout=60)
+        text = proc.stdout+proc.stderr+f'\nreturncode={proc.returncode}\n'
+        (folder/f'{mode}-{generation}.log').write_text(text)
+        samples, _ = child_samples(text, generation)
+        if any(s[0] == 'sync' for s in samples):
+            (folder/f'{mode}-{generation}-sync.json').write_text(json.dumps(inspect_db(cwd/'sync.db')))
+        return samples
+
+    first = run({6: 3, 7: 5}.get(mode, mode), 1)
     db = cwd/'workspace.db'
+    # Test all SQLite POSIX lock ranges before opening the original database.
+    with db.open('r+b') as main, (cwd/'workspace.db-shm').open('r+b') as shm:
+        try:
+            for stream in (main, shm):
+                fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unlocked = True
+        except BlockingIOError:
+            unlocked = False
     wal = cwd/'workspace.db-wal'
     size = wal.stat().st_size if wal.exists() else 0
-    (folder/f'{mode}-wal.json').write_text(json.dumps(dict(bytes=size)))
+    sample = dict(bytes=size)
     if size > 56:
         with wal.open('rb') as stream:
             header = stream.read(32)
             page = int.from_bytes(header[8:12], 'big')
-            if not page or (size-32) % (24+page):
-                raise RuntimeError('Unexpected WAL frame length')
+            if page > size-56:
+                raise ValueError('Unexpected WAL page size')
             stream.seek(size-page-20)
-            if not int.from_bytes(stream.read(4), 'big'):
-                raise RuntimeError('No commit marker on final WAL frame')
-    elif size not in (0, 56):
-        raise RuntimeError('Unexpected partial WAL')
-    record(1, 'wal', 1, 2 if size > 56 else int(size == 56))
+            sample.update(page=page, commit=int.from_bytes(stream.read(4), 'big'))
+    wal_class(sample)
+    (folder/f'{mode}-wal.json').write_text(json.dumps(sample))
     copy = cwd/'copy.db'
     shutil.copyfile(db, copy)
     if size:
         shutil.copyfile(wal, cwd/'copy.db-wal')
-    record(1, 'recover', 1, **inspect_db(copy))
-    received = any(e['op'] == 'receive' for _, e in events)
+    recovered = inspect_db(copy)
+    received = any(s[0] == 'receive' for s in first)
     run(-2 if received and mode != 7 else -1, 2)
-    record(1, 'check', 2, **inspect_db(db))
-    for lane in range(3):
-        (folder/f'{mode}-{lane}.ndjson').write_text(''.join(json.dumps(e)+'\n' for t, e in events if t == lane))
+    parent = dict(unlocked=unlocked, recover=recovered, check=inspect_db(db))
+    (folder/f'{mode}-parent.json').write_text(json.dumps(parent))
+    lanes, digests = reconstruct(folder, mode)
+    (folder/f'{mode}-originals.json').write_text(json.dumps(digests))
+    for lane, text in enumerate(lanes):
+        (folder/f'{mode}-{lane}.ndjson').write_text(text)

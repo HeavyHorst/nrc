@@ -2,7 +2,11 @@
 EXTENDS base
 Matches(t,e,j) ==
     /\ t = (IF e.op \in {"receive","retry","release","observe","check","restart"} THEN 3 ELSE IF j = 3 THEN 2 ELSE 1)
-    /\ e.op = "stage" => e.found = ~s.discarded /\ e.frames = 1 /\ ~e.autocommit
+    /\ e.op = "stage" => e.found = ~s.discarded /\ ~e.autocommit
+    /\ e.op \in {"stage","flush"} => e.frames = Cardinality(s'.frames)
+    /\ e.op = "flush" => e.txn_state = (IF s'.staged = 0 THEN 0 ELSE 2)
+    /\ e.op \in {"stage","flush","result"} /\ e.frames = 1 =>
+        /\ e.scope = j /\ e.audience = 0 /\ e.size = 2 /\ e.payload = 257 * j
     /\ e.op \in {"stage","reject","commit","rollback"} => e.counter = s'.rows + s'.staged
     /\ e.op \in {"reject","commit","rollback","flush"} =>
         /\ e.autocommit = (s'.staged = 0)
@@ -13,9 +17,10 @@ Matches(t,e,j) ==
                             [] Mode = 10 /\ e.op = "rollback" -> 23
                             [] OTHER -> 0)
     /\ e.op = "discard" => ~e.found /\ e.status = 0
-    /\ e.op = "restart" => e.status = 0 /\ s.rows = 2
+    /\ e.op = "restart" => e.status = 0 /\ s'.restarted
     /\ e.op \in {"snapshot","reread"} => e.counter = s'.snapshot
-    /\ e.op = "observe" => e.counter = s'.rows
+    /\ e.op \in {"observe","restart"} => e.counter = s'.rows /\ e.children = 0
+    /\ e.op = "observe" => e.autocommit
     /\ e.op = "result" => e.found = ~(j = 1 /\ s.discarded) /\ e.autocommit = e.found
     /\ e.op \in {"result","receive"} =>
         /\ e.key = (IF j = 3 THEN "22" ELSE "11")

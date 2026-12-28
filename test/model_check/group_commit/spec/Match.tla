@@ -7,9 +7,16 @@ Matches(t,e,j) ==
     /\ t = (IF e.op \in {"submit","receive","release","observe","snapshot","check"} THEN 3 ELSE IF j = 4 THEN 2 ELSE 1)
     /\ t = 3 => e.credits = s'.submitted - s'.released
     /\ e.op \in {"submit","take","finish","publish","receive","release"} => e.sequence = j
-    /\ e.op = "receive" => e.counter = s'.received
+    /\ e.op = "take" =>
+        /\ e.counter = s'.finished
+        /\ e.own_slots = (IF j = 4 THEN 1 ELSE MembersInOrder(s'.batch))
+    /\ e.op = "finish" => (e.own_writes = s.finished /\ e.counter = s'.finished /\ e.accepted)
+    /\ e.op = "receive" => (e.counter = s'.received /\ e.own_slots = s'.received /\ ~e.accepted)
+    /\ e.op = "execute" => e.own_slots = MembersInOrder(s'.batch)
+    /\ e.op \in {"stage","execute"} => e.writers = (IF s'.writer = "resolve" THEN 0 ELSE 2)
     /\ e.op \in {"stage","execute"} => e.counter = Mask(s'.rows \cup s'.staged)
     /\ e.op \in {"stage","execute","finish","publish","receive","release"} =>
+        /\ ~e.write
         /\ e.status = s'.status[j]
         /\ ~e.failed /\ ~e.more
         /\ e.frames = (IF j \in s'.frames THEN 1 ELSE 0)
@@ -27,4 +34,5 @@ Matches(t,e,j) ==
     /\ e.op = "rollback" => (e.counter = Mask(s'.rows) /\ e.autocommit)
     /\ e.op = "resolve" => (e.counter = Len(s'.batch) /\ e.autocommit)
     /\ e.op \in {"observe","snapshot","check"} => e.counter = Mask(s'.rows)
+    /\ e.op \in {"observe","snapshot"} => (e.rows_after = Cardinality(s'.rows) /\ e.writers = 1)
 ====

@@ -14,6 +14,15 @@ def instrument_handoffs(work, model):
             raise RuntimeError(f'{model.name} handoff probe needs review: {anchor}')
         source = source.replace(anchor, replacement)
 
+    if model.name in ('sqlite_executor', 'group_commit', 'concurrent_groups'):
+        # A successor can finish on the other lane before even the first
+        # readback. Capture the value fed to the store, its predecessor and
+        # whether readback has reached it, not a guessed exact post-load.
+        replace('sync.atomic_store(&job.order.finished, job.sequence)', '''store_event.own_writes = int(sync.atomic_load(&job.order.finished))
+        store_event.counter = job.sequence
+        sync.atomic_store(&job.order.finished, store_event.counter)
+        store_event.accepted = sync.atomic_load(&job.order.finished) >= store_event.counter''')
+
     # Only the producer advances head. Do not inspect a transferred job, or
     # assume the consumer hasn't already released the slot when we sample it.
     for job, event, count in [('job', 'send_event', 2), ('completed', 'event', 1)]:
@@ -139,10 +148,12 @@ def instrument_executor(work, model):
             probe_rendezvous()
             if !probe_two_waves && executor_tx.trial % 16 == 14 do probe_sql_work(store, 1500)
         }
+        probe_pair_control(false, true)
         assert(sql.txn_state(store.db, "main") == 2)
         executor_tx.point_start = probe_now()
         rc := sql.exec(store.db, c_query, nil, nil, nil)
         executor_tx.point_stop = probe_now()
+        probe_pair_control(false, false)
         assert(sql.txn_state(store.db, "main") == 0)
         return rc
     }

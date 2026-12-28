@@ -169,6 +169,7 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
              assert(sync.atomic_load(&job.order.finished) + 1 == job.sequence)
              resolved.found = store.db != nil
              resolved.autocommit = store.db != nil && sql.get_autocommit(store.db) != 0
+             failure_output(&resolved, &job.result.command)
              failure_record(lane, resolved)
              executor_tx = {}''')
         replace('if rollback_rc != sql.OK {close_rc := close(store); assert(close_rc == sql.OK)}',
@@ -188,6 +189,12 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         }
         return sql.exec(store.db, c_query, nil, nil, nil)''')
         path.write_text(source)
+        path = db/'probe_test.odin'
+        source = path.read_text()
+        wrap('Probe_Event :: struct {', '', '''scope: u64,
+            audience, size, payload, children: int,
+            txn_state: c.int,''')
+        path.write_text(source)
         return
     if model.name in ('budget', 'event_loop', 'starvation'):
         budget = model.parent / 'budget'
@@ -195,15 +202,26 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         shutil.copyfile(budget / 'harness/lane.odin', db / 'budget_lane_test.odin')
         wrap('cleanup_shard := 0', '_, _ = chan.recv(budget_gate)', '')
         wrap('pushed := spsc.try_push(port.completions, job)',
-             'publication := budget_publish(job)', '', 2)
-        wrap('wake_signal(&owner.wake)', '', 'budget_signal(lane, publication, 1)', 2)
-        wrap('for completed in jobs[:count] {', 'publication := budget_publish(first)', '')
-        wrap('wake_signal(&port.owner.wake)', '', 'budget_signal(0, publication, count)')
+             'publication := budget_publish(port, job)', '', 2)
+        wrap('wake_signal(&owner.wake)', '', 'publication.stop = probe_now(); budget_signal(port, lane, publication, 1)', 2)
+        wrap('for completed in jobs[:count] {', 'publication := budget_publish(port, first)', '')
+        wrap('wake_signal(&port.owner.wake)', '', 'publication.stop = probe_now(); budget_signal(port, 0, publication, count)')
+        path.write_text(source)
+        path = db / 'probe_test.odin'
+        source = path.read_text()
+        wrap('Probe_Event :: struct {', '', '''writer_depth, reader_depth, batch, rx, tx: int,
+             db_ready, pending_ready: bool,''')
         path.write_text(source)
         path = work / 'worker_db.odin'
         source = path.read_text()
+        replace('for _ in 0 ..< WORKER_DB_COMPLETION_BUDGET {',
+                'budget_used = 0\n\tfor slot in 0 ..< WORKER_DB_COMPLETION_BUDGET {')
         wrap('worker_db_release(job, pending)', 'released := db.probe_begin("release", job)',
-             'released.counter = u64(len(state.pending)); db.probe_end(2, released, port.in_flight)')
+             '''budget_used = slot + 1
+             released.own_slots = budget_used
+             released.counter = u64(len(state.pending))
+             db.probe_end(2, released, port.in_flight)''')
+        wrap('db.rearm_completions(port)', 'rearm_start := db.probe_now()', 'budget_rearm(rearm_start)')
         path.write_text(source)
         path = work / 'worker_db_test.odin'
         source = path.read_text()
@@ -242,12 +260,19 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
                 wrap(tick, '', 'assert(errno2 == .NONE); loop_after_tick()')
             wrap('callback_work, _ := worker_finish_callback_wave()', '', 'loop_boundary("post")')
             path.write_text(path.read_text() + '\n' + source)
+            path = work / 'nbio/nbio_internal_linux.odin'
+            source = path.read_text()
+            wrap('n := min(queue.len(io.completed) + queue.len(io.buffered_recvs), callback_limit)', '',
+                 'loop_batch += n')
+            path.write_text(source)
             path = work / 'nbio/nbio_linux.odin'
             source = path.read_text()
+            wrap('assert(callback_limit > 0)', '', 'loop_batch = 0')
             wrap('n, err := linux.ppoll(poll_fds[:poll_count], &timeout_spec, nil)',
-                 'if loop_before_poll != nil do loop_before_poll()',
-                 'if loop_polled != nil && err == .NONE do loop_polled(poll_fds[:poll_count])')
-            path.write_text(source + '\nloop_before_poll: proc()\nloop_polled: proc([]linux.Poll_Fd)\n'
+                 'if loop_before_poll != nil do loop_before_poll()', '')
+            wrap('externally_woken^ = true\n\t\t\t}', '',
+                 'if loop_polled != nil do loop_polled(poll_fds[:poll_count])')
+            path.write_text(source + '\nloop_batch: int\nloop_before_poll: proc()\nloop_polled: proc([]linux.Poll_Fd)\n'
                             'loop_retire_cqes :: proc(io: ^IO) -> linux.Errno {return flush_completions(io, 0)}\n')
         return
     if model.name in ('wakeup', 'rearm'):
@@ -255,28 +280,38 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         shutil.copyfile(wake / 'harness/wakeup.odin', db / 'probe_wakeup_test.odin')
         if model.name == 'rearm':
             shutil.copyfile(model / 'harness/rearm.odin', db / 'probe_rearm_test.odin')
-            replace('job, ok := spsc.try_pop(lane.completions); if !ok do break', '''pop_at := probe_now()
+            replace('job, ok := spsc.try_pop(lane.completions); if !ok do break\n\t\t\tappend_job(&port.head, &port.tail, job)', '''ring := lane.completions
+                tail := sync.atomic_load(&ring.tail.value)
+                pop_at := probe_now()
                 job, ok := spsc.try_pop(lane.completions)
-                wake_event("pop", pop_at, lane.completions == port.lanes[0].completions ? 1 : 2,
-                           ok, ok ? job.request.request_id : 0)
+                if ok do append_job(&port.head, &port.tail, job)
+                advance := (sync.atomic_load(&ring.tail.value) - tail + len(ring.data)) % len(ring.data)
+                wake_event("pop", pop_at, ring == port.lanes[0].completions ? 1 : 2,
+                           ok, ok ? job.request.request_id : 0, advance, cycle_pending(port))
                 if !ok do break''')
-            wrap('pushed := spsc.try_push(port.completions, job)',
-                 'wake_actor = lane+1; published_id := job.request.request_id; cycle_pair(published_id); pushed_at := probe_now()',
-                 'wake_event("publish", pushed_at, wake_actor, pushed, published_id)', 2)
+            gate = 'wake_actor = lane+1; cycle_pair(published_id)'
             wrap('wake_signal(&owner.wake)', '', 'cycle_signalled(lane)', 2)
         else:
-            wrap('pushed := spsc.try_push(port.completions, job)',
-                 'if wake_mode < 5 do wake_publisher(lane); pushed_at := probe_now()',
-                 'if wake_mode < 5 do wake_event("publish", pushed_at, wake_actor)', 2)
+            gate = 'if wake_mode < 5 do wake_publisher(lane)'
             wrap('wake_signal(&owner.wake)', '', 'if wake_mode < 5 do chan.send(wake_ack[lane], true)', 2)
+        wrap('pushed := spsc.try_push(port.completions, job)',
+             f'''published_id := job.request.request_id
+                 {gate}
+                 head := sync.atomic_load(&port.completions.head.value)
+                 pushed_at := probe_now()''',
+             'if wake_mode < 5 do wake_pushed(pushed_at, port.completions, head, pushed, published_id)', 2)
         wrap('e.threads[0] = thread.create_and_start_with_poly_data(e, writer_run)',
              'wake_target = wake_mode < 5 ? &e.ports[0].wake : &e.wakes[0]', '')
         replace('if sync.atomic_exchange(&wake.pending, true) do return', '''claim_start := probe_now()
             previous := sync.atomic_exchange(&wake.pending, true)
             if wake == wake_target do wake_claim(claim_start, previous)
             if previous do return''')
-        wrap('_, err := linux.write(wake.fd, ([^]byte)(&value)[:size_of(value)])', 'written := probe_now()',
-             'if wake == wake_target && err == .NONE do wake_event("write", written, wake_actor)')
+        replace('_, err := linux.write(wake.fd, ([^]byte)(&value)[:size_of(value)])', '''written := probe_now()
+            n, err := linux.write(wake.fd, ([^]byte)(&value)[:size_of(value)])
+            if wake == wake_target && err == .NONE {
+                wake_event("write", written, wake_actor, n == size_of(value), value)
+                wake_fd_sample()
+            }''')
         wrap('_, err := linux.read(wake.fd, ([^]byte)(&value)[:size_of(value)])', 'read_at := probe_now()',
              'if wake == wake_target && wake_tracking && err != .EINTR do wake_drained(read_at, value)')
         for target in ('port.wake', 'e.wakes[lane]'):
@@ -301,10 +336,13 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         if model.name == 'rearm':
             path.write_text(source)
             return
-        wrap('pushed := spsc.try_push(port.lanes[job.lane].requests, job)', 'published_at := probe_now()',
-             'if wake_mode >= 5 {wake_actor = 1; wake_event("publish", published_at, 1)}')
+        wrap('pushed := spsc.try_push(port.lanes[job.lane].requests, job)', '''ring := port.lanes[job.lane].requests
+             head := sync.atomic_load(&ring.head.value)
+             published_id := job.request.request_id
+             published_at := probe_now()''',
+             'if wake_mode >= 5 {wake_actor = 1; wake_pushed(published_at, ring, head, pushed, published_id)}')
         wrap('sync.atomic_store(&port.closed, true)', 'closed_at := probe_now()',
-             'if wake_mode >= 5 {wake_actor = 2; wake_event("publish", closed_at, 2)}')
+             'if wake_mode >= 5 {wake_actor = 2; wake_event("publish", closed_at, 2, sync.atomic_load(&port.closed))}')
         wrap('wake_drain(&e.wakes[lane])', 'if lane == 0 && wake_mode >= 5 do wake_idle_begin()', '')
         wrap('if !sync.atomic_load(&owner.closed) || port.streaming != 0 || port.head != nil do all_closed = false',
              'closed_at := probe_now()', 'if wake_tracking do wake_closed(closed_at, all_closed); scan_at = probe_now()')
@@ -312,9 +350,13 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         wrap('if pending do continue', 'if wake_tracking do wake_decision(scan_at, pending)', '')
         replace('_, err := linux.poll(poll_fd[:], lane == 0 && e.chronicle_maintenance ? 1000 : -1)', '''wait_at := probe_now()
             n, err := linux.poll(poll_fd[:], lane == 0 && e.chronicle_maintenance ? 1000 : -1)
-            if wake_tracking && err == .NONE do wake_event("poll", wait_at, 0, n == 1 && .IN in poll_fd[0].revents)''')
+            if wake_tracking && err == .NONE do wake_event("poll", wait_at, 0, .IN in poll_fd[0].revents, u64(n))''')
         wrap('job := take_lane_job(port)', 'take_at := probe_now()',
-             'if job != nil && wake_mode >= 5 {wake_event("take", take_at, 1); wake_tracking = false}')
+             '''if job != nil && wake_mode >= 5 {
+                 wake_event("take", take_at, 1, port.head == nil && port.tail == nil && !spsc.can_pop(port.requests),
+                            job.request.request_id, sync.atomic_load(&port.requests.tail.value))
+                 wake_tracking = false
+             }''')
         wrap('if all_closed do return', 'if all_closed && wake_mode >= 5 do probe_end(lane, {op="exit", start=probe_now(), job=u64(lane+1)})', '')
         path.write_text(source)
         return
@@ -446,6 +488,16 @@ def merge(folder, mode, model):
         if not log or any(e['start'] > e['stop'] or (i and log[i-1]['stop'] > e['start'])
                           for i, e in enumerate(log)):
             raise RuntimeError('Missing events or non-monotonic owner clock')
+        if model in ('wakeup', 'rearm'):
+            # The kernel read is a separate interval: a drain can race it.
+            pending = None
+            for event in log:
+                sample = event['op'] == 'sample' and event['job'] != 0
+                if sample != (pending is not None) or (sample and event['job'] != pending):
+                    raise RuntimeError('Unpaired post-write eventfd sample')
+                pending = event['job'] if event['op'] == 'write' else None
+            if pending is not None:
+                raise RuntimeError('Missing post-write eventfd sample')
     events = [e for log in logs for e in log]
     serial = model in SERIAL
     if serial:
@@ -904,11 +956,15 @@ def implementation_control(work, spec, output, runner, command, env):
         crash_probes.capture(work, env, folder, [3])
         logs, _ = merge(folder, 3, model)
         check(runner, spec, folder, 3, logs, negative=fault)
-        for event in logs[1]:
-            if event['op'] in ('recover', 'check'):
+        for lane in logs:
+            for event in lane:
+                if event['op'] not in ('sync', 'recover', 'reopen', 'check'):
+                    continue
                 if event['history'] or event['history_floor']:
                     raise RuntimeError('History mutation did not take effect')
-                event['history'] = event['history_floor'] = event['value']
+                event['history'] = event['value']
+                if event['op'] != 'reopen':
+                    event['history_floor'] = event['value']
         check(runner, spec, folder, 3, logs)
         return {fault: ['after_commit']}
     if model == 'sqlite_transactions':

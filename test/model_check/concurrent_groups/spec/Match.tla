@@ -9,10 +9,21 @@ Matches(t,e,j) ==
     /\ t = 3 => e.credits = s'.credits
     /\ e.op \in {"submit","take","finish","publish","receive","release"} =>
         /\ e.sequence = SeqNo(j) /\ e.key = <<"1","2","3","4294967299">>[Key(j)]
-    /\ e.op = "receive" => e.counter = s'.received[Key(j)]
+    /\ e.op = "take" =>
+        /\ e.counter = s'.finished[Key(j)]
+        /\ e.own_slots = (IF Lane(j) = 2 THEN Cardinality(s'.reads) ELSE MembersInOrder(s'.batch))
+    /\ e.op = "finish" =>
+        /\ e.own_writes = s.finished[Key(j)] /\ e.counter = s'.finished[Key(j)] /\ e.accepted
+    /\ e.op = "receive" =>
+        /\ e.counter = s'.received[Key(j)] /\ ~e.accepted
+        /\ e.own_slots = Len(s'.delivered) + (IF Mode = 2 /\ (3 \in s'.held \/ s'.spool \in {"returned","closed"} \/ s'.chunk = 2) THEN 1 ELSE 0)
+    /\ e.op = "execute" => e.own_slots = MembersInOrder(s'.batch)
+    /\ e.op \in {"stage","execute"} => e.writers = 2
     /\ e.op \in {"snapshot","reread"} => e.counter = s'.samples[Len(s'.samples)]
     /\ e.op \in {"stage","execute"} => (e.counter = Mask(s'.rows \cup s'.staged) /\ ~e.autocommit)
     /\ e.op \in {"stage","execute","finish","publish","receive","release"} =>
+        \* Terminal Finish precedes free_completion and physical spool closure.
+        /\ e.write = (j = 3 /\ s'.spool # "none")
         /\ e.status = (IF j \in s'.errors THEN 19 ELSE 0)
         /\ e.frames = (IF j \in s'.frames THEN 1 ELSE 0)
         /\ e.frames = 1 =>

@@ -14,6 +14,14 @@ Each accepted trace must replay through `join` on the worker stream after
 both publishers finish, then the last rearm and a quiet poll at zero credits.
 The ordinary no-join exploration is not a third Linux trace.
 
+On `publish` and `pop`, `own_slots` measures the producer head or consumer
+tail advance modulo ring length. On `pop`, `deliver` and `join`, `own_bytes`
+encodes the worker list in order, one four-bit request ID per entry. Empty
+is zero. `writers` records live writer credits after delivery. On `join`,
+`own_slots` counts threads marked both Done and Joined, and `bytes` is the
+port's remaining charge. The nonzero `sample` jobs are independent kernel
+counter reads after writes, not extra worker polls.
+
 `refill` has no publisher gates. In `carry_write`, the first writer pauses
 after claiming the flag. The reader coalesces its signal and the worker
 rearms twice before the writer resumes. No gate holds later publications.

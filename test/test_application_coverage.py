@@ -85,13 +85,12 @@ class ApplicationCoverage(unittest.TestCase):
             self.paths[label] = [dict(cursor=i, s=dict(pc=pc, phase=phase, event=events[i-1] if i else [],
                                                       rows=[phase-1 if i < 3 else 1]*6, replay=phase-1 if i >= 3 else 0))
                                  for i, pc in enumerate(['start', 'inspect', 'retry', 'verify', 'done'])]
-        result = self.audit('monitoring')
-        self.assertEqual(result['reached'], 2)
-        self.assertIn('MonitorCommit.Retry', result['missing'])
-        self.assertIn('MonitorCommit.Crash', result['missing'])
+        child = dict(replays=dict.fromkeys(self.paths))
+        result = real.monitor_commit(child, self.dest)
+        self.assertEqual(set(result), {'MonitorCommit.Inspect', 'MonitorCommit.Verify'})
         self.paths['commit2'][3]['s']['rows'][4] = 2
         with self.assertRaisesRegex(ValueError, 'Verify'):
-            self.audit('monitoring')
+            real.monitor_commit(child, self.dest)
 
     def test_history_requires_ordered_message_identities(self):
         events = [[0, 5], [3], [2, 0, 5, 5, 55]]

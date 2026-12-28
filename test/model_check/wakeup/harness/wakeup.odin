@@ -1,7 +1,12 @@
 package workspace_db
 
+import "../spsc"
 import sql "../sqlite"
+import "core:fmt"
 import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
 import "core:sync/chan"
 import "core:sys/linux"
 import "core:testing"
@@ -18,9 +23,36 @@ wake_tracking: bool
 @(thread_local)
 wake_started: bool
 
-wake_event :: proc(op: string, start: i64, id: int, found := false, value: u64 = 0) {
+wake_event :: proc(op: string, start: i64, id: int, found := false, value: u64 = 0, slots := 0, pending := 0) {
 	tid := wake_mode < 5 ? wake_actor - 1 : (wake_tracking ? 0 : 2)
-	probe_end(tid, {op = op, start = start, job = u64(id), found = found, counter = value})
+	probe_end(tid, {op = op, start = start, job = u64(id), found = found, counter = value, own_slots = slots, own_bytes = pending})
+}
+
+// A concurrent drain can already have consumed this write. Give the kernel
+// snapshot its own interval, never extend the measured write to cover it.
+wake_fd_sample :: proc() {
+	buf: [64]byte
+	path := fmt.bprintf(buf[:], "/proc/self/fdinfo/%d", wake_target.fd)
+	start := probe_now()
+	data, err := os.read_entire_file(path, context.allocator)
+	assert(err == nil)
+	defer delete(data)
+	info := string(data)
+	PREFIX :: "eventfd-count:"
+	count: u64
+	ok: bool
+	for line in strings.split_lines_iterator(&info) {
+		if !strings.has_prefix(line, PREFIX) do continue
+		count, ok = strconv.parse_u64(strings.trim_space(line[len(PREFIX):]), 16)
+		break
+	}
+	assert(ok, "missing eventfd-count")
+	wake_event("sample", start, wake_actor, count > 0, count)
+}
+
+wake_pushed :: proc(start: i64, ring: ^spsc.Queue(^Completion), head: int, pushed: bool, id: u64) {
+	advance := (sync.atomic_load(&ring.head.value) - head + len(ring.data)) % len(ring.data)
+	wake_event("publish", start, wake_actor, pushed, id, advance)
 }
 
 wake_barrier :: proc(lane: int) {
@@ -78,7 +110,7 @@ wake_poll :: proc(sample: bool) {
 	start := probe_now()
 	n, err := linux.poll(fds[:], sample ? 0 : 5000)
 	assert(err == .NONE && n == (sample ? 0 : 1))
-	wake_event(sample ? "sample" : "poll", start, 0, .IN in fds[0].revents)
+	wake_event(sample ? "sample" : "poll", start, 0, .IN in fds[0].revents, u64(n))
 }
 
 wake_completions :: proc(p: ^Worker_Port) {
@@ -111,7 +143,8 @@ wake_completions :: proc(p: ^Worker_Port) {
 		start := probe_now()
 		job, ok := receive(p)
 		assert(ok == (wake_mode == 3) && p.head != nil)
-		wake_event("partial", start, int(p.head.request.request_id), ok)
+		queued := int(spsc.can_pop(p.lanes[0].completions)) + 2 * int(spsc.can_pop(p.lanes[1].completions))
+		wake_event("partial", start, int(p.head.request.request_id), ok, ok ? job.request.request_id : 0, queued, probe_pending(p))
 		if ok {
 			assert(job.request.request_id == 1 && job.result.status == sql.OK && !job.result.command.more)
 			release_completion(p, job)

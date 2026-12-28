@@ -13,6 +13,9 @@ probe_first: u64
 @(thread_local)
 probe_stage_start: i64
 
+@(thread_local)
+probe_stage_job: ^Completion
+
 group_members :: proc(jobs: []^Completion) -> (ids: int) {
 	for job in jobs do ids = 10 * ids + int(job.request.request_id)
 	return
@@ -42,15 +45,12 @@ group_sample :: proc(event: ^Probe_Event, output: ^Command_Output) {
 }
 
 group_stage :: proc(store: ^Store, output: ^Command_Output, id: u64) {
-	event := Probe_Event {
-		op         = "stage",
-		job        = id,
-		start      = probe_stage_start,
-		frames     = output.count,
-		counter    = probe_mask(store),
-		autocommit = sql.get_autocommit(store.db) != 0,
-	}
-	group_sample(&event, output)
+	assert(output == &probe_stage_job.result.command && id == probe_stage_job.request.request_id)
+	event := probe_begin("stage", probe_stage_job)
+	event.start = probe_stage_start
+	event.writers = int(sql.txn_state(store.db, "main"))
+	event.counter = probe_mask(store)
+	event.autocommit = sql.get_autocommit(store.db) != 0
 	probe_end(0, event)
 }
 
@@ -75,18 +75,30 @@ probe_rows :: proc(store: ^Store, p: ^Worker_Port, op: string, job: u64) {
 }
 
 // One statement sees one snapshot, even if COMMIT races the scan.
-group_snapshot :: proc(store: ^Store, p: ^Worker_Port, racing: bool) {
+group_snapshot :: proc(store: ^Store, p: ^Worker_Port, racing: bool, op := "snapshot", job: u64 = 1) {
 	stmt, status := prepare(
 		store,
 		`SELECT coalesce(sum(CASE id WHEN x'0000000000000001' THEN 1
-	                         WHEN x'0000000000000002' THEN 2 WHEN x'0000000000000003' THEN 4 ELSE 8 END),0) FROM tasks`,
+	                         WHEN x'0000000000000002' THEN 2 WHEN x'0000000000000003' THEN 4 ELSE 8 END),0), count(*) FROM tasks`,
 	)
 	assert(status == sql.OK)
 	if racing do probe_rendezvous()
 	start := probe_now()
 	assert(sql.step(stmt) == sql.ROW)
 	stop := probe_now()
-	append(&probe_logs[2], Probe_Event{op = "snapshot", job = 1, start = start, stop = stop, counter = u64(sql.column_int64(stmt, 0)), credits = p.in_flight})
+	append(
+		&probe_logs[2],
+		Probe_Event {
+			op = op,
+			job = job,
+			start = start,
+			stop = stop,
+			counter = u64(sql.column_int64(stmt, 0)),
+			rows_after = sql.column_int64(stmt, 1),
+			writers = int(sql.txn_state(store.db, "main")),
+			credits = p.in_flight,
+		},
+	)
 	assert(sql.finalize(stmt) == sql.OK)
 }
 
@@ -150,7 +162,7 @@ CREATE TRIGGER force_rollback BEFORE INSERT ON fault_rollback BEGIN SELECT RAISE
 			if id == observe_after {
 				chan.send(gate.resume, true)
 				_, _ = chan.recv(gate.entered)
-				probe_rows(&store, p, "observe", 2)
+				group_snapshot(&store, p, false, "observe", 2)
 				_, early := receive(p)
 				assert(!early)
 			}

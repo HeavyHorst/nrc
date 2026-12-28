@@ -16,6 +16,20 @@ and the observed boolean on closed and decision. `counter` holds the drained
 eventfd value or the sum of remaining request IDs at join. The harness checks
 SQLite status before releasing each result. A timeout fails the worker poll.
 
+On `write`, `found` means the syscall accepted the whole word and `counter`
+is that word. The next same-owner `sample` has the producer's nonzero `job`
+and the hexadecimal `eventfd-count` read from `/proc/self/fdinfo` as an integer.
+This observation leaves model state unchanged. It may see zero after a racing
+drain. A `sample` with `job = 0` remains the harness's quiet poll. Both it and
+`poll` carry the syscall's ready count and `POLLIN` result.
+
+For a queue `publish`, `own_slots` is the producer head advance modulo ring
+length, `counter` the pre-transfer ID and `found` the push result. Closure
+uses the atomic closed bit instead of a push and leaves both numbers zero.
+`partial` records the queued lane mask in `own_slots`, the remaining IDs in
+`own_bytes` and the returned ID or zero in `counter`. `take` records request
+tail, ID and whether the ring and private list are both empty.
+
 The shared Category B search preserves owner order and all nonoverlapping
 intervals. It must find a complete witness, then replay it through the final
 credit check. The runner rejects changes to the coalesced claim, delayed

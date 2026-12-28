@@ -10,24 +10,32 @@ import shutil
 FRAME_FIELDS = {'scope', 'audience', 'size', 'payload'}
 GROUP = {
     'submit take finish publish receive release': 'sequence',
-    'stage execute finish publish receive release': 'status frames scope audience size payload found failed more',
-    'stage execute': 'counter autocommit', 'finalize commit resolve': 'status',
+    'stage execute finish publish receive release': 'status frames scope audience size payload found failed more write',
+    'take': 'counter own_slots', 'finish': 'counter own_writes accepted', 'receive': 'own_slots accepted',
+    'stage execute': 'counter autocommit writers', 'execute': 'own_slots', 'finalize commit resolve': 'status',
     'commit resolve': 'counter autocommit', 'receive check': 'counter', 'submit receive release check': 'credits',
     'resolve publish': 'own_slots', 'release': 'own_writes',
     'seal': '', 'rollback': 'counter autocommit', 'finish publish receive release': 'task_id',
 }
-PORT = {'fill': 'writers frames bytes credits', 'publish': 'counter', 'take': 'write status credits',
-        'release': 'counter status credits', 'check': 'credits bytes writers'}
+PORT = {'fill': 'writers frames bytes credits', 'publish': 'counter rows_before rows_after accepted',
+        'take': 'write status failed more credits writer_depth reader_depth frames',
+        'release': 'counter status failed more credits own_slots', 'check': 'credits bytes writers'}
+PORT_DRAIN = 'counter frames writer_depth reader_depth accepted found write more credits'
+PORT_TICK = 'counter frames batch tx rx own_slots found more credits'
 RING = 'credits kernel rx tx last_rx produced consumed tail'
-WAKE = {'claim clear scan poll sample': 'found', 'drain': 'counter', 'write': ''}
+WAKE = {'claim clear scan': 'found', 'drain': 'counter', 'write poll sample': 'found counter',
+        'publish': 'found counter own_slots'}
 FIELDS = {
     'sqlite_crash': {'stage replay header sync commit publish receive kill wal recover reopen check': 'value',
                      'receive': 'queue_empty',
-                     'recover check': 'history floor history_floor receipts'},
+                     'commit': 'returned autocommit', 'kill': 'unlocked', 'sync': 'marker', 'reopen': 'retry',
+                     'sync recover reopen check': 'history receipts', 'sync recover check': 'floor history_floor'},
     'sqlite_rollback': {'stage': 'frames found autocommit counter',
+                        'stage flush result': 'scope audience size payload', 'flush': 'txn_state frames',
+                        'observe restart': 'children', 'observe': 'autocommit',
                         'commit reject rollback': 'counter',
                         'commit reject rollback flush': 'status autocommit fault_code',
-                        'discard': 'status found', 'restart': 'status',
+                        'discard': 'status found', 'restart': 'status counter',
                         'snapshot reread observe': 'counter', 'result': 'autocommit found',
                         'result receive': 'key sequence frames status failed more',
                         'receive': 'counter', 'retry': 'sequence',
@@ -35,11 +43,12 @@ FIELDS = {
                         'check': 'bytes writer_bytes'},
     'sqlite_transactions': {'execute': 'key sequence status rows_before rows_after ids_before ids_after'},
     'sqlite_executor': {'submit take store finish publish pop receive release': 'key sequence',
+                        'store': 'counter own_writes accepted',
                         'execute': 'key sequence status rows_before rows_after',
                         'finish receive': 'counter', 'submit pop receive release empty miss': 'credits',
                         'publish pop': 'own_slots', 'pop receive miss': 'own_bytes', 'empty miss': 'found',
                         'publish pop receive release': 'more failed'},
-    'group_commit': {**GROUP, 'observe snapshot': 'counter credits'},
+    'group_commit': {**GROUP, 'observe snapshot': 'counter rows_after writers credits'},
     'concurrent_groups': {**GROUP, 'snapshot reread': 'counter', 'submit take finish publish receive release': 'sequence key',
                           'release': 'own_writes own_slots'},
     'admission': {'write': 'status', 'attempt receive release close check': 'credits bytes writers writer_bytes autocommit',
@@ -57,13 +66,14 @@ FIELDS = {
                       'callback': 'found own_slots writers counter accepted write', 'release disconnect join detach': 'counter',
                       'disconnect': 'bytes sequence failed', 'join': 'bytes',
                       'dispose': 'credits more found', 'exit': ''},
-    'wakeup': {**WAKE, 'closed decision partial': 'found', 'publish take exit': '', 'check': 'credits counter'},
-    'rearm': {**WAKE, 'pop publish': 'counter found', 'deliver refill': 'counter credits', 'join check': 'credits'},
-    'budget': {**PORT, 'refill': 'credits write', 'wave': 'counter frames found write more credits'},
-    'event_loop': {**PORT, 'refill': 'credits write', 'pre post': 'counter found credits',
-                   'tick': 'counter frames own_slots found more credits', 'poll': 'found more write credits'},
-    'starvation': {**PORT, 'release': 'credits', 'submit': 'credits write', 'pre post': 'counter found credits',
-                   'tick': 'counter frames own_slots own_writes found more credits'},
+    'wakeup': {**WAKE, 'closed decision': 'found', 'partial take': 'found counter own_slots',
+               'partial': 'own_bytes', 'exit': '', 'check': 'credits counter'},
+    'rearm': {**WAKE, 'pop': 'counter found own_slots', 'pop deliver join': 'own_bytes',
+              'deliver refill': 'counter credits', 'deliver': 'writers', 'join': 'own_slots bytes', 'join check': 'credits'},
+    'budget': {**PORT, 'refill': 'credits write', 'wave': PORT_DRAIN},
+    'event_loop': {**PORT, 'refill': 'credits write', 'pre post': PORT_DRAIN + ' pending_ready',
+                   'tick': PORT_TICK, 'poll': 'found more write credits db_ready pending_ready'},
+    'starvation': {**PORT, 'submit': 'credits write', 'pre post': PORT_DRAIN, 'tick': PORT_TICK + ' own_writes'},
     'duplex': {'supply select begin rx returned recycle tx end': RING},
     'recovery': {'submit resubmit cancel first second retry callback error success retire empty aborted ack late':
                  RING + ' queued retries', 'cancel': 'cancelled'},

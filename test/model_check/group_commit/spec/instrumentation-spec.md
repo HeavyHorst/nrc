@@ -13,7 +13,20 @@ the last result fields before transfer. Source lines refer to `workspace_db/`.
 | rollback | executor_linux.odin:915-917 | writer autocommit and task mask (`counter`) immediately after a successful explicit rollback |
 | resolve | executor_linux.odin:919 | group status, size and autocommit |
 | finish, publish | executor_linux.odin:573,714,929-930 | full result before atomic store and push |
-| observe, check | harness/group.odin | mask of tasks 1, 2 and 3 on a second connection |
+| observe, snapshot, check | harness/group.odin | mask of tasks 1, 2 and 3 on a second connection |
+
+At `take`, `counter` reads the atomic finished frontier. For writes, `own_slots`
+packs the IDs in `jobs[:count]` after append and again at `execute`. For reads,
+it counts selected requests: request tail minus the lane's remaining list length.
+At `receive`, it counts selections across both completion tails minus the
+remaining merge list. The rings start at zero and cannot wrap in these fixtures.
+`receive.accepted` flags a selected job still linked after removal.
+
+`finish` uses the [executor store readings](../../sqlite_executor/spec/instrumentation-spec.md):
+the previous frontier, store operand and immediate readback lower bound.
+`write` copies `spool.open` from the live result, including at the first frame.
+At `stage` and `execute`, `writers` reads `sqlite3_txn_state` before the task
+mask query: 2 for a write transaction or 0 after automatic rollback.
 
 Immediately after timing COMMIT, read the task mask and autocommit on the
 writer before any rollback. Failed deferred constraints leave the staged
@@ -22,8 +35,10 @@ request IDs in decimal order. At publish it measures the SPSC producer head
 advance modulo ring length. On release `own_writes` is the surviving order's
 outstanding count (zero for an absent order). Never read a transferred job.
 
-The observer reads while the second handler waits, then after join. Neither
-window admits concurrent writes. The stage interval begins at entry to the
+`observe` runs while the second handler waits. Contended trials also run
+`snapshot` against COMMIT and after join. Each SELECT returns the task mask and
+`rows_after` count together. Before finalizing the statement, `writers` checks
+that SQLite still holds a read transaction (1). The stage interval begins at entry to the
 savepoint call and ends after the handler prepares its first frame. The execute
 probe samples the result on return, before another writer can start.
 

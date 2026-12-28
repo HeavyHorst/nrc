@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,11 +16,88 @@ import (
 	p "github.com/heavyhorst/nrc/protocol-go"
 )
 
+func monitorSave(t *testing.T, out, name string, samples any) {
+	t.Helper()
+	data, err := json.Marshal(samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, name+".disk.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func monitorDeath(t *testing.T, server *serverProcess) []int {
+	t.Helper()
+	server.killAndWait(t)
+	exit := server.cmd.ProcessState
+	status := exit.Sys().(syscall.WaitStatus)
+	if !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("unexpected server exit: %s", exit)
+	}
+	return []int{exit.Pid(), int(status.Signal())}
+}
+
+// After SIGKILL even a read-only SQLite connection can rebuild the WAL
+// index. Leave the original files untouched for the restarting NRC process.
+func monitorCrashCopy(t *testing.T, path string) string {
+	t.Helper()
+	copyPath := filepath.Join(t.TempDir(), filepath.Base(path))
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(path + suffix)
+		if suffix == "-wal" && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath+suffix, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return copyPath
+}
+
+// Called from the campaign's instrumented TestMonitorRace after both
+// replies, each status and each new server's ready handshake.
+func monitorRaceDisk(t *testing.T, dir string, pid int) []int64 {
+	t.Helper()
+	path := filepath.Join(dir, "data", "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", xxhash.Sum64String("monitor-race")%256), "workspace.sqlite3")
+	data, err := exec.Command("python3", "-I", "-c", `
+import json, sqlite3, struct, sys
+from pathlib import Path
+db = sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro', uri=True)
+db.row_factory = sqlite3.Row
+db.execute('BEGIN')
+def num(x): return int.from_bytes(x, 'big')
+r, = db.execute('SELECT * FROM monitor_runs')
+i, = db.execute('SELECT * FROM monitor_instances')
+a, = db.execute('SELECT * FROM assets WHERE id=?', (r['monitor_id'],))
+assert r['workspace']==i['workspace']==a['workspace']==b'monitor-race'
+assert r['monitor_id']==i['monitor_id']==r['receipt'][:8] and i['identity']==b'disk'
+assert i['sequence']==r['sequence']==r['receipt'][16:24] and i['has_value']
+assert r['revision']==num(r['receipt'][8:16])
+v, = struct.unpack('>d', i['value_bits'])
+assert v==int(v) and i['observation']==1
+episodes = list(db.execute('SELECT * FROM monitor_episodes'))
+assert len(episodes)==i['incident_open']
+if episodes:
+    e, = episodes
+    assert e['instance_id']==i['id'] and not e['closed_at'] and num(e['episode'])==1
+print(json.dumps([num(r['monitor_id']),num(i['id']),a['updated_at'],r['revision'],
+                  num(i['sequence']),int(v),i['failures'],i['incident_open']]))
+`, path).CombinedOutput()
+	var row []int64
+	if err != nil || json.Unmarshal(data, &row) != nil {
+		t.Fatalf("race snapshot: %v %s", err, data)
+	}
+	return append(row, int64(pid))
+}
+
 // No other request is in flight. Read the committed rows before issuing the
 // next request, including after errors and retries that should change nothing.
-func monitorStorage(t *testing.T, dir string) []int {
+func monitorStorage(t *testing.T, path string) []int {
 	t.Helper()
-	path := filepath.Join(dir, "data", "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", xxhash.Sum64String("monitor-model")%256), "workspace.sqlite3")
 	data, err := exec.Command("python3", "-I", "-c", `
 import json, sqlite3, sys
 from pathlib import Path
@@ -91,6 +169,7 @@ func TestMonitoringModel(t *testing.T) {
 	for n := 1; n <= 4; n++ {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			dir := t.TempDir()
+			path := filepath.Join(dir, "data", "sharded-00000000000000000001", fmt.Sprintf("shard_%03d", xxhash.Sum64String("monitor-model")%256), "workspace.sqlite3")
 			server := startServerInWorkDirWithEnv(t, dir, map[string]string{"NRC_THREAD_COUNT": "1"})
 			defer func() { server.stop(t) }()
 			dial := func(user string) *websocket.Conn {
@@ -109,7 +188,7 @@ func TestMonitoringModel(t *testing.T) {
 			claims := make(map[uint64]int)
 			record := func(row ...int) {
 				events = append(events, row)
-				snapshot := monitorStorage(t, dir)
+				snapshot := monitorStorage(t, path)
 				// The model counts FIFO settlements. Database IDs can have gaps.
 				if id := uint64(snapshot[9]); id != 0 {
 					ordinal, ok := claims[id]
@@ -174,7 +253,7 @@ func TestMonitoringModel(t *testing.T) {
 				t.Fatalf("create: %+v %v", created, err)
 			}
 			id, rev := created.Asset.AssetID, created.Asset.UpdatedAt
-			storage = append(storage, monitorStorage(t, dir))
+			storage = append(storage, monitorStorage(t, path))
 			var instance, first uint64
 			var acknowledged int64
 			checkAck := func(by, at string, expected bool) {
@@ -309,10 +388,16 @@ func TestMonitoringModel(t *testing.T) {
 				return d
 			}
 			lease := delivery(1, 0, 0)
+			var cuts [][]int
 			restart := func() {
-				server.killAndWait(t)
+				death := monitorDeath(t, server)
+				stopped := monitorStorage(t, monitorCrashCopy(t, path))
+				if stopped[9] != 0 {
+					stopped[9] = claims[uint64(stopped[9])]
+				}
 				server = startServerInWorkDirWithEnv(t, dir, map[string]string{"NRC_THREAD_COUNT": "2"})
 				evaluator, operator = dial("checker"), dial("operator")
+				cuts = append(cuts, append(append(death, server.cmd.Process.Pid, len(events)), stopped...))
 				record(7)
 			}
 			restart()
@@ -404,6 +489,7 @@ func TestMonitoringModel(t *testing.T) {
 					t.Fatal("retirement replay changed incident identity or revision")
 				}
 			}
+			monitorSave(t, out, fmt.Sprintf("monitor%d", n), cuts)
 			data, err := json.Marshal(events)
 			if err != nil {
 				t.Fatal(err)

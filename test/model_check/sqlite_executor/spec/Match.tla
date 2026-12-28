@@ -13,6 +13,9 @@ Matches(t,e,j) ==
     /\ e.op = "execute" =>
         /\ e.status = 0 /\ e.rows_before = Rows' /\ e.rows_after = Rows'
         /\ t = 2 => Rows' <= PossibleCommits(e)
+    /\ e.op = "store" =>
+        /\ e.own_writes = finished[Key(j)] /\ e.counter = finished'[Key(j)]
+        /\ e.accepted
     /\ e.op = "finish" => e.counter = finished'[Key(j)]
     /\ e.op \in {"publish","pop"} => e.own_slots = 1
     /\ e.op \in {"pop","miss","receive"} => e.own_bytes = PendingIDs(pending')

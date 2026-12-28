@@ -26,9 +26,11 @@ It packs the worker's entire merge list in decimal order (IDs 1 through 4).
 resampling a racing producer. `miss.found` reads the scan's writer barrier.
 
 Every job event checks the full ordering key as a decimal string. Job 4 uses
-`4294967297`, the same slot as job 1 with a different generation. The store and
-readback have separate intervals because the other lane can advance the same
-counter between them.
+`4294967297`, the same slot as job 1 with a different generation. At `store`,
+`own_writes` is the atomic frontier before the store, `counter` is the operand
+passed to the store and `accepted` says whether an immediate load reached at
+least that value. The exact `finish` readback has its own interval because the
+other lane can advance the same counter between the store and either load.
 
 The handler counts rows after any insert and again before returning. Between
 counts it records `sql_start` and `sql_stop` around recursive SQLite aggregates.

@@ -6,6 +6,10 @@ real io_uring completions without dispatching callbacks. `load.odin` adds
 callback slot. Each send keeps a unique flag across all turns. At tick return
 `own_slots` counts pending I/O and `own_writes` counts unset flags from
 earlier turns. The latter distinguishes FIFO from serving new sends first.
+The matcher also checks the dispatch loop bound and both callback queue
+lengths. The publishing lane's measured depth change supplies the change in
+ready work. Each drain checks the remaining ready count against the two
+ring depths plus the linked merge list length immediately after rearm.
 
 The worker cannot enter `ppoll` in this workload. The probe checks the
 SQLite eventfd separately with a zero-timeout poll. In ordinary runs the lane gates and
@@ -20,6 +24,9 @@ IDs and the turn limit and varies how many results arrive between drains.
 
 Two `contended_` runs pair post-tick jobs 65, 67, ... with the dispatch of
 1,024 callbacks. The writer and worker rendezvous after the backlog is ready.
+The first send callback releases the writer with a single atomic store. The
+worker never waits inside dispatch, so publication can still miss the wave.
+The writer starts its measurement after seeing the matching job ID.
 The tick's `point_start` and `point_stop` bracket `worker_wait_io`, excluding
 both the rendezvous and the wait for publication before sampling the wake.
 The matcher still sees the tick observation after that wait. Pre-tick jobs

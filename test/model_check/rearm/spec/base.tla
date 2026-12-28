@@ -44,5 +44,8 @@ Step(op,j) == CASE op = "publish" -> Publish(j) [] op = "claim" -> Claim(j) [] o
                [] op = "drain" -> (s.active # {} \/ s.joined) /\ Drain
                [] op = "clear" -> Clear [] op = "scan" -> Scan(j)
                [] op = "poll" -> Poll [] op = "pop" -> Pop(j) [] op = "deliver" -> Deliver(j)
-               [] op = "refill" -> Refill(j,s.ids[j]+2) [] op = "sample" -> Sample [] op = "check" -> Check
+               [] op = "refill" -> Refill(j,s.ids[j]+2)
+               \* Post-write fdinfo reads have their own timeboxes, not a second wait.
+               [] op = "sample" -> IF j = 0 THEN Sample ELSE UNCHANGED s
+               [] op = "check" -> Check
 ====

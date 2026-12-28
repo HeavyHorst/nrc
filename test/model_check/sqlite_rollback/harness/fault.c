@@ -2,8 +2,10 @@
 // SQLite's unix VFS still owns locking, shared memory and file destruction.
 #include <sqlite3.h>
 #include <spawn.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <errno.h>
 
 static sqlite3_vfs wrapper, *native;
@@ -21,7 +23,7 @@ static int write_wal(sqlite3_file *f, const void *p, int n, sqlite3_int64 offset
     }
     int rc = wal->original->xWrite(f, p, n, offset);
 #ifdef NRC_CRASH
-    if (rc == SQLITE_OK) crash_write(p, n, offset);
+    if (rc == SQLITE_OK) crash_write(f, p, n, offset);
 #endif
     if (rc == SQLITE_OK && offset >= 32) wrote = 1;
     return rc;
@@ -85,16 +87,26 @@ int fault_take(void) {
 }
 
 extern char **environ;
-int fault_restart(const char *path) {
+int fault_restart(const char *path, unsigned char *sample) {
+    int fd[2];
+    if (pipe(fd)) return -1;
+    char channel[32];
+    snprintf(channel, sizeof channel, "%d", fd[1]);
     char *args[] = {"python3", "-I", "-c",
-        "import pathlib,sqlite3,sys\n"
+        "import os,pathlib,sqlite3,sys\n"
         "db=sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri()+'?mode=ro',uri=True)\n"
         "rows=db.execute('SELECT hex(workspace),hex(id) FROM tasks').fetchall()\n"
-        "if db.execute('SELECT count(*) FROM fault_child').fetchone()!=(0,): sys.exit(4)\n"
-        "sys.exit(0 if rows==[('77','0000000000000002')] else 4)", (char *)path, NULL};
+        "mask=sum({('77','0000000000000001'):1,('77','0000000000000002'):2}.get(row,4) for row in rows)\n"
+        "children=db.execute('SELECT count(*) FROM fault_child').fetchone()[0]\n"
+        "os.write(int(sys.argv[2]),bytes([mask,children]))", (char *)path, channel, NULL};
     pid_t pid;
     int status;
-    if (posix_spawnp(&pid, args[0], NULL, NULL, args, environ)) return -1;
+    int rc = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+    close(fd[1]);
+    if (rc) { close(fd[0]); return -1; }
+    ssize_t n;
+    do n = read(fd[0], sample, 2); while (n < 0 && errno == EINTR);
+    close(fd[0]);
     while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return n == 2 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }

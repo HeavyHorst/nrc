@@ -121,6 +121,11 @@ LINUX_EXCLUDED = {
 # field names come from model_coverage.inventory and must survive replay.
 GROUP = {
     'submit': 'Worker submit: assigned sequence and port.in_flight.',
+    'take': 'Atomic finished frontier and ordered jobs[:count] after append; reader request tail minus remaining list length after unlink.',
+    'stage': 'Handler task mask, SQLite transaction state and live command frames and spool after the first frame, before handler return.',
+    'execute': 'Writer batch IDs, task mask, SQLite transaction state, result and open spool after execute_job returns.',
+    'finish': 'Atomic frontier before store, value stored and immediate readback reaching it, plus result and spool before cleanup.',
+    'receive': 'Consumer tails minus remaining merge-list length, selected job absence after unlink, received frontier and result including spool.',
     'seal': 'Successful continuation scan returned nil. Only the model writer program counter advances.',
     'finalize': 'store.odin finalize_slices return code -> rc.',
     'commit': 'Writer task mask and SQLite autocommit immediately after COMMIT, outside the timed call.',
@@ -132,18 +137,36 @@ GROUP = {
 WAKE = {
     'claim clear': 'Atomic exchange returns old pending. The exchange fixes the new bit by definition; another owner can immediately change it.',
     'drain': 'Non-semaphore eventfd read returns the counter and atomically clears it.',
+    'write': 'Full eventfd write return and addend; a separate timed fdinfo sample checks the live kernel count after each write, allowing a racing drain.',
+    'poll': 'Linux poll return count and POLLIN from the target descriptor on return.',
+    'publish': 'Producer ring head advance, push result and pre-transfer ID; closure instead reads back atomic port.closed.',
     'scan': 'Actual ready decision from the merge list or spsc.can_pop; scan cursor is model control flow.',
 }
 PORT = {
     'fill': 'Filled port: in-flight jobs, writers, reads and charged bytes at admission.',
-    'refill': 'Replacement submission: request lane and port in-flight count.',
+    'publish': 'Producer completion ring depth before and after push(es), batch width and atomic wake.pending. The interval ends at wake_signal return, before sampling; no shared fd readiness is attributed to a producer.',
+    'take': 'Callback entry: actual completion ID, result, lane, both post-pop ring depths and remaining linked merge list length.',
+    'release': 'Completion ID before free; worker_db_drain loop slot, pending map size and port credits immediately after worker_db_release.',
 }
+PORT_DRAIN = 'Production drain loop slot count, merge length, both completion ring depths and readiness, atomic pending and eventfd after rearm.'
+PORT_TICK = 'Dispatch loop bounds inside nbio.tick, both remaining callback queue lengths, pool leases, delivered sends/receives and external descriptors.'
+PORT_SUBMIT = 'Replacement submission: request lane and port in-flight count.'
 READINGS = {
     'sqlite_crash': {'stage replay': 'Task ID from savepoint release or receipt -> pending.',
+                     'header': 'Native WAL file size immediately after writing the first frame header.',
+                     'sync': 'Commit marker and SQLite rows, history, receipts and sequence floors from files frozen inside successful WAL xSync.',
+                     'commit': 'COMMIT status, autocommit and task ID still owned by the request before result transfer.',
+                     'kill': 'SIGKILL and exclusive POSIX lock availability on the original database and WAL index before recovery; not a read of dead process memory.',
+                     'reopen': 'Task, history and receipt counts on the original NRC connection and its retry branch.',
                      'publish': 'Actual pushed completion ID -> queued.',
                      'receive': 'Returned task ID and post-pop emptiness of both completion queues and the worker merge list before the crash cut.',
                      'recover': 'SQLite reopen: task, history and receipt counts and both sequence floors.'},
     'sqlite_rollback': {'commit reject rollback': 'SQLite result, autocommit and task mask -> failed/staged/rows; real FK, CHECK, RAISE, WAL or authorizer failure.',
+                        'stage': 'Writer task mask, TEMP marker, autocommit and staged requester frame including payload.',
+                        'flush': 'WAL write failure, cacheflush status, main transaction state, autocommit and retained staged frame before rollback.',
+                        'result': 'Completion status, key, sequence, command frame and writer or reader handle state before publication.',
+                        'observe': 'Independent connection task mask, foreign-key child count and autocommit after the failed job and retry.',
+                        'restart': 'Task mask and child count returned by the fresh read-only process separately from exit status.',
                         'discard': 'SQLite close return and writer handle presence.',
                         'snapshot reread': 'Task mask at first and repeated SQLite SELECT -> reader view.',
                         'retry release': 'Port pending credits plus assigned sequence or remaining keys and writers.',
@@ -151,6 +174,7 @@ READINGS = {
     'sqlite_executor': {'submit': 'Assigned job sequence, key and port.in_flight after submit.',
                         'take': 'Selected job, key and sequence -> active lane; writes is the model history of selected writers.',
                         'execute': 'execute_job status and SQL task counts on both sides of the aggregate.',
+                        'store': 'Atomic finished frontier before the store, value stored and immediate readback reaching that value.',
                         'finish': 'Atomic readback of order.finished with the selected key and sequence.',
                         'publish': 'Producer head advance modulo completion ring length and pre-transfer result identity.',
                         'pop': 'Consumer tail advance and ordered worker merge-list IDs after append.',
@@ -159,7 +183,7 @@ READINGS = {
                         'receive': 'Selected job, received frontier and remaining ordered merge-list IDs after unlink.',
                         'release': 'Held job result and measured port.in_flight after release.'},
     'sqlite_transactions': {'execute': 'execute_job key, sequence and result; SQLite task counts and ID masks at both reads -> committed and views; history records serialization only.'},
-    'group_commit': GROUP,
+    'group_commit': {**GROUP, 'observe snapshot': 'Task mask and count from one SELECT on the observer connection, with SQLite read transaction active.'},
     'concurrent_groups': {**GROUP, 'snapshot reread': 'SQLite count inside the same R5 transaction -> samples.'},
     'admission': {'write': 'put_task return code at the contended write.',
                   'publish': 'Completion-ring producer head advance and pre-transfer identity, lane and chunk result.',
@@ -189,10 +213,18 @@ READINGS = {
                       'detach': 'Worker port absence, pending-map size and detached credits.',
                       'join': 'Streaming count, charged bytes, port attachment, credits and independent SQLite task IDs.'},
     'wakeup': {**WAKE, 'closed decision': 'Executor idle pass: actual all_closed and rescan decision.',
+               'partial': 'Returned request or miss, remaining linked request IDs and both completion queues after receive.',
+               'take': 'Selected request ID, request-ring tail and empty ring and private lane list after selection.',
                'exit': 'Executor took all_closed return; exits is only a model set of return events.'},
-    'rearm': {**WAKE, 'refill': 'Replacement job.lane and job.request.request_id copied at the request push, plus port.in_flight after submit.'},
-    'budget': PORT, 'event_loop': PORT,
-    'starvation': {'fill': PORT['fill'], 'submit': 'Single request lane and measured port.in_flight.'},
+    'rearm': {**WAKE, 'refill': 'Replacement job.lane and job.request.request_id copied at the request push, plus port.in_flight after submit.',
+              'pop': 'Consumer tail advance, pop result and request ID, ordered merge list after append or miss.',
+              'deliver': 'Received request ID, remaining merge list, writer and total credits after release or miss.',
+              'join': 'Thread Done and Joined flags for both lanes, merge list, charged bytes and credits after join_executor.'},
+    'budget': {**PORT, 'refill': PORT_SUBMIT, 'wave': PORT_DRAIN},
+    'event_loop': {**PORT, 'refill': PORT_SUBMIT, 'pre post': PORT_DRAIN + ' Pending connection descriptor at boundary.',
+                   'tick': PORT_TICK, 'poll': 'ppoll revents on all three fds and both external descriptors sampled after the production reads.'},
+    'starvation': {**PORT, 'submit': PORT_SUBMIT, 'pre post': PORT_DRAIN,
+                   'tick': PORT_TICK + ' Per-send flags identify unfinished callbacks from earlier turns.'},
     'duplex': {'select recycle': 'duplex_event: actual CQ depths, bid, ring tail, produced, consumed and pool leases -> tx, rx, free and held.'},
     'recovery': {'submit resubmit': 'recv_provided submission: actual handle identity, kernel, queued and live counts.',
                  'cancel': 'Target op.cancelled read inside cancel_recv_provided, with submission, kernel and live counts.',
@@ -383,8 +415,9 @@ def linux(name, child, dest):
             continue
         logs, _ = merge(dest/'traces', trial, name)
         observed = accepted(name, mode, dest, child['cases'][label], label, logs, fields)
-        if name == 'sqlite_crash' and not (dest/f'traces/{trial}-1.log').read_text().endswith('returncode=-9\n'):
-            raise ValueError(f'{label}: missing SIGKILL')
+        if name == 'sqlite_crash':
+            import crash_probes
+            crash_probes.audit(dest/'traces', trial)
         for op in observed:
             paths[op].append(f'Trace_{label}.ndjson')
         if name == 'sqlite_executor' and label in TRANSACTIONS:
@@ -920,6 +953,37 @@ def audit_replays(dest):
             raise ValueError(f'{config.stem}: missing or inconsistent TLC replay receipt')
 
 
+def monitor_readings(child, dest):
+    from model_hunts import bfs_result
+    import monitor_evidence
+    import run_monitor_model
+    audit_replays(dest)
+    run_monitor_model.audit_controls(child, dest)
+    # Globbing receipts alone cannot detect deletion of an entire run.
+    stages = child['stages']
+    runs = {'search': child['search'], **child['replays'], **child['negative']}
+    runs.update({stage+'_search': result for stage, result in stages.items()})
+    for group, suffix in [('hunts', '_hunt'), ('mutants', '_fault')]:
+        runs.update({key+suffix if key in stages else key: result for key, result in child[group].items()})
+    for stem, expected in runs.items():
+        invariant = expected.get('invariant')
+        if stem in child['replays'] or stem in child['negative']:
+            module, cfg = 'Trace', 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
+        else:
+            stage = stem.split('_')[0]
+            module = 'Monitor' + (stage if stage in stages else 'Race' if stem == 'RunFirst' else '')
+            check = 'INVARIANTS Accounting FIFO Threshold Removed Lease' if stem == 'search' else 'INVARIANT '+(invariant or 'Safety')
+            cfg = 'INIT Init\nNEXT Next\n'+check+'\n'
+        checked_run(dest, stem, module, cfg, invariant)
+        if bfs_result(dest/(module+'.tla'), cfg, dest/(stem+'.log'), stem, invariant, 12 if invariant else 0) != expected:
+            raise ValueError(f'{stem}: inconsistent monitoring search')
+    readings = monitor_commit(child, dest)
+    extra = monitor_evidence.readings(child, dest)
+    if readings.keys() & extra.keys():
+        raise ValueError('duplicate monitoring commit evidence')
+    return readings | extra
+
+
 def audit(name, child, dest):
     """Return a JSON ledger for an already validated child, without modifying its archive."""
     if child.get('status') != 'passed':
@@ -1014,7 +1078,10 @@ def audit(name, child, dest):
             from storage_evidence import proven
             readings = proven(name, child, dest)
             if name == 'monitoring':
-                readings.update(monitor_commit(child, dest))
+                extra = monitor_readings(child, dest)
+                if readings.keys() & extra.keys():
+                    raise ValueError('duplicate monitoring storage evidence')
+                readings.update(extra)
         elif name in ('browser_recovery', 'cli_recovery'):
             import client_evidence
             readings = client_evidence.readings(name, child, dest)

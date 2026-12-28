@@ -8,12 +8,14 @@ uses a real SQLite shard, fake connection handles and a Unix stream socket
 pair. The ring has 16 submission slots. The callback limits remain 1,024
 for I/O and 64 per SQLite drain.
 
-`pre` and `post` record the number of database callbacks since the previous
-boundary, outstanding credits and SQLite descriptor readability. `poll`
-brackets `linux.ppoll` and records `POLLIN` for the ring, pending-connection
-eventfd and database eventfd in `write`, `more` and `found`. The connection
-signal exercises the descriptor without accepting a new client. `tick`
-samples both external descriptors after nbio returns. `counter` and `frames`
+`pre` and `post` use the budget fixture's post-rearm snapshot, including the
+loop slot, list and lane depths. The simultaneous case signals the connection
+descriptor before sampling `pending_ready` at the pre boundary. `poll` records
+`POLLIN` from `linux.ppoll` for the ring, pending-connection eventfd and
+database eventfd in `write`, `more` and `found`. It samples both external
+descriptors again after nbio reads them. `tick` measures the sum of actual
+dispatch loop bounds in `batch`, remaining callback queue lengths in `tx` and
+`rx`, and both external descriptors after nbio returns. `counter` and `frames`
 count cumulative sends and receives; `own_slots` counts remaining I/O.
 
 For the simultaneous case, the harness writes a socket byte after the first

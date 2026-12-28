@@ -50,6 +50,8 @@ Done == s.checked
 Step(op,j) == CASE op = "publish" -> Publish(j) [] op = "claim" -> Claim(j) [] op = "write" -> Write(j)
                [] op = "partial" -> Partial [] op = "drain" -> Drain [] op = "clear" -> Clear
                [] op = "closed" -> Closed [] op = "decision" -> Decision [] op = "scan" -> Scan(j)
-               [] op = "sample" -> Sample [] op = "poll" -> Poll [] op = "take" -> Take
+               \* Post-write fdinfo reads have their own timeboxes, not a second wait.
+               [] op = "sample" -> IF j = 0 THEN Sample ELSE UNCHANGED s
+               [] op = "poll" -> Poll [] op = "take" -> Take
                [] op = "exit" -> Exit(j) [] op = "check" -> Finish
 ====

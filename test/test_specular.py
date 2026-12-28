@@ -30,7 +30,7 @@ class SuiteTests(unittest.TestCase):
         self.runner.parent.mkdir()
         # This disposable child exercises suite bookkeeping, not a TLC installation.
         self.enterContext(patch('run_specular.run_monitor_model.recheck'))
-        self.enterContext(patch('run_specular.real_coverage.monitor_commit', return_value={}))
+        self.enterContext(patch('run_specular.real_coverage.monitor_readings', return_value={}))
         self.enterContext(patch('storage_evidence.proven', return_value={}))
         self.runner.write_text('''import json, subprocess, sys
 from pathlib import Path
@@ -42,12 +42,24 @@ search = dict(exhausted=True, distinct=4)
 interval = dict(rows=[[1,1,4], [2,2,5], [1,6,8], [2,7,9], [3,10,11]],
                 order=[1,2,3,4,5], overlaps=2, pairs=8,
                 negative=dict.fromkeys(['response','final','timing'], search))
+def witness(inv):
+    return dict(invariant=inv, witness_steps=2)
+cases = 'monitor1 monitor2 monitor3 monitor4 lease1 lease2 overflow1 commit1 commit2 race1 race2 race3 race4'.split()
+stages = ['Commit', 'Lease', 'Overflow', 'Race']
+controls = ('missing conflict snapshot lease revision human actor value action relabel retire inherited truncated suffix receipt '
+            'lease1_bad lease2_bad overflow1_bad commit1_bad commit2_bad race1_bad race3_bad race4_bad').split()
+storage = {case+'_disk': witness('Missing') for case in cases} | {case+'_reject': search for case in cases}
+for i, field in enumerate(['lease', 'receipt', 'queue', 'retired'], 1):
+    storage[f'outbox{i}'] = witness('Missing')
+    storage[f'outbox{i}_{field}'] = search
 report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=rev('HEAD^{tree}'),
-              storage={'outbox1': search},
+              storage=storage,
               intervals=dict.fromkeys(['incident3', 'incident4'], interval),
-              replays={str(i): dict(witness_steps=2) for i in range(13)}, search=search,
-              stages=dict.fromkeys(['Commit', 'Lease', 'Overflow', 'Race'], search),
-              mutants=dict(fault=dict(witness_steps=3)), negative=dict(receipt=search))
+              replays=dict.fromkeys(cases, witness('Missing')), search=search,
+              stages=dict.fromkeys(stages, search), negative=dict.fromkeys(controls, search),
+              hunts=dict.fromkeys(stages, witness('Hunt')) | {k:witness(k) for k in ('NoEarly','NoLate','RunFirst')},
+              mutants=dict.fromkeys(stages, witness('Safety')) | dict(premature=witness('Threshold'), lost=witness('Accounting'),
+                  duplicate=witness('Accounting'), wrong_end=witness('FIFO'), re_retire=witness('Removed')))
 (dest/'summary.json').write_text(json.dumps(report))
 ''')
         self.commit()

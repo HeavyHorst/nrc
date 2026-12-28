@@ -114,6 +114,15 @@ probe_rendezvous :: proc() {
 	}
 }
 
+// Mode 8 reserves two disjoint controls. This channel is otherwise idle in
+// that mode. Neither clock interval includes the send or receive.
+probe_pair_control :: proc(reader, before: bool) {
+	if !probe_pair || executor_tx.trial < 126 do return
+	reader_first := executor_tx.trial == 126
+	if reader == reader_first && !before do chan.send(probe_published, true)
+	if reader != reader_first && before do _, _ = chan.recv(probe_published)
+}
+
 probe_snapshot :: proc(store: ^Store) -> (i64, c.int) {
 	statement, rc := prepare(store, "SELECT count(*) FROM tasks")
 	if rc != sql.OK do return 0, rc
@@ -121,9 +130,7 @@ probe_snapshot :: proc(store: ^Store) -> (i64, c.int) {
 	if probe_two_waves || probe_pair || (probe_contended && executor_tx.job == 4) {
 		probe_rendezvous()
 		// Vary reader start without touching main or delaying a timed call.
-		if probe_two_waves {
-			if executor_tx.trial % 4 == 1 do probe_sql_work(store, 1 + (executor_tx.trial * 37) % 128)
-		} else if executor_tx.trial % 16 == 15 {
+		if !probe_two_waves && executor_tx.trial % 16 == 15 {
 			// Include a late reader for the disjoint-window control.
 			probe_sql_work(store, 1500)
 		} else if executor_tx.trial % 2 == 1 {
@@ -131,9 +138,11 @@ probe_snapshot :: proc(store: ^Store) -> (i64, c.int) {
 			probe_sql_work(store, n)
 		}
 	}
+	probe_pair_control(true, true)
 	executor_tx.point_start = probe_now()
 	rc = sql.step(statement)
 	executor_tx.point_stop = probe_now()
+	probe_pair_control(true, false)
 	if rc != sql.ROW do return 0, rc
 	return sql.column_int64(statement, 0), sql.OK
 }
@@ -179,7 +188,7 @@ probe_command :: proc(store: ^Store, request: ^Request, output: ^Command_Output)
 				probe_sql_work(store, 1 + 16 * ((executor_tx.trial * 37) % 256))
 			}
 		} else {
-			for _ in 0 ..< (read == (mode == 4) ? 8 : 2) {
+			for _ in 0 ..< (read == (mode == 4) ? 32 : 2) {
 				sum, status := scalar(store, query)
 				if status != sql.OK do return status
 				assert(sum == 50005000)
