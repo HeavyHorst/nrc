@@ -92,6 +92,17 @@ def instrument(work, model):
                  'recovery_cqe(io, completion, at)')
         wrap('context = completed.ctx', 'recovery_picked = recovery_id(completed)', '')
         path.write_text(source)
+        # Read the target while the cancel path still owns it. The public
+        # handle must not be dereferenced once cancellation returns.
+        path = work / 'nbio/nbio_linux.odin'
+        source = path.read_text()
+        wrap('op.cancelled = true', '', 'recovery_cancelled = op.cancelled')
+        path.write_text(source)
+        path = work / 'nbio/duplex_test.odin'
+        source = path.read_text()
+        wrap('Duplex_Event :: struct {', '', 'cancelled: bool,')
+        wrap('e.stop = duplex_now()', 'if op == "cancel" do e.cancelled = recovery_cancelled', '')
+        path.write_text(source)
         return
     if model.name == 'duplex':
         if 'WORKER_CALLBACK_BUDGET :: 1024' not in (work / 'worker.odin').read_text().splitlines():
@@ -141,6 +152,12 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         return
     path = db / 'executor_linux.odin'
     source = path.read_text()
+    # Snapshot worker-owned scalars before handing the job to another thread.
+    # The fixture consumes them only after submit succeeds.
+    if model.name in ('admission', 'rearm'):
+        sample = ('admission_charge = job.charge' if model.name == 'admission' else
+                  'cycle_lane, cycle_id = job.lane, job.request.request_id')
+        wrap('pushed := spsc.try_push(port.lanes[job.lane].requests, job)', sample, '')
     if model.name == 'sqlite_rollback':
         subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-fPIC', '-c', model/'harness/fault.c',
                         '-o', db/'fault.o'], check=True)
@@ -363,6 +380,10 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
     if model.name == 'admission':
         shutil.copyfile(model / 'harness/admission.odin', db / 'probe_admission_test.odin')
         path.write_text(source)
+        path = db / 'probe_test.odin'
+        source = path.read_text()
+        wrap('Probe_Event :: struct {', '', 'charge: int,')
+        path.write_text(source)
         return
     if model == common:
         wrap('job, ok := spsc.try_pop(lane.completions); if !ok do break', 'pop_start := probe_now()',
@@ -575,10 +596,23 @@ def window_histories(folder, name, width, trials):
     return histories
 
 
-def check_window_trials(runner, spec, folder, traces, source):
-    pair = source == 8
-    name, trials, width, reader = ('pairs', 128, 1, 1) if pair else ('windows', 256, 2, 4)
-    mode = TX_REPLAYS.index(name)
+def competing_windows(w, r):
+    return max(w['point_start'], r['point_start']) < min(w['point_stop'], r['point_stop'])
+
+
+def window_target(batch, targets):
+    # Never pool evidence across waves: both visibility orders must occur
+    # on positive-duration intersections for each scheduled job pair.
+    for key in targets:
+        outcomes = batch['pair_outcomes'][key]
+        if not all(outcomes.get(order, 0) > 0 for order in ('commit_first', 'snapshot_first')):
+            return False
+        if sum(outcomes.values()) * 5 < batch['trials']:
+            return False
+    return len(targets) == 1 or batch['within_round_ratio'] >= .2
+
+
+def window_logs(traces, source, trials, width):
     logs = [[json.loads(line) for line in (traces/f'{source}-{lane}.ndjson').read_text().splitlines()]
             for lane in range(2)]
     validate_windows(logs)
@@ -588,10 +622,16 @@ def check_window_trials(runner, spec, folder, traces, source):
         if max(log[i-1]['stop'] for log in logs) > min(log[i]['start'] for log in logs):
             raise RuntimeError('SQLite trials overlap across fixture reset')
     rank_times(logs, ('start', 'stop', 'sql_start', 'sql_stop', 'point_start', 'point_stop'))
-    replay = check(runner, spec, folder, mode, logs)
-    histories = window_histories(folder, name, width, trials)
+    return logs
+
+
+def window_evidence(logs, source, histories, replay):
+    pair = source == 8
+    waves = source == 10
+    trials = len(histories)
+    width, reader = (1, 1) if pair else (2, 4)
     orders, outcomes = Counter(), Counter()
-    focused = Counter()
+    by_pair = {f'{w}-{r}': Counter() for w in ([3] if pair else [2, 3]) for r in ([1] if pair else [1, 4])}
     races = []
     alternate = None
     for trial, history in enumerate(histories):
@@ -599,21 +639,55 @@ def check_window_trials(runner, spec, folder, traces, source):
         orders[''.join(str(e['job']) for e in writers)] += 1
         for w in writers:
             for r in readers:
-                if max(w['point_start'], r['point_start']) >= min(w['point_stop'], r['point_stop']):
-                    continue
                 wi, ri = history.index(w['job']), history.index(r['job'])
+                visible = bool(r['ids_before'] & (1 << (w['job']-2)))
+                if visible != (wi < ri) or (visible and r['point_stop'] < w['point_start']) or (
+                        not visible and w['point_stop'] < r['point_start']):
+                    raise ValueError(f'SQLite visibility disagrees with witness or clocks at trial {trial}')
+                if not competing_windows(w, r):
+                    continue
                 outcome = 'commit_first' if wi < ri else 'snapshot_first'
                 outcomes[outcome] += 1
-                if w['job'] == 3 and r['job'] == reader:
-                    focused[outcome] += 1
+                by_pair[f"{w['job']}-{r['job']}"][outcome] += 1
                 races.append(dict(trial=trial, writer=w['job'], reader=r['job'], history=history))
                 # Swapping adjacent, independent events leaves every other
                 # snapshot unchanged. Test both outcomes on identical clocks.
                 if alternate is None and r['job'] == reader and abs(wi-ri) == 1:
                     alternate = (trial, w['job'])
-    if len(orders) != width or alternate is None:
-        raise RuntimeError(f'Insufficient SQLite {name} coverage: {orders}, {len(races)} overlapping pairs')
+    # In the two-wave schedule reader 1 cannot finish (and thus release
+    # writer 2) before writer 3 reaches COMMIT. Only 32 is possible.
+    expected_orders = {'32'} if waves else {'3'} if pair else {'23', '32'}
+    if set(orders) != expected_orders or alternate is None:
+        raise ValueError(f'Insufficient SQLite mode {source} coverage: {orders}, {len(races)} overlapping pairs')
     trial, writer = alternate
+    h = histories[trial].copy()
+    wi, ri = h.index(writer), h.index(reader)
+    h[wi], h[ri] = h[ri], h[wi]
+    batch = dict(replay=replay, trials=trials, writer_orders=orders, outcomes=outcomes,
+                 schedule='free' if source == 7 else 'controlled', pair_outcomes=by_pair,
+                 within_round_ratio=len(races)/(width*width*trials),
+                 cross_thread_pairs=width*width*trials, races=races, alternate_trial=trial,
+                 overlapping_trials=len({r['trial'] for r in races}), alternate_history=h,
+                 full_trace=trace_metrics(logs))
+    if waves:
+        batch['target_met'] = window_target(batch, ('3-1', '2-4'))
+    else:
+        focused = by_pair[f'3-{reader}']
+        batch.update(focused_outcomes=focused, focused_ratio=sum(focused.values())/trials)
+        if source != 7:
+            batch['target_met'] = window_target(batch, (f'3-{reader}',))
+    return batch, writer
+
+
+def check_window_trials(runner, spec, folder, traces, source):
+    pair = source == 8
+    name, trials, width = ('pairs', 128, 1) if pair else ('windows', 256, 2)
+    mode = TX_REPLAYS.index(name)
+    logs = window_logs(traces, source, trials, width)
+    replay = check(runner, spec, folder, mode, logs)
+    histories = window_histories(folder, name, width, trials)
+    batch, writer = window_evidence(logs, source, histories, replay)
+    trial = batch['alternate_trial']
     control = deepcopy(logs)
     read = control[1][width*(trial+1)-1]
     mask = read['ids_before'] ^ (1 << (writer-2))
@@ -623,10 +697,8 @@ def check_window_trials(runner, spec, folder, traces, source):
     other = folder/f'alternate_{name}'
     other.mkdir()
     check(runner, spec, other, mode, control)
-    expected = deepcopy(histories)
-    h = expected[trial]
-    wi, ri = h.index(writer), h.index(reader)
-    h[wi], h[ri] = h[ri], h[wi]
+    expected = histories.copy()
+    expected[trial] = batch['alternate_history']
     if window_histories(other, name, width, trials) != expected:
         raise RuntimeError('Alternate witness must reverse only the selected commit and snapshot')
     if pair:
@@ -645,12 +717,97 @@ def check_window_trials(runner, spec, folder, traces, source):
         early['ids_before'] = early['ids_after'] = 2
         early['rows_before'] = early['rows_after'] = 1
         check(runner, spec, folder, mode, control, negative='future_insert')
-    return dict(replay=replay, trials=len(histories), writer_orders=orders, outcomes=outcomes,
-                focused_outcomes=focused, focused_ratio=sum(focused.values())/trials,
-                within_round_ratio=len(races)/(width*width*trials),
-                cross_thread_pairs=width*width*trials, races=races, alternate_trial=trial,
-                overlapping_trials=len({r['trial'] for r in races}), alternate_history=h,
-                full_trace=trace_metrics(logs))
+    return batch
+
+
+def recheck_wave_replay(folder, logs):
+    # real_coverage also imports the executor's merging helpers.
+    from real_coverage import checked_run, connected
+
+    model = 'sqlite_transactions'
+    source = (ROOT/f'test/model_check/{model}/spec/Trace.tla').read_text().replace('MODULE Trace', 'MODULE Audit')
+    anchor = '    /\\ Matches(t,e,j)'
+    source = source.replace(anchor, anchor+'\n'+sensitivity(model, logs))
+    source = source.replace('====', f'TriggerReached == <>({HUNTS[model][1]})\n====')
+    if (folder/'Audit.tla').read_text() != source:
+        raise ValueError(f'{folder.name}: altered witness consumer')
+    witness = folder/'Search_windows.witness.ndjson'
+    runs = {}
+    for stage, module, invariant in [('Search', 'Trace', 'NoMatch'), ('Trace', 'Audit', None)]:
+        stem = stage+'_windows'
+        cfg = (ROOT/f'test/model_check/sqlite_executor/spec/{stage}.cfg').read_text().replace('Mode = 0', 'Mode = 3')
+        runs[stage] = checked_run(folder, stem, module, cfg, invariant)
+        path = folder/(stem+'.ndjson')
+        inputs = [path, folder/(stem+'.log.run.json')]
+        if stage == 'Trace':
+            inputs.append(witness)
+        recorded = [json.loads(line) for line in path.read_text().splitlines()]
+        if (json.dumps(recorded, sort_keys=True) != json.dumps(logs, sort_keys=True) or
+                json.loads((folder/(stem+'.inputs.json')).read_text()) !=
+                {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}):
+            raise ValueError(f'{folder.name}: inconsistent {stage} inputs')
+    replay = runs['Trace']
+    stats = next((s for s in reversed(replay.splitlines()) if 'states generated,' in s), '')
+
+    # Reconstruct lane cursors and visible IDs in witness order. Reset consumes
+    # no event: its cursor repeats the preceding trial's final position.
+    states = connected(folder, 'Search_windows', 'Trace', lambda i: 'Reset' if i % 5 == 4 else 'Consume')
+    if (len(states) != len(logs[0])//2*5 or f', {len(states)} distinct states found, 0 states left on queue.' not in stats
+            or f'The depth of the complete state graph search is {len(states)}.' not in replay
+            or 'Finished checking temporal properties' not in replay):
+        raise ValueError(f'{folder.name}: incomplete temporal replay')
+    histories = [s['history'] for s in states[4::5]]
+    pc = [1, 1]
+    cursors = []
+    for trial, history in enumerate(histories):
+        if len(history) != 4 or set(history[:2]) != {3, 1} or set(history[2:]) != {2, 4}:
+            raise ValueError(f'two_waves: invalid job order in trial {trial}')
+        committed = []
+        views = [[], [], [], []]
+        for index in range(5):
+            state = states[5*trial+index]
+            if state != dict(pc=pc, trial=trial, history=history[:index], committed=committed, views=views):
+                raise ValueError(f'{folder.name}: inconsistent witness state at trial {trial}, step {index}')
+            cursors.append(pc.copy())
+            if index == 4:
+                break
+            job = history[index]
+            lane = 0 if job in (2, 3) else 1
+            event = logs[lane][pc[lane]-1]
+            if lane == 0:
+                committed = sorted([*committed, job])
+            views[job-1] = committed
+            mask = sum(1 << (j-2) for j in committed)
+            if (event['op'] != 'execute' or event['status'] != 0 or event['trial'] != trial or event['job'] != job or
+                    event['ids_before'] != mask or event['ids_after'] != mask or
+                    event['rows_before'] != mask.bit_count() or event['rows_after'] != mask.bit_count()):
+                raise ValueError(f'two_waves: invalid SQL observation in trial {trial}')
+            pc[lane] += 1
+    printed = [line for line in runs['Search'].splitlines() if line.startswith('/\\ pc = ')]
+    if (printed != [f'/\\ pc = <<{w}, {r}>>' for w, r in cursors] or
+            cursors[1:] != [json.loads(line) for line in witness.read_text().splitlines()]):
+        raise ValueError(f'{folder.name}: serialization disagrees with replay cursors')
+    return histories, stats
+
+
+def recheck_waves(dest, batch):
+    """Join the real and counterfactual replays to the same raw SQL lanes."""
+    folder = dest/'transactions/two_waves'
+    logs = window_logs(dest/'traces', 10, 256, 2)
+    histories, stats = recheck_wave_replay(folder, logs)
+    expected, writer = window_evidence(logs, 10, histories, stats)
+    if not expected['target_met'] or json.dumps(expected, sort_keys=True) != json.dumps(batch, sort_keys=True):
+        raise ValueError('two_waves: insufficient or inconsistent SQL window evidence')
+    # Only reader 4's visibility of its adjacent, overlapping writer may change.
+    trial = expected['alternate_trial']
+    read = logs[1][trial*2+1]
+    mask = read['ids_before'] ^ (1 << (writer-2))
+    read['ids_before'] = read['ids_after'] = mask
+    read['rows_before'] = read['rows_after'] = mask.bit_count()
+    alternate, _ = recheck_wave_replay(folder/'alternate_windows', logs)
+    histories[trial] = expected['alternate_history']
+    if alternate != histories:
+        raise ValueError('two_waves: alternate replay must reverse only the selected adjacent pair')
 
 
 def check_transactions(runner, executor, output, tree):
@@ -679,8 +836,7 @@ def check_transactions(runner, executor, output, tree):
         case['writer_order'] = [e['job'] for e in logs[0]]
         case['first_read_nonempty'] = logs[1][0]['rows_before'] > 0
         # Trace.tla can rule out some orders even when the calls overlap.
-        case['linearization_overlaps'] = sum(w['point_start'] <= r['point_stop'] and r['point_start'] <= w['point_stop']
-                                             for w in logs[0] for r in logs[1])
+        case['linearization_overlaps'] = sum(competing_windows(w, r) for w in logs[0] for r in logs[1])
         case['replay'] = check(runner, spec, folder, mode, logs)
         # Swap the only visible task without changing either count.
         wrong = deepcopy(logs)
@@ -702,19 +858,17 @@ def check_transactions(runner, executor, output, tree):
         r['ids_before'] = r['ids_after'] = w['ids_after']
         check(runner, spec, folder, mode, logs, negative='uncommitted')
         case['outer_only_control'] = check(runner, relaxed, folder/'outer_only', mode, logs)
-    for source, name in [(7, 'windows'), (8, 'pairs'), (9, 'contended')]:
-        # The synchronized four-job cohort uses the same model and controls
-        # as the free run. Keep its witnesses separate from that baseline.
-        dest = folder/'contended' if source == 9 else folder
+    batches = ('windows', 'pairs', 'contended', 'two_waves')
+    for source, name in enumerate(batches, 7):
+        # Four-job cohorts reuse the free model but never its witnesses.
+        dest = folder/name if source >= 9 else folder
         dest.mkdir(exist_ok=True)
-        batch = report[name] = check_window_trials(runner, spec, dest, output/'traces', source)
-        if source != 7:
-            batch['target_met'] = batch['focused_ratio'] >= .2 and len(batch['focused_outcomes']) == 2
+        report[name] = check_window_trials(runner, spec, dest, output/'traces', source)
     report['coverage'] = audit(model, folder, report['cases'])
     pairs = report['pairs']
     pairs['overlap_ratio'] = pairs['focused_ratio']
     ratios = {name: c['linearization_overlaps']/c['cross_thread_pairs'] for name, c in report['cases'].items()}
-    for name in ('windows', 'pairs', 'contended'):
+    for name in batches:
         batch = report[name]
         ratios[name] = len(batch['races'])/batch['full_trace']['cross_thread_pairs']
     report['coverage']['boundary_ratios'] = ratios
@@ -724,7 +878,7 @@ def check_transactions(runner, executor, output, tree):
     if set(report['coverage']['low_overlap']) - {'visible_first'}:
         raise RuntimeError('Insufficient transaction overlap')
     report['trace_negatives'] = sorted(str(p.relative_to(folder).with_suffix(''))
-                                       for dest in (folder, folder/'contended') for p in dest.glob('Search_*.log')
+                                       for dest in (folder, folder/'contended', folder/'two_waves') for p in dest.glob('Search_*.log')
                                        if p.stem[7:] not in TX_REPLAYS)
     report['exploration'] = bfs(runner, spec/'MC.tla', (spec/'MC.cfg').read_text(), folder, 'MC')
     pair_cfg = (spec/'Pair.cfg').read_text()
@@ -1277,6 +1431,19 @@ def main():
             if args.model in io_intervals.MODELS:
                 io_intervals.check(runner, spec, output, report, traces, args.model, mode, name)
             baseline = deepcopy(logs)
+            # Corrupt only the implementation reading, leaving the request,
+            # aggregate balances and subsequent delivery intact.
+            reading = {('admission', 'bytes'): ('attempt', 'charge'),
+                       ('rearm', 'refill'): ('refill', 'counter'),
+                       ('recovery', 'cancel_error'): ('cancel', 'cancelled'),
+                       ('sqlite_crash', 'after_receive'): ('receive', 'queue_empty')}.get((args.model, name))
+            if reading:
+                op, field = reading
+                control = deepcopy(logs)
+                event = next(e for lane in control for e in lane if e['op'] == op)
+                value = event[field]
+                event[field] = not value if isinstance(value, bool) else value + 1
+                check(runner, spec, output, mode, control, negative=op+'_'+field)
             if args.model == 'sqlite_crash':
                 coverage['recovered'] = logs[1][-2]['value']
                 coverage['final'] = logs[1][-1]['value']
@@ -1551,9 +1718,9 @@ def main():
         if args.model == 'sqlite_rollback' and not report['rollback_concurrency']['overlapping']:
             raise RuntimeError('Insufficient coverage: no failed COMMIT overlapped the first reader step')
         if args.model == 'sqlite_executor':
-            for batch in ('pairs', 'contended'):
+            for batch in ('pairs', 'contended', 'two_waves'):
                 if not report['transactions'][batch]['target_met']:
-                    raise RuntimeError(f'Insufficient {batch} coverage: require 20% focused overlap and both orders')
+                    raise RuntimeError(f'Insufficient {batch} coverage: require 20% overlap and both orders per targeted pair; two_waves also requires 20% within-round overlap')
         report['status'] = 'passed'
 
 

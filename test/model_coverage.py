@@ -21,6 +21,7 @@ RING = 'credits kernel rx tx last_rx produced consumed tail'
 WAKE = {'claim clear scan poll sample': 'found', 'drain': 'counter', 'write': ''}
 FIELDS = {
     'sqlite_crash': {'stage replay header sync commit publish receive kill wal recover reopen check': 'value',
+                     'receive': 'queue_empty',
                      'recover check': 'history floor history_floor receipts'},
     'sqlite_rollback': {'stage': 'frames found autocommit counter',
                         'commit reject rollback': 'counter',
@@ -40,7 +41,7 @@ FIELDS = {
     'concurrent_groups': {**GROUP, 'snapshot reread': 'counter', 'submit take finish publish receive release': 'sequence key'},
     'admission': {'write': 'status', 'attempt receive release close check': 'credits bytes writers writer_bytes',
                   'attempt receive release': 'own_slots own_bytes own_writes key',
-                  'attempt': 'accepted status write counter', 'publish receive release': 'key more status failed', 'check': 'counter'},
+                  'attempt': 'accepted status write counter charge', 'publish receive release': 'key more status failed', 'check': 'counter'},
     'fairness': {'start': '', 'enqueue receive release': 'sequence credits', 'visit': 'counter sequence frames more', 'refill': 'credits',
                  'close': 'credits', 'refuse': 'sequence credits status',
                  'return': 'credits more', 'check': 'counter credits'},
@@ -58,7 +59,7 @@ FIELDS = {
                    'tick': 'counter frames own_slots own_writes found more credits'},
     'duplex': {'supply select begin rx returned recycle tx end': RING},
     'recovery': {'submit resubmit cancel first second retry callback error success retire empty aborted ack late':
-                 RING + ' queued retries'},
+                 RING + ' queued retries', 'cancel': 'cancelled'},
     'close_reuse': {'arm ready detach collect unpin ack data error physical reuse reclaim check':
                     'found accepted failed autocommit more write writers own_slots own_writes writer_bytes bytes counter sequence credits own_bytes frames'},
 }
@@ -259,7 +260,7 @@ def write_results(spec, output, report):
             if coverage['below_boundary_target']:
                 lines.append('Below 20% boundary overlap: '+', '.join(coverage['below_boundary_target'])+'. The drain prevents cross-round overlap.')
             with (output/'trace-coverage.md').open('a') as ledger:
-                ledger.write('\nCOMMIT/first-step overlap across all cross-lane pairs (including endpoint ties):\n\n')
+                ledger.write('\nPositive-duration COMMIT/first-step overlap across all cross-lane pairs (excluding endpoint ties):\n\n')
                 for name, ratio in coverage['boundary_ratios'].items():
                     ledger.write(f'- {name}: {ratio:.5%}\n')
         if coverage.get('no_window_overlap'):

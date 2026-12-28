@@ -137,6 +137,7 @@ PORT = {
 READINGS = {
     'sqlite_crash': {'stage replay': 'Task ID from savepoint release or receipt -> pending.',
                      'publish': 'Actual pushed completion ID -> queued.',
+                     'receive': 'Returned task ID and post-pop emptiness of both completion queues and the worker merge list before the crash cut.',
                      'recover': 'SQLite reopen: task, history and receipt counts and both sequence floors.'},
     'sqlite_rollback': {'commit reject rollback': 'SQLite result, autocommit and task mask -> failed/staged/rows; real FK, CHECK, RAISE, WAL or authorizer failure.',
                         'discard': 'SQLite close return and writer handle presence.',
@@ -152,16 +153,18 @@ READINGS = {
     'group_commit': GROUP,
     'concurrent_groups': {**GROUP, 'snapshot reread': 'SQLite count inside the same R5 transaction -> samples.'},
     'admission': {'write': 'put_task return code at the contended write.',
+                  'attempt': 'Submitted job.charge at request handoff (zero denotes no handoff observed), submit result, port and per-key balances. The candidate counter is input only.',
                   'release': 'admission_sample reads port and per-key outstanding slots, writer counts and charged bytes after release.'},
     'fairness': {'refuse': 'Actual submit refusal code and port credits; retry is model history of failed offers.'},
     'stream_return': {'exit': 'Executor took all_closed return; exits is only a model set of return events.'},
     'wakeup': {**WAKE, 'closed decision': 'Executor idle pass: actual all_closed and rescan decision.',
                'exit': 'Executor took all_closed return; exits is only a model set of return events.'},
-    'rearm': WAKE,
+    'rearm': {**WAKE, 'refill': 'Replacement job.lane and job.request.request_id copied at the request push, plus port.in_flight after submit.'},
     'budget': PORT, 'event_loop': PORT,
     'starvation': {'fill': PORT['fill'], 'submit': 'Single request lane and measured port.in_flight.'},
     'duplex': {'select recycle': 'duplex_event: actual CQ depths, bid, ring tail, produced, consumed and pool leases -> tx, rx, free and held.'},
     'recovery': {'submit resubmit': 'recv_provided submission: actual handle identity, kernel, queued and live counts.',
+                 'cancel': 'Target op.cancelled read inside cancel_recv_provided, with submission, kernel and live counts.',
                  'first second empty aborted ack late': 'recovery_cqe uses kernel result and bid (including real ENOBUFS, ECANCELED and ENOENT), queue depths, ring counters and leases.',
                  'success error': 'Actual callback result and identity, queue depths, last class, returned buffers and leases after dispatch.'},
     'close_reuse': {},
@@ -211,8 +214,9 @@ def connected(folder, stem, module, action):
     if not edges or len(states) != len(edges)+1:
         raise ValueError(f'{stem}: incomplete counterexample')
     for i, (left, step, right) in enumerate(edges):
+        expected = action(i) if callable(action) else action
         if (left != states[i] or right != states[i+1] or left[0] != i+1 or right[0] != i+2
-                or step['name'] != action or step['location']['module'] != module):
+                or step['name'] != expected or step['location']['module'] != module):
             raise ValueError(f'{stem}: disconnected or wrong transition at {i+1}')
     return [s for _, s in states]
 
@@ -361,14 +365,6 @@ def linux(name, child, dest):
             row.update(status='event only' if event_only else 'covered', source=readings[op])
         else:
             reason = BLOCKED[name] if traces else 'No accepted positive trace emitted this action.'
-            if name == 'admission' and op == 'attempt':
-                reason = 'Counter is the driver’s predicted cost, not the accepted charge read from the job.'
-            if name == 'rearm' and op == 'refill':
-                reason = 'cycle_submit emits the requested ID, not the actual replacement identity read back after submit.'
-            if name == 'recovery' and op == 'cancel':
-                reason = 'The submission counters do not sample the target op.cancelled flag.'
-            if name == 'sqlite_crash' and op == 'receive':
-                reason = 'The received ID does not measure the post-pop queue state.'
             row.update(status='not covered', reason=reason)
         yield op, row
 
@@ -378,13 +374,19 @@ def application_path(dest, stem, evidence, module, data):
     checked_run(dest, stem, module, cfg, 'Missing')
     states = connected(dest, stem, module, 'Match' if module == 'Trace' else 'Step')
     wrapper = (dest/f'{stem}.tla').read_text()
-    # These three raw f-string templates interpolate only the collected Log.
     # Check the actual matching guard and completion property, not a data
     # substring that would also survive replacing Missing with FALSE.
     campaign = 'retained' if module == 'Trace' else module.removesuffix('Trace').lower()
+    if stem in ('commit1', 'commit2'):
+        campaign = 'monitor'
     source = (ROOT/f'test/run_{campaign}_model.py').read_text()
     template, = re.findall(rf"rf'''(---- MODULE {module} ----\n.*?)'''", source, re.S)
-    expected = template.replace('{log}', '<<'+data+'>>') if campaign == 'retained' else template.replace('{data}', data)
+    if module == 'Trace':
+        expected = template.replace('{log}', '<<'+data+'>>')
+        if campaign == 'monitor':
+            expected = expected.replace('{module}', 'MonitorCommit').replace('{schedule}', 'TRUE')
+    else:
+        expected = template.replace('{values}' if campaign in ('graph', 'cascade') else '{data}', data)
     if (evidence.get('invariant') != 'Missing' or evidence.get('witness_steps') != len(states)-1
             or wrapper != expected):
         raise ValueError(f'{stem}: incomplete or different baseline projection')
@@ -471,7 +473,7 @@ def writes(name, child, dest):
 
 
 def retained(child, dest):
-    """Use only emitted ACK frames and the measured process exit, not silent WAL steps."""
+    """Use decoded frames and the measured process exit, not silent WAL steps."""
     from run_browser_recovery import vector
 
     result = {}
@@ -503,6 +505,19 @@ def retained(child, dest):
                     raise ValueError(f'{label}: wrong {action} edge at {i}')
                 fields = ['ClientReqID', 'AssignedSeq']
                 source = 'test/e2e/retained_model_test.go: decoded ACK identity and sequence; acked is the model history of these frames.'
+            elif run == 5 and event[:2] == [2, 0] and before['pc'] != 'snapshot':
+                # Only complete history replies. Release and Snapshot also
+                # return pages but change an unobserved pin on the same edge.
+                target = {'page': 'retry', 'verify': 'observer', 'observer': 'broadcasts',
+                          'short': 'expand', 'long': 'done'}
+                rows = before['rows']
+                sequences = list(range(len(rows), before['floor'], -1))
+                if (target.get(before['pc']) != after['pc'] or event[2] != before['synced']
+                        or event[3::2] != sequences or event[4::2] != [rows[n-1] for n in sequences]
+                        or after != dict(before, pc=after['pc'], event=event)):
+                    raise ValueError(f'{label}: wrong ReadBack edge at {i}')
+                action, fields = 'ReadBack', ['HighWaterSeq', 'Sequence', 'ClientMessageID']
+                source = 'test/e2e/retained_model_test.go page: correlated full history, decoded high water and ordered message identities before and after retention.'
             elif event in ([4, 81], [4, 82]):
                 if before['pc'] != 'exit' or after['pc'] != 'restart' or event[1] != 80+run:
                     raise ValueError(f'{label}: wrong Exit edge at {i}')
@@ -512,6 +527,130 @@ def retained(child, dest):
                 continue
             row = result.setdefault('Retained.'+action, dict(status='covered', fields=fields, source=source, traces=[]))
             row['traces'].append(f'{label}.json[{i}]')
+    return result
+
+
+def monitor_commit(child, dest):
+    """The two SELECTs are observations. Neither observes the commit itself."""
+    from run_browser_recovery import vector
+
+    result = {}
+    for phase in (1, 2):
+        label = f'commit{phase}'
+        events = json.loads((dest/f'{label}.json').read_text())
+        states = application_path(dest, label, child['replays'][label], 'Trace', ','.join(map(vector, events)))
+        if (len(events) != 4 or events[0] != [0, phase] or [s['cursor'] for s in states] != list(range(5))
+                or [s['s']['pc'] for s in states] != ['start', 'inspect', 'retry', 'verify', 'done']
+                or [s['s']['event'] for s in states[1:]] != events
+                or any(s['s']['phase'] != phase for s in states[1:])
+                or events[2] != [2, 1, phase-1] or states[3]['s']['replay'] != events[2][2]):
+            raise ValueError(f'{label}: wrong commit replay')
+        for index, action in ((1, 'Inspect'), (3, 'Verify')):
+            before, after = states[index]['s'], states[index+1]['s']
+            if (events[index] != [index, *before['rows']] or len(before['rows']) != 6
+                    or after != dict(before, pc=after['pc'], event=events[index])):
+                raise ValueError(f'{label}: wrong {action} edge')
+            row = result.setdefault('MonitorCommit.'+action, dict(status='covered', traces=[],
+                fields='runs instances episodes incidents deliveries snapshots'.split(),
+                source='test/e2e/monitor_commit_test.go snapshot: six SQLite row counts in one read transaction after restart or after the retry reply.'))
+            row['traces'].append(f'{label}.json[{index}]')
+    return result
+
+
+def browser_events(name, states, logs):
+    """Consume only explicit client events. Silent Read/Stage/Publish get no credit."""
+    graph = name == 'graph'
+    offset = 0
+    for i, log in enumerate(logs, 1):
+        j = 1 if graph else 2
+        if offset >= len(states):
+            raise ValueError(f'{name}: missing history {i}')
+        start = states[offset]
+        s = start['s']
+        if (start['i'] != i or start['j'] != j or s['event'] != 0
+                or (graph and (s['remote'] or s['pending'] != [1, 2, 3]))
+                or (not graph and (s['phase'] or [s[k] for k in ('tx', 'k', 'who', 'late')] != log[0]))):
+            raise ValueError(f'{name}: wrong history start at {i}')
+        offset += 1
+        while offset < len(states) and states[offset]['i'] == i:
+            step = states[offset]
+            offset += 1
+            before, s = s, step['s']
+            event = s['event']
+            if step['j'] != j + bool(event):
+                raise ValueError(f'{name}: wrong cursor at {i}/{j}')
+            if not event:
+                continue
+            if graph:
+                observed = [s['op'], event, s['reply'], *s['a']]
+                if event == 4:
+                    observed.extend(s['b'])
+                else:
+                    if event not in before['pending'] or s['pending'] != [k for k in before['pending'] if k != event]:
+                        raise ValueError(f'graph: wrong pending RPCs at {i}/{j}')
+                    observed.extend(before['a'])
+                    observed.extend(int(k in s['pending']) for k in (1, 2, 3))
+            else:
+                observed = [event, *s['v']]
+                if event in (12, 13) and (before['phase'] != event-10 or s['phase'] != event-9):
+                    raise ValueError(f'cascade: wrong reconnect phase at {i}/{j}')
+            if j >= len(log) or observed != log[j-1]:
+                raise ValueError(f'{name}: wrong consuming step at {i}/{j}')
+            yield i-1, log[j-1]
+            j += 1
+        if graph:
+            done = s['remote'] and not s['pending']
+            final = [s['cut'], *s['a'], *s['b'], *s['db']]
+        else:
+            done = s['phase'] == 4 or (s['phase'] == 1 and not s['out'])
+            db = s['db']
+            final = [*s['v'], db[0], db[7], sum(db[k] for k in (5, 1, 2, 14, 16)), db[3]+db[4]]
+        if not done or j != len(log) or final != log[-1]:
+            raise ValueError(f'{name}: incomplete history at {i}')
+    if offset != len(states):
+        raise ValueError(f'{name}: trailing history')
+
+
+def browser_graph(name, child, dest):
+    from run_browser_recovery import vector
+    import run_graph_model
+    import run_cascade_model
+
+    raw = json.loads((dest/'traces.json').read_text())
+    rows = json.loads((dest/'observed.json').read_text())
+    graph = name == 'graph'
+    # The graph race has a separate interval witness, not this baseline.
+    if graph:
+        raw, rows = raw[:-1], rows[:-1]
+    added = ('db', 'history') if graph else ('tasks', 'assets', 'edges', 'history')
+    if len(rows) != child['histories'] or any(
+            row != dict(trace, **{k: row[k] for k in added}) for trace, row in zip(raw, rows, strict=True)):
+        raise ValueError(f'{name}: changed browser observations')
+    if graph:
+        logs = list(map(run_graph_model.observations, rows))
+    else:
+        logs = [log for row in rows for log in run_cascade_model.observations(row)]
+        if len(logs) != child['projections'] or any(r.get('atReady') != r.get('offline') for r in raw):
+            raise ValueError('cascade: changed reconnect observations')
+    data = (',' if graph else ',\n').join('<<'+','.join(map(vector, log))+'>>' for log in logs)
+    states = application_path(dest, name, child['replay'], name.title()+'Trace', data)
+    result = {}
+    for index, reading in browser_events(name, states, logs):
+        event = reading[1] if graph else reading[0]
+        if graph and event in (1, 2, 3):
+            row = result.setdefault('Graph.Ack', dict(status='covered', traces=[],
+                fields='reply pending rootRevision child commentCount edge sourceIndex targetIndex other'.split(),
+                source='graph.mjs release: correlated callback, asset/edge RPC map membership, cache and both adjacency indexes immediately after dispatch.'))
+            row['traces'].append(f'traces.json[{index}].steps[{event-1}]')
+        elif not graph and event in (12, 13):
+            action, key = ('Ready', 'initial') if event == 12 else ('Reload', 'reloaded')
+            if index % 2 or raw[index//2][key] != reading[1:]:
+                raise ValueError('cascade: wrong reconnect client')
+            row = result.setdefault('Cascade.'+action, dict(status='covered', traces=[],
+                fields=('root parent child direct deep peer control changed directRoot directPeer deepPeer deepChild '
+                        'rootComments parentComments document edited documentComments').split(),
+                source='cascade.mjs observe: task and asset maps, edge map, endpoint memberships and comment counts at synchronous session initialization or explicit read completion.'))
+            row['traces'].append(f'traces.json[{index//2}].{key}')
     return result
 
 
@@ -563,6 +702,10 @@ def audit(name, child, dest):
             readings = writes(name, child, dest)
         elif name == 'retained':
             readings = retained(child, dest)
+        elif name == 'monitoring':
+            readings = monitor_commit(child, dest)
+        elif name in ('graph', 'cascade'):
+            readings = browser_graph(name, child, dest)
         for op, reading in readings.items():
             actions[op].pop('reason')
             actions[op].update(reading)

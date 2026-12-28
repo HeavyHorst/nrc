@@ -19,6 +19,8 @@ For a branch check, use the merge base above. For a push, pass the pre-push comm
 
 `nightly` runs all bounded campaigns with their built-in controls, including process crashes. `weekly` also rebuilds simulation mutants and repeats the SQLite executor, crash and monitoring campaigns with fresh processes at the same bounds. `--only lifecycle` selects a focused run that cannot replace a full baseline. The [example crontab](../test/specular.crontab.example) does not install a schedule or update the checkout.
 
+After an interruption, run the same full `weekly` command against the same reports directory. The runner resumes the latest incomplete week in place if the checkout is clean and the commit, tree, comparison base, review keys, job list and saved evidence still match. Otherwise it starts a fresh report. It moves partial output to `interrupted/`, keeps completed failures and runs only pending jobs. The report becomes a baseline only after all jobs pass, including the three repeats. A focused rerun cannot fill gaps in an earlier week.
+
 Each timestamped `report.md` and `summary.json` records the source tree, selection, previous clean passes and child results. A missing report, nonzero exit or different source fails the suite. A dash means the runner did not supply the measurement. State counts sum distinct states per exhausted search and can overlap. Mutation counts cover recorded controls on passing runs. Check the child logs for failures. Overlap pools cross-thread pairs across baseline calls. Simulation has no measured thread overlap.
 
 The instrumentation review flags changed SQL writes, protocol names, queues, state transitions and unmapped paths. Compare those changes against the named campaigns' probes even when the run passes. The scan is heuristic and cannot prove that probes cover every write. Nightly and weekly runs compare with the last successful clean full run on the current history, or HEAD if none exists. Set `--base` to the last manually reviewed commit to keep earlier changes visible until review.
@@ -30,6 +32,8 @@ The instrumentation review flags changed SQL writes, protocol names, queues, sta
 Open `real-coverage.json` in each passing job. The [audit](../test/real_coverage.py) counts actions with an implementation counterpart, including ones that no trace reaches. It lists exclusions and the reasons. A counted action needs a reviewed source for its observations and a complete accepted trace. The report separates event-only actions from actions with measured fields. A run can pass below the 90% target. Read `missing` before interpreting the result.
 
 A correct end state can leave every intermediate action unverified. For example, a SQLite snapshot establishes which tasks survived a restart, but cannot tell when an executor transferred ownership. The application inventory lists direct TLA+ writes as review leads. Check helper calls and whole-record replacements by hand. The audit covers the named model actions, not all code paths or every possible fault.
+
+For graph acknowledgments the browser records pending asset and edge calls by correlation ID. Cascade checks the task, asset and edge caches at reconnect and after reload. Chat checks the sequence and message IDs in history pages. Monitoring checks row counts after restart and retry. Each sample supports only its own transition. The monitoring reads, for example, cannot establish the time of the commit.
 
 ### Check a change against unchanged actions
 
@@ -132,8 +136,12 @@ replays all four database calls from each long workload and a separate control
 where the first read starts after a commit. It also replays 256 rounds on warm
 lanes and 128 synchronized writer/reader pairs. The pair barrier precedes the
 timed COMMIT and first reader step. See `transactions.windows` and `transactions.pairs`
-for the ungated and synchronized results respectively. `transactions/`
-contains the focused logs. `summary.json` keeps the two sets of results separate.
+for the ungated and synchronized results respectively. `transactions.contended`
+synchronizes one pair per four-job round. `transactions.two_waves` synchronizes
+two pairs in each of 256 rounds. Each pair must overlap in at least 20% of
+rounds and show both visibility orders. The two-wave run also requires 20%
+overlap across all 1,024 within-round writer/reader combinations. These
+measurements exclude time at barriers and do not replace the free baseline.
 The focused replay checks task identities as well as counts. A rebuilt test handler
 swaps the two inserts: the detailed count check must still accept these runs and
 the transaction model must reject them. This control does not modify production code.

@@ -17,6 +17,7 @@ Matches(t,e,j) ==
     /\ e.op = "attempt" =>
         /\ e.accepted = (j \in s'.accepted) /\ e.status = s'.reason /\ e.write = (j \in W)
         /\ e.counter = Charge(j)
+        /\ e.charge = (IF j \in s'.accepted THEN Charge(j) ELSE 0)
     /\ e.op \in {"publish","receive","release"} =>
         /\ e.more = More(j) /\ e.status = 0 /\ ~e.failed
     /\ e.op = "check" => e.counter = Mask(s'.accepted \cap W)

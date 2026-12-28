@@ -29,6 +29,13 @@ without either of them, so writer 2 can still run first. The timers start
 after the rendezvous and the extra work. The runner reuses the four-job
 model and stores this replay under `transactions/contended`.
 
+Mode 10 adds two rendezvous per round on another fresh database. Writer 3
+meets reader 1, then writer 2 meets reader 4. Writer 2 depends on reader 1,
+so only writer order 32 can occur here. One round in four runs a table-free
+aggregate on each reader after rendezvous but before timing the first step.
+`transactions/two_waves` has its own search, replay and controls. Mode 7
+remains the only four-job batch without a rendezvous.
+
 The `swap_inserts` control rebuilds only the disposable fixture. Its first
 writer must see the other task, with count one. Both final IDs still exist.
 The runner passes the same mutated run through the detailed replay before

@@ -16,6 +16,7 @@ Recovery_Read :: struct {
 recovery_picked: int
 recovery_result: string
 recovery_peer_id: int
+recovery_cancelled: bool
 
 recovery_id :: proc(c: ^Completion) -> int {
 	if _, ok := c.operation.(Op_Recv_Cancel); ok do return 6
@@ -135,6 +136,7 @@ recovery_case :: proc(mode: int) {
 		}
 	}
 	if mode >= 1 && mode <= 3 {
+		recovery_cancelled = false
 		at := duplex_now()
 		cancel_recv_provided(&io, reads[3].handle)
 		assert(submit_all_pending(&io) == .NONE)

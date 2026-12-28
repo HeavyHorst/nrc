@@ -39,6 +39,7 @@ probe_gate: bool
 probe_batch: bool
 probe_pair: bool
 probe_contended: bool
+probe_two_waves: bool
 probe_arrivals: int
 
 probe_now :: proc() -> i64 {
@@ -86,9 +87,14 @@ probe_wait_for_insert :: proc() {
 	_, _ = chan.recv(probe_published)
 }
 
-// Two participants arrive once per round, outside the timed calls.
+// Two participants arrive per wave, outside the timed SQLite calls.
 probe_rendezvous :: proc() {
 	target := 2 * (executor_tx.trial + 1)
+	if probe_two_waves {
+		// Writer 2 depends on reader 1, so only writer 3 can join
+		// reader 1. The next arrivals are writer 2 and reader 4.
+		target = 4 * executor_tx.trial + (executor_tx.job == 1 || executor_tx.job == 3 ? 2 : 4)
+	}
 	deadline := probe_now() + 5_000_000_000
 	sync.atomic_add(&probe_arrivals, 1)
 	// A clock syscall on every spin can leave the waiting lane in the
@@ -103,10 +109,12 @@ probe_snapshot :: proc(store: ^Store) -> (i64, c.int) {
 	statement, rc := prepare(store, "SELECT count(*) FROM tasks")
 	if rc != sql.OK do return 0, rc
 	defer sql.finalize(statement)
-	if probe_pair || (probe_contended && executor_tx.job == 4) {
+	if probe_two_waves || probe_pair || (probe_contended && executor_tx.job == 4) {
 		probe_rendezvous()
 		// Vary reader start without touching main or delaying a timed call.
-		if executor_tx.trial % 16 == 15 {
+		if probe_two_waves {
+			if executor_tx.trial % 4 == 1 do probe_sql_work(store, 1 + (executor_tx.trial * 37) % 128)
+		} else if executor_tx.trial % 16 == 15 {
 			// Include a late reader for the disjoint-window control.
 			probe_sql_work(store, 1500)
 		} else if executor_tx.trial % 2 == 1 {
@@ -250,11 +258,12 @@ probe_trials :: proc(p: ^Worker_Port, path: cstring) {
 test_executor_timeboxes :: proc(t: ^testing.T) {
 	out := os.get_env_alloc("NRC_EXECUTOR_TRACES", context.allocator)
 	defer delete(out)
-	for mode in 0 ..< 10 {
+	for mode in 0 ..< 11 {
 		probe_logs = {}
 		probe_batch = mode >= 7
 		probe_pair = mode == 8
 		probe_contended = mode == 9
+		probe_two_waves = mode == 10
 		probe_arrivals = 0
 		probe_gate = mode == 0 || mode == 6
 		probe_published, _ = chan.create_buffered(chan.Chan(bool), 5, context.allocator)

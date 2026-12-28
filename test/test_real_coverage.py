@@ -251,12 +251,18 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing runner receipt'):
             real.audit('wakeup', self.child, self.dest)
 
-    def test_field_gaps_cannot_be_promoted_by_event_presence(self):
-        for model, op, gap in [('recovery', 'cancel', 'cancelled'), ('sqlite_crash', 'receive', 'post-pop')]:
-            self.assertNotIn(op, {k for names in real.READINGS[model] for k in names.split()})
+    def test_handoff_readings_require_replayed_fields(self):
+        for model, op, field in [('admission', 'attempt', 'charge'), ('rearm', 'refill', 'counter'),
+                                 ('recovery', 'cancel', 'cancelled'), ('sqlite_crash', 'receive', 'queue_empty')]:
+            self.assertIn(op, {k for names in real.READINGS[model] for k in names.split()})
             row = real.audit(model, dict(status='passed', cases={}), self.dest)['actions'][op]
             self.assertEqual(row['status'], 'not covered')
-            self.assertIn(gap, row['reason'])
+            self.assertIn(field, row['fields'])
+            sample = {k: 0 for fields in real.inventory(model).values() for k in fields}
+            sample[field] = False if field in ('cancelled', 'queue_empty') else 1
+            guard = next(line for line in real.sensitivity(model, [[sample]]).splitlines()
+                         if f'e.op = "{op}"' in line and f'!.{field} =' in line)
+            self.assertIn('~@' if isinstance(sample[field], bool) else '@+1', guard)
 
 
 if __name__ == '__main__':

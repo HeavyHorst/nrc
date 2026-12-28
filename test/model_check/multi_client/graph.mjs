@@ -72,11 +72,15 @@ async function run(action, cut) {
   ids.push(pending[1][1],pending[2][1]);
   for (const p of pages) await p.evaluate(ids => { [window.childId,window.linkId] = ids.slice(2).map(BigInt); },ids);
   assert.deepEqual(await b.evaluate(() => snapshot()),[2,1,1,1,1,1,1]);
-  const release = n => a.evaluate(n => held.splice(0,n).map(h => {
+  const release = n => a.evaluate(({n,sent}) => held.splice(0,n).map(h => {
     const start = snapshot();
+    const count = answers.length;
     h.apply();
-    return { start, end:snapshot() };
-  }),n);
+    if (answers.length !== count + 1 || answers[count][0] !== h.frame[2]) throw Error('missing synchronous graph callback');
+    // Sample the production RPC tables, not the harness's held-frame queue.
+    const pending = sent.map((cid,i) => Number((i === 2 ? pendingEdgeRpcByCorrelation : pendingAssetRpcByCorrelation).has(cid)));
+    return { start, end:snapshot(), pending, answer:answers[count] };
+  }),{n,sent});
   const steps = await release(cut);
   if (action === 3) {
     // Both sockets have the complete graph. Compete for the same edge,
@@ -128,7 +132,7 @@ async function run(action, cut) {
     [i === 2 ? 'Edge no longer exists' : 'Asset no longer exists'] : success[i])]));
   assert.deepEqual(errors,[]);
   await Promise.all(pages.map(p => p.context().close()));
-  return {workspace,ids,action,cut,before,steps,writer,peer};
+  return {workspace,ids,action,cut,before,steps,writer,peer,sent};
 }
 try {
   const rows = [];

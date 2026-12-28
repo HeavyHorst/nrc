@@ -77,10 +77,32 @@ def persisted(tmp, rows):
 
 def observations(row):
     events = []
+    sent = row.get('sent', [])
+    root, _, child, link = row['ids']
+    frames = [f for f in row['writer']['frames'][2:] if f[2]]
+    if (len(sent) != 3 or not all(sent) or len(set(sent)) != 3 or len(row['steps']) != 3
+            or frames != [[141, root, sent[0]], [140, child, sent[1]], [150, link, sent[2]]]
+            or [a[0] for a in row['writer']['answers']] != sent):
+        raise ValueError('missing or uncorrelated graph RPCs')
     for i, state in enumerate(row['steps']):
-        answer = row['writer']['answers'][i]
-        value = 0 if len(answer) == 2 else int(json.loads(answer[1])['title'][3:]) if i == 0 else 1
-        events.append([row['action'], i+1, value, *state['end'], *state['start']])
+        if len(state['start']) != 7 or len(state['end']) != 7 or len(state.get('pending', [])) != 3:
+            raise ValueError('incomplete graph cache or pending RPC sample')
+        answer = state.get('answer')
+        if answer != row['writer']['answers'][i]:
+            raise ValueError('missing or different synchronous graph callback')
+        if len(answer) == 2:
+            if answer[1] != ('Edge' if i == 2 else 'Asset') + ' no longer exists':
+                raise ValueError(answer)
+            value = 0
+        elif i == 0:
+            value = int(json.loads(answer[1])['title'][3:])
+            if answer[1:] != [f'{{"title":"Rev{value}"}}', 0]:
+                raise ValueError(answer)
+        else:
+            if answer[1:] != (['reply', 0] if i == 1 else ['', link]):
+                raise ValueError(answer)
+            value = 1
+        events.append([row['action'], i+1, value, *state['end'], *state['start'], *state['pending']])
     events.insert(row['cut'], [row['action'], 4, 0, *row['before'], *row['peer']['immediate']])
     return events + [[row['cut'], *row['writer']['state'], *row['peer']['state'], *row['db']]]
 
@@ -157,11 +179,12 @@ def check(runner, spec, output, rows, report):
 EXTENDS Graph
 VARIABLE i,j
 Log == <<{values}>>
+Pending == [k \in 1..3 |-> IF k \in s.pending THEN 1 ELSE 0]
 Start == Init /\ i = 1 /\ j = 1
 Match == Done /\ j = Len(Log[i]) /\ Final = Log[i][j]
 Step == \/ Action /\ UNCHANGED i
            /\ IF s'.event = 0 THEN UNCHANGED j /\ (j = 1 \/ Log[i][j][2] = 4 \/ Log[i][j-1][2] = 4)
-              ELSE /\ (Observation' \o (IF s'.event = 4 THEN s'.b ELSE s.a)) = Log[i][j]
+              ELSE /\ (Observation' \o (IF s'.event = 4 THEN s'.b ELSE s.a \o Pending')) = Log[i][j]
                    /\ j' = j+1
         \/ Match /\ i < Len(Log) /\ s' \in Initials /\ i' = i+1 /\ j' = 1
         \/ UNCHANGED <<s,i,j>>
@@ -179,7 +202,7 @@ Missing == ~(i = Len(Log) /\ Match)
     report['negative'] = {}
     for name, case, step, col, bad in [('root', 0, 1, 3, 2), ('comment', 0, 2, 4, 1), ('edge', 0, 3, 6, 1),
                                        ('peer', 0, 4, 13, 1), ('database', 0, 4, 15, 3), ('stale', 4, 1, 3, 2),
-                                       ('callback', 4, 1, 2, 2)]:
+                                       ('callback', 4, 1, 2, 2), ('pending', 4, 1, 17, 1)]:
         wrong = [v.copy() for v in logs[case]]
         wrong[step][col] = bad
         report['negative'][name] = replay(name, [wrong], True)

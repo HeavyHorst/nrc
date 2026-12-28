@@ -27,6 +27,12 @@ The synchronized run must reach 20% on that pair and show both outcomes
 among overlaps. Keep the free run and the full-trace ratios in the report
 even when the synchronized run meets its target.
 
+The additional two-wave run must reach 20% across all 1,024 within-round
+pairs and 20% on each of 3–1 and 2–4 separately (256 trials each). Require
+both visibility orders on overlaps in each wave. Endpoint ties do not count.
+The drain between rounds rules out cross-round races, but the full-trace
+denominator remains 262,144. Neither controlled run estimates free concurrency.
+
 For the synchronized two-job workload, count every round, including late
 readers. The pair target requires at least 20% overlapping rounds and both
 visibility outcomes among overlaps. Report the full batch denominator of

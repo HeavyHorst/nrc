@@ -18,6 +18,7 @@ Matches(t,e,j) ==
              [] e.op \in {"submit","resubmit","cancel"} -> 2
              [] OTHER -> 3
     /\ e.credits = Cardinality(s'.live) /\ e.kernel = Cardinality(s'.kernel)
+    /\ e.op = "cancel" => e.cancelled = s'.cancel
     /\ IF e.op = "callback"
        THEN /\ e.last_rx = PreferRx
             /\ e.rx = Len(s.rx)-(IF PreferRx THEN 1 ELSE 0)

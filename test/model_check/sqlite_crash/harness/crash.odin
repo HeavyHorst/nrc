@@ -1,5 +1,6 @@
 package workspace_db
 
+import "../spsc"
 import sql "../sqlite"
 import "core:c"
 import "core:os"
@@ -11,6 +12,7 @@ foreign import crash "crash.o"
 foreign crash {
 	crash_init :: proc() -> c.int ---
 	crash_event :: proc(point: c.int, value: i64) ---
+	crash_receive :: proc(id: i64, empty: c.int) ---
 }
 
 crash_published: bool
@@ -53,7 +55,10 @@ test_crash_recovery :: proc(t: ^testing.T) {
 	job := await_completion(p)
 	assert(job.request.request_id == request.request_id && job.result.status == sql.OK && job.result.found)
 	assert(job.result.task.created_at == (job.result.replayed ? 173 : request.task.created_at))
-	crash_event(5, i64(job.result.task.id))
+	// Only one request per process. No publisher can race this consumer scan.
+	empty := p.head == nil && p.tail == nil
+	for lane in p.lanes do if spsc.can_pop(lane.completions) do empty = false
+	crash_receive(i64(job.result.task.id), c.int(empty))
 	release_completion(p, job)
 	finish_submissions(p)
 	join_executor(e)

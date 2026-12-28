@@ -9,12 +9,21 @@
 static int cut;
 static _Thread_local int active, first, commit_frame;
 
-void crash_event(int point, long long value) {
-    if (dprintf(STDERR_FILENO, "NRC_CRASH %d %lld\n", point, value) < 0) abort();
+static void crash_cut(int point) {
     if (point == cut) {
         kill(getpid(), SIGKILL);
         abort();
     }
+}
+
+void crash_receive(long long id, int empty) {
+    if (dprintf(STDERR_FILENO, "NRC_CRASH 5 %lld %d\n", id, empty) < 0) abort();
+    crash_cut(5);
+}
+
+void crash_event(int point, long long value) {
+    if (dprintf(STDERR_FILENO, "NRC_CRASH %d %lld\n", point, value) < 0) abort();
+    crash_cut(point);
     if (point == 0 || point == 7) active = 1;
     if (point == 3) active = 0;
 }

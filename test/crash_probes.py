@@ -74,9 +74,9 @@ def capture(work, env, folder, modes):
 def capture_one(binary, env, folder, mode, cwd):
     events = []
 
-    def record(owner, op, job, value, history=0, floor=0, history_floor=0, receipts=0):
+    def record(owner, op, job, value, history=0, floor=0, history_floor=0, receipts=0, queue_empty=False):
         events.append((owner, dict(op=op, job=job, value=value, receipts=receipts, history=history, floor=floor,
-                                   history_floor=history_floor, start=len(events), stop=len(events))))
+                                   history_floor=history_floor, queue_empty=queue_empty, start=len(events), stop=len(events))))
 
     def run(cut, generation):
         proc = subprocess.run([binary], cwd=cwd, env=dict(env, NRC_CRASH_CUT=str(cut), NRC_CRASH_LEGACY=str(int(mode == 6))),
@@ -87,9 +87,11 @@ def capture_one(binary, env, folder, mode, cwd):
             raise RuntimeError(f'Unexpected child exit: {raw}')
         for line in proc.stderr.splitlines():
             if line.startswith('NRC_CRASH '):
-                _, point, value = line.split()
+                _, point, value, *sample = line.split()
                 op = ['stage', 'header', 'sync', 'commit', 'publish', 'receive', 'reopen', 'replay'][int(point)]
-                record(2 if op in ('receive', 'reopen') else 0, op, generation, int(value))
+                if sample not in ([['0'], ['1']] if op == 'receive' else [[]]):
+                    raise ValueError(f'Invalid crash queue sample: {line}')
+                record(2 if op in ('receive', 'reopen') else 0, op, generation, int(value), queue_empty=sample == ['1'])
         return proc.returncode
 
     code = run({6: 3, 7: 5}.get(mode, mode), 1)

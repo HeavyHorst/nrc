@@ -11,6 +11,7 @@ Matches(t,e,j) ==
                    [] e.op = "kill" -> 9
                    [] e.op = "wal" -> s.wal
                    [] OTHER -> s.rows)
+    /\ e.op = "receive" => e.queue_empty = (s'.queued = 0)
     /\ e.op \in {"recover","check"} =>
         /\ e.receipts = s.receipt
         /\ e.history = s.history /\ e.floor = s.rows /\ e.history_floor = s.history

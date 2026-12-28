@@ -55,6 +55,9 @@ Admission_Case :: struct {
 	burst, slots, reserved: int,
 }
 
+@(thread_local)
+admission_charge: int
+
 admission_attempt :: proc(p: ^Worker_Port, scenario: Admission_Case, id: int) {
 	key := scenario.keys[id - 1]
 	r := Request {
@@ -75,10 +78,12 @@ admission_attempt :: proc(p: ^Worker_Port, scenario: Admission_Case, id: int) {
 		counter = u64(size_of(Completion) + size_of(Order_Stream) + len(r.workspace) + len(r.body) + p.executor.max_result_bytes),
 	}
 	reason: Admission_Rejection
+	admission_charge = 0
 	if probe_contended && id == 2 do probe_rendezvous()
 	e.start = probe_now()
 	e.accepted = submit(p, r, &reason)
 	if probe_contended do e.point_stop = probe_now()
+	e.charge = admission_charge
 	e.status = c.int(reason)
 	admission_sample(p, e)
 }

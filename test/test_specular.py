@@ -11,7 +11,8 @@ from unittest.mock import patch
 from executor_reference import accepts
 from property_sources import contracts
 from run_specular import (ALL, CASES, EVIDENCE, affected, changes, check_actions, check_progress,
-                          command, diagnose, findings, history, inventory, plan, property_changes, run, validate)
+                          command, diagnose, findings, history, inventory, plan, property_changes, run, validate,
+                          weekly_receipt)
 from run_executor_model import replay_archive, sweep_evidence, wake_pairs
 
 
@@ -29,6 +30,7 @@ class SuiteTests(unittest.TestCase):
         self.runner.parent.mkdir()
         # This disposable child exercises suite bookkeeping, not a TLC installation.
         self.enterContext(patch('run_specular.run_monitor_model.recheck'))
+        self.enterContext(patch('run_specular.real_coverage.monitor_commit', return_value={}))
         self.runner.write_text('''import json, subprocess, sys
 from pathlib import Path
 dest = Path(sys.argv[-1])
@@ -416,6 +418,75 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
         self.assertNotIn('lifecycle', previous)
         self.assertEqual(changes(self.root, base)['affected'], ['maintenance', 'monitoring'])
 
+    def interrupt_weekly(self):
+        self.enterContext(patch('run_specular.ALL', {'monitoring'}))
+        self.enterContext(patch('run_specular.WEEKLY_REPEATS', ['monitoring']))
+        # Simulate losing the runner after the repeat created its output directory.
+        with patch('run_specular.validate', side_effect=[None, KeyboardInterrupt]), self.assertRaises(KeyboardInterrupt):
+            run(self.root, self.reports, 'weekly', None, None)
+        return next(self.reports.glob('*/summary.json'))
+
+    def test_weekly_resume_preserves_primary_and_restarts_partial_repeat(self):
+        path = self.interrupt_weekly()
+        primary = path.parent/'monitoring/summary.json'
+        stamp = primary.stat().st_mtime_ns
+        self.assertIsNone(history(self.root, self.reports, 'weekly', None)[0])
+        self.assertEqual(run(self.root, self.reports, 'weekly', None, None), 0)
+        report = json.loads(path.read_text())
+        self.assertEqual(report['status'], 'passed')
+        self.assertEqual(report['jobs']['monitoring_repeat']['status'], 'passed')
+        self.assertEqual(primary.stat().st_mtime_ns, stamp)
+        self.assertTrue((path.parent/'interrupted'/report['resumed_at'][0]/'monitoring_repeat/summary.json').exists())
+        self.assertEqual(history(self.root, self.reports, 'weekly', None)[0], self.git('rev-parse', 'HEAD'))
+        repeat = path.parent/'monitoring_repeat/summary.json'
+        repeat.rename(repeat.with_suffix('.missing'))
+        self.assertEqual(history(self.root, self.reports, 'weekly', None),
+                         (None, {'monitoring': self.git('rev-parse', 'HEAD')}))
+        repeat.with_suffix('.missing').rename(repeat)
+        del report['jobs']['monitoring_repeat']
+        path.write_text(json.dumps(report))
+        self.assertIsNone(history(self.root, self.reports, 'weekly', None)[0])
+
+    def test_weekly_receipt_survives_numeric_seed_roundtrip(self):
+        row = dict(samples={9121: 37, 41333: 38, 88571: 40})
+        self.assertEqual(weekly_receipt(self.reports, 'fairness', row),
+                         weekly_receipt(self.reports, 'fairness', json.loads(json.dumps(row))))
+
+    def test_weekly_resume_rejects_a_new_commit(self):
+        path = self.interrupt_weekly()
+        self.source.write_text('UPDATE incidents SET state = 2')
+        self.commit()
+        self.assertEqual(run(self.root, self.reports, 'weekly', None, None), 0)
+        self.assertEqual(json.loads(path.read_text())['status'], 'incomplete')
+        self.assertEqual(history(self.root, self.reports, 'weekly', None)[0], self.git('rev-parse', 'HEAD'))
+
+    def test_weekly_resume_rejects_changed_evidence(self):
+        path = self.interrupt_weekly()
+        (path.parent/'monitoring/summary.json').write_text('{}')
+        self.assertEqual(history(self.root, self.reports, 'weekly', None), (None, {}))
+        self.assertEqual(run(self.root, self.reports, 'weekly', None, None), 0)
+        self.assertEqual(len(list(self.reports.glob('*/summary.json'))), 2)
+        self.assertEqual(json.loads(path.read_text())['status'], 'incomplete')
+
+    def test_weekly_resume_keeps_evidence_referenced_by_a_finding(self):
+        path = self.interrupt_weekly()
+
+        def interrupt_failed_receipt(folder, key, row):
+            if row['status'] == 'failed':
+                raise KeyboardInterrupt
+            return weekly_receipt(folder, key, row)
+
+        with patch('run_specular.validate', side_effect=ValueError('failed repeat')), \
+                patch('run_specular.weekly_receipt', side_effect=interrupt_failed_receipt), self.assertRaises(KeyboardInterrupt):
+            run(self.root, self.reports, 'weekly', None, None)
+        event = next(iter(findings(self.reports).values()))['history'][0]
+        self.assertEqual((event['run'], event['job']), (path.parent.name, 'monitoring_repeat'))
+        evidence = path.parent/event['job']/'summary.json'
+        stamp = evidence.stat().st_mtime_ns
+        self.assertEqual(run(self.root, self.reports, 'weekly', None, None), 0)
+        self.assertEqual(evidence.stat().st_mtime_ns, stamp)
+        self.assertEqual(json.loads(path.read_text())['status'], 'incomplete')
+
     def test_incomplete_evidence(self):
         search = dict(exhausted=True, distinct=17)
         model = dict(validated=6, model=search, hunt=search)
@@ -506,6 +577,9 @@ report = dict(status='passed', campaign='monitoring', commit=rev('HEAD'), tree=r
             validate('sqlite_executor', dict(transactions=dict(pairs=dict(target_met=False))), False)
         with self.assertRaisesRegex(ValueError, 'contention coverage'):
             tx = dict(pairs=dict(target_met=True), contended=dict(target_met=False))
+            validate('sqlite_executor', dict(transactions=tx), False)
+        tx['contended']['target_met'] = True
+        with self.assertRaisesRegex(ValueError, 'two-wave SQL overlap'):
             validate('sqlite_executor', dict(transactions=tx), False)
 
     def test_evidence(self):

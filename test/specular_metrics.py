@@ -134,13 +134,20 @@ def metrics(report: dict) -> dict:
                     overlaps += case['overlaps']
                     if case['overlaps'] < .2 * case['cross_thread_pairs'] and name not in coverage.get('low_overlap', []):
                         warnings.append(f"{path}{name}: low overlap ({case['overlaps']}/{case['cross_thread_pairs']}).")
-        for key in ('windows', 'pairs', 'contended'):
+        for key in ('windows', 'pairs', 'contended', 'two_waves'):
             batch = block.get(key, {})
             search(batch.get('exploration'))
             if batch.get('replay'):
                 add('histories', batch.get('trials'))
                 actions(batch.get('full_trace', {}))
-            if batch.get('target_met') is False:
+                if ('schedule' in batch and 'races' in batch and 'cross_thread_pairs' in batch
+                        and 'cross_thread_pairs' in batch.get('full_trace', {})):
+                    warnings.append(f"{path}{key} ({batch['schedule']}): {len(batch['races'])}/"
+                                    f"{batch['cross_thread_pairs']} within-round COMMIT/first-step pairs overlapped; "
+                                    f"{batch['full_trace']['cross_thread_pairs']} pairs including different rounds.")
+            if key == 'two_waves' and key in block and batch.get('target_met') is not True:
+                warnings.append(f'{path}{key}: missing or missed 20% within-round and per-wave targets with both orders.')
+            elif batch.get('target_met') is False:
                 warnings.append(f'{path}{key}: synchronized pair target missed (20% overlap and both orders).')
 
         # CLI, proxy and backup families share a schema but not a fixed name list.

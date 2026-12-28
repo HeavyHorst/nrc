@@ -546,11 +546,56 @@ def changes(root, base, *, failure=None, folder=None, only=None):
                     model_review=model_review(git, before, tree, paths, review))
 
 
+WEEKLY_REPEATS = ['sqlite_executor', 'sqlite_crash', 'monitoring']
+
+
 def plan(profile, selected):
     jobs = sorted(selected if profile == 'changed' else ALL)
     if profile == 'weekly':
-        jobs += ['sqlite_executor', 'sqlite_crash', 'monitoring']
+        jobs += WEEKLY_REPEATS
     return jobs
+
+
+def weekly_receipt(folder, key, row):
+    # Bind the accepted verdict to this label (including repeats) and its raw evidence.
+    # JSON turns integer simulation seeds into strings; sort only after that conversion.
+    serialized = json.loads(json.dumps(row))
+    digest = hashlib.sha256(json.dumps([folder.name, key, serialized], sort_keys=True).encode())
+    for path in [folder/(key+'.log'), *sorted((folder/key).rglob('*'))]:
+        if path.is_file():
+            digest.update(str(path.relative_to(folder)).encode() + b'\0')
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def resume_weekly(reports, data):
+    for path in sorted(reports.glob('*/summary.json'), reverse=True):
+        try:
+            old = json.loads(path.read_text())
+            if not isinstance(old, dict) or old.get('suite') != 'nrc-specular' or old.get('profile') != 'weekly':
+                continue
+            # Never revive an older week after another full run has superseded it.
+            if (old['status'] != 'incomplete' or old['started_at'] != path.parent.name or
+                    any(old[field] != data[field] for field in ('commit', 'tree', 'clean', 'base', 'base_tree',
+                                                               'requested_profile', 'review_keys', 'baseline_missing')) or
+                    list(old['jobs']) != list(data['jobs'])):
+                return
+            # record() publishes findings before save() checkpoints the job. Never
+            # move the evidence out from under an already durable failure.
+            recorded = {event['job'] for finding in data['findings'].values() for event in finding['history']
+                        if event['run'] == path.parent.name and 'error' in event}
+            for key, row in old['jobs'].items():
+                if row['name'] != data['jobs'][key]['name'] or (key in recorded) != (row['status'] == 'failed'):
+                    return
+                if row['status'] == 'pending':
+                    continue
+                if (row['status'] not in ('passed', 'failed') or
+                        old['receipts'][key] != weekly_receipt(path.parent, key, row)):
+                    return
+            return path.parent, old
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f'Cannot resume {path}: {error}', file=sys.stderr)
+            return
 
 
 def save(folder, data):
@@ -603,6 +648,10 @@ def save(folder, data):
         if 'progress' in row:
             lines.append(f"- {key}: {row['progress']} finite modes completed under weak fairness. "
                          f"Relaxing fairness at {row['stalled']} produced a stalled cycle.")
+        if 'two_waves' in row:
+            waves = row['two_waves']
+            lines.append(f"- {key}: SQL windows overlapped in {waves['within_round_ratio']:.1%} of all "
+                         f"writer/reader pairs within {waves['trials']} controlled two-wave rounds. Excluded from baseline overlap.")
         if 'executor_replay' in row:
             for rule, step in row['executor_replay'].items():
                 lines.append(f'- {key}/{rule}: only the mutated executor reproduced the violation at attempt {step}.')
@@ -670,8 +719,29 @@ def history(root, reports, profile, base):
         if subprocess.run(['git', 'merge-base', '--is-ancestor', old['commit'], 'HEAD'], cwd=root,
                           stderr=subprocess.DEVNULL).returncode:
             continue
-        if (not base and old['status'] == 'passed' and old['profile'] in ('nightly', 'weekly')
-                and all(old['jobs'].get(key, {}).get('status') == 'passed' for key in ALL)):
+        complete = old['status'] == 'passed' and old['profile'] in ('nightly', 'weekly')
+        if old['profile'] == 'weekly':
+            # A week predating receipts cannot certify a complete, intact archive.
+            required = {name: name for name in ALL}
+            required.update({name+'_repeat': name for name in WEEKLY_REPEATS})
+            for key, name in required.items():
+                if key in previous and (base or not complete):
+                    continue
+                try:
+                    row = old['jobs'][key]
+                    if (row['name'] != name or row['status'] != 'passed' or
+                            old['receipts'][key] != weekly_receipt(path.parent, key, row)):
+                        complete = False
+                        continue
+                except (KeyError, TypeError, OSError):
+                    complete = False
+                    continue
+                if key not in SIM or profile == 'weekly':
+                    previous.setdefault(key, old['commit'])
+            if not base and complete:
+                base = old['commit']
+            continue
+        if not base and complete and all(old['jobs'].get(key, {}).get('status') == 'passed' for key in ALL):
             base = old['commit']
         for key, row in old['jobs'].items():
             if key in SIM and (old.get('requested_profile') == 'weekly') != (profile == 'weekly'):
@@ -778,6 +848,8 @@ def validate(name, child, weekly):
         if name == 'sqlite_executor' and child['transactions']['contended']['target_met'] is not True:
             raise ValueError('insufficient four-job contention coverage')
         if name == 'sqlite_executor':
+            if child['transactions'].get('two_waves', {}).get('target_met') is not True:
+                raise ValueError('insufficient two-wave SQL overlap')
             expected = {**dict.fromkeys(('Search_'+case for case in CASES[name]), True),
                         **dict.fromkeys(EXECUTOR_CONTROLS, False)}
             if (set(child['trace_negatives']) != EXECUTOR_CONTROLS.keys() or child['comparison'].keys() != expected.keys()
@@ -801,7 +873,7 @@ def validate(name, child, weekly):
             exhausted(tx['exploration'])
             if not all(tx['cases'][key]['replay'] for key in TRANSACTIONS):
                 raise ValueError('missing projected transaction replay')
-            for batch in ('windows', 'pairs', 'contended'):
+            for batch in ('windows', 'pairs', 'contended', 'two_waves'):
                 if not tx[batch]['replay']:
                     raise ValueError(f'missing transaction replay: {batch}')
             exhausted(tx['pairs']['exploration'])
@@ -1061,7 +1133,7 @@ def record(folder, data, key):
     tmp.replace(folder.parent / 'findings.json')
 
 
-def run(root, reports, profile, base, only, repair=None):
+def run(root, reports, profile, base, only, repair=None, *, lock=None):
     from specular_metrics import metrics
     ledger = findings(reports)
     if repair:
@@ -1076,7 +1148,6 @@ def run(root, reports, profile, base, only, repair=None):
     now = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     folder = reports / now
     folder.mkdir(mode=0o700)
-    print(folder, flush=True)
     base, previous = history(root, reports, profile, base)
     data = changes(root, base or 'HEAD', failure=failure if repair else None, folder=folder, only=only)
     data['findings'] = ledger
@@ -1122,6 +1193,26 @@ def run(root, reports, profile, base, only, repair=None):
     data.update(suite='nrc-specular', profile='focused' if only else profile,
                 status='incomplete', jobs=jobs, started_at=now, baseline_missing=not base,
                 requested_profile=profile)
+    if data['profile'] == 'weekly' and data['clean']:
+        data['receipts'] = {}
+        resume = resume_weekly(reports, data)
+        if resume:
+            (folder/'source.patch').unlink()
+            folder.rmdir()
+            folder, old = resume
+            data.update(started_at=old['started_at'], resumed_at=old.get('resumed_at', [])+[now])
+            for key, row in old['jobs'].items():
+                if row['status'] != 'pending':
+                    jobs[key] = row
+                    data['receipts'][key] = old['receipts'][key]
+                    continue
+                # Keep the interrupted attempt, but give the child a fresh output path.
+                for partial in (folder/key, folder/(key+'.log')):
+                    if partial.exists():
+                        archive = folder/'interrupted'/now
+                        archive.mkdir(parents=True, exist_ok=True)
+                        partial.rename(archive/partial.name)
+    print(folder, flush=True)
     save(folder, data)
     for key, row in jobs.items():
         if row['status'] != 'pending':
@@ -1148,8 +1239,9 @@ def run(root, reports, profile, base, only, repair=None):
         print('Running', key, flush=True)
         dest = folder / key
         with (folder / (key+'.log')).open('w') as log:
+            # An orphaned child may still be writing into the pending directory.
             result = subprocess.run([sys.executable, '-B', *args, '--output', dest], cwd=root,
-                                    stdout=log, stderr=subprocess.STDOUT)
+                                    stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock.fileno(),) if lock else ())
         row.update(status='failed', exit=result.returncode)
         try:
             child = json.loads((dest / 'summary.json').read_text())
@@ -1235,6 +1327,10 @@ def run(root, reports, profile, base, only, repair=None):
                     raise ValueError('missing archived replay')
                 row['rechecked'] = archived
             if name == 'sqlite_executor':
+                from run_executor_model import recheck_waves
+                waves = child['transactions']['two_waves']
+                recheck_waves(dest, waves)
+                row['two_waves'] = {k: waves[k] for k in ('trials', 'pair_outcomes', 'within_round_ratio')}
                 row['comparison'] = child['comparison']
             if name in INTERVAL_CASES:
                 row['intervals'] = {case: dict(calls=len(e['rows']), pairs=e['pairs'], overlaps=e['overlaps'],
@@ -1254,6 +1350,8 @@ def run(root, reports, profile, base, only, repair=None):
             row['error'] = str(error)
         if row['status'] == 'failed':
             record(folder, data, key)
+        if 'receipts' in data:
+            data['receipts'][key] = weekly_receipt(folder, key, row)
         save(folder, data)
     data['status'] = 'failed' if any(j['status'] == 'failed' for j in jobs.values()) else 'passed' if selected else 'skipped'
     if repair and data['status'] == 'passed':
@@ -1306,4 +1404,4 @@ if __name__ == '__main__':
         if args.profile == 'findings':
             print(json.dumps(findings(reports), indent=2))
             sys.exit(0)
-        sys.exit(run(ROOT, reports, args.profile, args.base, args.only, repair))
+        sys.exit(run(ROOT, reports, args.profile, args.base, args.only, repair, lock=lock))

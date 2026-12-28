@@ -27,6 +27,11 @@ cycle_signalled :: proc(lane: int) {
 	chan.send(wake_ack[lane], true)
 }
 
+@(thread_local)
+cycle_lane: int
+@(thread_local)
+cycle_id: u64
+
 cycle_submit :: proc(p: ^Worker_Port, id: u64) {
 	lane := int((id - 1) % 2) + 1
 	r := Request {
@@ -37,9 +42,10 @@ cycle_submit :: proc(p: ^Worker_Port, id: u64) {
 		request_id   = id,
 		body         = []byte{0},
 	}
+	cycle_lane, cycle_id = -1, 0
 	start := probe_now()
 	assert(submit(p, r))
-	if id > 2 do probe_end(2, {op = "refill", start = start, job = u64(lane), counter = id}, p.in_flight)
+	if id > 2 do probe_end(2, {op = "refill", start = start, job = u64(cycle_lane + 1), counter = cycle_id}, p.in_flight)
 	cycle_pair(id)
 }
 
