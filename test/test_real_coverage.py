@@ -121,6 +121,31 @@ class EvidenceTests(unittest.TestCase):
         start = dict(log=base+'.log', receipt=base+'.log.run.json')
         (self.dest/f'{stem}.runner').write_text(json.dumps(start)+'\n'+json.dumps(dict(start, exit_code=code)))
 
+    def test_negative_control_requires_its_own_wrapper_and_receipt(self):
+        cfg = 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
+        self.receipt('saved_guard', 'EnvelopeTrace', 0, cfg)
+        (self.dest/'saved_guard.log').write_text('Model checking completed. No error has been found.\n'
+            '4 distinct states found, 0 states left on queue\ndepth of the complete state graph search is 3')
+        wrapper = self.dest/'saved_guard.tla'
+        wrapper.write_text('Log == <<1>>')
+        args = (self.dest, 'saved_guard', 'EnvelopeTrace', cfg, wrapper.read_text(),
+                dict(distinct=4, depth=3, exhausted=True))
+        real.checked_control(*args)
+        log = self.dest/'saved_guard.log'
+        text = log.read_text()
+        for invalid in (text.replace('0 states', '10 states'), text.split('depth')[0], text.replace('4 distinct', '5 distinct')):
+            log.write_text(invalid)
+            with self.assertRaises(ValueError):
+                real.checked_control(*args)
+        log.write_text(text)
+        wrapper.write_text('Log == <<2>>')
+        with self.assertRaises(ValueError):
+            real.checked_control(*args)
+        wrapper.write_text(args[4])
+        (self.dest/'saved_guard.log.run.json').unlink()
+        with self.assertRaises(ValueError):
+            real.checked_control(*args)
+
     def trace(self, stem, module, action, states):
         rows = list(enumerate(states, 1))
         step = dict(name=action, location=dict(module=module))

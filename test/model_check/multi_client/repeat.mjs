@@ -79,11 +79,13 @@ async function prepare(page, ids) {
       return [Number(asset(docId)?.preview ?? 0), ...[1,2].map(n => comments.filter(a => a.preview === `reply${n}`).length)];
     };
     window.fence = () => rpc(o => NRCAssets.sendGetAsset(0n,peer,o)).then(() => snapshot());
+    window.retryQueued = () => Number(childRefreshIds.has(docId));
+    window.outcomes = () => ({pending:[...pendingAssetRpcByCorrelation.keys()], replies:replies.slice()});
     window.finish = async () => {
       await fence();
       const assets = [...NRCAssets.roomAssets.get(0n).values()].map(a =>
         [Number(a.assetId),a.assetType,a.parentType,Number(a.parentId),a.preview]);
-      return {state:snapshot(),assets:assets.sort((a,b) => a[0]-b[0]),frames};
+      return {state:snapshot(),retry:retryQueued(),assets:assets.sort((a,b) => a[0]-b[0]),frames};
     };
     window.observeSocket = (cut,interrupt) => {
       const socket = ws, receive = socket.onmessage;
@@ -104,7 +106,7 @@ async function prepare(page, ids) {
         if (![140,141,142,132].includes(op)) return;
         const f = NRCFrames.decodeServerFrame(view);
         frames.push({op,id:Number(f.asset?.assetId ?? f.assetId ?? f.taskId),cid:f.correlationId,
-          value:f.asset?.preview,dispatch,state:snapshot()});
+          value:f.asset?.preview,dispatch,state:snapshot(),...outcomes()});
       };
     };
     window.edit = (value,options) => NRCAssets.sendUpdateAsset(0n,docId,String(value),String(value),2,0,options);
@@ -116,7 +118,7 @@ async function prepare(page, ids) {
     };
     window.rejoin = async (cut,interrupt) => {
       await connectWebSocket();
-      watchStartup(snapshot);
+      watchStartup(() => ({state:snapshot(),retry:retryQueued()}));
       observeSocket(cut,interrupt);
     };
   },ids);
@@ -144,12 +146,12 @@ async function run(open,workspace,cuts,order,remove) {
     if (n === 2) {
       await a.evaluate(([cut,interrupt]) => rejoin(cut,interrupt),[cuts[1],interrupt]);
       await a.waitForFunction(() => window.readyView !== null);
-      [round.atReady, round.ready] = await a.evaluate(() => [atReady, readyView]);
+      [round.atReady, round.ready, round.queued] = await a.evaluate(() => [atReady.state,readyView.state,readyView.retry]);
       assert.deepEqual(round.atReady, rounds[0].offline.state);
       if (interrupt) await a.waitForFunction(() => blockedRead.length > 0);
       else await a.evaluate(() => fence());
     }
-    round.start = await a.evaluate(() => snapshot());
+    [round.start,round.retry] = await a.evaluate(() => [snapshot(),retryQueued()]);
     const local = (which = [0,1]) => a.evaluate(([n,which]) => {
       return which.map(i => {
         const options = {
@@ -183,13 +185,13 @@ async function run(open,workspace,cuts,order,remove) {
     round.before = await a.evaluate(() => ({frames,blockedRead,replies}));
     await a.evaluate(() => ws.close());
     await a.waitForFunction(() => !serverReady && ws.readyState === WebSocket.CLOSED);
-    round.offline = await a.evaluate(() => ({state:snapshot(),replies}));
+    round.offline = await a.evaluate(() => ({state:snapshot(),...outcomes()}));
     rounds.push(round);
   }
   if (remove && !deletion) deletion = await erase();
   await a.evaluate(() => rejoin(Infinity,false));
   await a.waitForFunction(() => window.readyView !== null);
-  const final = await a.evaluate(async () => ({...await finish(),atReady,ready:readyView,replies}));
+  const final = await a.evaluate(async () => ({...await finish(),atReady:atReady.state,ready:readyView.state,queued:readyView.retry,replies}));
   assert.deepEqual(final.atReady, rounds[1].offline.state);
   const other = await b.evaluate(() => finish());
   await Promise.all([a.context().close(),b.context().close()]);

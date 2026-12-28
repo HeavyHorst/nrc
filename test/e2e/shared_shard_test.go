@@ -337,6 +337,7 @@ func TestSharedShard(t *testing.T) {
 				}
 			}
 			writeOperationTrace(t, fmt.Sprintf("bundle%d", scenario), events)
+			writeOperationTrace(t, fmt.Sprintf("bundle%d-sites", scenario), maintenanceReadings(t, dir, "queued", "staged", "durable"))
 			if live {
 				writeOperationTrace(t, fmt.Sprintf("shared%d", scenario), intervals)
 			}

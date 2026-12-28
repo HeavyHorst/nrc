@@ -10,6 +10,7 @@ import tempfile
 from browser_fixture import local_server
 from campaign_report import campaign_report
 from model_hunts import bfs
+import peer_evidence
 from run_browser_recovery import CFG, ROOT, vector
 from run_cascade_model import persisted
 from run_mutation_audit import mutate
@@ -204,6 +205,7 @@ def main():
             subprocess.run(['node',suite / 'cascade.mjs','large'],env=env,check=True,timeout=60)
             report['comments'] = json.loads((output / 'large.json').read_text())
         check(runner, suite / 'spec', output, rows, report)
+        report['peer_evidence'] = peer_evidence.match('repeat', runner, suite / 'spec', output)
         report['status'] = 'passed'
 
 

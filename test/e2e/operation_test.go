@@ -1,9 +1,11 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +57,7 @@ type operationState struct {
 	TaskRev, AssetRev                       int64
 	Files                                   int
 	Rows                                    string
+	Identities                              string
 }
 
 func readOperationState(t *testing.T, path, effect string) operationState {
@@ -68,8 +71,11 @@ with sqlite3.connect(sys.argv[1]) as db:
     if db.execute('SELECT ' + sys.argv[2]).fetchone() != (1,):
         raise AssertionError((sys.argv[2], rows))
     rev = lambda table: db.execute('SELECT coalesce(max(updated_at),0) FROM '+table).fetchone()[0]
+    identities = [db.execute('SELECT hex(file_id) FROM '+t+' ORDER BY file_id').fetchall() for t in tables[5:]]
+    identities.append(db.execute('SELECT opcode,hex(operation_id),hex(fingerprint) FROM operation_receipts ORDER BY operation_id').fetchall())
     print(json.dumps(dict(zip(('Tasks','Assets','Edges','History','Receipts'), map(len, rows)), Rows=repr(rows),
-                          TaskRev=rev('tasks'), AssetRev=rev('assets'), Files=len(rows[5])+len(rows[6]))))
+                          TaskRev=rev('tasks'), AssetRev=rev('assets'), Files=len(rows[5])+len(rows[6]),
+                          Identities=json.dumps(identities))))
 `, path, effect).CombinedOutput()
 	if err != nil {
 		t.Fatalf("operation state: %v\n%s", err, out)
@@ -111,6 +117,7 @@ func TestGuardedEnvelope(t *testing.T) {
 	mustReadUntilOpcode(t, c, protocol.S_AssetCreated, 12)
 	state := readOperationState(t, path, "1")
 	var trace [][]int
+	var samples [][]any
 	var late []func()
 	for _, tc := range []struct {
 		op, ack uint16
@@ -133,7 +140,7 @@ func TestGuardedEnvelope(t *testing.T) {
 		if guard <= 1 {
 			t.Fatal("missing revision")
 		}
-		send := func(g int64, corr uint32) {
+		encode := func(corr uint32) []byte {
 			t.Helper()
 			files := []protocol.Attachment{{FileId: fmt.Sprintf("file-%d", op), Filename: "notes.txt", Size: 327, MimeType: "text/plain", UploadedAt: int64(corr)}}
 			var body []byte
@@ -153,6 +160,15 @@ func TestGuardedEnvelope(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			return body
+		}
+		// Both attempt-local fields (upload time and correlation) are zero in the receipt.
+		canonical := fmt.Sprintf("%X", encode(0))
+		var sentGuard int64
+		send := func(g int64, corr uint32) {
+			t.Helper()
+			sentGuard = g
+			body := encode(corr)
 			if g == 0 {
 				sendOperation(t, c, op, body, byte(op))
 				return
@@ -168,6 +184,7 @@ func TestGuardedEnvelope(t *testing.T) {
 			if readOperationState(t, path, "1") != state {
 				t.Fatalf("%d/%d: unexpected durable change", op, corr)
 			}
+			samples = append(samples, []any{op, corr, sentGuard, state.TaskRev, state.AssetRev, json.RawMessage(state.Identities), canonical})
 			trace = append(trace, []int{int(op), int(corr), int(reply), state.Tasks, state.Assets, state.Files, state.History, state.Receipts})
 		}
 		for _, corr := range []uint32{100, 101} {
@@ -222,6 +239,7 @@ func TestGuardedEnvelope(t *testing.T) {
 		retry()
 	}
 	writeOperationTrace(t, "envelope", trace)
+	writeOperationTrace(t, "envelope-disk", samples)
 }
 
 func TestGuardedCommit(t *testing.T) {
@@ -308,10 +326,23 @@ func TestOperationCrashAtCommitBoundary(t *testing.T) {
 			dir := t.TempDir()
 			path := operationDB(dir)
 			arm, reached := filepath.Join(dir, "arm"), filepath.Join(dir, "reached")
-			server := startServerInWorkDirWithEnv(t, dir, map[string]string{
+			env := map[string]string{
 				"NRC_THREAD_COUNT": "1", "LD_PRELOAD": lib, "NRC_TEST_COMMIT_KIND": "operation",
 				"NRC_TEST_COMMIT_DB": path, "NRC_TEST_COMMIT_ARM": arm, "NRC_TEST_COMMIT_REACHED": reached,
-			})
+			}
+			trace := tc.name == "after" && os.Getenv("NRC_OPERATION_TRACE_DIR") != ""
+			lookup := filepath.Join(dir, "lookup.so")
+			log := filepath.Join(dir, "lookup.jsonl")
+			if trace {
+				build := exec.Command("cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o", lookup,
+					filepath.Join(repoRootFromThisFile(t), "test/model_check/asset_recovery/lookup.c"), "-ldl", "-lsqlite3")
+				if out, err := build.CombinedOutput(); err != nil {
+					t.Fatalf("lookup probe: %v\n%s", err, out)
+				}
+				env["LD_PRELOAD"] += ":" + lookup
+				env["NRC_LOOKUP_TRACE"] = log
+			}
+			server := startServerInWorkDirWithEnv(t, dir, env)
 			t.Cleanup(func() { server.killAndWait(t) })
 			c := operationWriter(t)
 			preview := mustNotePreviewJSON(t, "commit candidate", "")
@@ -323,11 +354,19 @@ func TestOperationCrashAtCommitBoundary(t *testing.T) {
 			}
 			create(101)
 			waitForCommitBoundary(t, reached, tc.phase)
+			var committed operationState
+			if trace {
+				committed = readOperationState(t, path, "1")
+			}
 			server.killAndWait(t)
 			if msg, err := readFaultCampaignMessage(c); !websocket.IsCloseError(err, websocket.CloseAbnormalClosure) {
 				t.Fatalf("expected lost reply at COMMIT, got %+v, %v", msg, err)
 			}
-			server = startServerInWorkDirWithEnv(t, dir, map[string]string{"NRC_THREAD_COUNT": "1"})
+			restart := map[string]string{"NRC_THREAD_COUNT": "1"}
+			if trace {
+				restart["LD_PRELOAD"], restart["NRC_LOOKUP_TRACE"] = lookup, log
+			}
+			server = startServerInWorkDirWithEnv(t, dir, restart)
 			c = operationWriter(t)
 			const effect = `NOT EXISTS (SELECT 1 FROM assets WHERE asset_type<>5 OR parent_type<>0 OR payload<>CAST('operation candidate' AS BLOB))`
 			recovered := readOperationState(t, path, effect)
@@ -357,6 +396,19 @@ func TestOperationCrashAtCommitBoundary(t *testing.T) {
 			final := readOperationState(t, path, effect)
 			if replay != tc.replay || id != uint64(tc.final) || final.Assets != tc.final || final.History != tc.final || final.Receipts != tc.finalReceipts || (replay == 1 && recovered != final) {
 				t.Fatalf("id=%d replay=%d final=%+v", id, replay, final)
+			}
+			if trace {
+				data, err := os.ReadFile(log)
+				if err != nil || committed != recovered {
+					t.Fatalf("lookup log: %v, committed=%+v recovered=%+v", err, committed, recovered)
+				}
+				var miss, hit []int
+				decoder := json.NewDecoder(bytes.NewReader(data))
+				if decoder.Decode(&miss) != nil || decoder.Decode(&hit) != nil || decoder.Decode(new(any)) != io.EOF {
+					t.Fatalf("expected two receipt lookups, got %s", data)
+				}
+				writeOperationTrace(t, "steps", [][]int{miss, {committed.Assets, committed.History, committed.Receipts},
+					{recovered.Assets, recovered.Receipts, recovered.History}, hit, {final.Assets, final.History, final.Receipts}, {replay, int(id)}})
 			}
 			writeOperationTrace(t, tc.name, map[string]int{
 				"recovered": recovered.Assets, "recovered_receipts": recovered.Receipts,

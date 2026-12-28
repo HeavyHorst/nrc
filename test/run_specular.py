@@ -49,6 +49,11 @@ ALL = SIM | LINUX | APP
 EXTRA_INPUTS = {
     'test/incremental_model.py': {'maintenance'},
     'test/maintenance_evidence.py': {'maintenance'},
+    'test/sim_evidence.py': SIM,
+    'test/peer_evidence.py': {'multi_client', 'repeat'},
+    'test/tab_evidence.py': {'multi_tab'},
+    'test/recovery_evidence.py': {'asset_recovery', 'browser_storage'},
+    'test/system_evidence.py': {'shared_shard', 'system'},
     'test/client_evidence.py': {'browser_recovery', 'cli_recovery'},
     'test/run_browser_model.py': {'browser_recovery'},
     'test/run_cli_model.py': {'cli_recovery'},
@@ -252,6 +257,16 @@ def model_sources(name):
         sources.append(f'test/model_check/{name}/')
     if name in STORAGE:
         sources.append('test/run_cli_recovery.py')
+    if name in {'asset_recovery', 'envelope'}:
+        sources.append('test/e2e/operation_test.go')
+    if name in {'boundary', 'repeat'}:
+        sources.append('test/model_check/multi_client/cascade.mjs')
+    if name in {'maintenance', 'system', 'shared_shard'}:
+        sources.append('test/e2e/maintenance_model_test.go')
+    if name == 'system':
+        sources.append('test/e2e/system_model_test.go')
+    if name == 'shared_shard':
+        sources.extend(['test/e2e/shared_shard_test.go', 'test/e2e/shared_load_test.go'])
     if name in APP - {'asset_recovery', 'browser_recovery'}:
         sources.append('test/run_browser_recovery.py')
     if name == 'browser_storage':
@@ -848,6 +863,8 @@ def validate(name, child, weekly):
         exhausted(model['hunt'])
         if weekly and set(model.get('replayed', {})) != set(MODELS[name][-1]):
             raise ValueError('missing simulation mutation evidence')
+        if not model.get('linux'):
+            raise ValueError('missing independent Linux witness')
         return
     if name in LINUX:
         if name == 'sqlite_executor' and child['transactions']['pairs']['target_met'] is not True:
@@ -934,6 +951,18 @@ def validate(name, child, weekly):
         raise ValueError('missing transition-local storage evidence')
     if name == 'maintenance' and child.get('maintenance_readings') != 1:
         raise ValueError('missing maintenance site readings')
+    if name in ('shared_shard', 'system') and child.get('system_readings') != 1:
+        raise ValueError('missing shard site readings')
+    evidence = {'multi_client': 'peer_evidence', 'repeat': 'peer_evidence', 'multi_tab': 'tab_evidence',
+                'asset_recovery': 'recovery_evidence', 'browser_storage': 'recovery_evidence'}
+    if name in evidence and not child.get(evidence[name]):
+        raise ValueError(f'{name}: missing transition-local readings')
+    if name in ('boundary', 'envelope'):
+        required = {'peer_receipt','fresh_history','complete_audience'} if name == 'boundary' else {'revision','attachment','saved_guard'}
+        if not required <= child.get('negative', {}).keys():
+            raise ValueError(f'{name}: missing action controls')
+        for key in required:
+            exhausted(child['negative'][key])
     for family in families.get(name, ['']):
         block = child[family] if family else child
         replays = block['replays'].values() if 'replays' in block else [block['replay']]

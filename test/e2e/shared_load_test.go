@@ -174,4 +174,5 @@ func TestSharedLoad(t *testing.T) {
 	}
 	record(7, len(clients))
 	writeOperationTrace(t, "load", events)
+	writeOperationTrace(t, "load-sites", maintenanceReadings(t, dir, "charged", "returned"))
 }

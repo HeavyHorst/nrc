@@ -1,5 +1,6 @@
 """Replay guarded WebSocket writes and SQLite observations before exploring other orders."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,67 @@ from run_browser_recovery import CFG, ROOT, vector
 from run_mutation_audit import mutate
 
 
-def check(runner, spec, output, report):
+OPS = (21, 23, 31, 22, 32)
+
+
+def measurements(output):
     rows = json.loads((output/'envelope.json').read_text())
-    if len(rows) != 30 or {(r[0],r[1]) for r in rows} != {
-            (op,a) for op in (21,22,23,31,32) for a in range(100,106)}:
+    samples = json.loads((output/'envelope-disk.json').read_text())
+    if [r[:2] for r in rows] != [[op,a] for op in OPS for a in range(100,105)] + [[op,105] for op in OPS]:
         raise ValueError('incomplete envelope coverage')
+    # Timestamps are ordered within each domain, not between task and asset.
+    stamps = [[samples[0][3]], [samples[0][4]]]
+    saved, bodies = {}, {}
+    for row, (op, attempt, guard, task, asset, identities, canonical) in zip(rows, samples, strict=True):
+        if not canonical or bodies.setdefault(op, canonical) != canonical:
+            raise ValueError('changed canonical body')
+        d = int(op >= 30)
+        base = saved.get(op, stamps[d][-1])
+        if row[:2] != [op, attempt] or base <= 1 or guard != {100:base+1, 101:base-1, 103:base+1, 104:0}.get(attempt, base):
+            raise ValueError('wrong guarded attempt')
+        versions = []
+        for domain, stamp in enumerate((task, asset)):
+            seq = stamps[domain]
+            if stamp != seq[-1]:
+                if not seq[-1] or (stamp and stamp <= seq[-1]):
+                    raise ValueError('nonmonotone revision')
+                seq.append(stamp)
+            versions.append(len(seq)+1 if stamp else 0)
+        *files, receipts = identities
+        if len(files) != 2 or any(group and group != [[f'file-{code}'.encode().hex().upper()]]
+                                  for code,group in zip((21,31),files)):
+            raise ValueError('wrong attachment identity')
+        if len(receipts) != row[7] or len({r[0] for r in receipts}) != len(receipts):
+            raise ValueError('wrong receipt count')
+        for code, key, fingerprint in receipts:
+            if code not in OPS or key != (bytes([1])+bytes(14)+bytes([code])).hex().upper():
+                raise ValueError('changed receipt identity')
+            if code not in saved:
+                if code != op or guard not in stamps[d]:
+                    raise ValueError('unmatched receipt')
+                saved[code] = guard
+            prefix = b'\xff\xff' + saved[code].to_bytes(8, 'big')
+            # sqlite_operation_key reserializes updates with their opcode;
+            # moves and deletes use the original opcode-free request body.
+            if code in (21, 31):
+                prefix += code.to_bytes(2, 'big')
+            if hashlib.sha256(prefix + bytes.fromhex(bodies[code])).hexdigest().upper() != fingerprint:
+                raise ValueError('receipt does not bind the saved guard and body')
+        present = {r[0] for r in receipts}
+        yield row + versions + list(map(len, files)) + [
+            stamps[int(code>=30)].index(saved[code])+2 if code in present else 0 for code in OPS]
+
+
+def controls(rows):
+    for name,index,col in [('future',0,7),('stale',1,7),('files',7,5),('identity',14,2),('delete',17,3),('duplicate',25,6),
+                           ('revision',2,8),('attachment',7,10),('saved_guard',25,12)]:
+        bad = [r.copy() for r in rows]
+        bad[index][col] ^= 1
+        yield name, bad
+
+
+def check(runner, spec, output, report):
+    rows = list(measurements(output))
 
     def replay(name, log, reject=False):
         trace = spec/'EnvelopeTrace.tla'
@@ -25,7 +82,9 @@ EXTENDS Envelope
 VARIABLE i
 Log == <<{data}>>
 Start == Init /\ i=0
-Step == \/ i<Len(Log) /\ Action /\ Obs'=Log[i+1] /\ i'=i+1
+Disk == Obs \o s.rev \o <<IF 1 \in s.files THEN 1 ELSE 0, IF 2 \in s.files THEN 1 ELSE 0>>
+            \o <<s.receipts[21],s.receipts[23],s.receipts[31],s.receipts[22],s.receipts[32]>>
+Step == \/ i<Len(Log) /\ Action /\ Disk'=Log[i+1] /\ i'=i+1
         \/ UNCHANGED <<s,i>>
 Missing == i#Len(Log)
 ====
@@ -35,9 +94,7 @@ Missing == i#Len(Log)
 
     report['replay'] = replay('baseline',rows)
     report['negative'] = {}
-    for name,index,col in [('future',0,7),('stale',1,7),('files',7,5),('identity',14,2),('delete',17,3),('duplicate',25,6)]:
-        bad = [r.copy() for r in rows]
-        bad[index][col] ^= 1
+    for name, bad in controls(rows):
         report['negative'][name] = replay(name,bad,True)
     model = spec/'Envelope.tla'
     report['search'] = bfs(runner,model,CFG+'INVARIANTS Stale Identity Replay Atomic\n',output,'search')

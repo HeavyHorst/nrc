@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 
+import sim_evidence
 import stream_intervals
 from campaign_report import campaign_report, pinned_hegel
 from run_mutation_audit import MUTATIONS, classify, execute, mutate
@@ -227,11 +228,14 @@ def write_results(output, models, complete):
         witness = result.get('hunt', {}).get('premise_witness', [])
         lines += ['', f'{model}: {result.get("validated", 0)} validated traces. '
                   f'Premise: {" → ".join(witness) or "not verified"}.']
-    lines += ['', '## Workflow incomplete', '',
-              'Real coverage: 0% (target 90%). These pilots use simulated schedules only. '
-              'Collect real traces for the missing actions and verify the action mapping and observed fields.']
-    for model in models:
-        lines.append(f'- {model}: 0/{len(ACTIONS[model])} real actions. Missing: {", ".join(ACTIONS[model])}.')
+    lines += ['', '## Linux observations', '',
+              'Only complete Linux witnesses with rejected controls count. Action coverage does not imply '
+              'coverage of every event variant or ordering. See each model’s linux/ directory.']
+    for model, result in models.items():
+        observed = set(result.get('linux', [])) if complete else set()
+        missing = [op for op, labels in ACTIONS[model].items() if observed.isdisjoint(labels.split())]
+        total = len(ACTIONS[model])
+        lines.append(f'- {model}: {total-len(missing)}/{total} real actions. Missing: {", ".join(missing) or "none"}.')
     lines += ['', 'Manual classification remains open. Review the logs and replay each unexpected '
               'counterexample against the unmodified implementation. Distinguish implementation bugs '
               'from model, harness or environment errors. Record the evidence and disposition in '
@@ -286,6 +290,8 @@ if __name__ == '__main__':
             runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
             env = dict(os.environ, HEGEL_LIBHEGEL_PATH=pinned_hegel(ROOT, work), NRC_ODIN_TEST_RUNS='1')
             baselines = {m: validate(work, output / m, result, m, runner, env) for m, result in models.items()}
+            for m, result in models.items():
+                result['linux'] = sim_evidence.run(work, output, m, runner, env)
             if 'sqlite_streams' in models:
                 report['intervals'] = {'sqlite_streams': stream_intervals.run(work, output, runner, env)}
             for m, result in models.items():

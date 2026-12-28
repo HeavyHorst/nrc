@@ -9,7 +9,7 @@ const { NRC_CUSTOMERS_TEST_URL: url, NRC_BROWSER_TRACE: trace } = process.env;
 assert.equal(new URL(url).hostname, "127.0.0.1");
 const profile = await fs.mkdtemp(path.join(os.tmpdir(), "nrc-tabs-"));
 const workspace = `tabs-${Date.now()}`;
-const log = [], errors = [];
+const log = [], errors = [], steps = [], competition = [];
 let context, task;
 async function launch(user) {
   context = await chromium.launchPersistentContext(profile, { serviceWorkers: "block",
@@ -29,21 +29,46 @@ async function tab(room = workspace, suspendStorage = false, actor = 1) {
   await page.waitForFunction(() => serverReady);
   assert.equal(await page.evaluate(() => currentWorkspaceId), room);
   await page.evaluate(() => {
-    window.saved = () => NRCRecovery.read(NRCRecovery.key("comment", "taskCommentInput", window.target));
+    const name = () => NRCRecovery.key("comment", "taskCommentInput", window.target);
+    const { read, save, clear } = NRCRecovery;
+    window.saved = () => read(name());
+    window.slot = () => saved()?.operationId ?? null;
+    NRCRecovery.read = key => {
+      const record = read(key);
+      if (key === name()) window.restored = record?.operationId ?? null;
+      return record;
+    };
+    NRCRecovery.clear = async (key, record, current) => {
+      const removed = await clear(key, record, current);
+      window.cleanup = { key: record.operationId, removed, stored: slot() };
+      return removed;
+    };
+    NRCRecovery.save = async (key, record, previous, current) => {
+      const attempt = { key: record.operationId, expected: previous?.operationId ?? null, accepted: false };
+      try {
+        attempt.accepted = await save(key, record, previous, current);
+        return attempt.accepted;
+      } finally {
+        window.attempt = { ...attempt, stored: slot() };
+      }
+    };
     window.replies = [];
     window.sent = [];
     const send = ws.send.bind(ws), receive = ws.onmessage;
     ws.send = packet => {
       const v = new DataView(packet);
       if (v.getUint16(0) === 81 && v.getUint16(18) === 30) {
-        sent.push({ key: [...new Uint8Array(packet, 2, 16)], id: v.getUint32(v.byteLength - 4) });
+        sent.push({ key: [...new Uint8Array(packet, 2, 16)], id: v.getUint32(v.byteLength - 4), stored: slot(), attempt });
       }
       send(packet);
     };
     ws.onmessage = function (event) {
       const v = new DataView(event.data), op = v.getUint16(0);
-      if ([140, 186].includes(op) && sent.some(s => s.id === v.getUint32(v.byteLength - 4))) {
-        replies.push({ op, deliver: () => receive.call(this, event) });
+      const id = v.byteLength >= 4 && v.getUint32(v.byteLength - 4);
+      if ([140, 186].includes(op) && sent.some(s => s.id === id)) {
+        const reply = { op, id, stored: slot(), delivered: false, origin: op === 186 ? v.getUint16(2) : op - 110 };
+        reply.deliver = () => { reply.delivered = true; receive.call(this, event); };
+        replies.push(reply);
       } else receive.call(this, event);
     };
   });
@@ -63,13 +88,20 @@ async function open(page) {
 async function observe(page, event, operation = 0) {
   const state = await page.evaluate(async () => {
     const rows = (await NRCAssets.requestAllAssets(0n, 1, { fullContent: true })).assets;
-    return { draft: saved()?.draft ?? "", rows: rows.map(a => [String(a.parentId), a.payload]), user: myNickname, room: currentWorkspaceId };
+    const entries = Object.keys(localStorage).filter(k => k.startsWith("nrc:pending:v1:"));
+    const held = replies.filter(r => !r.delivered).map(r => r.id);
+    const pending = sent.filter(s => !replies.some(r => r.id === s.id)).map(s => s.id);
+    const { deliver, ...reply } = replies.at(-1) ?? {};
+    return { draft: saved()?.draft ?? "", rows: rows.map(a => [String(a.parentId), a.payload]), user: myNickname, room: currentWorkspaceId,
+      sample: { slots: entries.map(k => JSON.parse(localStorage.getItem(k)).operationId), visible: slot(),
+        restored: window.restored, attempt: window.attempt, cleanup: window.cleanup, held, pending, send: sent.at(-1), reply } };
   });
   const encode = text => { const i = ["", "first", "second"].indexOf(text); assert.ok(i >= 0); return i; };
   for (const [parent] of state.rows) assert.equal(parent, task);
   const count = n => state.rows.filter(([, text]) => encode(text) === n).length;
   assert.equal(state.user, event === 6 ? "bob" : "alice");
   log.push([event, encode(state.draft), count(1), count(2), Number(state.user === "alice"), Number(state.room === workspace), page.actor, operation]);
+  steps.push({ tab: page.actor, ...state.sample });
 }
 async function submit(page, text, index = 0) {
   if (text) await page.fill("#taskCommentInput", text);
@@ -101,12 +133,6 @@ try {
   assert.deepEqual(first.key, old.operationId);
   await observe(a, first.reply, 1);
   const b = await tab(workspace, true, 2);
-  // Delay the storage notification too, so the late ACK actually attempts
-  // conditional removal rather than being ignored by the in-memory cache.
-  await b.evaluate(() => {
-    const clear = NRCRecovery.clear;
-    NRCRecovery.clear = async (...args) => (window.removed = await clear(...args));
-  });
   await open(b);
   assert.equal(await b.inputValue("#taskCommentInput"), "first");
   await observe(b, 2, 1);
@@ -127,7 +153,7 @@ try {
   assert.notDeepEqual(second.key, first.key);
   await observe(a, second.reply, 2);
   await deliver(b, 0, "second");
-  await b.waitForFunction(() => window.removed === false, null, { timeout: 3000 });
+  await b.waitForFunction(() => window.cleanup?.removed === false, null, { timeout: 3000 });
   await observe(b, 5, 1);
   await context.close();
   await launch("bob");
@@ -181,6 +207,8 @@ try {
   for (const replacing of [false, true]) {
     const pages = [c, d];
     const before = await c.evaluate(() => saved());
+    const offsets = await Promise.all(pages.map(page => page.evaluate(() => sent.length)));
+    if (replacing) competition.push(await c.evaluate(() => ({ stored: slot(), restored, sends: sent.length })));
     await hold(c, name);
     for (const page of pages) {
       await page.fill("#taskCommentInput", `${replacing ? "edit" : "fresh"}${page.actor}`);
@@ -196,6 +224,10 @@ try {
     assert.deepEqual(winner.operationId, await c.evaluate(() => sent.at(-1).key));
     assert.deepEqual(await d.evaluate(() => saved()), winner);
     assert.equal(await d.evaluate(() => sent.length), 1);
+    for (const [i, page] of pages.entries()) {
+      competition.push({ tab: page.actor, ...await page.evaluate(offset => ({ ...attempt,
+        sends: sent.slice(offset).map(s => s.key) }), offsets[i]) });
+    }
     contests.push([Number(replacing), winner.draft, await d.inputValue("#taskCommentInput")]);
     if (!replacing) {
       // Keep the losing draft, and reopen the winner in a separate tab.
@@ -233,7 +265,7 @@ try {
   const persisted = await d.evaluate(async () => (await NRCAssets.requestAllAssets(0n, 1, { fullContent: true })).assets.map(a => a.payload).sort());
   assert.deepEqual(persisted, ["edit1", "first", "fresh1", "second"]);
   assert.deepEqual(errors, []);
-  await fs.writeFile(trace, JSON.stringify({ log, contests }) + "\n");
+  await fs.writeFile(trace, JSON.stringify({ log, contests, steps, competition }) + "\n");
 } finally {
   await context?.close();
   await fs.rm(profile, { recursive: true, force: true });

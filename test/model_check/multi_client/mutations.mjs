@@ -35,6 +35,16 @@ async function open(actor) {
       return title?.checkVisibility() && title.innerText.trim() === t.title &&
         status?.checkVisibility() && status.textContent === NRCTasks.TaskStatusNames[t.status];
     };
+    // Exact reads have no originOpcode in pendingTaskRpcs. Join each entry
+    // to the actual request on the wire, not just its position in the map.
+    const sentReads = new Map(), send = ws.send.bind(ws);
+    ws.send = packet => {
+      const view = new DataView(packet);
+      if (view.getUint16(0) === Opcode.C_GetTask) {
+        sentReads.set(view.getUint32(18), {op:view.getUint16(0), target:view.getBigUint64(10)});
+      }
+      send(packet);
+    };
     const receive = ws.onmessage;
     ws.onmessage = function(event) {
       const view = new DataView(event.data), op = view.getUint16(0);
@@ -47,7 +57,20 @@ async function open(actor) {
         if (window.target && (f.taskId ?? f.task?.id) === target) {
           const entry = [op, f.correlationId, f.task ? code(f.task) : f.status ?? 0];
           arrived.push(entry);
-          const apply = () => { receive.call(this,event); dispatched.push(entry); };
+          const apply = () => {
+            const previous = new Set(pendingTaskRpcs.keys());
+            receive.call(this,event);
+            const reads = [...pendingTaskRpcs].filter(([cid,r]) => !previous.has(cid) && r.taskId === target);
+            const pending = [];
+            for (const [cid,r] of pendingTaskRpcs) {
+              const wire = sentReads.get(cid);
+              if (r.taskId === target || wire?.target === target) {
+                pending.push([cid,String(r.taskId),r.originOpcode ?? wire?.op,String(wire?.target ?? r.taskId)]);
+              }
+            }
+            samples.push({frame:entry, cache:code(task()), reads:reads.map(([cid]) => cid), pending, results:results.slice()});
+            dispatched.push(entry);
+          };
           if (window.deferred && op === 136) { deferred.push(apply); return; }
           if (f.correlationId && op === window.hold) { window.release = apply; return; }
           return apply();
@@ -70,17 +93,17 @@ try {
     const { id } = await cli('task','create','Rev1');
     await Promise.all(pages.map(async page => {
       await page.evaluate(id => {
-        window.target = BigInt(id); window.arrived = []; window.dispatched = [];
+        window.target = BigInt(id); window.arrived = []; window.dispatched = []; window.samples = [];
         window.hold = 0; window.release = null; window.results = [];
       },id);
       await page.waitForFunction(() => code(task()) === 11 && drawn());
     }));
-    if (partial) await a.evaluate(() => new Promise((resolve,reject) => {
+    if (partial) await Promise.all(pages.map(page => page.evaluate(hold => new Promise((resolve,reject) => {
       // A loaded active window keeps the old title when a move changes only status.
       NRCTasks.sendListTasksPaged(0n,7,100,null,null,{
-        onSuccess() { window.deferred = []; resolve(); }, onError: reject,
+        onSuccess() { if (hold) window.deferred = []; resolve(); }, onError: reject,
       });
-    }));
+    }),page === a)));
     const corr = await a.evaluate(([local,mode]) => {
       if (mode === 1) window.hold = local;
       if (mode === 2) {
@@ -129,7 +152,7 @@ try {
     await b.waitForFunction(n => dispatched.filter(f => f[0] !== 136).length >= n,order.length);
     const states = await Promise.all(pages.map(async page => {
       await page.waitForFunction(deleted => !!task() !== deleted && drawn(),remote === 132);
-      return page.evaluate(() => ({ value: code(task()), arrived, dispatched, results }));
+      return page.evaluate(() => ({ value: code(task()), arrived, dispatched, results, samples }));
     }));
     const peer = states[1].dispatched.filter(f => f[0] !== 136);
     const mine = [local,0,local === 133 ? 1 : mode === 2 ? 23 : 21];

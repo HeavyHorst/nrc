@@ -42,16 +42,44 @@ def instrument(work):
     replace('message_handlers.odin', 'priority = true, shard_independent = true',
             'priority = false, shard_independent = false')
     replace('worker_db.odin', 'import "core:log"', 'import "core:log"\nimport "core:fmt"\nimport "core:os"')
+    replace('worker_db.odin', 'owned_request.request_id = id',
+            'owned_request.request_id = id\n    owned_request.probe_cid = correlation')
     submit = 'state.next_request = id\n\tstate.pending[id] = {'
     replace('worker_db.odin', submit, '''if request.opcode == .C_ApplyTransaction && os.exists("collect") {
         buf: [64]byte
+        if os.write_entire_file(fmt.bprintf(buf[:], "queued-%d-%d-%d-%d", correlation, id, request.shard, state.port.writer_in_flight), nil) != nil do panic("queue")
         if os.write_entire_file(fmt.bprintf(buf[:], "admitted-%d", correlation), nil) != nil do panic("admit")
     }
     ''' + submit)
     executor = 'workspace_db/executor_linux.odin'
     replace(executor, 'import "core:os"', 'import "core:os"\nimport "core:fmt"')
+    replace(executor, 'Request :: struct {', 'Request :: struct {\n    probe_cid: u32,')
     start = 'execute_group :: proc(store: ^Store, port: ^Worker_Lane, first: ^Completion) {'
-    replace(executor, start, '''bundle_hold :: proc(name: string) {
+    replace(executor, start, '''bundle_sample :: proc(store: ^Store, job: ^Completion, label: string) {
+        r := job.request
+        s, rc := prepare(store, `SELECT
+            (SELECT count(*) FROM tasks WHERE workspace=?1),
+            (SELECT count(*) FROM edges WHERE workspace=?1),
+            (SELECT count(*) FROM history WHERE workspace=?1),
+            (SELECT id FROM assets WHERE workspace=?1),
+            (SELECT result FROM operation_receipts WHERE workspace=?1)`)
+        if rc != sql.OK do panic("sample prepare")
+        defer sql.finalize(s)
+        if sql.bind_bytes(s, 1, transmute([]byte)r.workspace) != sql.OK || sql.step(s) != sql.ROW do panic("sample")
+        rank, original: int
+        asset, receipt := sql.column_bytes_view(s, 3), sql.column_bytes_view(s, 4)
+        if len(asset) != 0 || len(receipt) != 0 {
+            if len(asset) != 8 || len(receipt) != 52 || string(asset) != string(receipt[34:42]) do panic("receipt")
+            rank = int(asset[7])
+            original = int(receipt[6])*256 + int(receipt[7])
+        }
+        buf: [128]byte
+        name := fmt.bprintf(buf[:], "%s-%d-%d-%d-%d-%d-%d-%d-%d-%d", label, r.probe_cid, r.request_id,
+            job.result.command.count, sql.get_autocommit(store.db), sql.column_int64(s, 0), sql.column_int64(s, 1),
+            sql.column_int64(s, 2), rank, original)
+        if os.write_entire_file(name, nil) != nil do panic("sample marker")
+    }
+    bundle_hold :: proc(name: string) {
         for _ in 0..<30000 {
             if !os.exists(name) do return
             time.sleep(time.Millisecond)
@@ -61,6 +89,8 @@ def instrument(work):
     ''' + start + '''
     bundle := first.request.opcode == .C_ApplyTransaction && first.request.operation_id[15] == 7
     if bundle do bundle_hold("collect")''')
+    stage = 'execute_job(store, job, e.max_result_bytes, e.command_handler, grouped = true, execution_started = count == 1 ? started : 0)'
+    replace(executor, stage, stage + '\n        if bundle do bundle_sample(store, job, "staged")')
     commit = 'if rc == sql.OK do rc = commit(store, first.request.shard, count)'
     replace(executor, commit, '''if bundle {
         if count != 3 || rc != sql.OK || sql.get_autocommit(store.db) != 0 do panic("split group")
@@ -76,12 +106,31 @@ def instrument(work):
         }
     }
     ''' + commit + '''
+    if bundle && rc == sql.OK {
+        for member in jobs[:count] do bundle_sample(store, member, "durable")
+    }
     if bundle && os.exists("after") {
         if rc != sql.OK || sql.get_autocommit(store.db) == 0 do panic("commit")
         if os.write_entire_file("at-after", nil) != nil do panic("after")
         bundle_hold("after")
     }''')
     instrument_load(work)
+    admit = 'if shared_load_active(request) do shared_load_mark("admit", request, port.writer_in_flight)'
+    replace(executor, admit, '''if shared_load_active(request) {
+        buf: [96]byte
+        if os.write_entire_file(fmt.bprintf(buf[:], "charged-%d-%d-%d", request.operation_id[14],
+            request.request_id, port.writer_in_flight), nil) != nil {panic("admit")}
+    }
+    ''' + admit)
+    # Match each decoded ACK to the actual worker credit return, not the
+    # order in which the harness happens to read different sockets.
+    release = 'port.writer_in_flight -= 1'
+    replace(executor, release, release + '''
+            if shared_load_active(job.request) {
+                buf: [96]byte
+                if os.write_entire_file(fmt.bprintf(buf[:], "returned-%d-%d-%d", job.request.operation_id[14],
+                    job.request.request_id, port.writer_in_flight), nil) != nil {panic("release")}
+            }''')
 
 
 def observe(work, output, pattern='^TestShared(Shard|Load)$'):
@@ -94,7 +143,7 @@ def check(work, output, report):
     spec = work / 'test/model_check/shared_shard/spec'
     model = spec / 'Shared.tla'
     trace = spec / 'Trace.tla'
-    report.update(replays={}, negative={}, mutants={}, implementation_mutants={}, stages={})
+    report.update(replays={}, negative={}, mutants={}, implementation_mutants={}, stages={}, system_readings=1)
 
     def replay(name, rows, group='negative', module='Shared'):
         log = '<<' + ','.join(map(vector, rows)) + '>>'

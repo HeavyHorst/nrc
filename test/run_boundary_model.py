@@ -119,7 +119,7 @@ def observations(row, mutant=False):
     require(log == prefix+(edit+attempt if early else attempt+edit)+['callback 7103 false'], 'worker order')
     require(order == 'race' or early == (order == 'early'), 'forced order')
 
-    def db(state, final=False):
+    def db(state, final=False, peer_only=False):
         require(state['encoding'] in (0,1) and state['size'] == 6 and state['body'] == f"body-{state['value']}", 'stored body')
         created, *updates = state['history']
         require(state['id'] == asset and created == ['created','writer1',asset], 'seed')
@@ -129,10 +129,14 @@ def observations(row, mutant=False):
         receipts = state['receipts']
         expected = [[(bytes([key])+bytes(15)).hex(),asset] for key in
                     ([42,43,44] if mutant else [42,43])]
-        require(receipts == expected if final else receipts in ([],expected[:1]), 'receipts')
-        if not final:
+        if peer_only:
+            require(receipts in (expected[1:2],expected[:2]) and history in ([3],[2,3]), 'peer receipt')
+        elif final:
+            require(receipts == expected, 'receipts')
+        else:
+            require(receipts in ([],expected[:1]), 'receipts')
             require(history in ([],[2]), 'first update')
-        return [state['value'],len(receipts)-int(final),len(history)],history
+        return [state['value'],len(receipts)-int(final or peer_only),len(history)],history
 
     first, reply, rejected = a['replies']
     require(first == ([7101,1,asset,2] if normal else
@@ -159,6 +163,23 @@ def observations(row, mutant=False):
     if early:
         events.append([3])
     events.append([4,reply[1]])
+    if order == 'early':
+        points = row['checkpoints']
+        completed = points['complete']
+        edited = points['peer']
+        retried = points['retry']
+        require(completed['frames'] == b['frames'][:int(cut!='lost')] and not completed['replies'], 'complete audience')
+        require(edited['b']['frames'] == completed['frames']+[[141,7201,asset,3]] and
+                edited['b']['replies'] == b['replies'], 'peer audience')
+        require(retried == dict(db=row['db'],a=dict(a,replies=[first,reply]),b=b), 'conflict changed state')
+        for point, state in [(completed,row['published']), (edited['b'],edited['db'])]:
+            require((point['value'],point['body']) == (state['value'],state['body']), 'peer cache')
+        events[1].extend(f[3] for f in completed['frames'])
+        snap, edits = db(edited['db'],peer_only=True)
+        events[2].extend([*snap,*edits,*(f[3] for f in edited['b']['frames'])])
+        # Only a fresh retry finishes without a separate reader snapshot.
+        if reply[1] == 1:
+            events[3].extend([*final,*history,*broadcasts])
     if reads:
         read, = reads
         require(read[1] == row['readId'] and read[2] == asset and frames.index(read)>frames.index(ack[0]), 'refresh')
@@ -169,9 +190,21 @@ def observations(row, mutant=False):
             require(order != 'late', 'peer before forced read')
             events.append([3])
         events.append([5,read[3],reply[3]])
-    if [3] not in events:
+    if not any(event[0] == 3 for event in events):
         events.append([3])
     return events+[[6,int(rejected[1]==0)], [*final,reply[3],len(broadcasts),*history,*broadcasts]]
+
+
+def controls(logs):
+    for name,case,step,col,value in [('lost',0,1,1,2),('staged',3,0,4,1),('receipt',6,0,4,0),('ack',7,0,2,1),
+                                     ('retry',6,3,1,1),('refresh',6,4,1,2),('broadcast',4,-1,-1,2),
+                                     ('conflict',9,-2,1,0),('merge',13,4,2,2),('peer_receipt',6,2,2,0),
+                                     ('fresh_history',0,3,5,2),('complete_audience',6,1,4,3)]:
+        wrong = [v.copy() for v in logs[case]]
+        wrong[step][col] = value
+        if name == 'lost':
+            wrong[step] = [2,2,1,1]
+        yield name, wrong
 
 
 def check(runner, spec, output, report):
@@ -183,14 +216,17 @@ def check(runner, spec, output, report):
     trace = spec/'BoundaryTrace.tla'
 
     def replay(name, cases, reject=False):
-        values = ',\n'.join('<<'+','.join(map(vector,log))+'>>' for log in cases)
+        data = ',\n'.join('<<'+','.join(map(vector,log))+'>>' for log in cases)
         trace.write_text(rf'''---- MODULE BoundaryTrace ----
 EXTENDS Boundary
 VARIABLE i,j
-Log == <<{values}>>
+Log == <<{data}>>
 Start == Init /\ i=1 /\ j=1
 Match == Done /\ j=Len(Log[i]) /\ Final=Log[i][j]
-Step == \/ Action /\ UNCHANGED i /\ j<Len(Log[i]) /\ Observation'=Log[i][j] /\ j'=j+1
+Measured == CASE s.event=2 -> Observation \o s.broadcasts
+              [] s.event=3 \/ s.event=4 -> Observation \o Snapshot \o s.history \o s.broadcasts
+              [] OTHER -> Observation
+Step == \/ Action /\ UNCHANGED i /\ j<Len(Log[i]) /\ (Log[i][j]=Observation' \/ Log[i][j]=Measured') /\ j'=j+1
         \/ Sample /\ UNCHANGED <<i,j>>
         \/ Match /\ i<Len(Log) /\ s'=Initial /\ i'=i+1 /\ j'=1
         \/ UNCHANGED <<s,i,j>>
@@ -218,13 +254,7 @@ Missing == ~(i=Len(Log) /\ Match)
     else:
         raise ValueError('stale body accepted')
     report['negative'] = {}
-    for name,case,step,col,value in [('lost',0,1,1,2),('staged',3,0,4,1),('receipt',6,0,4,0),('ack',7,0,2,1),
-                                     ('retry',6,3,1,1),('refresh',6,4,1,2),('broadcast',4,-1,-1,2),
-                                     ('conflict',9,-2,1,0),('merge',13,4,2,2)]:
-        wrong = [v.copy() for v in logs[case]]
-        wrong[step][col] = value
-        if name == 'lost':
-            wrong[step] = [2,2,1,1]
+    for name, wrong in controls(logs):
         report['negative'][name] = replay(name,[wrong],True)
     model = spec/'Boundary.tla'
     report['search'] = bfs(runner,model,CFG+'INVARIANTS Atomic Once Audience Preserve Rejected Detached Latest Merged\n',output,'search')

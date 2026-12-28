@@ -10,6 +10,7 @@ import tempfile
 from browser_fixture import local_server
 from campaign_report import campaign_report
 from model_hunts import bfs
+import peer_evidence
 from run_browser_recovery import CFG, ROOT, vector
 from run_mutation_audit import mutate
 
@@ -217,6 +218,7 @@ def main():
             report['mixed_client_mutant'] = 'late ACK resurrected deleted task'
         check(runner, suite / 'spec', output, rows, report)
         report['mixed'] = check_mixed(runner, suite / 'spec', output, mixed)
+        report['peer_evidence'] = peer_evidence.match('multi_client', runner, suite / 'spec', output)
         report['status'] = 'passed'
 
 

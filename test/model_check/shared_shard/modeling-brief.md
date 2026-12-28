@@ -18,4 +18,6 @@ The [load probe](../../e2e/shared_load_test.go) fills 48 writer slots, observes 
 
 After the queue drains, both peers resend their accepted operations. The probe checks the original task IDs and fields before reading the final task lists. The delayed-peer mutation swaps the second peer with the first job of the last group, preserving the final counts.
 
+`bundleN-sites.json` joins worker admissions to SQL readings by correlation and request ID. The executor reads each workspace after its savepoint and all three immediately after COMMIT. The audit checks task, edge and history counts, asset IDs and original receipt correlations. A killed process supplies no rollback reading. `load-sites.json` pairs each successful admission with its credit return using the request ID and operation ordinal.
+
 Replay must reach `Done` and consume every event. Separate searches check both models without a trace. Negative logs alter the observations. A second server build suppresses just the third workspace's edge broadcast in bundle1. The runner checks the exact difference before rejecting that log. The crash cases cover one process kill, not power loss.

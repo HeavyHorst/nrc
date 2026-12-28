@@ -86,12 +86,27 @@ def instrument(work):
             'priority = false, shard_independent = false')
     executor = 'workspace_db/executor_linux.odin'
     replace(executor, 'import "core:os"', 'import "core:os"\nimport "core:fmt"')
+    replace(executor, 'Request :: struct {', 'Request :: struct {\n    probe_cid: u32,')
+    start = 'execute_group :: proc(store: ^Store, port: ^Worker_Lane, first: ^Completion) {'
+    replace(executor, start, '''system_sample :: proc(store: ^Store, job: ^Completion, label: string) {
+        r := job.request
+        rows, tr := scalar(store, "SELECT count(*) FROM tasks")
+        history, hr := scalar(store, "SELECT count(*) FROM history")
+        receipts, rr := scalar(store, "SELECT count(*) FROM operation_receipts")
+        if tr != sql.OK || hr != sql.OK || rr != sql.OK || rows != history || rows != receipts || job.result.status != sql.OK do panic("system prefix")
+        buf: [128]byte
+        name := fmt.bprintf(buf[:], "%s-%d-%d-%d-%d-%d-%d", label, r.shard, r.probe_cid,
+            r.operation_id[15], rows, int(job.result.replayed), sql.get_autocommit(store.db))
+        if os.write_entire_file(name, nil) != nil do panic("prefix sample")
+    }
+    ''' + start)
     commit = 'if rc == sql.OK do rc = commit(store, first.request.shard, count)'
     gate = '''if rc == sql.OK && first.request.operation == .Create_Task && first.request.operation_id[15] == 2 {
         buf: [64]byte
         hold := fmt.bprintf(buf[:], "hold-%d-CUT", first.request.shard)
         if os.exists(hold) {
             assert(count == 1 && first.result.status == sql.OK && !first.result.replayed)
+            SAMPLE
             marker: [64]byte
             if os.write_entire_file(fmt.bprintf(marker[:], "gate-%d-CUT", first.request.shard), nil) != nil do panic("gate")
             for _ in 0..<30000 {
@@ -101,8 +116,19 @@ def instrument(work):
             if os.exists(hold) do panic("gate timeout")
         }
     }'''
-    replace(executor, commit, '\n'.join([gate.replace('CUT', '0'), commit, gate.replace('CUT', '1')]))
+    durable = '''if rc == sql.OK {
+        for member in jobs[:count] {
+            if member.request.operation == .Create_Task do system_sample(store, member, "durable")
+        }
+    }'''
+    # After COMMIT the gate consumes the durable marker itself. A held
+    # pre-commit transaction needs a separate reading of the writer view.
+    before = gate.replace('CUT', '0').replace('SAMPLE', 'system_sample(store, first, "held")')
+    after = gate.replace('CUT', '1').replace('SAMPLE', '')
+    replace(executor, commit, '\n'.join([before, commit, durable, after]))
     worker = 'worker_db.odin'
+    replace(worker, 'owned_request.request_id = id',
+            'owned_request.request_id = id\n    owned_request.probe_cid = correlation')
     replace(worker, 'import "core:log"', '''import "core:log"
 import "core:os"
 import "core:fmt"
@@ -139,7 +165,7 @@ def check(work, output, report):
     spec = work / 'test/model_check/system/spec'
     model = spec / 'System.tla'
     trace = spec / 'Trace.tla'
-    report.update(replays={}, negative={}, mutants={}, implementation_mutants={})
+    report.update(replays={}, negative={}, mutants={}, implementation_mutants={}, system_readings=1)
 
     def replay(name, rows, group='negative'):
         log = '<<' + ','.join(map(vector, rows)) + '>>'
@@ -147,17 +173,17 @@ def check(work, output, report):
 EXTENDS System
 VARIABLE cursor
 Log == {log}
-Start == Init /\ cursor=0
-Match == /\ Action
-         /\ IF s'.event= <<>> THEN UNCHANGED cursor
-            ELSE /\ cursor<Len(Log) /\ Log[cursor+1]=s'.event /\ cursor'=cursor+1
+Start == Init /\ cursor=[i \in Shards |-> 0]
+Match == Action /\ Consume(Log,cursor,cursor',s'.event)
 ReplayStep == Match \/ UNCHANGED <<s,cursor>>
-Missing == ~(Done /\ cursor=Len(Log))
+Missing == ~(Done /\ (\A i \in Shards: cursor[i]=Len(LaneLog(Log,i))))
 ====
 ''')
         (output / f'{name}.tla').write_text(trace.read_text())
         report[group][name] = bfs(runner, trace, 'INIT Start\nNEXT ReplayStep\nINVARIANT Missing\n',
                                   output, name, 'Missing' if group == 'replays' else None)
+        if group == 'replays' and report[group][name]['witness_steps'] != len(rows):
+            raise ValueError(f'incomplete replay: {name}')
 
     for case in range(1, 5):
         rows = json.loads((output / f'system{case}.json').read_text())
@@ -170,7 +196,7 @@ Missing == ~(Done /\ cursor=Len(Log))
         replay(f'missing{case}', rows[:i] + rows[i+1:])
         if case == 1:
             i = rows.index([9, 40]) + 1
-            j = rows.index([3, 40, 2, 2])
+            j = rows.index([15, 40, 2, 2, 2, 0, 1])
             replay('early', rows[:i] + [rows[j]] + rows[i:j] + rows[j+1:])
             replay('suffix', rows + [[4, 21, 0, 3]])
         elif case == 2:
@@ -182,7 +208,7 @@ Missing == ~(Done /\ cursor=Len(Log))
                 raise ValueError('expected missing broadcasts to both subscribers on each shard')
             replay('suppressed', changed, 'implementation_mutants')
         else:
-            i = rows.index([11]) + 1
+            i = rows.index([11, 3]) + 1
             for shard, n in ((40, 2 if case == 3 else 1), (21, 1 if case == 3 else 2)):
                 j = rows.index([6, shard, n], i)
                 replay(f'recovery{case}_{shard}', rows[:j] + [[6, shard, 3-n], [7, shard, 3-n]] + rows[j+2:])

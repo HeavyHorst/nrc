@@ -239,6 +239,19 @@ def checked_run(folder, stem, module, cfg, invariant):
     return log
 
 
+def checked_control(dest, stem, module, cfg, expected_wrapper, stats):
+    from model_hunts import bfs_result
+    checked_run(dest, stem, module, cfg, None)
+    if (dest/f'{stem}.tla').read_text() != expected_wrapper:
+        raise ValueError(f'{stem}: changed control projection')
+    try:
+        actual = bfs_result(dest/f'{module}.tla', cfg, dest/f'{stem}.log', stem, None, 0)
+    except RuntimeError as error:
+        raise ValueError(f'{stem}: incomplete control search') from error
+    if actual != stats or actual['distinct'] < 1:
+        raise ValueError(f'{stem}: inconsistent control statistics')
+
+
 def connected(folder, stem, module, action):
     trace = json.loads((folder/f'{stem}.log.trace.json').read_text())['counterexample']
     states, edges = trace['state'], trace.get('action')
@@ -733,6 +746,125 @@ def browser_graph(name, child, dest):
     return result
 
 
+def same_state(actual, expected):
+    # TLC booleans and integer flags are distinct even when Python equates them.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def envelope(child, dest):
+    from run_envelope_model import OPS, controls, measurements, vector
+    rows = list(measurements(dest))
+    data = ',\n'.join(map(vector, rows))
+    path = application_path(dest, 'baseline', child['replay'], 'EnvelopeTrace', data)
+    wrapper = (dest/'baseline.tla').read_text()
+    for stem, bad in controls(rows):
+        checked_control(dest, stem, 'EnvelopeTrace', 'INIT Start\nNEXT Step\nINVARIANT Missing\n',
+                        wrapper.replace(data, ',\n'.join(map(vector, bad))), child['negative'][stem])
+    initial = dict(rev=[2,2], files=[], receipts={str(op):0 for op in OPS}, history=2, op=0, attempt=0, reply=0)
+    if not same_state(path[0], dict(i=0, s=initial)):
+        raise ValueError('wrong envelope cursor or seed')
+    for index, (row, node) in enumerate(zip(rows, path[1:], strict=True), 1):
+        rev, receipts = row[8:10], row[12:]
+        files = [d for d in (1,2) if row[9+d]]
+        expected = dict(op=row[0], attempt=row[1], reply=row[2], history=row[6], rev=rev,
+                        files=files, receipts=dict(zip(map(str, OPS), receipts, strict=True)))
+        if (row[3:6] != [*(int(v>0) for v in rev),len(files)] or row[7] != sum(v>0 for v in receipts)
+                or not same_state(node, dict(i=index, s=expected))):
+            raise ValueError(f'envelope: wrong disk reading at {index}')
+    return {'Envelope.Attempt': dict(status='covered', traces=['envelope.json','envelope-disk.json'],
+            fields=['op','attempt','reply','rev','files','history','receipts'],
+            source='test/e2e/operation_test.go TestGuardedEnvelope: correlated replies, sent guards and SQLite identities after each attempt.')}
+
+
+def boundary(child, dest):
+    from run_boundary_model import CUTS, ORDERS, controls, observations, vector
+    rows = json.loads((dest/'baseline.json').read_text())
+    if [(r['cut'],r['order']) for r in rows] != [(c,o) for c in CUTS for o in ORDERS]+[('after','middle'),('after','stale')]:
+        raise ValueError('missing boundary schedules')
+    logs = list(map(observations, rows))
+    data = ',\n'.join('<<'+','.join(map(vector,log))+'>>' for log in logs)
+    path = application_path(dest, 'boundary', child['replay'], 'BoundaryTrace', data)
+    wrapper = (dest/'boundary.tla').read_text()
+    mutant, = json.loads((dest/'mutant.json').read_text())
+    duplicate = observations(mutant, True)
+    if duplicate[:3] != logs[6][:3] or duplicate[-1] != [2,2,3,2,3,2,3,2,2,3,2]:
+        raise ValueError('missing duplicate write')
+    for stem, bad in [*controls(logs), ('different_key', duplicate)]:
+        stats = child['client_mutant'] if stem == 'different_key' else child['negative'][stem]
+        checked_control(dest, stem, 'BoundaryTrace', 'INIT Start\nNEXT Step\nINVARIANT Missing\n',
+                        wrapper.replace(data, '<<'+','.join(map(vector, bad))+'>>'), stats)
+    result = {}
+    fields = {1: ('Cut','cut ack db receipt history'), 2: ('Complete','db receipt history broadcasts'),
+              3: ('Peer','db history broadcasts peer middle'), 4: ('Retry','retry db receipt history broadcasts refresh'),
+              5: ('Read','raw refresh'), 6: ('Conflict','conflict')}
+    offset = 0
+    initial = dict(phase=0, cut=0, db=1, receipt=0, history=[], broadcasts=[], ack=0,
+                   peer=False, retry=0, raw=0, refresh=0, event=0, conflict=0, middle=False)
+    for i, (row, log) in enumerate(zip(rows, logs, strict=True), 1):
+        if not same_state(path[offset], dict(i=i,j=1,s=initial)):
+            raise ValueError('wrong boundary reset')
+        for j, event in enumerate(log[:-1], 1):
+            prev = path[offset]['s']
+            offset += 1
+            node = path[offset]
+            if node['j'] == j:  # Silent SQLite sample, not a measured callback.
+                if not same_state(node, dict(i=i,j=j,s=dict(prev,raw=prev['db']))) or prev['retry'] != 2 or prev['raw']:
+                    raise ValueError('wrong boundary sample')
+                prev = node['s']
+                offset += 1
+                node = path[offset]
+            s = node['s']
+            k = event[0]
+            expected = dict(prev, event=k)
+            if k == 1:
+                expected.update(phase=1, cut=event[1], ack=int(event[1]==4))
+                if event[1] >= 3:
+                    expected.update(db=2, receipt=1, history=[2])
+            elif k == 2:
+                expected.update(phase=2)
+                if prev['cut'] != 1:
+                    expected.update(db=2, receipt=1, history=[2], broadcasts=[2])
+            elif k == 3:
+                expected.update(db=3, peer=True, middle=prev['retry']==2 and not prev['refresh'],
+                                history=prev['history']+[3], broadcasts=prev['broadcasts']+[3])
+            elif k == 4:
+                if prev['receipt']:
+                    expected.update(retry=2)
+                else:
+                    expected.update(retry=1, db=2, receipt=1, refresh=2,
+                                    history=prev['history']+[2], broadcasts=prev['broadcasts']+[2])
+            elif k == 5:
+                expected.update(refresh=3 if prev['peer'] else prev['raw'])
+            elif k == 6:
+                expected.update(phase=3, conflict=int(prev['receipt']>0))
+            if not same_state(node, dict(i=i,j=j+1,s=expected)):
+                raise ValueError(f'wrong boundary successor {i}/{j}')
+            snap = [s['db'],s['receipt'],len(s['history'])]
+            observed = {1:[s['cut'],s['ack'],*snap], 2:snap, 3:[], 4:[s['retry']],
+                        5:[s['raw'],s['refresh']], 6:[s['conflict']]}[k]
+            ordered = row['order']=='early'
+            if ordered and k == 2:
+                observed += s['broadcasts']
+            if ordered and (k == 3 or (k == 4 and event[1] == 1)):
+                observed += snap+s['history']+s['broadcasts']
+            if (node['i'],node['j'],s['event'],observed) != (i,j+1,k,event[1:]):
+                raise ValueError(f'boundary: wrong transition {i}/{j}')
+            if not ordered or (k == 4 and event[1] != 1):
+                continue
+            if (k == 3 and (not s['peer'] or s['middle'])) or (k == 4 and s['refresh'] != row['a']['replies'][1][3]):
+                raise ValueError('wrong ordered peer or fresh retry')
+            action, names = fields[k]
+            reading = result.setdefault('Boundary.'+action,dict(status='covered',fields=names.split(),traces=[],
+                source='test/model_check/multi_client/boundary.mjs: ordered SQLite snapshots, peer frames and callbacks.'))
+            reading['traces'].append(f'baseline.json[{i-1}] step {j}')
+        if s['phase'] != 3 or log[-1] != [*snap,s['refresh'],len(s['broadcasts']),*s['history'],*s['broadcasts']]:
+            raise ValueError('wrong boundary final state')
+        offset += 1
+    if offset != len(path):
+        raise ValueError('extra boundary edges')
+    return result
+
+
 def model_actions(name):
     """Locate each obligation in its TLA source, including inline alternatives.
 
@@ -767,6 +899,7 @@ def audit(name, child, dest):
     """Return a JSON ledger for an already validated child, without modifying its archive."""
     if child.get('status') != 'passed':
         raise ValueError(f'{name}: incomplete campaign')
+    readings = {}
     if name in CASES:
         actions = dict(linux(name, child, dest))
     elif name in ACTIONS:
@@ -774,11 +907,28 @@ def audit(name, child, dest):
         actions = {op: dict(status='not covered', reason=GAPS[name],
                             traces=sorted({f'{name}/traces/{p}' for label in labels.split() for p in events[label]}))
                    for op, labels in ACTIONS[name].items()}
+        import sim_evidence
+        readings = sim_evidence.readings(name, child, dest)
     else:
         actions = dict(model_actions(name))
-        readings = {}
         if name in ('guarded', 'unversioned'):
             readings = writes(name, child, dest)
+        elif name == 'envelope' and 'replay' in child:
+            readings = envelope(child, dest)
+        elif name == 'boundary' and 'replay' in child:
+            readings = boundary(child, dest)
+        elif name in ('multi_client', 'repeat'):
+            import peer_evidence
+            readings = peer_evidence.readings(name, child, dest)
+        elif name == 'multi_tab':
+            import tab_evidence
+            readings = tab_evidence.readings(name, child, dest)
+        elif name in ('asset_recovery', 'browser_storage'):
+            import recovery_evidence
+            readings = recovery_evidence.readings(name, child, dest)
+        elif name in ('shared_shard', 'system'):
+            import system_evidence
+            readings = system_evidence.readings(name, child, dest)
         elif name == 'optimistic':
             readings = optimistic(child, dest)
         elif name == 'retained':
@@ -796,12 +946,12 @@ def audit(name, child, dest):
             readings = maintenance(child, dest)
         elif name in ('graph', 'cascade'):
             readings = browser_graph(name, child, dest)
-        for op, reading in readings.items():
-            if (actions[op]['status'] != 'not covered' or reading['status'] != 'covered'
-                    or not reading['fields'] or not reading['source'] or not reading['traces']):
-                raise ValueError(f'{op}: missing action evidence or excluded transition')
-            actions[op].pop('reason')
-            actions[op].update(reading)
+    for op, reading in readings.items():
+        if (actions[op]['status'] != 'not covered' or reading['status'] != 'covered'
+                or not reading['fields'] or not reading['source'] or not reading['traces']):
+            raise ValueError(f'{op}: missing action evidence or excluded transition')
+        actions[op].pop('reason')
+        actions[op].update(reading)
     missing = sorted(op for op, row in actions.items() if row['status'] == 'not covered')
     sampled = sum(row['status'] == 'covered' for row in actions.values())
     event_only = sum(row['status'] == 'event only' for row in actions.values())

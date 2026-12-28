@@ -19,7 +19,7 @@ async function run(readFirst, ackFirst) {
   await cli("config", "set", "server", `ws://127.0.0.1:${port}/`);
   await cli("config", "set", "workspace", workspace);
   const { id } = await cli("task", "create", "Rev0");
-  const events = [], snapshots = [];
+  const events = [], snapshots = [], marks = [];
   async function open(actor) {
     const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1600, height: 1000 },
       extraHTTPHeaders: { "x-nrc-test-user": `writer${actor}` } });
@@ -34,6 +34,8 @@ async function run(readFirst, ackFirst) {
       window.cell = () => document.querySelector(`#taskListBody tr[data-task-id="${id}"] .col-title`);
       window.inbox = []; window.acks = []; window.held = [];
       window.delivered = []; window.refreshes = [];
+      window.merges = [];
+      window.revision = () => record() ? String(record().updatedAt) : null;
       window.submit = n => NRCTasks.sendUpdateTask(0n, BigInt(id), `Rev${n}`, "", 255, "", 255, 255, "", 0n, 0n, [], "", {
         onSuccess: ({ task }) => acks.push(task.title), onError: error => { throw Error(error.message); },
       });
@@ -51,6 +53,7 @@ async function run(readFirst, ackFirst) {
             inbox.push(row);
             const dispatch = () => {
               receive.call(this, event);
+              merges.push({ frame: row, revision: revision() });
               delivered.push(row);
             };
             if (window.pause === op && correlationId) {
@@ -77,6 +80,15 @@ async function run(readFirst, ackFirst) {
     return Number(state[0].slice(3));
   }
   async function mark(event) {
+    const [left,right] = await Promise.all(pages.map(page => page.evaluate(() => ({
+      revision: revision(), ready: serverReady,
+    }))));
+    marks.push({event,left,right});
+    if (!right.ready) {
+      assert.equal(right.revision,null);
+      events.push([event,await snapshot(a,event),0]);
+      return;
+    }
     const state = await Promise.all(pages.map(page => snapshot(page, event)));
     events.push([event, ...state]);
   }
@@ -168,13 +180,14 @@ async function run(readFirst, ackFirst) {
   assert.equal(readFrame < index(4), readFirst);
   assert.equal(index(5) < index(6), ackFirst);
   assert.equal(events.at(-1)[1], 6, "late ACK regressed cache");
+  const merges = await Promise.all(pages.map(page => page.evaluate(() => merges)));
   await b.evaluate(() => new Promise(resolve => { ws.addEventListener("close", () => resolve(), { once: true }); ws.close(); }));
   await b.waitForFunction(() => !serverReady && !record());
-  events.push([16,await snapshot(a,16),0]);
+  await mark(16);
   await a.evaluate(() => submit(7)); await seen(a,7);
   await update(8); await seen(a,8);
   assert.ok(await b.evaluate(() => !serverReady && !record() && !inbox.some(f => f[1] >= 7)));
-  events.push([17,await snapshot(a,17),0]);
+  await mark(17);
   await b.evaluate(() => connectWebSocket());
   await b.waitForFunction(() => serverReady && record()?.title === "Rev8" && cell()?.title === "Rev8");
   await mark(18);
@@ -186,7 +199,7 @@ async function run(readFirst, ackFirst) {
   for (let i=1; i<writes.length; i++) assert.ok(BigInt(writes[i][2]) > BigInt(writes[i-1][2]));
   for (const { state: [title,stamp] } of snapshots) assert.ok(writes.some(f => `Rev${f[1]}` === title && f[2] === stamp));
   await Promise.all(pages.map(p => p.context().close()));
-  return { workspace, id, events, writes, dispatch, snapshots, cli: current.title };
+  return { workspace, id, events, writes, dispatch, snapshots, marks, merges, cli: current.title };
 }
 try {
   const rows = [];

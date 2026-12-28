@@ -16,6 +16,50 @@ const body = Buffer.from("Shared browser upload\0\xff", "latin1");
 const journal = page => page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith("nrc:pending:v1:")));
 const resume = dialog => dialog.getByRole("button", { name: "RESUME", exact: true }).click();
 
+// Both hooks run in the tab. Record the response before returning it to the
+// caller, and never infer its order from Playwright's network notifications.
+export function installGate({ tab, slot: [key, saved], fileURL }) {
+  const record = JSON.parse(saved);
+  const log = window.gateLog = [];
+  const fail = message => { window.gateError ??= message; };
+  const fetch = window.fetch.bind(window);
+  window.fetch = async (input, options) => {
+    const response = await fetch(input, options);
+    if (options?.method === "HEAD" && response.url === fileURL) {
+      log.push([tab, response.status, Number(response.ok)]);
+      if (log.length !== 1 || new Headers(options.headers).get("X-NRC-Confirm-Upload") !== "1" || response.status !== 200)
+        fail("invalid upload confirmation");
+      if (localStorage.getItem(key) !== saved) fail("pending upload changed at confirmation");
+    }
+    return response;
+  };
+  const send = ws.send.bind(ws);
+  ws.send = packet => {
+    const view = new DataView(packet);
+    if (view.getUint16(0) !== 81 || ![30, 40].includes(view.getUint16(18))) return send(packet);
+    const op = view.getUint16(18), release = `release${op}`;
+    const stored = localStorage.getItem(key);
+    log.push([tab, op, Number(stored !== null)]);
+    if (window[release]) return fail(`duplicate gated send ${op}`);
+    if (op === 30 && (log.length !== 2 || log[0][1] !== 200 || window.gateError))
+      return fail("create before successful confirming HEAD");
+    if (op === 40 && !window.release30) return fail("link before create");
+    if (stored === null) return fail("premature journal cleanup");
+    const expected = op === 30 ? record.create : record.link;
+    if (stored !== saved || !new Uint8Array(packet, 2, 16).every((byte, i) => byte === expected[i]))
+      return fail("gated operation does not match pending upload");
+    window[release] = () => send(packet);
+  };
+}
+
+async function gateLog(page, op) {
+  await page.waitForFunction(op => window.gateError || window[`release${op}`], op);
+  return page.evaluate(() => {
+    if (window.gateError) throw Error(window.gateError);
+    return window.gateLog;
+  });
+}
+
 async function until(check, what) {
   const end = Date.now() + 45000;
   while (!await check()) {
@@ -25,6 +69,10 @@ async function until(check, what) {
 }
 
 async function exercise(cut, peer) {
+  // Keep the other races unconstrained. In this run both RPCs still overlap
+  // at the send gates, but let one reply settle before releasing the other.
+  const sampled = !mutant && cut === 1 && peer === 1;
+  const firstLink = !mutant && cut === 3 && peer === 1;
   const cwd = resolve(`${mutant ? "mutant" : "case"}-${cut}-${peer}`);
   mkdirSync(cwd);
   mkdirSync(`${cwd}/files`);
@@ -136,15 +184,26 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
     const form = await dialog(first);
     await form.locator('[name="file"]').setInputFiles({ name: "browser.bin", mimeType: "application/octet-stream", buffer: body });
     await form.locator('[name="title"]').fill("Browser file");
-    await first.evaluate(cut => {
+    await first.evaluate(([cut, firstLink]) => {
       if (cut === 1) NRCAssets.sendCreateAsset = () => { window.stopHere = true; return 1; };
       const receive = ws.onmessage;
       ws.onmessage = function(event) {
-        if (new DataView(event.data).getUint16(0) === (cut === 2 ? 140 : 150)) window.stopHere = true;
+        const op = new DataView(event.data).getUint16(0);
+        if (firstLink && op === 140) window.releaseFirst = () => receive.call(this, event);
+        else if (op === (cut === 2 ? 140 : 150)) window.stopHere = true;
         else receive.call(this, event);
       };
-    }, cut);
+    }, [cut, firstLink]);
     await form.getByRole("button", { name: "UPLOAD", exact: true }).click();
+    if (firstLink) {
+      await first.waitForFunction(() => !!window.releaseFirst);
+      const slot = await journal(first);
+      record = JSON.parse(slot[0][1]);
+      blob = record.attachment.fileId;
+      const created = state();
+      original.push([Number(!!created.browser), created.files, created.attachments, created.edges, slot.length]);
+      await first.evaluate(() => releaseFirst());
+    }
     await first.waitForFunction(() => window.stopHere);
     const saved = await journal(first);
     assert.equal(saved.length, 1);
@@ -153,6 +212,10 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
     assert.match(blob, /^att_[0-9a-f]{32}$/);
     const active = `${cwd}/files/${blob}`;
     assert.deepEqual(readFileSync(active), body);
+    if (firstLink) {
+      const linked = state();
+      original.push([Number(!!linked.link), linked.edges, linked.files, saved.length]);
+    }
     // Kill only after Chromium has written this journal to its profile log.
     await until(() => globSync(`${cwd}/profile/Default/Local Storage/leveldb/*.log`).some(file => readFileSync(file).includes(blob)), "journal flush");
     const session = await context.browser().newBrowserCDPSession();
@@ -169,14 +232,18 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
     assert.equal(!!initial.browser, cut >= 2);
     assert.equal(!!initial.link, cut === 3);
     assert.equal(initial.cli, null);
+    if (sampled) steps.push([initial.files, initial.edges, initial.attachments, saved.length]);
     sweep();
     const copies = globSync(`${cwd}/files/.quarantine/batch-*/${blob}`);
     for (const copy of copies) assert.deepEqual(readFileSync(copy), body);
     const row = [cut, peer, initial.files, initial.edges, saved.length, Number(existsSync(active)), copies.length];
+    if (sampled) steps.push([Number(existsSync(active)), copies.length, state().attachments]);
     async function refuse(fault, expected) {
       await start(fault);
       const page = await tab(), box = await dialog(page);
       assert.deepEqual(await journal(page), saved);
+      if (sampled && !fault) steps.push([Number(existsSync(active)),
+        globSync(`${cwd}/files/.quarantine/batch-*/${blob}`).length, (await journal(page)).length]);
       const head = page.waitForResponse(r => r.request().method() === "HEAD" && r.url().includes(blob));
       const count = sends.length;
       await resume(box);
@@ -186,6 +253,7 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
       assert.deepEqual(await journal(page), saved);
       assert.deepEqual(state(), initial);
       assert.equal(sends.length, count);
+      if (sampled) steps.push([status, (await journal(page)).length, sends.length, Number(existsSync(active))]);
       await context.close();
       context = null;
       await kill(proxy);
@@ -200,6 +268,7 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
       await kill(cli);
       await kill(proxy);
       assert.deepEqual(readFileSync(active), body);
+      if (sampled) steps.push([Number(existsSync(active)), state().files]);
       await refuse("confirm-file", 500);
       await refuse("confirm-directory", 500);
     } else {
@@ -217,7 +286,7 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
       events.push([4, start, now(), 0, ...ids(snapshot)]);
       return snapshot;
     }
-    await Promise.all(tabs.map(async (page, i) => {
+    async function queue(page, i) {
       assert.deepEqual(await journal(page), saved);
       // Timestamp RPC invocation (before the send gate) and its correlated
       // success callback, not a broadcast, gate release or dialog close.
@@ -249,19 +318,17 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
             return call.apply(this, args);
           };
         }
-        const send = ws.send.bind(ws);
-        ws.send = packet => {
-          const view = new DataView(packet);
-          if (view.getUint16(0) === 81 && [30,40].includes(view.getUint16(18))) {
-            window[`release${view.getUint16(18)}`] = () => send(packet);
-          } else send(packet);
-        };
       });
-      const head = page.waitForResponse(r => r.request().method() === "HEAD" && r.url().includes(blob));
+      await page.evaluate(installGate, { tab: i+1, slot: saved[0], fileURL: `${url}/files/${blob}` });
       await resume(boxes[i]);
-      assert.equal((await head).status(), 200);
-      await page.waitForFunction(() => !!window.release30);
-    }));
+      const log = await gateLog(page, 30);
+      assert.deepEqual(log, [[i+1, 200, 1], [i+1, 30, 1]]);
+      assert.ok(existsSync(active));
+      if (sampled) steps.push(...log);
+    }
+    if (sampled) {
+      for (const [i, page] of tabs.entries()) await queue(page, i);
+    } else await Promise.all(tabs.map(queue));
     const cliStart = now();
     const cli = run("nrc", cut === 1 ? ["recovery", "retry", operation] : cliArgs, {}, "pipe");
     let stdout = "";
@@ -283,18 +350,45 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
       return Number(!!observe().cli);
     }
     row.push(await checkpoint());
-    await Promise.all(tabs.map(p => p.evaluate(() => release30())));
+    if (sampled) {
+      const peerState = state();
+      steps.push([Number(!!peerState.cli), peerState.files, peerState.attachments]);
+      for (const [i, page] of tabs.entries()) {
+        await page.evaluate(() => release30());
+        const log = await gateLog(page, 40);
+        const created = state();
+        const reply = events.find(e => e[0] === i+1 && e[3] === 30);
+        assert.equal(reply[5], ids(created)[0]);
+        assert.equal(reply[6], i, "expected a fresh create followed by a replay");
+        steps.push([reply[0], Number(!!created.browser), created.files, created.attachments, reply[6]],
+          [...log.at(-1), created.edges]);
+      }
+    } else await Promise.all(tabs.map(p => p.evaluate(() => release30())));
     if (cut !== 3) {
-      await Promise.all(tabs.map(p => p.waitForFunction(() => !!window.release40)));
+      await Promise.all(tabs.map(p => gateLog(p, 40)));
       if (peer === 3) {
         assert.equal(await checkpoint(), 0);
         proxy.stdin.end("1");
         assert.equal((await exited)[0], 0);
       }
       row.push(await checkpoint());
-      await Promise.all(tabs.map(p => p.evaluate(() => release40())));
+      if (sampled) {
+        for (const [i, page] of tabs.entries()) {
+          await page.evaluate(() => release40());
+          await boxes[i].waitFor({ state: "detached" });
+          const linked = state();
+          const reply = events.find(e => e[0] === i+1 && e[3] === 40);
+          assert.equal(reply[5], ids(linked)[2]);
+          assert.equal(reply[6], i, "expected a fresh link followed by a replay");
+          steps.push([reply[0], Number(!!linked.link), linked.edges, (await journal(page)).length, reply[6]]);
+        }
+      } else await Promise.all(tabs.map(p => p.evaluate(() => release40())));
     } else row.push(0); // No link barrier when the edge already exists.
     await Promise.all(boxes.map(b => b.waitFor({ state: "detached" })));
+    for (const [i, page] of tabs.entries()) {
+      const log = await gateLog(page, 30);
+      assert.deepEqual(log.map(event => event[1]), cut === 3 ? [200, 30] : [200, 30, 40], `tab ${i+1} gates`);
+    }
     if (peer === 2) {
       assert.ok(children.has(cli));
       assert.equal(observe().cli, null);
@@ -314,6 +408,7 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
     const pending = await journal(tabs[0]);
     assert.deepEqual(await journal(tabs[1]), pending);
     const downloaded = await download();
+    if (sampled) steps.push([Number(downloaded), pending.length]);
     await context.close();
     context = null;
     let restored = 0;
@@ -323,9 +418,11 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
       // Simulate losing the active copy while retaining the original quarantine.
       assert.deepEqual(readFileSync(copies[0]), body);
       unlinkSync(active);
+      if (sampled) steps.push([Number(existsSync(active)), Number(existsSync(copies[0]))]);
       const result = sweep();
       restored = Number(/restored=1\b/.test(result));
       assert.deepEqual(readFileSync(active), body);
+      if (sampled) steps.push([Number(existsSync(active)), restored, state().attachments]);
       await start();
       assert.deepEqual(state(), final);
       assert.ok(await download());
@@ -340,11 +437,15 @@ print(json.dumps(dict(row, receipts=[list(r) for r in receipts])))`, db, blob, r
   }
 }
 
-const rows = [], histories = [];
-for (const cut of [1,2,3]) for (const peer of (cut === 3 ? [1,2] : [1,2,3])) {
-  console.log("BrowserStorage", cut, peer);
-  rows.push(await exercise(cut, peer));
-  console.log(JSON.stringify(rows.at(-1)));
+const rows = [], histories = [], steps = [], original = [];
+if (process.argv[1] === import.meta.filename) {
+  for (const cut of [1,2,3]) for (const peer of (cut === 3 ? [1,2] : [1,2,3])) {
+    console.log("BrowserStorage", cut, peer);
+    rows.push(await exercise(cut, peer));
+    console.log(JSON.stringify(rows.at(-1)));
+  }
+  writeFileSync("rows.json", JSON.stringify(rows));
+  writeFileSync("intervals.json", JSON.stringify(histories));
+  writeFileSync("steps.json", JSON.stringify(steps));
+  writeFileSync("original.json", JSON.stringify(original));
 }
-writeFileSync("rows.json", JSON.stringify(rows));
-writeFileSync("intervals.json", JSON.stringify(histories));

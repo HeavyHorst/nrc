@@ -40,6 +40,11 @@ Action == Commit \/ Broadcast \/ Deliver \/ Read
 Next == Action \/ UNCHANGED s
 Done == s.remote /\ s.settled
 Observation == <<s.l,s.r,s.mode,s.before,s.after,s.a,s.b,s.reply,s.db>> \o s.peer
+\* Held local update, then remote move, ambiguous ACK and its correlated read.
+Reading == CASE ~s.remote -> <<s.l,s.ack,s.b>>
+             [] ~s.local -> <<s.r>>
+             [] s.refresh \/ s.settled -> <<s.a,IF s.refresh THEN 1 ELSE 0,s.reply>>
+             [] OTHER -> <<s.r,s.a,s.b>>
 Deleted == s.db = 0 => s.a = 0 /\ s.b = 0
 NoRegression == s.mode = 1 => s.after = s.before
 Converged == Done => s.a = s.db /\ s.b = s.db

@@ -109,10 +109,13 @@ async function run(open, cut, order, mutant) {
   if (cut === 'inside' || cut === 'after') writeFileSync(`${TMPDIR}/${workspace}.release`,'');
   if (cut !== 'lost') await b.waitForFunction(() => frames.length === 1);
   const published = snapshot();
+  const checkpoints = {};
   const peer = () => b.evaluate(() => write(7201,'3',43));
   if (order === 'early') {
+    checkpoints.complete = await b.evaluate(() => result());
     await peer();
     await b.waitForFunction(() => replies.length === 1);
+    checkpoints.peer = {db:snapshot(), b:await b.evaluate(() => result())};
   }
   if (cut !== 'normal') {
     await a.evaluate(async () => { await connectWebSocket(); listen(); });
@@ -132,11 +135,15 @@ async function run(open, cut, order, mutant) {
   await a.waitForFunction(() => replies.length === 2);
   if (order === 'late') await peer();
   await b.waitForFunction(() => replies.length === 1);
+  if (order === 'early') {
+    if (cut === 'lost') await b.waitForFunction(() => frames.length === 2);
+    checkpoints.retry = {db:snapshot(), a:await a.evaluate(() => result()), b:await b.evaluate(() => result())};
+  }
   await a.evaluate(() => write(7103,'4',42));
   await a.waitForFunction(() => replies.length === 3);
   // Fence both sockets without reading the document into either cache.
   for (const p of [a,b]) await p.evaluate(() => NRCEdges.requestAllEdges(0n).then(() => true));
-  const row = {workspace,id,cut,order,boundary,first,atCut,published,sent,readId,log:log(),
+  const row = {workspace,id,cut,order,boundary,first,atCut,published,checkpoints,sent,readId,log:log(),
     a:await a.evaluate(() => result()),b:await b.evaluate(() => result()),db:snapshot()};
   for (const p of [a,b]) await p.context().close();
   return row;

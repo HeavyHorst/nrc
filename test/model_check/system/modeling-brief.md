@@ -19,6 +19,10 @@ After a kill, three workers replace two. Shard 40 moves from worker 0 to 1 and s
 
 Tag 14 records broadcasts on the replacement writer. The probe does not require reuse of a particular socket number.
 
+Tag 15 means the probe retrieved a marker the executor wrote immediately after COMMIT. It does not timestamp the commit. The probe consumes each marker once before reading its completion. A post-commit gate (tag 8) takes the primary marker itself, leaving only the peer marker after release. A pre-commit gate reads the staged writer view instead, leaving both durable markers for release. Both tags carry the shard, correlation, operation key, writer row count, replay bit and SQLite autocommit flag. The executor checks that task, history and receipt counts agree. Tag 11 includes the worker count from a new stats request after restart.
+
+Replay uses a cursor per shard. Each cursor follows the retrievals and socket observations on that lane. Scenario selection and the release or restart barrier advance both cursors together. A TLC witness can interleave independent observations differently from the collector. Its order does not establish which shard committed first. The audit maps each edge back to its original probe index.
+
 [System.tla](spec/System.tla) interleaves the two lanes. A durable prefix represents the three linked tables because each lane processes the primary before the queued peer. Replay requires both lanes to finish and consume the entire log. A separate search explores the bounded model without a log. Negative traces change delivery, commit visibility and recovery. A rebuilt server drops broadcasts when the initiating connection disappears. The runner requires exactly four missing deliveries (two subscribers per shard) and rejects the resulting history.
 
 The bounds are two workspaces, three create keys per workspace, two retry rounds and at most one process kill. The checks stop at the final response fences. They do not cover power loss, arbitrary socket scheduling or other mutation types.

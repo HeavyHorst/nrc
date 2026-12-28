@@ -54,6 +54,9 @@ Observation == CASE s.event \in {1,2,3,9,10,11,12} -> <<s.event,s.dispatched>> \
                  [] s.event=4 -> <<4>> \o s.a \o s.reply
                  [] s.event=6 -> <<6,s.db[1]>> \o s.a
                  [] OTHER -> <<s.event>> \o s.a
+Reading == CASE s.event \in {1,2} -> Observation \o <<s.reply[s.event]>>
+             [] s.event \in {5,6,7} -> Observation \o <<Bit(s.retry)>>
+             [] OTHER -> Observation
 Final == s.a \o s.b \o s.db
 Settled == s.phase=1 => 0 \notin {s.reply[1],s.reply[2]}
 Recovered == s.event=7 => s.a=s.db

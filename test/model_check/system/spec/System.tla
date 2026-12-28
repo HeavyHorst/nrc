@@ -9,22 +9,26 @@ Cut(i) == IF s.run=2 \/ (s.run=3 /\ i=40) \/ (s.run=4 /\ i=21) THEN 1 ELSE 0
 Choose == /\ s.run=0
           /\ \E n \in 1..4: s'=[s EXCEPT !.run=n, !.event= <<0,n>>]
 Move(i,x,e) == s'=[s EXCEPT !.lane[i]=x, !.event=e]
-\* A task, its history and receipt form a single durable prefix. The probe
-\* checks their full identities before projecting the prefix to its length.
+\* rows is the last prefix observed on this lane, not a global database
+\* snapshot. Gate and commit consume executor markers, not COMMIT calls.
+\* On release both FIFO markers are retrieved before reading either reply.
 Step(i) ==
   LET x == s.lane[i]
       At(p) == [x EXCEPT !.pc=p]
       Go(p,e) == Move(i,At(p),e)
       k == x.key
       cid == 10*x.round+k
-      hit == k<=x.rows
+      target == IF cid=2 /\ x.pending# <<>> THEN 3 ELSE k
+      hit == target<=x.rows
+      retry == hit /\ x.round>0
   IN /\ s.run>0
      /\ CASE x.pc="route" ->
               Move(i,[At(IF s.workers=2 THEN "send" ELSE "snapshot") EXCEPT !.owner=i % s.workers],
                    <<1,i,s.workers,i % s.workers>>)
         [] x.pc="send" -> /\ \A j \in Shards: s.lane[j].round>=x.round
                           /\ Go(IF cid=2 THEN "gate" ELSE "commit",<<2,i,cid>>)
-        [] x.pc="gate" -> Move(i,[At("peer") EXCEPT !.rows=@+Cut(i)],<<8,i,Cut(i)>>)
+        [] x.pc="gate" -> Move(i,[At("peer") EXCEPT !.rows=@+Cut(i),
+                                 !.pending=IF Cut(i)=1 THEN <<k>> ELSE @],<<8,i,cid,k,x.rows+1,0,Cut(i)>>)
         [] x.pc="peer" -> /\ \A j \in Shards: s.lane[j].pc \in {"peer","queued","quiet","held","disconnect","wait"}
                           /\ Go("queued",<<2,i,3>>)
         [] x.pc="queued" -> Go("quiet",<<9,i>>)
@@ -32,10 +36,12 @@ Step(i) ==
         [] x.pc="held" -> Go(IF s.run=2 THEN "disconnect" ELSE "wait",<<6,i,x.rows>>)
         [] x.pc="disconnect" -> Move(i,[At("wait") EXCEPT !.stale=TRUE],<<10,i>>)
         [] x.pc="commit" ->
-             Move(i,[At("reply") EXCEPT !.rows=IF hit THEN @ ELSE @+1,
-                       !.pending=IF hit /\ x.round>0 THEN @ ELSE Append(@,k)],<<>>)
+             Move(i,[At(IF cid=2 /\ target=2 THEN "commit" ELSE "reply") EXCEPT
+                       !.rows=IF hit THEN @ ELSE @+1,
+                       !.pending=IF retry THEN @ ELSE Append(@,target)],
+                  <<15,i,10*x.round+target,target,IF hit THEN x.rows ELSE x.rows+1,IF retry THEN 1 ELSE 0,1>>)
         [] x.pc="reply" ->
-             LET next == IF k=2 THEN (IF x.round=0 THEN "commit" ELSE "send") ELSE "observe"
+             LET next == IF k=2 THEN (IF x.round=0 THEN "reply" ELSE "send") ELSE "observe"
              IN Move(i,[At(next) EXCEPT !.key=IF k=2 THEN 3 ELSE k, !.stale=FALSE,
                             !.replacement=IF s.run=2 /\ k=3 THEN x.pending ELSE <<>>,
                             !.ack=IF x.stale THEN @ ELSE k],IF x.stale THEN <<13,i>> ELSE <<3,i,cid,k>>)
@@ -53,12 +59,21 @@ Step(i) ==
 
 Boundary == /\ \A i \in Shards: s.lane[i].pc="wait"
             /\ IF s.run>=3 THEN
-                 s'=[s EXCEPT !.workers=3, !.event= <<11>>,
-                     !.lane=[i \in Shards |-> [s.lane[i] EXCEPT !.pc="route", !.rows=s.lane[i].rows]]]
+                 s'=[s EXCEPT !.workers=3, !.event= <<11,3>>,
+                     !.lane=[i \in Shards |-> [s.lane[i] EXCEPT !.pc="route", !.rows=s.lane[i].rows, !.pending= <<>>]]]
                ELSE s'=[s EXCEPT !.event= <<12>>, !.lane=[i \in Shards |-> [s.lane[i] EXCEPT !.pc="commit"]]]
 Done == \A i \in Shards: s.lane[i].pc="done"
 Action == Choose \/ Boundary \/ (\E i \in Shards: Step(i))
 Next == Action \/ (Done /\ UNCHANGED s)
+\* The replay orders observations within each shard. Choose and Boundary
+\* are shared barriers, consumed in both projections by a single edge.
+InLane(e,i) == IF e[1] \in {0,11,12} THEN TRUE ELSE e[2]=i
+LaneLog(log,i) == SelectSeq(log,LAMBDA e : InLane(e,i))
+Consume(log,c,d,e) ==
+    /\ \A i \in Shards: InLane(e,i) =>
+         /\ c[i]<Len(LaneLog(log,i))
+         /\ LaneLog(log,i)[c[i]+1]=e
+    /\ d=[i \in Shards |-> c[i]+(IF InLane(e,i) THEN 1 ELSE 0)]
 Durable == \A i \in Shards: s.lane[i].ack<=s.lane[i].rows /\ s.lane[i].rows<=3
 Recovery == \A i \in Shards: LET x == s.lane[i] IN
     (s.workers=3 /\ x.round=0) => x.rows=1+Cut(i)

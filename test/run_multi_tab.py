@@ -11,6 +11,7 @@ from campaign_report import campaign_report
 from model_hunts import bfs
 from run_browser_recovery import CFG, ROOT, vector
 from run_mutation_audit import mutate
+import tab_evidence
 
 
 def check(runner, spec, output, report):
@@ -19,6 +20,7 @@ def check(runner, spec, output, report):
     files = json.loads((output / 'files.json').read_text())
     if len(comments) != 15 or [f['observation'][0] for f in files] != [0, 1]:
         raise ValueError('Missing browser observations')
+    report['tab_evidence'] = tab_evidence.match(runner, spec, output)
     trace = spec / 'Trace.tla'
     report['replays'] = {}
 

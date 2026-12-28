@@ -40,6 +40,32 @@ func TestSystemModel(t *testing.T) {
 			}
 			events := [][]int{{0, scenario}}
 			record := func(row ...int) { events = append(events, row) }
+			// Retrieve each marker once, before reading its completion. Different
+			// lanes' retrieval order says nothing about their COMMIT order.
+			sample := func(tag int, label string, shard, cid int) {
+				t.Helper()
+				for until := time.Now().Add(12 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
+					var found []int
+					for _, row := range maintenanceReadings(t, dir, label)[label] {
+						if len(row) != 6 {
+							t.Fatal("malformed executor sample")
+						}
+						if row[0] == shard && row[1] == cid {
+							if found != nil {
+								t.Fatal("duplicate executor sample")
+							}
+							found = row
+						}
+					}
+					if found != nil {
+						record(append([]int{tag}, found...)...)
+						name := fmt.Sprintf("%s-%d-%d-%d-%d-%d-%d", label, shard, cid, found[2], found[3], found[4], found[5])
+						check(os.Remove(filepath.Join(dir, name)))
+						return
+					}
+				}
+				t.Fatalf("missing %s sample for %d:%d", label, shard, cid)
+			}
 			origin := time.Now()
 			now := func() int { return int(time.Since(origin)) }
 			var calls [][]int
@@ -223,6 +249,7 @@ func TestSystemModel(t *testing.T) {
 				send(l, 1, 0)
 			}
 			for _, l := range lanes {
+				sample(15, "durable", l.shard, 1)
 				ack(l, 1)
 				fence(l)
 				snapshot(l, true)
@@ -232,7 +259,7 @@ func TestSystemModel(t *testing.T) {
 			}
 			for _, l := range lanes {
 				wait(fmt.Sprintf("gate-%d-%d", l.shard, l.cut))
-				record(8, l.shard, l.cut)
+				sample(8, []string{"held", "durable"}[l.cut], l.shard, 2)
 			}
 			for _, l := range lanes {
 				send(l, 3, 0)
@@ -264,7 +291,6 @@ func TestSystemModel(t *testing.T) {
 				if server.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 					t.Fatal("expected killed process")
 				}
-				record(11)
 			}
 			for _, l := range lanes {
 				check(os.Remove(filepath.Join(dir, fmt.Sprintf("hold-%d-%d", l.shard, l.cut))))
@@ -272,6 +298,10 @@ func TestSystemModel(t *testing.T) {
 			if crash {
 				env["NRC_THREAD_COUNT"] = "3"
 				server = startServerInWorkDirWithEnv(t, dir, env)
+				probe := dial(lanes[0], "restart")
+				stats := requestStatsResponse(t, probe, time.Now().UnixNano())
+				check(probe.Close())
+				record(11, int(stats.TotalThreads))
 				for _, l := range lanes {
 					connect(l)
 					snapshot(l, true)
@@ -279,6 +309,10 @@ func TestSystemModel(t *testing.T) {
 			} else {
 				record(12)
 				for _, l := range lanes {
+					if l.cut == 0 {
+						sample(15, "durable", l.shard, 2)
+					}
+					sample(15, "durable", l.shard, 3)
 					if scenario == 1 {
 						ack(l, 2)
 					} else {
@@ -297,12 +331,18 @@ func TestSystemModel(t *testing.T) {
 						send(l, k, round)
 					}
 					for _, l := range lanes {
+						sample(15, "durable", l.shard, 10*round+k)
 						ack(l, k)
 					}
 				}
 				for _, l := range lanes {
 					fence(l)
 					snapshot(l, true)
+				}
+			}
+			for label, rows := range maintenanceReadings(t, dir, "held", "durable") {
+				if len(rows) != 0 {
+					t.Fatalf("unused %s samples: %v", label, rows)
 				}
 			}
 			writeOperationTrace(t, fmt.Sprintf("system%d", scenario), events)

@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import subprocess
 
+import recovery_evidence
 from browser_fixture import ports
 from campaign_report import campaign_report
 from interval_replay import check_intervals
@@ -83,6 +84,9 @@ def main():
 
         if probe('browser.log') != 0:
             raise RuntimeError('Browser storage probe failed: see browser.log')
+        for file in ('original.json', 'steps.json'):
+            (output/file).write_bytes((tools/file).read_bytes())
+        report['recovery_evidence'] = recovery_evidence.match('browser_storage', runner, spec, output)
         (output/'BrowserStorage.json').write_bytes((tools/'rows.json').read_bytes())
         check(runner, spec, output, report, 'BrowserStorage')
         histories = json.loads((tools/'intervals.json').read_text())

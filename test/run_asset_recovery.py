@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
+import recovery_evidence
 from campaign_report import campaign_report
 from model_hunts import bfs
 from run_mutation_audit import mutate
@@ -69,6 +70,7 @@ def main():
         runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
         subprocess.run(['go', 'test', '-count=1', '-v', '-run', '^TestOperation', '.'], cwd=work/'test/e2e',
                        env=dict(os.environ, NRC_OPERATION_TRACE_DIR=str(output/'traces')), check=True)
+        report['recovery_evidence'] = recovery_evidence.match('asset_recovery', runner, spec, output)
         report['replays'] = replay(runner, spec, output)
         report['replays']['writes'] = replay_writes(runner, spec, output)
         writes = spec / 'Writes.tla'
