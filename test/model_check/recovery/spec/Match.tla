@@ -19,8 +19,11 @@ Matches(t,e,j) ==
              [] OTHER -> 3
     /\ e.credits = Cardinality(s'.live) /\ e.kernel = Cardinality(s'.kernel)
     /\ e.op = "cancel" => e.cancelled = s'.cancel
+    /\ e.op = "retire" => e.pending = (6 \in s'.live)
+    /\ e.op = "retry" => e.sqe = j
     /\ IF e.op = "callback"
-       THEN /\ e.last_rx = PreferRx
+       THEN /\ e.picked = s'.invoking
+            /\ e.last_rx = PreferRx
             /\ e.rx = Len(s.rx)-(IF PreferRx THEN 1 ELSE 0)
             /\ e.tx = Len(s.ordinary)-(IF PreferRx THEN 0 ELSE 1)
        ELSE e.rx = Len(s'.rx) /\ e.tx = Len(s'.ordinary) /\ e.last_rx = s'.last

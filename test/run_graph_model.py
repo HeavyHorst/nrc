@@ -103,7 +103,28 @@ def observations(row):
                 raise ValueError(answer)
             value = 1
         events.append([row['action'], i+1, value, *state['end'], *state['start'], *state['pending']])
-    events.insert(row['cut'], [row['action'], 4, 0, *row['before'], *row['peer']['immediate']])
+    cut, action = row['cut'], row['action']
+    writer, peer = row['remoteSamples']
+    cid = row['remoteCid']
+    broadcast = [[151, link, 0], [142, child, 0], [142, root, 0]] if action == 2 else [[141, root, 0]]
+    response = broadcast[1:-1] + [[*broadcast[-1][:2], cid]]
+    if (not cid or [f['frame'] for f in writer] != broadcast or [f['frame'] for f in peer] != response
+            or row['writer']['frames'][2:] != frames[:cut]+broadcast+frames[cut:]
+            or row['peer']['frames'][2:] != [[op, key, 0] for op, key, _ in frames]+response
+            or writer[-1]['end'] != row['before'] or peer[-1]['end'] != row['peer']['immediate']):
+        raise ValueError('wrong remote dispatch or correlation')
+    db = row['remoteDb']
+    revision = {None: 0, '{"title":"Rev3"}': 3}[db['preview']]
+    events.insert(cut, [action, 4, 0, *writer[-1]['end'], *peer[-1]['end'], *writer[-1]['dead'], revision, db['child'], db['edge'],
+                        *writer[0]['start'], *peer[0]['start']])
+    if cut == 1:
+        read = row['read']
+        cid = read['cid']
+        if (not cid or cid in sent or read['frame'] != [143, child, cid] or read['pending'] is not False
+                or read['answer'] != [cid, child, 'reply'] or read['start'][1:3] != [0, 0]
+                or read['end'] != [read['start'][0], 1, 1, *read['start'][3:]]):
+            raise ValueError('wrong child read dispatch')
+        events.insert(cut, [action, 5, 0, *read['end'], *read['start']])
     return events + [[row['cut'], *row['writer']['state'], *row['peer']['state'], *row['db']]]
 
 
@@ -168,6 +189,22 @@ def recheck(output, intervals):
     recheck_intervals(output, 'multi_client/spec', 'graphRace', calls, model, bad, evidence, states)
 
 
+def controls(logs):
+    for name, case, step, col, bad in [('root', 0, 1, 3, 2), ('comment', 0, 2, 4, 1), ('edge', 0, 3, 6, 1),
+                                       ('peer', 0, 4, 13, 1), ('database', 0, 4, 15, 3), ('stale', 4, 1, 3, 2),
+                                       ('callback', 4, 1, 2, 2), ('pending', 4, 1, 17, 1),
+                                       ('read_child', 1, 1, 4, 0), ('remote_dead', 0, 0, 17, 0),
+                                       ('remote_store', 4, 0, 20, 2)]:
+        wrong = [v.copy() for v in logs[case]]
+        wrong[step][col] = bad
+        yield name, wrong
+    premature = [v.copy() for v in logs[7]]
+    premature[0][6:9] = premature[0][13:16] = [0, 0, 0]
+    premature[1][13:16] = premature[1][6:9] = [1, 1, 1]
+    premature[2][13:16] = [1, 1, 1]
+    yield 'premature', premature
+
+
 def check(runner, spec, output, rows, report):
     rows, race = rows[:-1], rows[-1]
     check_intervals(runner, spec, output, report, 'graphRace', *race_intervals(race))
@@ -182,10 +219,13 @@ Log == <<{values}>>
 Pending == [k \in 1..3 |-> IF k \in s.pending THEN 1 ELSE 0]
 Start == Init /\ i = 1 /\ j = 1
 Match == Done /\ j = Len(Log[i]) /\ Final = Log[i][j]
-Step == \/ Action /\ UNCHANGED i
-           /\ IF s'.event = 0 THEN UNCHANGED j /\ (j = 1 \/ Log[i][j][2] = 4 \/ Log[i][j-1][2] = 4)
-              ELSE /\ (Observation' \o (IF s'.event = 4 THEN s'.b ELSE s.a \o Pending')) = Log[i][j]
-                   /\ j' = j+1
+Step == \/ Action /\ UNCHANGED i /\ j < Len(Log[i])
+           /\ \/ s'.event = 5 /\ UNCHANGED j /\ (j = 1 \/ Log[i][j][2] = 4 \/ Log[i][j-1][2] = 4)
+              \/ /\ (s'.event = 5 => s'.a = [s.a EXCEPT ![2]=1, ![3]=1])
+                 /\ (Observation' \o (CASE s'.event = 4 -> RemoteSample' \o s.a \o s.b
+                                       [] s'.event = 5 -> s.a
+                                       [] OTHER -> s.a \o Pending')) = Log[i][j]
+                 /\ j' = j+1
         \/ Match /\ i < Len(Log) /\ s' \in Initials /\ i' = i+1 /\ j' = 1
         \/ UNCHANGED <<s,i,j>>
 Missing == ~(i = Len(Log) /\ Match)
@@ -199,18 +239,7 @@ Missing == ~(i = Len(Log) /\ Match)
     logs = list(map(observations, rows))
     report['histories'] = len(logs)
     report['replay'] = replay('graph', logs)
-    report['negative'] = {}
-    for name, case, step, col, bad in [('root', 0, 1, 3, 2), ('comment', 0, 2, 4, 1), ('edge', 0, 3, 6, 1),
-                                       ('peer', 0, 4, 13, 1), ('database', 0, 4, 15, 3), ('stale', 4, 1, 3, 2),
-                                       ('callback', 4, 1, 2, 2), ('pending', 4, 1, 17, 1)]:
-        wrong = [v.copy() for v in logs[case]]
-        wrong[step][col] = bad
-        report['negative'][name] = replay(name, [wrong], True)
-    premature = [v.copy() for v in logs[7]]
-    premature[0][6:9] = premature[0][13:16] = [0, 0, 0]
-    premature[1][13:16] = premature[1][6:9] = [1, 1, 1]
-    premature[2][13:16] = [1, 1, 1]
-    report['negative']['premature'] = replay('premature', [premature], True)
+    report['negative'] = {name: replay(name, [wrong], True) for name, wrong in controls(logs)}
     model = spec / 'Graph.tla'
     report['search'] = bfs(runner, model, CFG + 'INVARIANTS Deleted Fresh Peer Callback Converged\n', output, 'search')
     for inv in ('NoLateDelete', 'NoLateEdit'):

@@ -45,6 +45,11 @@ Ready == /\ s.phase=2 /\ s' = [s EXCEPT !.phase=3, !.event=12, !.v=Apply(@,12)]
 Reload == /\ s.phase=3 /\ s' = [s EXCEPT !.phase=4, !.event=13,
                   !.v=[s.db EXCEPT ![15]=IF s.db[15]=1 THEN 1 ELSE s.v[15]]]
 Action == Stage \/ Publish \/ Deliver \/ Close \/ Ready \/ Reload
+Counts == <<s.db[1],s.db[8],s.db[6]+s.db[2]+s.db[3]+s.db[15]+s.db[17],s.db[4]+s.db[5]>>
+\* CLI batches expose the prepared frame and the durable output queue.
+Sample == CASE s.phase=0 /\ s'.phase=0 -> <<14,Head(s.pending),Len(s'.out)>>
+            [] s.phase=0 /\ s'.phase=1 -> <<15,Len(s'.out)>> \o Counts'
+            [] OTHER -> <<s'.event>> \o s'.v \o (IF s'.event<=11 THEN s.v ELSE <<>>)
 Next == Action \/ UNCHANGED s
 Done == (s.phase=1 /\ s.out = <<>>) \/ s.phase=4
 Atomic == s.db = (IF s.phase=0 \/ s.tx=2 THEN Live ELSE Gone(s.tx))

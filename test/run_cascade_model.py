@@ -25,6 +25,72 @@ def instrument(work):
             return sql.CONSTRAINT
         }''')).replace('import "core:c"', 'import "core:c"\nimport "core:fmt"'))
 
+    # The two edge frames are staged separately, but SQLite removes both
+    # rows in one statement. Observe the growing notification queue rather
+    # than claiming a per-edge SQL delete. Only the CLI batches have one
+    # transaction spanning the entire modeled plan.
+    for file, anchors in {
+        'sqlite_transactions.odin': [
+            'if rc := sqlite_emit_task_updated(output, n^, 0, unblocked[i] ? .Subscribers : .Other_Subscribers); rc != sql.OK do return rc'],
+        'sqlite_asset_delete.odin': [
+            'if pr.serializeEdgeDeletedMessage(msg, buf) != len(buf) do return sql.CONSTRAINT',
+            'if frame_rc != sql.OK do return frame_rc\n\t\tif pr.serializeAssetDeletedMessage(msg, buf) != len(buf) do return sql.CONSTRAINT',
+            'if pr.serializeTaskDeleted(msg, buf) != len(buf) do return sql.CONSTRAINT'],
+    }.items():
+        path = work/file
+        source = path.read_text()
+        for anchor in anchors:
+            probe = 'db.cascade_stage(store, request.workspace, output)'
+            if file == 'sqlite_asset_delete.odin':
+                probe = 'if transaction_batch do '+probe
+            source = mutate(source, dict(name='stage frame', old=anchor, new=anchor+'\n'+probe))
+        path.write_text(source)
+    path = work/'workspace_db/executor_linux.odin'
+    anchor = 'if rc == sql.OK do rc = commit(store, first.request.shard, count)'
+    source = mutate(path.read_text(), dict(name='published batch', old=anchor, new=anchor+'''
+    if rc == sql.OK {
+        for completed in jobs[:count] {
+            if completed.request.opcode == .C_ApplyTransaction && completed.result.status == sql.OK {
+                cascade_publish(store, completed.request.workspace, &completed.result.command)
+            }
+        }
+    }'''))
+    path.write_text(source.replace('import "core:c"', 'import "core:c"\nimport "core:encoding/endian"\nimport "core:fmt"')+r'''
+cascade_stage :: proc(store: ^Store, workspace: string, output: ^Command_Output) {
+    frame := output.frames[output.count-1]
+    op, _ := endian.get_u16(frame.payload, .Big)
+    offset := op == 131 || op == 132 ? 2 : 10
+    id, _ := endian.get_u64(frame.payload[offset:], .Big)
+    fmt.eprintln("cascade-site", workspace, "stage", sql.get_autocommit(store.db), output.count, op, id, int(frame.audience))
+}
+
+cascade_publish :: proc(store: ^Store, workspace: string, output: ^Command_Output) {
+    s: ^sql.Statement
+    query: cstring = `SELECT (SELECT count(*) FROM tasks WHERE workspace=?1),
+      (SELECT count(*) FROM tasks WHERE workspace=?1 AND CAST(title AS TEXT)='Changed'),
+      (SELECT count(*) FROM assets WHERE workspace=?1), (SELECT count(*) FROM edges WHERE workspace=?1)`
+    rc := sql.prepare_v2(store.db, query, -1, &s, nil); assert(rc == sql.OK)
+    defer sql.finalize(s)
+    rc = sql.bind_bytes(s, 1, transmute([]byte)workspace); assert(rc == sql.OK)
+    rc = sql.step(s); assert(rc == sql.ROW)
+    broadcasts := 0
+    for frame in output.frames[:output.count] {
+        if frame.audience == .Other_Subscribers do broadcasts += 1
+    }
+    fmt.eprintln("cascade-site", workspace, "publish", sql.get_autocommit(store.db), output.count, broadcasts,
+                 sql.column_int64(s,0), sql.column_int64(s,1), sql.column_int64(s,2), sql.column_int64(s,3))
+}
+''')
+
+
+def batch_samples(output, rows):
+    samples = {r['workspace']: [] for r in rows if r['mode'] in ('commit', 'rollback')}
+    for line in (output/'fixture.log').read_text().splitlines():
+        if line.startswith('cascade-site '):
+            _, workspace, site, *values = line.split()
+            samples[workspace].append([site, *map(int, values)])
+    return samples
+
 
 def persisted(tmp, rows):
     workspaces = {r['workspace'].encode(): r for r in rows}
@@ -45,7 +111,7 @@ def persisted(tmp, rows):
         raise ValueError(workspaces.keys())
 
 
-def observations(row):
+def observations(row, samples=None):
     mode = row['mode']
     tx = {'commit': 1, 'rollback': 2}.get(mode, 0)
     root, control, peer, parent, direct, child, deep, doc = row['ids']
@@ -93,9 +159,21 @@ def observations(row):
     db = [len(row['tasks'])-1, int(row['tasks'][-1][1] == 'Changed'), len(row['assets']), len(row['edges'])]
     keys = [(141,parent), (140,extra), (131,control), (151,direct), (151,deep),
             (142,extra), (142,doc), (142,child), (142,parent), (132,root)]
+    batch = []
+    if tx:
+        *stages, publish = samples[row['workspace']]
+        for index, (site, autocommit, count, op, key, audience) in enumerate(stages, 1):
+            if (site, autocommit, count, audience) != ('stage', 0, index, 2):
+                raise ValueError('wrong cascade stage or audience')
+            batch.append([14, keys.index((op, key))+1, count])
+        site, autocommit, count, broadcasts, tasks, changed, assets, edges = publish
+        if ((site, autocommit, count) != ('publish', 1, broadcasts+1)
+                or row['batch']['committed'] is not (tx == 1)):
+            raise ValueError('wrong cascade publication')
+        batch.append([15, broadcasts, tasks-1, changed, assets, edges])
     for who, name in enumerate(('a','b'), 1):
         client = row[name]
-        events = [[tx, k, who, int(mode == 'late' and who == 1)]]
+        events = [[tx, k, who, int(mode == 'late' and who == 1)], *batch]
         for f in client['frames']:
             event = keys.index((f['op'], f['id'])) + 1
             cid = sent[event-1] if who == 1 and event <= 2 else 0
@@ -103,11 +181,11 @@ def observations(row):
                 cid = row['deleteCid']
             if f['cid'] != cid:
                 raise ValueError(f)
-            events.append([event, *f['state']])
+            events.append([event, *f['state'], *f['before']])
         if who == 1 and (row['cut'] or tx == 2):
-            if len(client['frames']) != row['cut']:
+            if len(client['frames']) != row['cut'] or row['socket'] != [3, False]:
                 raise ValueError('unexpected delivery across disconnect')
-            events += [[i, *row[key]] for i, key in enumerate(('offline','initial','reloaded'), 11)]
+            events += [[11, *row['offline'], *row['closing']], [12, *row['initial']], [13, *row['reloaded']]]
         yield events + [[*client['state'], *db]]
 
 
@@ -173,13 +251,25 @@ def recheck(output, intervals):
     recheck_intervals(output, 'multi_client/spec', 'cascadeRace', calls, model, bad, evidence, states)
 
 
+def controls(logs):
+    for name, case, step, col in [('adjacency',0,1,9), ('offline',0,2,15), ('ready',0,3,5),
+                                  ('document',0,4,15), ('order',10,3,0), ('late',12,-2,17),
+                                  ('commit',20,9,8), ('rollback',22,-1,17), ('peer',23,-1,5),
+                                  ('stage_queue',20,2,2), ('publish_queue',22,8,1),
+                                  ('deliver_before',0,1,21), ('close_before',0,2,18)]:
+        wrong = [v.copy() for v in logs[case]]
+        wrong[step][col] ^= 1
+        yield name, wrong
+
+
 def check(runner, spec, output, rows, report):
     schedules = [('delete', i) for i in [1,2,3,4,5,0]]
     schedules += [(m,0) for m in ('late','after','split','race','commit','rollback')]
     schedules += [('commit',1), ('pipeline',0)]
     if [(r['mode'], r['cut']) for r in rows] != schedules:
         raise ValueError('missing cascade schedule')
-    logs = [log for row in rows for log in observations(row)]
+    samples = batch_samples(output, rows)
+    logs = [log for row in rows for log in observations(row, samples)]
     race, = (row for row in rows if row['mode'] == 'race')
     check_intervals(runner, spec, output, report, 'cascadeRace', *race_intervals(race))
     trace = spec / 'CascadeTrace.tla'
@@ -192,11 +282,11 @@ VARIABLE i,j
 Log == <<{values}>>
 Select(r,n) == <<r.tx,r.k,r.who,r.late>> = Log[n][1]
 Start == Init /\ i=1 /\ j=2 /\ Select(s,i)
-Final == s.v \o <<s.db[1],s.db[8],s.db[6]+s.db[2]+s.db[3]+s.db[15]+s.db[17],s.db[4]+s.db[5]>>
+Final == s.v \o Counts
 Match == Done /\ j=Len(Log[i]) /\ Final=Log[i][j]
 Step == \/ Action /\ UNCHANGED i
-           /\ IF s'.event=0 THEN UNCHANGED j
-              ELSE j<Len(Log[i]) /\ <<s'.event>> \o s'.v = Log[i][j] /\ j'=j+1
+           /\ IF s.phase=0 /\ s.tx=0 THEN UNCHANGED j
+              ELSE j<Len(Log[i]) /\ Sample = Log[i][j] /\ j'=j+1
         \/ Match /\ i<Len(Log) /\ s' \in Initials /\ i'=i+1 /\ j'=2 /\ Select(s',i')
         \/ UNCHANGED <<s,i,j>>
 Missing == ~(i=Len(Log) /\ Match)
@@ -208,13 +298,7 @@ Missing == ~(i=Len(Log) /\ Match)
     report['histories'] = len(rows)
     report['projections'] = len(logs)
     report['replay'] = replay('cascade', logs)
-    report['negative'] = {}
-    for name, case, step, col in [('adjacency',0,1,9), ('offline',0,2,15), ('ready',0,3,5),
-                                  ('document',0,4,15), ('order',10,3,0), ('late',12,-2,17),
-                                  ('commit',20,1,8), ('rollback',22,-1,17), ('peer',23,-1,5)]:
-        wrong = [v.copy() for v in logs[case]]
-        wrong[step][col] ^= 1
-        report['negative'][name] = replay(name, [wrong], True)
+    report['negative'] = {name: replay(name, [wrong], True) for name, wrong in controls(logs)}
     model = spec / 'Cascade.tla'
     report['search'] = bfs(runner, model, CFG + 'INVARIANTS Atomic Rollback Indexes Fresh Converged\n', output, 'search')
     for inv in ('NoLate','NoSplit','NoRollback','NoCut'):

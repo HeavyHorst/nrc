@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
+import { globSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 
@@ -13,6 +15,35 @@ const env = { HOME: process.env.TMPDIR, XDG_CONFIG_HOME: `${process.env.TMPDIR}/
 const cli = async (...args) => JSON.parse((await promisify(execFile)(binary, args, { env, timeout: 15000 })).stdout);
 const browser = await chromium.launch();
 const errors = [];
+
+// Concurrent writes can share a transaction. Polling tasks after each frame
+// would miss intermediate versions. Journal OLD/NEW on the disposable shard
+// in the same transaction, so a rollback leaves no observable row.
+function watchRace(workspace, id) {
+  const key = Buffer.from(workspace), target = Buffer.alloc(8);
+  target.writeBigUInt64BE(BigInt(id));
+  const path = globSync(`${process.env.TMPDIR}/**/workspace.sqlite3`).find(path => {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try { return db.prepare('SELECT 1 FROM tasks WHERE workspace=? AND id=?').get(key,target); }
+    finally { db.close(); }
+  });
+  assert.ok(path);
+  const db = new DatabaseSync(path);
+  db.exec(`CREATE TABLE probe_writes(rank INTEGER PRIMARY KEY, workspace, target, prior, previous, title, stamp);
+    CREATE TRIGGER probe_update AFTER UPDATE ON tasks BEGIN
+      INSERT INTO probe_writes(workspace,target,prior,previous,title,stamp)
+      VALUES(NEW.workspace,NEW.id,OLD.title,OLD.updated_at,NEW.title,NEW.updated_at);
+    END`);
+  return () => {
+    try {
+      const rows = db.prepare(`SELECT rank,cast(workspace AS TEXT) workspace,hex(target) target,
+        cast(prior AS TEXT) prior,cast(previous AS TEXT) previous,cast(title AS TEXT) title,
+        cast(stamp AS TEXT) stamp FROM probe_writes ORDER BY rank`).all();
+      db.exec('DROP TRIGGER probe_update; DROP TABLE probe_writes');
+      return rows;
+    } finally { db.close(); }
+  };
+}
 
 async function run(readFirst, ackFirst) {
   const workspace = `clients-${process.env.NRC_MUTANT || 'base'}-${Number(readFirst)}${Number(ackFirst)}`;
@@ -52,8 +83,9 @@ async function run(readFirst, ackFirst) {
             const row = [op, Number(task.title.slice(3)), String(task.updatedAt), correlationId];
             inbox.push(row);
             const dispatch = () => {
+              const before = revision();
               receive.call(this, event);
-              merges.push({ frame: row, revision: revision() });
+              merges.push({ frame: row, before, revision: revision(), title: record()?.title });
               delivered.push(row);
             };
             if (window.pause === op && correlationId) {
@@ -72,6 +104,7 @@ async function run(readFirst, ackFirst) {
   }
   const [a,b] = await Promise.all([open(1),open(2)]);
   const pages = [a,b];
+  const journal = !readFirst && !ackFirst && !process.env.NRC_MUTANT ? watchRace(workspace,id) : null;
   async function snapshot(page, event) {
     await page.waitForFunction(() => cell()?.checkVisibility() && cell().title === record()?.title);
     const state = await page.evaluate(() => [record().title, String(record().updatedAt), cell().title, cell().innerText]);
@@ -134,6 +167,7 @@ async function run(readFirst, ackFirst) {
   assert.deepEqual(orders[0], orders[1]);
   const order = orders[0].map(r => r[0]);
   assert.deepEqual([...order].sort(), [1,2,3]);
+  const commits = journal?.();
   await mark(10);
   // Delay an exact read across a broadcast, or use the opposite order.
   await a.evaluate(id => {
@@ -199,7 +233,7 @@ async function run(readFirst, ackFirst) {
   for (let i=1; i<writes.length; i++) assert.ok(BigInt(writes[i][2]) > BigInt(writes[i-1][2]));
   for (const { state: [title,stamp] } of snapshots) assert.ok(writes.some(f => `Rev${f[1]}` === title && f[2] === stamp));
   await Promise.all(pages.map(p => p.context().close()));
-  return { workspace, id, events, writes, dispatch, snapshots, marks, merges, cli: current.title };
+  return { workspace, id, events, writes, commits, dispatch, snapshots, marks, merges, cli: current.title };
 }
 try {
   const rows = [];

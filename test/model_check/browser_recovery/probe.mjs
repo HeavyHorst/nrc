@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
+import { instrumentLookup, observeFile } from "./file_steps.mjs";
 
 const { NRC_CUSTOMERS_TEST_URL: url, NRC_BROWSER_TRACE: trace, NRC_BROWSER_SCREEN: screen } = process.env;
 if (!url || !trace) throw new Error("Set NRC_CUSTOMERS_TEST_URL and NRC_BROWSER_TRACE");
@@ -21,6 +22,7 @@ async function exercise(cut, events, journalSteps) {
       viewport: { width: 1440, height: 1100 }, deviceScaleFactor: 2, serviceWorkers: "block",
     });
     const page = context.pages()[0];
+    if (cut === 5) await page.route(/\/files\.js(?:\?|$)/, instrumentLookup);
     if (failScope) await page.route("**/api/features", async route => {
       const response = await route.fetch();
       const headers = response.headers();
@@ -49,7 +51,8 @@ async function exercise(cut, events, journalSteps) {
         // Its actual transmission waits for the next empty reconciliation.
         if (!(held && op === 40 && !links.length)) events.push(op);
         (op === 30 ? creates : links).push(send);
-        pending.set(packet.readUInt32BE(packet.length - 4), send);
+        send.correlation = packet.readUInt32BE(packet.length - 4);
+        pending.set(send.correlation, send);
       });
       socket.on("framereceived", ({ payload }) => {
         if (!Buffer.isBuffer(payload)) return;
@@ -230,6 +233,7 @@ async function exercise(cut, events, journalSteps) {
     }
     const form = await prepare(first);
     await instrument(first, cut);
+    if (cut === 5) await observeFile(first, workspace, uploads, false);
     let lostId;
     if (cut === 0) await first.route("**/upload?*", async route => {
       const response = await route.fetch();
@@ -277,6 +281,7 @@ async function exercise(cut, events, journalSteps) {
     if (cut !== 0) {
       if (cut === 5) {
         held = await first.evaluate(() => window.held);
+        journalSteps.push(...await first.evaluate(() => changes));
         assert.equal(Buffer.from(held).readUInt16BE(18), 40);
         events.push(40);
       }
@@ -292,6 +297,7 @@ async function exercise(cut, events, journalSteps) {
         await page.waitForFunction(() => serverReady && NRCCustomers.isEnabled());
       }
       await instrument(page, 0);
+      if (held) await observeFile(page, workspace, uploads, true);
       const dialog = await openUpload(page, company);
       const resume = dialog.getByRole("button", { name: "RESUME", exact: true });
       await resume.waitFor();
@@ -349,10 +355,14 @@ async function exercise(cut, events, journalSteps) {
         NRCEdges.sendCreateEdge = (...args) => {
           const delayed = new WebSocket(getWsUrl());
           delayed.binaryType = "arraybuffer";
-          delayed.onmessage = ({ data }) => {
+          delayed.onmessage = async ({ data }) => {
             const op = new DataView(data).getUint16(0);
             if (op === 100) delayed.send(new Uint8Array(bytes));
-            if (op === 150) { delayed.close(); create(...args); }
+            if (op === 150) {
+              delayed.close();
+              await lateSuccess(bytes, data);
+              create(...args);
+            }
           };
           return true;
         };
@@ -378,6 +388,17 @@ async function exercise(cut, events, journalSteps) {
     assert.deepEqual(files[0].ids, [fileId]);
     assert.equal(edges.length, 1, `cut ${cut}: ${edges.length} persisted edges`);
     assert.deepEqual(edges, [[1, company, 1, files[0].id, 2]]);
+    if (held) {
+      journalSteps.push(...await page.evaluate(() => changes));
+      const sends = journalSteps.filter(step => step.op === "send");
+      for (const [i, wire] of [creates[0], links[0], creates[1], links[1]].entries()) {
+        assert.equal(Buffer.from(sends[i].key).toString("hex"), wire.key);
+        assert.equal(sends[i].correlation, wire.correlation);
+        sends[i].reply = wire.reply;
+      }
+      assert.equal(journalSteps[0].size, bytes.length);
+      assert.equal(journalSteps[0].fileId, fileId);
+    }
     const download = await context.request.get(`${url}/files/${fileId}?workspace=${workspace}`);
     assert.ok(download.ok());
     assert.deepEqual(await download.body(), bytes);

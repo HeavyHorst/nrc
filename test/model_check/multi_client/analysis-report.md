@@ -208,8 +208,10 @@ The matcher folds a repeated packet into one attempt only after observing
 a matching overload refusal and identical bytes on the next send.
 
 `Boundary.tla` groups the first attempt into a cut and a completion. It
-orders the peer write and retry by worker callback order. `Sample` lets TLC
-place the snapshot before or after the edit. `Read` checks the raw result
+orders the peer write and retry by worker callback order. In the middle and
+stale cases `Sample` consumes the SQLite read result before serialization,
+matched by workspace, correlation and asset ID. Other schedules let TLC
+place the snapshot without claiming direct evidence. `Read` checks the raw result
 and the merged callback at delivery. The race starts both sends without
 a barrier inside SQLite. The model covers one document, two browsers, one
 successful group commit for the accepted first attempt and one explicit

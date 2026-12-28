@@ -1,12 +1,39 @@
 // Disposable browser fixture only. Delay handler dispatch, never socket bytes.
 import assert from 'node:assert/strict';
+import { globSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { chromium } from 'playwright';
 
 const { NRC_TEST_HTTP_PORT: port, NRC_BROWSER_TRACE: trace, NRC_MUTANT: mutant } = process.env;
 assert.match(port, /^\d+$/);
 const browser = await chromium.launch();
 const errors = [];
+
+// One snapshot after both handlers and before releasing any later ACKs.
+// The surviving second note identifies the shard even after a delete.
+function remoteStore(workspace, ids) {
+  const keys = ids.map(id => {
+    const key = Buffer.alloc(8);
+    key.writeBigUInt64BE(BigInt(id));
+    return key;
+  });
+  for (const path of globSync(`${process.env.TMPDIR}/**/workspace.sqlite3`)) {
+    const db = new DatabaseSync(path,{readOnly:true});
+    try {
+      const row = db.prepare(`SELECT CAST(root.preview AS TEXT) AS preview,
+          child.id IS NOT NULL AS child, link.id IS NOT NULL AS edge
+        FROM assets other
+        LEFT JOIN assets root ON root.workspace=other.workspace AND root.id=?
+        LEFT JOIN assets child ON child.workspace=other.workspace AND child.id=?
+        LEFT JOIN edges link ON link.workspace=other.workspace AND link.id=?
+        WHERE other.workspace=? AND other.id=?`).get(keys[0],keys[2],keys[3],Buffer.from(workspace),keys[1]);
+      if (row) return row;
+    } finally { db.close(); }
+  }
+  throw Error(`Missing graph ${workspace}`);
+}
+
 async function open(workspace, actor) {
   const context = await browser.newContext({ serviceWorkers: 'block', extraHTTPHeaders: { 'x-nrc-test-user':actor } });
   const page = await context.newPage();
@@ -23,13 +50,31 @@ async function open(workspace, actor) {
     const receive = ws.onmessage;
     ws.onmessage = function(event) {
       const view = new DataView(event.data), op = view.getUint16(0);
+      if (op === 143 && window.readCid) {
+        const {asset,correlationId} = NRCFrames.decodeServerFrame(view);
+        if (correlationId === readCid) {
+          const start = snapshot();
+          receive.call(this,event);
+          window.readSample = {start,end:snapshot(),frame:[op,Number(asset.assetId),correlationId],
+            answer:window.readAnswer,pending:pendingAssetRpcByCorrelation.has(correlationId)};
+          return;
+        }
+      }
+      if (window.deferredReads && [143,144,145].includes(op)) {
+        deferredReads.push(() => receive.call(this,event));
+        return;
+      }
       if (![140,141,142,150,151].includes(op)) return receive.call(this,event);
       const f = NRCFrames.decodeServerFrame(view);
       const id = f.asset?.assetId ?? f.assetId ?? f.edge?.edgeId ?? f.edgeId;
       const frame = [op,Number(id),f.correlationId];
       const apply = () => {
+        const remote = window.remoteFrames;
+        const start = remote && snapshot();
         receive.call(this,event);
         logFrames.push(frame);
+        if (remote) remote.push({frame,start,end:snapshot(),dead:[rootId,childId].map(id =>
+          Number(!!assetMutationVersions.get(assetMutationKey(0n,id))?.deleted)).concat(Number(deletedEdges.has(`0:${linkId}`)))});
         if (window.linkId && id === rootId && !window.pauseGraph && f.correlationId) window.immediate = snapshot();
       };
       if (window.pauseGraph && f.correlationId) held.push({ frame, apply });
@@ -56,13 +101,14 @@ async function run(action, cut) {
     await p.evaluate(ids => { [window.rootId,window.otherId] = ids.map(BigInt); },ids);
     await p.waitForFunction(() => record(rootId) && record(otherId) && logFrames.length === 2);
   }
-  const sent = await a.evaluate(() => {
+  const sent = await a.evaluate(cut => {
     window.pauseGraph = true;
+    if (cut === 1) window.deferredReads = [];
     const options = { onSuccess: d => answers.push([d.correlationId, d.asset?.preview ?? '', Number(d.edge?.edgeId ?? 0)]),
       onError: d => answers.push([d.correlationId,d.message]) };
     return [edit('Rev2',options), NRCAssets.sendCreateAssetComment(0n,rootId,'reply',options),
       NRCEdges.sendCreateEdge(0n,1,rootId,1,otherId,2,options)];
-  });
+  },cut);
   await a.waitForFunction(() => held.length === 3);
   await b.waitForFunction(() => logFrames.length === 5);
   const pending = await a.evaluate(() => held.map(h => h.frame));
@@ -107,10 +153,34 @@ async function run(action, cut) {
     await Promise.all(pages.map(p => p.context().close()));
     return {workspace,ids,action,cut,intervals,replies,reads};
   }
-  await b.evaluate(action => rpc(o => action === 1 ? edit('Rev3',o) : NRCAssets.sendDeleteAsset(0n,rootId,o)).then(() => true),action);
+  // Ask for the child while its creation ACK is still held. Sample only
+  // the matching full-asset dispatch, not an inferred background read.
+  let read;
+  if (cut === 1) {
+    await a.evaluate(() => {
+      window.readCid = NRCAssets.sendGetAsset(0n,childId,{onSuccess:d => {
+        window.readAnswer = [d.correlationId,Number(d.asset.assetId),d.asset.preview];
+      }});
+    });
+    await a.waitForFunction(() => window.readSample);
+    read = await a.evaluate(() => {
+      const queue = deferredReads;
+      window.deferredReads = null;
+      queue.forEach(apply => apply());
+      return {cid:readCid,...readSample};
+    });
+  }
+  for (const p of pages) await p.evaluate(() => { window.remoteFrames = []; });
+  const remoteCid = await b.evaluate(action => rpc(o => action === 1 ? edit('Rev3',o) : NRCAssets.sendDeleteAsset(0n,rootId,o)).then(d => d.correlationId),action);
   await a.waitForFunction(action => logFrames.some(([op,id]) => op === (action === 1 ? 141 : 142) && id === Number(rootId) &&
     logFrames.some(([kind,,corr]) => kind === op && !corr)),action);
+  const remoteSamples = await Promise.all(pages.map(p => p.evaluate(() => {
+    const frames = remoteFrames;
+    window.remoteFrames = null;
+    return frames;
+  })));
   const before = await a.evaluate(() => snapshot());
+  const remoteDb = remoteStore(workspace,ids);
   steps.push(...await release(3-cut));
   const [writer,peer] = await Promise.all(pages.map(p => p.evaluate(() => ({ state:snapshot(), frames:logFrames, answers, immediate:window.immediate }))));
   const gone = action === 2;
@@ -132,7 +202,7 @@ async function run(action, cut) {
     [i === 2 ? 'Edge no longer exists' : 'Asset no longer exists'] : success[i])]));
   assert.deepEqual(errors,[]);
   await Promise.all(pages.map(p => p.context().close()));
-  return {workspace,ids,action,cut,before,steps,writer,peer,sent};
+  return {workspace,ids,action,cut,before,steps,writer,peer,sent,read,remoteCid,remoteSamples,remoteDb};
 }
 try {
   const rows = [];

@@ -91,6 +91,16 @@ def instrument(work, model):
             wrap(f'queue.push_back(&io.{queue}, completion)', 'at := duplex_now()',
                  'recovery_cqe(io, completion, at)')
         wrap('context = completed.ctx', 'recovery_picked = recovery_id(completed)', '')
+        wrap('recv_op.cancel_pending = false', '', 'recovery_pending = recv_op.cancel_pending')
+        wrap('case Op_Recv_Cancel:   recv_cancel_callback   (io, completed, &op)', '',
+             'duplex_event(io, 2, "retire", recovery_picked, duplex_now())')
+        # Only the ENOBUFS branch records a retry. Verify the SQE still
+        # names the original Completion before reading its user data.
+        wrap('sqe.buf_group = io.pbuf_ring.bgid\n\n\tio.ios_queued += 1', '', '''if completion.result == -i32(linux.Errno.ENOBUFS) {
+            assert(sqe.user_data == u64(uintptr(completion)))
+            recovery_sqe = recovery_id(completion)
+            duplex_event(io, 2, "retry", recovery_picked, duplex_now())
+        }''')
         path.write_text(source)
         # Read the target while the cancel path still owns it. The public
         # handle must not be dereferenced once cancellation returns.
@@ -100,8 +110,11 @@ def instrument(work, model):
         path.write_text(source)
         path = work / 'nbio/duplex_test.odin'
         source = path.read_text()
-        wrap('Duplex_Event :: struct {', '', 'cancelled: bool,')
-        wrap('e.stop = duplex_now()', 'if op == "cancel" do e.cancelled = recovery_cancelled', '')
+        wrap('Duplex_Event :: struct {', '', 'cancelled, pending: bool,\npicked, sqe: int,')
+        wrap('e.stop = duplex_now()', '''if op == "cancel" do e.cancelled = recovery_cancelled
+            if op == "retire" do e.pending = recovery_pending
+            if op == "retry" do e.sqe = recovery_sqe
+            if op == "callback" do e.picked = recovery_picked''', '')
         path.write_text(source)
         return
     if model.name == 'duplex':
@@ -113,6 +126,12 @@ def instrument(work, model):
         wrap('queue.push_back(&io.buffered_recvs, completion)', 'at := duplex_now()',
              'duplex_selected(io, completion, int(cqe.flags >> u32(io_uring.IORING_CQE.BUFFER_SHIFT)), at)')
         wrap('queue.push_back(&io.completed, completion)', '', 'duplex_queued(completion)')
+        wrap('n := min(queue.len(io.completed) + queue.len(io.buffered_recvs), callback_limit)', '',
+             'duplex_begin(io, n)')
+        replace('for _ in 0 ..< n {\n\t\tbuffered_recv :=',
+                'for index in 0 ..< n {\n\t\tduplex_left = n - index - 1\n\t\tbuffered_recv :=')
+        wrap('run_completed_callbacks(io, callback_limit)', '',
+             'duplex_event(io, 2, "end", duplex_wave, duplex_now())')
         wrap('op.callback(completion.user_data, op.received, op.buf, {}, nil)', '',
              'duplex_event(io, 2, "returned", int(op.bid), duplex_now())')
         wrap('_buf_ring_advance(io.pbuf_ring.br, 1)', 'published_at := duplex_now()', '')
@@ -480,6 +499,27 @@ reuse_dispatch :: proc(io: ^IO) {run_completed_callbacks(io, 1)}
         instrument_groups(work, model)
 
 
+def duplex_runs(events):
+    # Send(n) consumes the last callback sample. Check all intermediate
+    # dispatches before folding them, including the first in each run.
+    runs = []
+    for event in events:
+        if event['op'] == 'tx':
+            if not runs or runs[-1]['op'] not in ('begin', 'recycle', 'tx'):
+                raise ValueError('Duplex send outside callback dispatch')
+            prev = runs[-1]
+            if (event['job'] != 1 or event['last_rx'] is not False
+                    or event['left'] != prev['left'] - 1 or event['tx'] != prev['tx'] - 1
+                    or event['credits'] != event['rx'] + event['tx'] + 1
+                    or any(event[k] != prev[k] for k in ('rx', 'kernel', 'tail', 'produced', 'consumed'))):
+                raise ValueError('Invalid individual duplex send dispatch')
+            if prev['op'] == 'tx':
+                runs.pop()
+                event = dict(event, job=prev['job'] + 1)
+        runs.append(event)
+    return runs
+
+
 def merge(folder, mode, model):
     owners = 4 if model == 'fairness' and mode >= CASES[model].index('rolling') else 3
     logs = [[json.loads(line) for line in (folder / f'{mode}-{tid}.ndjson').read_text().splitlines()]
@@ -506,6 +546,8 @@ def merge(folder, mode, model):
             raise RuntimeError('Ambiguous serial observation order')
         for event in events:
             event['start'] = event['stop']
+    if model == 'duplex':
+        logs[2] = duplex_runs(logs[2])
     times = ('start', 'stop')
     if model == 'admission' and mode >= len(CASES[model]):
         for event in logs[2]:

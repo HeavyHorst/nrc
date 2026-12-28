@@ -7,7 +7,7 @@ owner processes each `select`. Both callback queues are full at tick entry.
 The harness calls `tick` with `yield_after_callbacks` and a 16-entry ring.
 
 The receive log records selected buffer IDs. The supply log records the
-number of new sends. The owner log records tick boundaries, callbacks,
+number of new send CQEs. The owner log records callback wave boundaries, callbacks,
 returns and published descriptors. Replay orders the three serial streams
 by observation time. It does not treat callback roles as concurrent.
 
@@ -23,6 +23,6 @@ The receive callback checks the byte for its socket and generation and
 compares the slice address with the selected buffer. The replay checks the
 ID again after return and at publication. `tail` and `produced` start at 2;
 `consumed` starts at 0. `credits` counts outstanding completion objects.
-For consecutive sends, the trace keeps the first callback's credit count,
-the last callback's queue depth and the run length in `job`. The harness
-checks each individual send against enqueue order before compressing it.
+Each raw send row records a single callback, including its outstanding lease.
+`duplex_runs` checks every queue and loop-budget decrement before replay.
+The replay row uses the final callback's readings and the run length in `job`.

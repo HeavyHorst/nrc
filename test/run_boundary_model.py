@@ -37,9 +37,16 @@ def snapshot(tmp, workspace):
 def instrument(tmp):
     def insert(file, anchor, replacement):
         path = Path(file+'.odin')
-        source = path.read_text().replace('import "core:log"','import "core:log"\nimport "core:fmt"')
+        source = path.read_text()
+        if 'import "core:fmt"' not in source:
+            source = source.replace('import ', 'import "core:fmt"\nimport ', 1)
         path.write_text(mutate(source, dict(name=file, old=anchor, new=replacement)))
 
+    read = 'a, found, rc := sqlite_read_asset(store, request.workspace, request.actor, req.asset_id, true)'
+    insert('sqlite_record_reads', read, read+'''
+        if found && rc == sql.OK && request.actor == "writer1" {
+            fmt.eprintln("sample", request.workspace, req.correlation_id, a.asset_id, string(a.preview))
+        }''')
     commit = 'if rc == sql.OK do rc = commit(store, first.request.shard, count)'
     insert('workspace_db/executor_linux', commit, f'''
         gate := proc(first: ^Completion, phase: string, count: int, rc: c.int, store: ^Store) {{
@@ -112,7 +119,8 @@ def observations(row, mutant=False):
     require(original[18:-4] == retry[18:-4] != conflict[18:-4], 'payload')
     prefix = {'lost':['detached'], 'normal':['callback 7101 false','publish 7101']}.get(cut,
               ['gate','detached','released','callback 7101 true','publish 7101'])
-    log = [line.replace(' '+workspace,'') for line in row['log']]
+    samples = [line.split() for line in row['log'] if line.startswith('sample ')]
+    log = [line.replace(' '+workspace,'') for line in row['log'] if not line.startswith('sample ')]
     edit = ['callback 7201 false','publish 7201']
     attempt = ['callback 7102 false']+(['publish 7102'] if cut=='lost' or mutant else [])
     early = log[len(prefix):][:2] == edit
@@ -186,9 +194,18 @@ def observations(row, mutant=False):
         between = not early and frames.index(peer[0]) < frames.index(read)
         if order in ('middle','stale'):
             require(between and read[3] == (2 if order=='stale' else 3), 'forced refresh')
+            sample, = [s for s in samples if s[2] == str(row['readId'])]
+            require(sample == ['sample',workspace,str(read[1]),str(asset),str(read[3])], 'SQLite sample')
+            position = row['log'].index(' '.join(sample))
+            require(position > row['log'].index(f'callback {workspace} 7102 false') and
+                    (position < row['log'].index(f'callback {workspace} 7201 false')) == (order == 'stale'), 'sample order')
+            if order == 'stale':
+                events.append([7,int(sample[4])])
         if between:
             require(order != 'late', 'peer before forced read')
             events.append([3])
+        if order == 'middle':
+            events.append([7,int(sample[4])])
         events.append([5,read[3],reply[3]])
     if not any(event[0] == 3 for event in events):
         events.append([3])
@@ -198,7 +215,8 @@ def observations(row, mutant=False):
 def controls(logs):
     for name,case,step,col,value in [('lost',0,1,1,2),('staged',3,0,4,1),('receipt',6,0,4,0),('ack',7,0,2,1),
                                      ('retry',6,3,1,1),('refresh',6,4,1,2),('broadcast',4,-1,-1,2),
-                                     ('conflict',9,-2,1,0),('merge',13,4,2,2),('peer_receipt',6,2,2,0),
+                                     ('conflict',9,-2,1,0),('merge',13,5,2,2),('peer_receipt',6,2,2,0),
+                                     ('sample',13,3,1,3),('late_sample',12,4,1,2),
                                      ('fresh_history',0,3,5,2),('complete_audience',6,1,4,3)]:
         wrong = [v.copy() for v in logs[case]]
         wrong[step][col] = value
@@ -227,7 +245,8 @@ Measured == CASE s.event=2 -> Observation \o s.broadcasts
               [] s.event=3 \/ s.event=4 -> Observation \o Snapshot \o s.history \o s.broadcasts
               [] OTHER -> Observation
 Step == \/ Action /\ UNCHANGED i /\ j<Len(Log[i]) /\ (Log[i][j]=Observation' \/ Log[i][j]=Measured') /\ j'=j+1
-        \/ Sample /\ UNCHANGED <<i,j>>
+        \/ Sample /\ UNCHANGED i /\ j<Len(Log[i])
+           /\ IF Log[i][j][1]=7 THEN Log[i][j] = <<7,s'.raw>> /\ j'=j+1 ELSE j'=j
         \/ Match /\ i<Len(Log) /\ s'=Initial /\ i'=i+1 /\ j'=1
         \/ UNCHANGED <<s,i,j>>
 Missing == ~(i=Len(Log) /\ Match)

@@ -41,7 +41,7 @@ Next == Action \/ UNCHANGED s
 Done == s.remote /\ s.settled
 Observation == <<s.l,s.r,s.mode,s.before,s.after,s.a,s.b,s.reply,s.db>> \o s.peer
 \* Held local update, then remote move, ambiguous ACK and its correlated read.
-Reading == CASE ~s.remote -> <<s.l,s.ack,s.b>>
+Reading == CASE ~s.remote -> <<s.l,s.ack,s.b,s.db,s.a>> \o s.peer
              [] ~s.local -> <<s.r>>
              [] s.refresh \/ s.settled -> <<s.a,IF s.refresh THEN 1 ELSE 0,s.reply>>
              [] OTHER -> <<s.r,s.a,s.b>>

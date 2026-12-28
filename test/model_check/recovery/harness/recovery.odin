@@ -17,6 +17,8 @@ recovery_picked: int
 recovery_result: string
 recovery_peer_id: int
 recovery_cancelled: bool
+recovery_pending: bool
+recovery_sqe: int
 
 recovery_id :: proc(c: ^Completion) -> int {
 	if _, ok := c.operation.(Op_Recv_Cancel); ok do return 6
@@ -51,8 +53,8 @@ recovery_cqe :: proc(io: ^IO, c: ^Completion, at: i64) {
 
 recovery_callback :: proc(raw: rawptr, n: int, buf: []byte, _: Maybe(net.Endpoint), err: net.Network_Error) {
 	r := (^Recovery_Read)(raw)
-	duplex_event(duplex_io, 2, "callback", r.id, duplex_now())
 	assert(!r.done && r.id == recovery_picked)
+	duplex_event(duplex_io, 2, "callback", r.id, duplex_now())
 	r.done = true
 	if err != nil {
 		assert(n == 0 && len(buf) == 0 && r.bid == -1)
@@ -88,14 +90,19 @@ recovery_submit :: proc(io: ^IO, pair: [2]linux.Fd, r: ^Recovery_Read, id: int, 
 }
 
 recovery_run :: proc(io: ^IO) {
-	at := duplex_now()
+	before := len(duplex_logs[2])
 	recovery_picked = 0
+	recovery_pending = true
+	recovery_sqe = 0
 	recovery_result = ""
 	run_completed_callbacks(io, 1)
 	assert(recovery_picked != 0)
-	if recovery_result != "" do at = duplex_now()
-	if recovery_result == "" do recovery_result = recovery_picked == 6 ? "retire" : "retry"
-	duplex_event(io, 2, recovery_result, recovery_picked, at)
+	if recovery_result != "" {
+		duplex_event(io, 2, recovery_result, recovery_picked, duplex_now())
+	}
+	assert(len(duplex_logs[2]) == before + (recovery_result == "" ? 1 : 2))
+	last := duplex_logs[2][len(duplex_logs[2]) - 1]
+	assert(last.job == recovery_picked && last.op != "callback")
 }
 
 recovery_case :: proc(mode: int) {

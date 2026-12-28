@@ -25,8 +25,9 @@ Action == \/ \E i \in s.todo : Write(i)
 Next == Action \/ UNCHANGED s
 Title(rank) == IF rank \in 1..3 THEN s.order[rank] ELSE rank
 Observation == <<s.event,Title(s.a),Title(s.b)>>
-\* Cache timestamps only. Race deliveries constrain the path, not durable writes.
-Reading == <<s.event,IF s.event=0 THEN s.order[Len(s.order)] ELSE 0,s.a,s.b>>
+\* Only the three race merges have a matching SQLite row transition.
+Reading == IF s.event=0 THEN <<0,s.order[Len(s.order)],s.a,s.b,s.db>>
+           ELSE <<s.event,0,s.a,s.b>>
 Done == s.seen = 10..18
 FreshRead == s.event = 11 => s.a = s.db
 FreshAck == s.event = 14 => s.a = s.db

@@ -250,6 +250,8 @@ def model_sources(name):
     elif name in {'browser_storage', 'browser_recovery'}:
         module, probe = ('BrowserStorage', 'storage') if name == 'browser_storage' else ('MC', 'probe')
         sources += [f'test/model_check/browser_recovery/spec/{module}.tla', f'test/model_check/browser_recovery/{probe}.mjs']
+        if name == 'browser_recovery':
+            sources.append('test/model_check/browser_recovery/file_steps.mjs')
     elif name in {'proxy_gc', 'cli_recovery'}:
         modules = ('DurableUpload GCCrashes StorageRetry Staging ProxyGC' if name == 'proxy_gc'
                    else 'Recovery Assets Tickets MultiFile Retries Combined Records')
@@ -974,7 +976,7 @@ def validate(name, child, weekly):
     if name in evidence and not child.get(evidence[name]):
         raise ValueError(f'{name}: missing transition-local readings')
     if name in ('boundary', 'envelope'):
-        required = {'peer_receipt','fresh_history','complete_audience'} if name == 'boundary' else {'revision','attachment','saved_guard'}
+        required = {'peer_receipt','fresh_history','complete_audience','sample','late_sample'} if name == 'boundary' else {'revision','attachment','saved_guard'}
         if not required <= child.get('negative', {}).keys():
             raise ValueError(f'{name}: missing action controls')
         for key in required:

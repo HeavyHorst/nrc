@@ -74,9 +74,9 @@ FIELDS = {
     'event_loop': {**PORT, 'refill': 'credits write', 'pre post': PORT_DRAIN + ' pending_ready',
                    'tick': PORT_TICK, 'poll': 'found more write credits db_ready pending_ready'},
     'starvation': {**PORT, 'submit': 'credits write', 'pre post': PORT_DRAIN, 'tick': PORT_TICK + ' own_writes'},
-    'duplex': {'supply select begin rx returned recycle tx end': RING},
+    'duplex': {'supply select begin rx returned recycle tx end': RING + ' left'},
     'recovery': {'submit resubmit cancel first second retry callback error success retire empty aborted ack late':
-                 RING + ' queued retries', 'cancel': 'cancelled'},
+                 RING + ' queued retries', 'cancel': 'cancelled', 'callback': 'picked', 'retry': 'sqe', 'retire': 'pending'},
     'close_reuse': {'arm ready detach collect unpin ack data error physical reuse reclaim check':
                     'found accepted failed autocommit more write writers own_slots own_writes writer_bytes bytes counter sequence credits own_bytes frames rows_before rows_after ids_after'},
 }

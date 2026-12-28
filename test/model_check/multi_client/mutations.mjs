@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { globSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { chromium } from 'playwright';
 
 const { NRC_TEST_HTTP_PORT: port, NRC_TEST_CLI: binary, NRC_BROWSER_TRACE: trace, TMPDIR } = process.env;
@@ -14,6 +16,20 @@ await cli('config', 'set', 'server', `ws://127.0.0.1:${port}/`);
 await cli('config', 'set', 'workspace', workspace);
 const browser = await chromium.launch();
 const errors = [];
+function persisted(id) {
+  const target = Buffer.alloc(8);
+  target.writeBigUInt64BE(BigInt(id));
+  for (const path of globSync(`${TMPDIR}/**/workspace.sqlite3`)) {
+    const db = new DatabaseSync(path,{readOnly:true});
+    try {
+      const row = db.prepare(`SELECT cast(workspace AS TEXT) workspace,hex(id) target,
+        cast(title AS TEXT) title,status,cast(updated_at AS TEXT) stamp FROM tasks WHERE workspace=? AND id=?`)
+        .get(Buffer.from(workspace),target);
+      if (row) return row;
+    } finally { db.close(); }
+  }
+  throw Error(`Missing task ${id}`);
+}
 async function open(actor) {
   const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1600, height: 1000 },
     extraHTTPHeaders: { 'x-nrc-test-user': actor } });
@@ -59,6 +75,7 @@ async function open(actor) {
           arrived.push(entry);
           const apply = () => {
             const previous = new Set(pendingTaskRpcs.keys());
+            const before = code(task()), stamp = f.task && String(f.task.updatedAt);
             receive.call(this,event);
             const reads = [...pendingTaskRpcs].filter(([cid,r]) => !previous.has(cid) && r.taskId === target);
             const pending = [];
@@ -68,7 +85,8 @@ async function open(actor) {
                 pending.push([cid,String(r.taskId),r.originOpcode ?? wire?.op,String(wire?.target ?? r.taskId)]);
               }
             }
-            samples.push({frame:entry, cache:code(task()), reads:reads.map(([cid]) => cid), pending, results:results.slice()});
+            samples.push({frame:entry, before, stamp, revision:String(task()?.updatedAt), cache:code(task()),
+              reads:reads.map(([cid]) => cid), pending, results:results.slice()});
             dispatched.push(entry);
           };
           if (window.deferred && op === 136) { deferred.push(apply); return; }
@@ -104,6 +122,7 @@ try {
         onSuccess() { if (hold) window.deferred = []; resolve(); }, onError: reject,
       });
     }),page === a)));
+    const seed = partial ? persisted(id) : undefined;
     const corr = await a.evaluate(([local,mode]) => {
       if (mode === 1) window.hold = local;
       if (mode === 2) {
@@ -124,6 +143,12 @@ try {
     if (mode !== 0) await a.waitForFunction(() => !!window.release);
     if (mode === 0) await a.waitForFunction(() => results.length === 1);
     if (mode !== 2) await b.waitForFunction(op => dispatched.some(f => f[0] === op),local);
+    // No CLI move yet: bind the intermediate SQLite row to the held ACK,
+    // the still-pending local request and the peer's first dispatch.
+    const commit = partial ? {seed, db:persisted(id), corr, held:await a.evaluate(cid => ({
+      arrived, dispatched, cache:code(task()), revision:String(task()?.updatedAt),
+      target:String(pendingTaskRpcs.get(cid)?.taskId), opcode:pendingTaskRpcs.get(cid)?.originOpcode,
+    }),corr)} : undefined;
     const args = remote === 132 ? ['delete',String(id)] : remote === 133 ? ['move',String(id),'progress']
       : ['update',String(id),'--title','Rev3','--status','progress'];
     await cli('task',...args);
@@ -167,7 +192,7 @@ try {
     assert.equal(reply,corr);
     if (!value) assert.match(error,/task not found/i);
     assert.deepEqual(errors,[]);
-    rows.push({ workspace,id,local,remote,mode,partial,before,after,states,value,peer:peer.map(f => f[2]) });
+    rows.push({ workspace,id,local,remote,mode,partial,commit,before,after,states,value,peer:peer.map(f => f[2]) });
   }
   await writeFile(trace, JSON.stringify(rows)+'\n');
 } finally { await browser.close(); }

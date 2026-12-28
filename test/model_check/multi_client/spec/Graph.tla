@@ -12,7 +12,10 @@ Init == s \in Initials
 \* Background reads may populate an entry before its mutation is dispatched.
 Read == /\ s.dead = {} /\ s.a # s.db
         /\ \E r \in {s.a[1],s.db[1]}, c \in {s.a[2],1}, e \in {s.a[4],1} :
-             s' = [s EXCEPT !.a = View(r,c,e), !.event = 0, !.reply = 0]
+             s' = [s EXCEPT !.a = View(r,c,e), !.event = 5, !.reply = 0]
+\* Remote folds the peer mutation and the entire broadcast/reply sequence
+\* into one edge. Only the two cache boundaries and the post-dispatch DB
+\* snapshot are matched, not intermediate cache states or commit timing.
 Remote == /\ ~s.remote
           /\ LET del == s.op = 2
                  peer == IF del THEN View(0,0,0) ELSE [s.b EXCEPT ![1] = 3]
@@ -33,6 +36,7 @@ Action == Read \/ Remote \/ Ack
 Next == Action \/ UNCHANGED s
 Done == s.remote /\ s.pending = {}
 Observation == <<s.op,s.event,s.reply>> \o s.a
+RemoteSample == s.b \o [k \in 1..3 |-> IF k \in s.dead THEN 1 ELSE 0] \o <<s.db[1],s.db[2],s.db[4]>>
 Final == <<s.cut>> \o s.a \o s.b \o s.db
 Deleted == s.remote /\ s.op = 2 => s.a = Empty
 Fresh == s.remote /\ s.op = 1 => s.a[1] = 3

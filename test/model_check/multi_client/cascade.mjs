@@ -62,9 +62,10 @@ async function open(workspace, actor, route) {
         const f = NRCFrames.decodeServerFrame(view);
         const id = f.task?.id ?? f.taskId ?? f.asset?.assetId ?? f.assetId ?? f.edge?.edgeId ?? f.edgeId;
         const apply = () => {
+          const before = observe();
           receive.call(socket,event);
           const state = observe();
-          deliveries.push({op,id:Number(id),cid:f.correlationId,state});
+          deliveries.push({op,id:Number(id),cid:f.correlationId,before,state});
           return state;
         };
         if (window.delay && f.correlationId && [140,141,150].includes(op)) {
@@ -73,6 +74,7 @@ async function open(workspace, actor, route) {
         }
         apply();
         if (deliveries.length === window.cut) {
+          window.closingView = observe();
           window.stopped = true;
           socket.close();
         }
@@ -216,10 +218,11 @@ async function run(mode, cut = 0) {
   if (cut || mode === 'rollback') {
     if (!cut) await a.evaluate(async () => {
       await rpc(o => NRCAssets.sendGetAsset(0n,peer,o));
+      window.closingView = observe();
       window.stopped = true; ws.close();
     });
     await a.waitForFunction(() => window.stopped && !serverReady && ws.readyState === WebSocket.CLOSED);
-    row.offline = await a.evaluate(() => observe());
+    [row.closing, row.offline, row.socket] = await a.evaluate(() => [closingView,observe(),[ws.readyState,serverReady]]);
     await a.evaluate(async () => {
       window.stopped = false;
       await connectWebSocket();

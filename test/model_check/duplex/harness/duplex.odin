@@ -15,6 +15,7 @@ Duplex_Event :: struct {
 	op:                   string,
 	start, stop:          i64,
 	job, credits, rx, tx: int,
+	left:                 int,
 	kernel:               u64,
 	queued, retries:      u64,
 	last_rx:              bool,
@@ -26,9 +27,10 @@ Duplex_Receive :: struct {
 	value: byte,
 	bid:   int,
 }
-duplex_logs: [3][dynamic; 512]Duplex_Event
+duplex_logs: [3][dynamic; 17 * 1024]Duplex_Event
 duplex_io: ^IO
 duplex_enqueued, duplex_sent: int
+duplex_left, duplex_wave: int
 duplex_peer: IO_Peer
 
 duplex_now :: io_interval_now
@@ -37,6 +39,7 @@ duplex_event :: proc(io: ^IO, tid: int, op: string, job: int, start: i64) {
 	e := Duplex_Event {
 		op       = op,
 		job      = job,
+		left     = duplex_left,
 		start    = start,
 		credits  = num_waiting(io),
 		kernel   = io.ios_in_kernel,
@@ -51,6 +54,12 @@ duplex_event :: proc(io: ^IO, tid: int, op: string, job: int, start: i64) {
 	}
 	e.stop = duplex_now()
 	append(&duplex_logs[tid], e)
+}
+
+duplex_begin :: proc(io: ^IO, n: int) {
+	duplex_wave += 1
+	duplex_left = n
+	duplex_event(io, 2, "begin", duplex_wave, duplex_now())
 }
 
 duplex_selected :: proc(io: ^IO, c: ^Completion, bid: int, at: i64) {
@@ -84,15 +93,7 @@ duplex_send :: proc(raw: rawptr, n: int, err: net.Network_Error) {
 	at := duplex_now()
 	duplex_sent += 1
 	assert(err == nil && n == 1 && (^int)(raw)^ == duplex_sent)
-	// A run of ordinary callbacks has no intervening buffer transitions.
-	last := &duplex_logs[2][len(duplex_logs[2]) - 1]
-	if last.op == "tx" {
-		last.job += 1
-		last.tx = queue.len(duplex_io.completed)
-		last.stop = duplex_now()
-	} else {
-		duplex_event(duplex_io, 2, "tx", 1, at)
-	}
+	duplex_event(duplex_io, 2, "tx", 1, at)
 }
 
 duplex_retire :: proc(io: ^IO, outstanding: u64 = 0) {
@@ -113,6 +114,7 @@ duplex_case :: proc(limit: int) {
 	duplex_io = &io
 	defer duplex_io = nil
 	duplex_enqueued, duplex_sent = 0, 0
+	duplex_wave, duplex_left = 0, 0
 	pairs: [2][2]linux.Fd
 	for &pair in pairs do assert(linux.socketpair(.UNIX, .STREAM, linux.Protocol(0), &pair) == .NONE)
 	defer for pair in pairs do for fd in pair do linux.close(fd)
@@ -135,8 +137,8 @@ duplex_case :: proc(limit: int) {
 				pending += 1
 			}
 			duplex_retire(&io, pending)
-			count := max(2, limit) - queue.len(io.completed)
-			left := count
+			before := duplex_enqueued
+			left := max(2, limit) - queue.len(io.completed)
 			if turn == 1 {
 				// Isolate the first send so its CQE identifies the peer's byte.
 				io_peer_start(&duplex_peer, pairs[0][1], IO_READ)
@@ -160,7 +162,7 @@ duplex_case :: proc(limit: int) {
 				for b in buf[:batch] do assert(b == data[0])
 				left -= batch
 			}
-			duplex_event(&io, 1, "supply", count, start)
+			duplex_event(&io, 1, "supply", duplex_enqueued - before, start)
 			for slot, i in slots {
 				if slot.bid != -1 do continue
 				payload := [1]byte{slot.value}
@@ -169,9 +171,7 @@ duplex_case :: proc(limit: int) {
 			}
 			duplex_retire(&io)
 		}
-		duplex_event(&io, 2, "begin", turn, duplex_now())
 		assert(tick(&io, 0, yield_after_callbacks = true, callback_limit = limit) == .NONE)
-		duplex_event(&io, 2, "end", turn, duplex_now())
 		if turn >= 16 && num_waiting(&io) == 0 do break
 	}
 	assert(num_waiting(&io) == 0 && duplex_sent == duplex_enqueued && io.pbuf_ring.enobufs == 0)
@@ -191,7 +191,7 @@ test_duplex_timeboxes :: proc(t: ^testing.T) {
 
 duplex_flush :: proc(t: ^testing.T, out: string, mode: int) {
 	io_peer_flush(&duplex_peer, out, mode)
-	for events, tid in duplex_logs {
+	for &events, tid in duplex_logs {
 		log := strings.builder_make()
 		defer strings.builder_destroy(&log)
 		for event in events {

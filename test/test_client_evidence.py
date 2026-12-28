@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 
 import client_evidence as evidence
+import run_browser_model as browser
 import run_cli_model as cli
 
 
@@ -17,6 +19,42 @@ def comment():
         dict(op='reopened', count=1, stored=key), dict(op='restore', count=1, stored=key, key=key),
         dict(op='send', count=1, stored=key, key=key, correlation=8),
         dict(op='replay', count=1, stored=key, opcode=186, originOpcode=30, correlation=8),
+        dict(op='removeItem', count=0, stored=None)])
+
+
+def delayed():
+    payload = b'Recovery test for test\n'
+    blob = 'att_'+hashlib.sha256(payload).hexdigest()[:32]
+    create, link = [2]*16, [7]*16
+    company, file, edge = (f'{n:016X}' for n in (1, 2, 3))
+
+    def snapshot(linked=False):
+        receipts = [[bytes(create).hex(), 30, file]]
+        if linked:
+            receipts.append([bytes(link).hex(), 40, edge])
+        return dict(assets=[[company, 8], [file, 3]], attachments=[[file, blob]], receipts=receipts,
+                    edges=[[edge, 1, company, 1, file, 2]] if linked else [])
+
+    def step(op, **kw):
+        return dict(op=op, stored=[create, link, blob], count=1, **kw)
+
+    def lookup():
+        return step('lookup', type=1, source='1', target='2', scoped=[], existing=False,
+                    page=dict(type=1, source='1', more=False, edges=[]))
+
+    return dict(observation=[5, 1, 2, 1, 2, 1, 1, 1, 1, 0], events=[1, 30, 140, 40, 2, 3, 30, 186, 150, 40, 186], journalSteps=[
+        dict(op='upload', count=0, stored=None, workspace='test', fileId=blob, uploads=1, size=len(payload)),
+        step('setItem'), step('send', opcode=30, key=create, correlation=7, held=False, reply=140),
+        step('success', entity='2', correlation=7, replay=False, db=snapshot()),
+        lookup(),
+        step('send', opcode=40, key=link, correlation=8, held=True, reply=150),
+        step('reopened'), step('restore', keys=[create, link]),
+        step('send', opcode=30, key=create, correlation=9, held=False, reply=186),
+        step('success', entity='2', correlation=9, replay=True, db=snapshot()),
+        lookup(),
+        step('late', key=link, opcode=150, correlation=8, entity='3', db=snapshot(True)),
+        step('send', opcode=40, key=link, correlation=10, held=False, reply=186),
+        step('success', entity='3', correlation=10, replay=True, db=snapshot(True)),
         dict(op='removeItem', count=0, stored=None)])
 
 
@@ -62,6 +100,41 @@ def fixtures(dest):
 
 
 class ClientEvidence(unittest.TestCase):
+    def test_delayed_link_requires_local_callback_and_matching_commit(self):
+        self.assertEqual(browser.file_rows(delayed())[13], [1, 186, 1, 1, 1, 11, 1])
+        for index, change in [(0, dict(fileId='other')), (5, dict(held=False)), (9, dict(entity='3')),
+                              (10, dict(target='3')), (11, dict(correlation=9)), (12, dict(key=[2]*16)),
+                              (13, dict(replay=False)), (13, dict(stored=None))]:
+            row = delayed()
+            row['journalSteps'][index].update(change)
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                browser.file_rows(row)
+        for index, table, field in [(3, 'attachments', 1), (9, 'receipts', 0), (11, 'edges', 4), (13, 'receipts', 2)]:
+            row = delayed()
+            row['journalSteps'][index]['db'][table][-1][field] = 'other'
+            with self.subTest(index=index, table=table), self.assertRaises(ValueError):
+                browser.file_rows(row)
+
+    def test_lookup_is_not_the_last_page(self):
+        row = delayed()
+        lookup = row['journalSteps'][10]
+        lookup['scoped'] = [[1, '1', 1, '2', 3], [1, '2', 1, '1', 2], [1, '1', 1, '3', 2]]
+        self.assertEqual(browser.file_rows(row)[10], [1, 0, 0, 0])
+        for change in [dict(existing=True), dict(scoped=[[1, '1', 1, '2', 2]]),
+                       dict(existing=True, scoped=[[1, '1', 1, '2', 2]]),
+                       dict(page=dict(lookup['page'], more=True))]:
+            bad = delayed()
+            bad['journalSteps'][10].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                browser.file_rows(bad)
+
+    def test_reconcile_preserves_keys_and_receipts(self):
+        for field, value in [('key', 0), ('saved', 0), ('createKeys', []), ('linkKeys', []), ('receipts', [])]:
+            states = list(evidence.witness_path())
+            states[20]['s'][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'state at 20'):
+                evidence.verify_witness(states)
+
     def test_retry_wire_identity_independent_of_saved_slot(self):
         row = comment()
         row['journalSteps'][4]['key'] = [7]*16
@@ -159,7 +232,8 @@ class ClientEvidence(unittest.TestCase):
     def test_match_and_audit(self):
         runner = subprocess.check_output(['bash', Path(__file__).with_name('fetch_specular_lite.sh')], text=True).strip()
         for name, file, raw, expected in [
-            ('browser_recovery', 'traces.json', [None]*4+[comment()], 'Save Create Restart Resume Finish'),
+            ('browser_recovery', 'traces.json', [None]*4+[comment(), delayed()],
+             'Save Create Restart Resume Finish Upload Store Reconcile Link Late StoreEdge'),
         ]:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp)
@@ -172,7 +246,22 @@ class ClientEvidence(unittest.TestCase):
                 self.assertEqual([a.split('.')[1] for a in actions], expected.split())
                 if name == 'browser_recovery':
                     self.assertTrue(block['journal_earlyRemoval']['exhausted'])
+                    self.assertTrue(block['journal_edgeReplay']['exhausted'])
+                    for control in ['page', 'scopedMatches', 'lookupBranch']:
+                        self.assertTrue(block['journal_'+control]['exhausted'])
+                    self.assertEqual(actions['MC.Late']['traces'], ['traces.json[5].journalSteps[11]'])
                     self.assertEqual(actions['MC.Finish']['traces'], [f'traces.json[4].journalSteps[{i}]' for i in (4, 5, 6)])
+                trace = dest/'journal.log.trace.json'
+                original = trace.read_bytes()
+                for field in ['linkKeys', 'receipts']:
+                    archive = json.loads(original)
+                    path = archive['counterexample']
+                    for state in [path['state'][20], path['action'][19][2], path['action'][20][0]]:
+                        state[1]['s'][field] = []
+                    trace.write_text(json.dumps(archive))
+                    with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'state at 20'):
+                        evidence.readings(name, child, dest)
+                trace.write_bytes(original)
                 (dest/'journal.tla').write_text('Missing == FALSE')
                 with self.assertRaises(ValueError):
                     evidence.readings(name, child, dest)

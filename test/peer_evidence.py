@@ -11,11 +11,17 @@ CFG = 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
 
 @dataclass
 class Sample:
-    action: str | None
+    action: str
     fields: str
     values: list
     source: str
     paths: list
+
+
+def check_target(row, record):
+    if (record['workspace'] != row['workspace'] or record['target'] != f"{row['id']:016X}"
+            or not record['stamp'].isdigit() or int(record['stamp']) <= 0):
+        raise ValueError('wrong SQLite task or revision')
 
 
 def clients(row):
@@ -27,12 +33,25 @@ def clients(row):
     ranks = {stamp: i for i, stamp in enumerate(stamps, 1)}
     ranks[None] = 0
     a, b = row['merges']
-    for i, w in enumerate(writes[:3]):
-        if a[i]['frame'] != w or b[i]['frame'][:3] != w[:3] or w[0] != 131:
-            raise ValueError('mismatched race frames')
-        yield Sample(None, 'order a b', [0,w[1],ranks[a[i]['revision']],ranks[b[i]['revision']]],
-                     'Race dispatch context only; no independent measurement of durable writes',
-                     [f'merges[{p}][{i}]' for p in range(2)])
+    commits = row.get('commits', [])
+    if len(commits) != 3 or sorted(w[1] for w in writes[:3]) != [1,2,3]:
+        raise ValueError('missing race writes')
+    prior, previous = 'Rev0', commits[0]['previous']
+    for i, db in enumerate(commits):
+        check_target(row, db)
+        w = writes[i]
+        if (db['rank'] != i+1 or db['prior'] != prior or db['previous'] != previous
+                or not 0 < int(previous) < int(db['stamp']) or db['title'] != f'Rev{w[1]}'
+                or db['stamp'] != w[2] or w[0] != 131 or a[i]['frame'] != w):
+            raise ValueError('mismatched race write')
+        for actor, merge in enumerate((a[i], b[i]), 1):
+            if (merge['frame'][:3] != w[:3] or bool(merge['frame'][3]) != (w[1] == actor)
+                    or merge['before'] != previous or merge['revision'] != db['stamp'] or merge['title'] != db['title']):
+                raise ValueError('mismatched race merge')
+        prior, previous = db['title'], db['stamp']
+        yield Sample('Write', 'order a b db', [0,w[1],ranks[a[i]['revision']],ranks[b[i]['revision']],db['rank']],
+                     'SQLite OLD/NEW task versions in update order joined to both synchronous browser merges by title and revision',
+                     [f'commits[{i}]', f'writes[{i}]', f'merges[0][{i}]', f'merges[1][{i}]'])
     for i, mark in enumerate(row['marks']):
         e, left, right = mark['event'], mark['left'], mark['right']
         if not left['ready'] or right['ready'] != (e not in (16,17)):
@@ -87,8 +106,25 @@ def mixed(row):
         refresh.append(int([read_id,target,26,target] in pending))
     if refresh != [0]+[1]*(index-1)+[0]:
         raise ValueError('wrong ACK read lifetime')
-    yield Sample(None, 'l ack b', [op,value,commit['cache']], 'Held ACK and peer cache constrain replay, not durability',
-                 ['states[0].samples[1]', 'states[1].samples[0]'])
+    barrier = row.get('commit')
+    if not barrier:
+        raise ValueError('missing pre-move commit')
+    seed, db, held = barrier['seed'], barrier['db'], barrier['held']
+    check_target(row, seed)
+    check_target(row, db)
+    if (seed['title'] != 'Rev1' or seed['status'] != 0 or db['title'] != 'Rev2' or db['status'] != 0
+            or int(db['stamp']) <= int(seed['stamp']) or barrier['corr'] != cid
+            or held['target'] != target or held['opcode'] != 21 or held['arrived'] != [ack['frame']]
+            or held['dispatched'] or held['revision'] != seed['stamp'] or held['cache'] != 11
+            or commit['before'] != held['cache'] or ack['stamp'] != db['stamp']
+            or commit['stamp'] != db['stamp'] or commit['revision'] != db['stamp']):
+        raise ValueError('wrong pre-move commit')
+    persisted = int(db['title'][3:])*10 + db['status'] + 1
+    if value != persisted or commit['cache'] != persisted:
+        raise ValueError('wrong committed task')
+    yield Sample('Commit', 'l ack b db a peer', [op,value,commit['cache'],persisted,held['cache'],commit['frame'][2]],
+                 'SQLite task before and after update, pending ACK, sender cache and synchronous peer merge before the CLI move',
+                 ['commit', 'states[0].samples[1]', 'states[1].samples[0]'])
     yield Sample('Broadcast', 'r a b', [move['frame'][0],move['cache'],broadcast['cache']],
                  'Both caches immediately after CLI move dispatch', ['states[0].samples[0]', 'states[1].samples[1]'])
     yield Sample('Deliver', 'a refresh reply', [ack['cache'],refresh[1],len(ack['results'])],
@@ -145,8 +181,8 @@ def repeat(row):
 
 def inputs(name, dest):
     if name == 'multi_client':
-        plans = [('Clients', 'traces.json', 0, clients, {'rank':(0,2), 'late':(8,2), 'offline':(10,3)}),
-                 ('Mutations', 'mixed.json', 18, mixed, {'peer':(0,2), 'pending':(2,1), 'callback':(3,2)})]
+        plans = [('Clients', 'traces.json', 0, clients, {'db':(1,4), 'rank':(0,2), 'late':(8,2), 'offline':(10,3)}),
+                 ('Mutations', 'mixed.json', 18, mixed, {'db':(0,3), 'peer':(0,2), 'pending':(2,1), 'callback':(3,2)})]
     elif name == 'repeat':
         plans = [('Repeat', 'observed.json', 13, repeat, {'pending':(2,8), 'retry':(4,4), 'delete':(9,3)})]
     else:
@@ -250,10 +286,12 @@ def witness_path(model, samples):
 def post(model, state):
     s = state['s']
     if model == 'Clients':
-        return [s['event'],s['order'][-1] if not s['event'] else 0,s['a'],s['b']]
+        if not s['event']:
+            return [0,s['order'][-1],s['a'],s['b'],s['db']]
+        return [s['event'],0,s['a'],s['b']]
     if model == 'Mutations':
         if not s['remote']:
-            return [s['l'],s['ack'],s['b']]
+            return [s['l'],s['ack'],s['b'],s['db'],s['a'],*s['peer']]
         if not s['refresh'] and not s['settled']:
             return [s['r'],s['a'],s['b']]
         return [s['a'],int(s['refresh']),s['reply']]
@@ -290,8 +328,6 @@ def readings(name, child, dest):
             for sample, state in zip(samples, states[1:], strict=True):
                 if vector(post(model, state)) != vector(sample.values):
                     raise ValueError('wrong peer post-state')
-                if sample.action is None:
-                    continue
                 entry = result.setdefault(model+'.'+sample.action, dict(status='covered', fields=sample.fields.split(),
                                                                         source=sample.source, traces=[]))
                 entry['traces'].extend(sample.paths)

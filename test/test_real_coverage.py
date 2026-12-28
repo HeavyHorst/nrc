@@ -299,15 +299,30 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing runner receipt'):
             real.audit('wakeup', self.child, self.dest)
 
+    def test_duplex_run_requires_every_send_dispatch(self):
+        from run_executor_model import duplex_runs
+        begin = dict(op='begin', job=1, tx=3, rx=0, credits=3, kernel=0, left=3,
+                     last_rx=True, tail=2, produced=2, consumed=0)
+        sends = [dict(begin, op='tx', tx=n, left=n, credits=n+1, last_rx=False) for n in (2, 1, 0)]
+        self.assertEqual(duplex_runs([begin, *sends]), [begin, dict(sends[-1], job=3)])
+        for field in ('left', 'credits', 'job', 'tx', 'tail', 'last_rx'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'individual duplex'):
+                duplex_runs([begin, sends[0], dict(sends[1], **{field: 9}), sends[2]])
+        with self.assertRaisesRegex(ValueError, 'individual duplex'):
+            duplex_runs([begin, dict(sends[-1], job=3)])
+
     def test_handoff_readings_require_replayed_fields(self):
         for model, op, field in [('admission', 'attempt', 'charge'), ('rearm', 'refill', 'counter'),
+                                 *(('duplex', op, 'left') for op in 'begin end returned rx supply tx'.split()),
+                                 ('recovery', 'callback', 'picked'), ('recovery', 'retire', 'pending'),
+                                 ('recovery', 'retry', 'sqe'),
                                  ('recovery', 'cancel', 'cancelled'), ('sqlite_crash', 'receive', 'queue_empty')]:
             self.assertIn(op, {k for names in real.READINGS[model] for k in names.split()})
             row = real.audit(model, dict(status='passed', cases={}), self.dest)['actions'][op]
             self.assertEqual(row['status'], 'not covered')
             self.assertIn(field, row['fields'])
             sample = {k: 0 for fields in real.inventory(model).values() for k in fields}
-            sample[field] = False if field in ('cancelled', 'queue_empty') else 1
+            sample[field] = False if field in ('cancelled', 'queue_empty', 'pending') else 1
             guard = next(line for line in real.sensitivity(model, [[sample]]).splitlines()
                          if f'e.op = "{op}"' in line and f'!.{field} =' in line)
             self.assertIn('~@' if isinstance(sample[field], bool) else '@+1', guard)
