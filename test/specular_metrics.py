@@ -31,8 +31,12 @@ def metrics(report: dict) -> dict:
         if block.get('status') not in (None, 'passed'):
             warnings.append(f"{path}status: {block['status']}; counts may be partial")
         if 'models' in block:
-            warnings.append(path + ('Simulated baseline; real intervals cover selected calls only.' if block.get('intervals')
-                                    else 'Simulation only: no real trace coverage or liveness proof.'))
+            if block.get('intervals'):
+                warnings.append(path + 'Simulated baseline; real intervals cover selected calls only.')
+            elif any(model.get('linux') for model in block['models'].values()):
+                warnings.append(path + 'Simulated baseline with selected Linux traces; no liveness proof.')
+            else:
+                warnings.append(path + 'Simulation only: no real trace coverage or liveness proof.')
             for name, model in block['models'].items():
                 visit(model, path + name + '.')
         if isinstance(block.get('scope'), str):
