@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -15,7 +16,85 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+
+	protocol "github.com/heavyhorst/nrc/protocol-go"
 )
+
+// The CLI has exited and the HTTP fixture is idle. Only its disposable,
+// single-content store is passed to the sweep, never the server workdir.
+func cliSweep(t *testing.T, blob string, body []byte, home, id, db string, seed operationState) []map[string]string {
+	t.Helper()
+	digest := sha256.Sum256(body)
+	file := fmt.Sprintf("att_%x", digest[:16])
+	root := filepath.Dir(blob)
+	if filepath.Base(root) != file || filepath.Base(blob) != file {
+		t.Fatal("wrong offline store")
+	}
+	check := fmt.Sprintf(`NOT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=x'%s')
+		AND NOT EXISTS(SELECT 1 FROM (SELECT file_id FROM task_attachments UNION ALL SELECT file_id FROM asset_attachments
+		UNION ALL SELECT file_id FROM customer_project_files) WHERE file_id=CAST('%s' AS BLOB))`, id, file)
+	snapshot := func(want map[string]string) map[string]string {
+		state := readOperationState(t, db, check)
+		paths, err := filepath.Glob(filepath.Join(home, ".config/nrc/recovery-v1/*", id+".pending"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("offline journal paths: %v %v", paths, err)
+		}
+		// The foreign-scope refusal can leave another scope's lock behind.
+		pending, saved, locked := cliDiskAt(t, filepath.Dir(paths[0]), id)
+		if state != seed || pending != 1 || saved != 1 || locked != 0 {
+			t.Fatal("offline sweep needs an unchanged database and unlocked checkpoint")
+		}
+		data, err := os.ReadFile(paths[0])
+		var entry struct {
+			ID        [16]byte
+			Uploads   []json.RawMessage
+			Confirmed []struct {
+				Digest     [32]byte
+				Attachment protocol.Attachment
+			}
+		}
+		if err != nil || len(data) <= 32 || sha256.Sum256(data[32:]) != [32]byte(data[:32]) || json.Unmarshal(data[32:], &entry) != nil || fmt.Sprintf("%x", entry.ID) != id || len(entry.Uploads) != 0 || len(entry.Confirmed) != 1 {
+			t.Fatal("invalid GC checkpoint")
+		}
+		confirmed := entry.Confirmed[0]
+		if confirmed.Digest != digest || confirmed.Attachment.FileId != file || confirmed.Attachment.Size != uint64(len(body)) {
+			t.Fatal("GC candidate differs from confirmed upload")
+		}
+		files := map[string]string{}
+		err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			if !d.Type().IsRegular() {
+				return fmt.Errorf("unexpected GC entry %s", path)
+			}
+			data, err := os.ReadFile(path)
+			files[path[len(root)+1:]] = fmt.Sprintf("%x", data)
+			return err
+		})
+		if err != nil || !maps.Equal(files, want) {
+			t.Fatalf("unexpected GC store: %v %v", files, err)
+		}
+		files["operation"] = fmt.Sprintf("%x", entry.ID)
+		files["confirmed"] = confirmed.Attachment.FileId
+		files["journal"] = fmt.Sprintf("%x", sha256.Sum256(data))
+		files["database"] = fmt.Sprintf("%x", sha256.Sum256([]byte(state.Rows)))
+		return files
+	}
+	before := snapshot(map[string]string{file: fmt.Sprintf("%x", body)})
+	cmd := exec.CommandContext(t.Context(), os.Getenv("NRC_CLI_GC"), "0", "-", "young")
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("attachment_gc_sweep: %v %s", err, out)
+	}
+	const batch = ".quarantine/batch-1800000000000000000/"
+	manifest := fmt.Sprintf("nrc-attachment-quarantine-v1\ncreated_unix_ns=1800000000000000000\n%s\t%d\n", file, len(body))
+	after := snapshot(map[string]string{batch + file: before[file], batch + "manifest.v1": fmt.Sprintf("%x", manifest), batch + "complete": "6f6b0a"})
+	if before["journal"] != after["journal"] {
+		t.Fatal("GC changed the saved request")
+	}
+	return []map[string]string{before, after}
+}
 
 // Run storeUpload from the frozen proxy package on precisely the request
 // inspected by the barrier. The ordinary E2E matrix retains its tiny fixture.

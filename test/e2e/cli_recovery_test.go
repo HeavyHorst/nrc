@@ -48,16 +48,16 @@ func recoverySample(t *testing.T, home, event string, state operationState) []an
 }
 
 type recoveryProbe struct {
-	command    func(...string) *exec.Cmd
-	db, source string
-	writes     chan []byte
-	drop       *atomic.Uint32
-	dropped    chan []byte
-	posts      *atomic.Int32
-	attempts   *atomic.Int32
-	gate       *atomic.Pointer[retryGate]
-	crash      *commitCrash
-	tap        *cliTap
+	command             func(...string) *exec.Cmd
+	db, source, uploads string
+	writes              chan []byte
+	drop                *atomic.Uint32
+	dropped             chan []byte
+	posts               *atomic.Int32
+	attempts            *atomic.Int32
+	gate                *atomic.Pointer[retryGate]
+	crash               *commitCrash
+	tap                 *cliTap
 }
 
 type commitCrash struct {
@@ -148,6 +148,10 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 	body := []byte("\x00CLI recovery\xff")
 	digest := sha256.Sum256(body)
 	fileID := fmt.Sprintf("att_%x", digest[:16])
+	// Each simulated proxy store contains one upload, never the server's
+	// database, the CLI source, or a previous retry history's live File.
+	uploads := t.TempDir()
+	blob := filepath.Join(uploads, fileID, fileID)
 	source := filepath.Join(dir, filename)
 	if err := os.WriteFile(source, body, 0600); err != nil {
 		t.Fatal(err)
@@ -205,12 +209,13 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			digest := sha256.Sum256(data)
 			body, fileID = data, fmt.Sprintf("att_%x", digest[:16])
 		}
+		store := filepath.Join(uploads, fileID)
 		if r.Method == http.MethodHead && r.URL.Path == "/files/"+fileID {
 			tap.hit("head", nil)
 			if gate.Load().hold(6, nil) {
 				return
 			}
-			http.ServeFile(w, r, filepath.Join(dir, fileID))
+			http.ServeFile(w, r, filepath.Join(store, fileID))
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/upload" && r.URL.Query().Get("workspace") == operationWorkspace {
@@ -218,9 +223,13 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			if stop(1) {
 				return
 			}
+			if err := os.MkdirAll(store, 0700); err != nil {
+				t.Error(err)
+				return
+			}
 			var reply []byte
 			if measure && os.Getenv("NRC_CLI_UPLOAD") != "" {
-				reply = cliUpload(t, r, dir)
+				reply = cliUpload(t, r, store)
 				if reply == nil {
 					return
 				}
@@ -237,7 +246,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 				return
 			}
 			if reply == nil {
-				if err := os.WriteFile(filepath.Join(dir, fileID), data, 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(store, fileID), data, 0600); err != nil {
 					t.Error(err)
 					return
 				}
@@ -361,7 +370,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		return cmd
 	}
 	if probe != nil {
-		p := recoveryProbe{command, db, source, writes, &dropAck, dropped, &posts, &attempts, &gate, nil, &tap}
+		p := recoveryProbe{command, db, source, uploads, writes, &dropAck, dropped, &posts, &attempts, &gate, nil, &tap}
 		if phase != "" {
 			p.crash = &commitCrash{
 				serverFirst: peer == 1,
@@ -396,7 +405,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		if len(writes) != 1 || bytes.Equal(original, <-writes) {
 			t.Fatal("expected a separate ticket update transaction")
 		}
-		if err := os.Remove(filepath.Join(dir, fileID)); err != nil {
+		if err := os.Remove(blob); err != nil {
 			t.Fatal(err)
 		}
 		published := posts.Load()
@@ -421,7 +430,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 			case event := <-boundaries:
 				row := recoverySample(t, home, event, readOperationState(t, db, "1"))
 				if event == "published" || event == "storeUpload" {
-					got, err := os.ReadFile(filepath.Join(dir, fileID))
+					got, err := os.ReadFile(blob)
 					if err != nil || !bytes.Equal(got, body) {
 						t.Fatal("unreadable publication")
 					}
@@ -505,8 +514,9 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 	if list() != 1 {
 		t.Fatal("missing pending operation after kill")
 	}
-	var offline [][]any
+	var quarantine [][]any
 	if cut == 3 && peer == 0 && os.Getenv("NRC_OPERATION_TRACE_DIR") != "" {
+		quarantine = append(quarantine, recoverySample(t, home, "crash", before))
 		// Discard directly from the crash state, not after a failed retry.
 		copyHome := t.TempDir()
 		if err := os.CopyFS(copyHome, os.DirFS(home)); err != nil {
@@ -514,11 +524,12 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		}
 		discard := command("recovery", "discard", recoveryID)
 		discard.Dir, discard.Env = copyHome, []string{"HOME=" + copyHome}
-		offline = append(offline, recoverySample(t, copyHome, "crash", before))
+		offline := [][]any{recoverySample(t, copyHome, "crash", before)}
 		if out, err := discard.CombinedOutput(); err != nil {
 			t.Fatalf("discard: %v %s", err, out)
 		}
 		offline = append(offline, recoverySample(t, copyHome, "discard", readOperationState(t, db, "1")))
+		writeOperationTrace(t, "offline", offline)
 	}
 	if peer == 0 && (cut == 1 || cut == 3) || cut == 5 && peer == 2 {
 		prior := attempts.Load()
@@ -527,6 +538,10 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		changedScope.Store(false)
 		if err == nil || changedHandshakes.Load() == 0 || attempts.Load() != prior || len(writes) != 0 || list() != 1 || readOperationState(t, db, "1") != before {
 			t.Fatalf("changed scope must refuse before sending: %v %s", err, out)
+		}
+		if quarantine != nil {
+			refused := recoverySample(t, home, "refused", readOperationState(t, db, "1"))
+			quarantine = append(quarantine, append(refused, changedHandshakes.Load(), attempts.Load()-prior))
 		}
 	}
 	afterPeer := before
@@ -543,20 +558,16 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 	if measure {
 		samples = append(samples, recoverySample(t, home, "edited", afterPeer))
 	}
-	// Simulate the active blob disappearing during offline attachment GC.
 	removed := 0
 	if (cut == 3 && peer == 0) || (cut == 5 && peer == 2) {
-		if err := os.Remove(filepath.Join(dir, fileID)); err != nil {
+		if quarantine != nil {
+			evidence := cliSweep(t, blob, body, home, recoveryID, db, seed)
+			after := recoverySample(t, home, "quarantine", readOperationState(t, db, "1"))
+			writeOperationTrace(t, "quarantine", append(quarantine, append(after, evidence)))
+		} else if err := os.Remove(blob); err != nil {
 			t.Fatal(err)
 		}
 		removed = 1
-		if offline != nil {
-			if _, err := os.Stat(filepath.Join(dir, fileID)); !os.IsNotExist(err) {
-				t.Fatal("blob still present")
-			}
-			offline = append(offline, recoverySample(t, home, "removed", readOperationState(t, db, "1")))
-			writeOperationTrace(t, "offline", offline)
-		}
 		if !committed {
 			out, err := command("recovery", "retry", recoveryID).CombinedOutput()
 			if err == nil || !bytes.Contains(out, []byte("saved upload missing")) || len(writes) != 0 || list() != 1 || readOperationState(t, db, "1") != afterPeer {
@@ -651,7 +662,7 @@ func checkCLIRecovery(t *testing.T, cli, lib string, cut, peer int, probe func(r
 		t.Fatalf("unexpected successful upload count: %d", saved)
 	}
 	if final.Files > 0 {
-		if got, err := os.ReadFile(filepath.Join(dir, fileID)); err != nil || !bytes.Equal(got, body) {
+		if got, err := os.ReadFile(blob); err != nil || !bytes.Equal(got, body) {
 			t.Fatal("attachment bytes unavailable")
 		}
 	}

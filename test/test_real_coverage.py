@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import real_coverage as real
 from run_specular import ALL, APP
@@ -41,6 +42,16 @@ class InventoryTests(unittest.TestCase):
                         self.assertEqual(set(re.findall(r'x.pc="(\w+)" ->', source)),
                                          {op for op in names.split() if op.islower()})
         self.assertEqual(exclusions, real.EXCLUDED.keys())
+
+    def test_model_only_steps_do_not_supply_implementation_evidence(self):
+        # Refills need an exhausted search on both fixed configurations first.
+        self.assertEqual(dict(real.model_actions('maintenance'))['Admission.Refill']['status'], 'not covered')
+        finish = dict(real.model_actions('browser_storage'))['BrowserStorage.Finish']
+        self.assertEqual(finish['status'], 'excluded')
+        source = (real.ROOT/finish['model']).read_text()
+        changed = source.replace('!.pc=8]', '!.pc=8, !.blob=0]')
+        with patch.object(Path, 'read_text', return_value=changed), self.assertRaisesRegex(ValueError, 'Finish'):
+            dict(real.model_actions('browser_storage'))
 
     def test_no_credit_from_summary_or_scenario_alone(self):
         child = dict(status='passed', coverage=dict(reached=500), cases={'negative': {'replay': True}})

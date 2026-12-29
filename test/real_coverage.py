@@ -107,6 +107,7 @@ EXCLUDED = {
     'StorageRetry.LoseHTTP': 'External HTTP reply loss and test snapshot.',
     'Maintenance.Gate': 'Test barrier before commit; no implementation state change.',
     'Blend.Audit': CHECK,
+    'BrowserStorage.Finish': CHECK,
 }
 
 # Only controller observations with no product operation are excluded here.
@@ -1094,6 +1095,8 @@ def model_actions(name):
             elif module == 'MonitorLease' or (module in ('GCCrashes', 'Staging') and action not in definitions):
                 operator = 'Action'
             body = definitions[operator]
+            if op == 'BrowserStorage.Finish' and body.strip() != r"/\ s.pc=6 /\ s.cut#1 /\ s'=[s EXCEPT !.pc=8]":
+                raise ValueError('Review BrowserStorage.Finish before excluding a changed transition')
             if operator == 'Step' and module == 'System':
                 body = body.split(f'x.pc="{action}" ->')[1].split('[]')[0]
             sites = set(re.findall(r'!\.(\w+)|\b(\w+)\s*\'\s*(?:=|\\in)', body))
@@ -1177,12 +1180,21 @@ def audit(name, child, dest):
             checks.update(child['hunts'])
         else:
             common = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANTS '
+            admission = (ROOT/model_folder(name)/'Admission.tla').read_text()
+            if 'NoRefill == ~ENABLED Refill' not in admission.splitlines():
+                raise ValueError('Review changed Refill exclusion')
+            for stem, constants in [('admission', 'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = TRUE'),
+                                    ('bytes', 'BytePressure = TRUE RetryOnRelease = TRUE FrameReserve = FALSE')]:
+                if ((dest/f'{stem}.checked.tla').read_text() != admission or
+                        (dest/f'{stem}.cfg').read_text() != common+constants+'\nINVARIANT NoRefill\n'):
+                    raise ValueError(f'{stem}: missing fixed-worker NoRefill check')
             for stem, constants in [('saturation', 'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = FALSE'),
                                     ('byte_saturation', 'BytePressure = TRUE RetryOnRelease = TRUE FrameReserve = TRUE')]:
                 cfg = common+constants+'\n'
                 run = json.loads((dest/f'{stem}.log.run.json').read_text())
                 args = run['command']
-                if ((dest/f'{stem}.cfg').read_text() != cfg or args[-3] != '-config' or
+                if ((dest/f'{stem}.checked.tla').read_text() != admission or
+                        (dest/f'{stem}.cfg').read_text() != cfg or args[-3] != '-config' or
                         Path(args[-2]).name != stem+'.cfg' or args[-1] != 'Admission.tla' or run['exit_code'] != 13 or
                         bfs_result(dest/'Admission.tla', cfg, dest/f'{stem}.log', stem, 'Progress', 13) != {'cycle': 'Progress'}):
                     raise ValueError(f'{stem}: invalid starvation control')
@@ -1248,6 +1260,9 @@ def audit(name, child, dest):
         elif name == 'maintenance':
             from maintenance_evidence import maintenance
             readings = maintenance(child, dest)
+            actions['Admission.Refill'].update(status='excluded',
+                reason='NoRefill holds before admission under both fixed budgets. Only historical starvation controls refill here.',
+                traces=['admission.log', 'bytes.log', 'saturation.log.trace.json', 'byte_saturation.log.trace.json'])
         elif name in ('graph', 'cascade'):
             readings = browser_graph(name, child, dest)
     for op, reading in readings.items():

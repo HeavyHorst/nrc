@@ -85,7 +85,7 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 	}
 	digest := sha256.Sum256(body)
 	fileID := fmt.Sprintf("att_%x", digest[:16])
-	blob := filepath.Join(filepath.Dir(p.source), fileID)
+	blob := filepath.Join(p.uploads, fileID, fileID)
 	create := p.command("file", "upload", p.source, "--recoverable", "--operation-id", id)
 	retry := func() *exec.Cmd { return p.command("recovery", "retry", id) }
 	var original []byte
@@ -274,11 +274,12 @@ func retryHistory(t *testing.T, p recoveryProbe, first, second, copies int) []in
 	posts1 := int(p.posts.Load() - startPosts)
 	removed := 0
 	if first == 2 && second == 1 {
-		if err := os.Remove(blob); err != nil {
-			t.Fatal(err)
-		}
+		evidence := cliSweep(t, blob, body, create.Dir, id, p.db, seed)
 		removed = 1
 		sample("removed", create)
+		if measure {
+			steps[len(steps)-1] = append(steps[len(steps)-1], evidence)
+		}
 	}
 	saved2, receipt2 := interrupt(retry(), second)
 	if p.crash != nil && (receipt2 != second-4 || saved2 != 1) {

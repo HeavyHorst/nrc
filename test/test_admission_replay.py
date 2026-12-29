@@ -1,5 +1,6 @@
 """Regression checks for the TLC-to-worker bridge, without an Odin build."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import admission_replay as replay
+from model_hunts import bfs
 
 
 class AdmissionReplayTests(unittest.TestCase):
@@ -20,6 +22,17 @@ class AdmissionReplayTests(unittest.TestCase):
         edges = [[states[i], dict(name=name, location=dict(module='Admission')), states[(i+1) % 3]]
                  for i, name in enumerate(['Tick', 'Drain', 'Refill'])]
         self.trace.write_text(json.dumps(dict(vars=['used', 'phase'], counterexample=dict(state=states, action=edges))))
+
+    @unittest.skipUnless(os.getenv('NRC_TEST_TLC') == '1', 'requires real TLC')
+    def test_refill_exclusion_fails_on_both_historical_workers(self):
+        runner = subprocess.check_output(['bash', replay.ROOT/'test/fetch_specular_lite.sh'], text=True).strip()
+        model = self.work/'Admission.tla'
+        model.write_bytes((replay.ROOT/'test/model_check/maintenance/spec/Admission.tla').read_bytes())
+        for case, constants, steps in [('slots', 'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = FALSE', 2),
+                                       ('bytes', 'BytePressure = TRUE FrameReserve = TRUE RetryOnRelease = TRUE', 3)]:
+            cfg = f'INIT Init\nNEXT Next\nCONSTANTS {constants}\nINVARIANT NoRefill\n'
+            result = bfs(runner, model, cfg, self.work, case, 'NoRefill')
+            self.assertEqual(result['witness_steps'], steps)
 
     def test_reject_disconnected_cycle_with_correct_counts(self):
         self.assertEqual(len(replay.schedule(self.trace, 'slots')), 7)

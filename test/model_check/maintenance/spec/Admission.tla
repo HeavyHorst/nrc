@@ -21,4 +21,7 @@ Refill == phase="refill" /\ used' \in used..Capacity /\ phase'="tick"
 Next == Tick \/ Drain \/ Refill
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 Progress == <>(phase="admitted")
+\* Only checked on the fixed slot and byte configurations. Both historical
+\* counterexamples must still take Refill to close their starvation cycle.
+NoRefill == ~ENABLED Refill
 ====

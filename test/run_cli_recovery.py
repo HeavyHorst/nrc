@@ -298,6 +298,24 @@ def upload_probe(work, scratch):
     return binary
 
 
+def sweep_probe(work):
+    # Reuse the fixed-clock entry point, not the proxy campaign's crash hooks.
+    server, probe = work/'server.odin', work/'gc_probe.odin'
+    if (work/'.git').exists() or probe.exists():
+        raise ValueError('GC probe requires a disposable campaign snapshot')
+    binary = work.parent/'cli-gc'
+    original = server.read_text()
+    try:
+        server.write_text(mutate(original, dict(name='probe entry', old='main :: proc() {',
+                                                new='original_entry :: proc() {')))
+        probe.write_bytes((work/'test/model_check/cli_recovery/gc_probe.odin.in').read_bytes())
+        subprocess.run([os.getenv('ODIN_BIN', 'odin'), 'build', '.', f'-out:{binary}'], cwd=work, check=True)
+    finally:
+        probe.unlink(missing_ok=True)
+        server.write_text(original)
+    return binary
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -305,6 +323,7 @@ if __name__ == '__main__':
         runner = subprocess.check_output(['bash', 'test/fetch_specular_lite.sh'], cwd=work, text=True).strip()
         subprocess.run(['go', 'test', '-count=1', '-run', '^TestCLIRecovery$', '.'], cwd=work/'test/e2e',
                        env=dict(os.environ, NRC_OPERATION_TRACE_DIR=str(output),
+                                NRC_CLI_GC=str(sweep_probe(work)),
                                 NRC_CLI_UPLOAD=str(upload_probe(work, work.parent))), check=True)
         spec = work/'test/model_check/cli_recovery/spec'
         report['client_evidence'] = client_evidence.match('cli_recovery', runner, spec, output)

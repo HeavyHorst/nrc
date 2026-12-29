@@ -3,11 +3,14 @@ unobserved model bookkeeping. Only explicit samples contribute action credit.
 """
 import hashlib
 import json
+import re
 
 from model_hunts import bfs
 
 CFG = 'INIT Start\nNEXT Step\nINVARIANT Missing\n'
 FAMILIES = ('Recovery', 'Assets', 'Tickets', 'MultiFile', 'Retries', 'Combined')
+SWEEP = ('Offline attachment_gc_sweep moved the confirmed bytes from active storage into a complete '
+         'single-file batch; the unlocked journal and SQLite rows stayed unchanged without a receipt.')
 
 
 def literal(value):
@@ -46,6 +49,32 @@ class Path:
             raise ValueError(f'{self.file}[{i}]: expected {event}')
         self.ref = f'{self.file}[{i}]'
         return values
+
+    def sweep(self):
+        # Validate both complete filesystem inventories independently of the
+        # model flags, including the exact operation and confirmed content.
+        task = self.family == 'Recovery'
+        operation = '0123456789abcdef'*2 if task else f'{210:032x}'
+        body = b'\0CLI recovery\xff' if task else ('File '+operation).encode()
+        file = 'att_'+hashlib.sha256(body).hexdigest()[:32]
+        batch = '.quarantine/batch-1800000000000000000/'
+        manifest = f'nrc-attachment-quarantine-v1\ncreated_unix_ns=1800000000000000000\n{file}\t{len(body)}\n'
+        if not self.remaining or not self.remaining[0][1]:
+            raise ValueError('missing GC sample')
+        pair = self.remaining[0][1].pop()
+        if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, dict) for s in pair):
+            raise ValueError('missing GC inventories')
+        before, after = pair
+        same = dict(operation=operation, confirmed=file)
+        for key in ('journal', 'database'):
+            digest = before.get(key)
+            if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+                raise ValueError('bad GC digest')
+            same[key] = digest
+        if (before != {**same, file: body.hex()} or after != {**same, batch+file: body.hex(),
+                batch+'manifest.v1': manifest.encode().hex(), batch+'complete': b'ok\n'.hex()}):
+            raise ValueError('wrong GC movement or changed checkpoint/database')
+        return dict(blob=int(file in after) if task else file in after, removed=int(batch+file in after))
 
     def step(self, op, sample=None, source=None, **delta):
         self.states.append(dict(self.states[-1], **delta))
@@ -88,6 +117,10 @@ Missing == i#{len(self.edges)}
         for field in self.controls:
             index = next(i for i, (_, sample) in enumerate(self.edges) if sample.get(field))
             yield stem+'_'+field, self.wrapper((index, field)), None
+        for index, (op, sample) in enumerate(self.edges):
+            if op in ('Quarantine', 'Remove'):
+                for field in ('blob', 'removed'):
+                    yield stem+'_'+op+'_'+field, self.wrapper((index, field)), None
 
     def verify(self, states):
         expected = [dict(i=i, s=s) for i, s in enumerate(self.states)]
@@ -108,11 +141,15 @@ def recovery(p):
 
     def disk(event):
         pending, saved, rev, live, files, receipts, *extra = p.take(event)
-        if not rev or (extra and event != 'storeUpload') or (not pending and saved):
+        if not rev or (extra and event not in ('storeUpload', 'refused')) or (not pending and saved):
             raise ValueError('bad task journal')
         row = dict(pending=pending, rev=revisions.index(rev)+1, live=live, files=files, receipts=receipts)
         if pending:
             row.update(checkpoint=saved)
+        if event == 'refused':
+            if extra != [1, 0]:
+                raise ValueError('expected one foreign handshake without a write attempt')
+            row.update(foreign=extra[0])
         if event == 'storeUpload':
             posts, size = extra
             if size != len(b'\0CLI recovery\xff'):
@@ -139,11 +176,22 @@ def recovery(p):
     p.step('Checkpoint', pc=3, checkpoint=1)
     p.step('Crash', disk('crash'), pc=7, cut=3)
     p.step('Discard', disk('discard'), 'Explicit discard of the crashed journal in an isolated home before retry.', pc=9, pending=0)
-    # Separate copy, with a scope refusal and fixture removal, not a real GC.
-    removed = disk('removed')
-    if removed != dict(pending=1, checkpoint=1, rev=1, live=1, files=0, receipts=0):
+    p.start('quarantine', **initial)
+    revisions = sorted({row[3] for _, row in p.remaining})
+    p.step('Publish', pc=2, posts=1, blob=1)
+    p.step('Checkpoint', pc=3, checkpoint=1)
+    crash = disk('crash')
+    p.step('Crash', crash, pc=7, cut=3)
+    refused = disk('refused')
+    if refused != dict(crash, foreign=1):
+        raise ValueError('scope refusal changed the journal or task')
+    p.step('Resume(TRUE)', refused, foreign=1)
+    moved = p.sweep()
+    after = disk('quarantine')
+    if crash != after or after != dict(pending=1, checkpoint=1, rev=1, live=1, files=0, receipts=0):
         raise ValueError('offline journal changed')
-    p.controls = ('checkpoint', 'receipts', 'rev', 'pending', 'result')
+    p.step('Quarantine', dict(after, **moved), SWEEP, removed=1, blob=0)
+    p.controls = ('checkpoint', 'receipts', 'rev', 'pending', 'result', 'foreign')
 
 
 def records(p):
@@ -287,8 +335,11 @@ def retries(p):
         p.step('Kill', read('cliKilled', 0), killed, pc=0, locked=False, round=2, cut=2, snapshots=[[1, 0, 2]])
         prior = int(cut == 3)
         if not prior:
-            # Fixture removes an unreferenced upload; not a production GC observation.
-            p.step('Remove', read('removed', 0), removed=1, blob=False)
+            moved = p.sweep()
+            after = read('removed', 0)
+            if after != dict(posts=2, busy=1, saved=1, receipt=0, blob=moved['blob'], pending=[0], locked=False):
+                raise ValueError('unexpected state after File sweep')
+            p.step('Remove', dict(after, **moved), SWEEP, removed=1, blob=False)
             p.step('Acquire', read('post', 1), 'Lock during republish.', pc=1, locked=True, posts=3, blob=True)
         else:
             p.step('Acquire', pc=2, locked=True)
@@ -334,7 +385,10 @@ def readings(result, dest):
         block = result[family]
         if block['sha256'] != path.digests:
             raise ValueError(f'{family}: changed CLI traces')
-        for stem, source, violation in path.runs():
+        runs = list(path.runs())
+        if block.keys() != {'sha256', *(stem for stem, _, _ in runs)}:
+            raise ValueError(f'{family}: changed CLI replay controls')
+        for stem, source, violation in runs:
             if violation is None:
                 checked_control(dest, stem, path.module, CFG, source, block[stem])
                 continue

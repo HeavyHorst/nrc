@@ -248,10 +248,10 @@ def check_admission(work, output, report):
     admission = work/'test/model_check/maintenance/spec/Admission.tla'
     common = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANTS '
     config = common+'BytePressure = FALSE FrameReserve = FALSE RetryOnRelease = '
-    report['stages']['Admission'] = bfs(runner, admission, config+'TRUE\n', output, 'admission')
+    report['stages']['Admission'] = bfs(runner, admission, config+'TRUE\nINVARIANT NoRefill\n', output, 'admission')
     report['saturation'] = bfs(runner, admission, config+'FALSE\n', output, 'saturation', 'Progress')
     config = common+'BytePressure = TRUE RetryOnRelease = TRUE FrameReserve = '
-    report['stages']['Bytes'] = bfs(runner, admission, config+'FALSE\n', output, 'bytes')
+    report['stages']['Bytes'] = bfs(runner, admission, config+'FALSE\nINVARIANT NoRefill\n', output, 'bytes')
     report['byte_saturation'] = bfs(runner, admission, config+'TRUE\n', output, 'byte_saturation', 'Progress')
     for name in ('saturation', 'byte_saturation'):
         actions = json.loads((output/f'{name}.log.trace.json').read_text())['counterexample']['action']

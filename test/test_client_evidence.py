@@ -68,8 +68,20 @@ def task():
 def fixtures(dest):
     def save(file, rows):
         (dest/(file+'.json')).write_text(json.dumps(rows))
+
+    def sweep(operation, body):
+        file = 'att_'+hashlib.sha256(body).hexdigest()[:32]
+        batch = '.quarantine/batch-1800000000000000000/'
+        manifest = f'nrc-attachment-quarantine-v1\ncreated_unix_ns=1800000000000000000\n{file}\t{len(body)}\n'
+        same = dict(operation=operation, confirmed=file, journal='1'*64, database='2'*64)
+        return [{**same, file: body.hex()}, {**same, batch+file: body.hex(),
+                batch+'manifest.v1': manifest.encode().hex(), batch+'complete': '6f6b0a'}]
+
     save('journal', task())
-    save('offline', [['crash', 1, 1, 101, 1, 0, 0], ['discard', 0, 0, 101, 1, 0, 0], ['removed', 1, 1, 101, 1, 0, 0]])
+    save('offline', [['crash', 1, 1, 101, 1, 0, 0], ['discard', 0, 0, 101, 1, 0, 0]])
+    save('quarantine', [['crash', 1, 1, 101, 1, 0, 0], ['refused', 1, 1, 101, 1, 0, 0, 1, 0],
+                        ['quarantine', 1, 1, 101, 1, 0, 0,
+                         sweep('0123456789abcdef'*2, b'\0CLI recovery\xff')]])
     for child, family in enumerate(('Assets', 'Tickets')):
         save(family+'Steps', [['wire', 1, 0, 1, 0, 0, 10], ['fresh', 1, 0, 1, 1, child, 20],
                               ['lost', 1, 0, 0, 1, child, 20], ['edited', 1, 0, 0, 1, child, 30],
@@ -85,7 +97,7 @@ def fixtures(dest):
     for r in (0, 1):
         n = 3-r
         ack = 'replay' if r else 'fresh'
-        removed = [] if r else [['removed', 1, 1, 0, 2, 0, 1, 0, 0]]
+        removed = [] if r else [['removed', 1, 1, 0, 2, 0, 1, 0, 0, sweep('0'*30+'d2', b'File '+b'0'*30+b'd2')]]
         save(f'Retry{1+2*r}Steps', [*prefix, *removed, ['ack' if r else 'post', 1, 1, 1, n, 1, 1, r, r],
                                   ['busy', 1, 1, 1, n, 1, 2, r, r], ['cliKilled', 1, 1, 0, n, 1, 2, r, r],
                                   ['owner', 1, 1, 1, n, 1, 2, r, r], ['submit0', 1, 1, 1, n, 1, 2, r, r],
@@ -171,6 +183,31 @@ class ClientEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cli.plan('Recovery', dest)
 
+    def test_cli_sweep_requires_exact_movement_and_unchanged_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            fixtures(dest)
+            for family, filename, index in [('Recovery', 'quarantine', 2), ('Retries', 'Retry1Steps', 5)]:
+                path = dest/(filename+'.json')
+                original = path.read_text()
+                for side in (0, 1):
+                    for key in json.loads(original)[index][-1][side]:
+                        rows = json.loads(original)
+                        row = rows[index][-1][side]
+                        row[key] = 'a'*len(row[key])
+                        path.write_text(json.dumps(rows))
+                        with self.subTest(family=family, side=side, key=key), self.assertRaises(ValueError):
+                            cli.plan(family, dest)
+                for field in (1, 2, -2, -1):
+                    rows = json.loads(original)
+                    if field == -1:
+                        rows[index].pop()
+                    else:
+                        rows[index][field] ^= 1
+                    path.write_text(json.dumps(rows))
+                    with self.subTest(family=family, field=field), self.assertRaises(ValueError):
+                        cli.plan(family, dest)
+
     def test_cli_witness_includes_silent_fields_and_lock_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)
@@ -184,6 +221,8 @@ class ClientEvidence(unittest.TestCase):
                 if family == 'Combined':
                     self.assertNotIn('receipt', path.credit['Combined.Kill']['fields'])
                 if family == 'Recovery':
+                    self.assertEqual([op for op, _ in path.edges[-3:]], ['Crash', 'Resume(TRUE)', 'Quarantine'])
+                    self.assertEqual([row['s']['foreign'] for row in states[-3:]], [0, 1, 1])
                     self.assertEqual(path.edges[3], ('Execute', {}))
                     self.assertEqual(path.credit['Recovery.Reply']['traces'], ['journal.json[2]'])
                     self.assertEqual(path.credit['Recovery.Execute']['traces'], ['journal.json[7]'])
@@ -193,15 +232,18 @@ class ClientEvidence(unittest.TestCase):
                 states[1]['s']['cut'] = False
                 with self.assertRaises(ValueError):
                     path.verify(states)
-            for family, file, index, field in [('Retries', 'Retry1Steps', 0, 3), ('Combined', 'Retry5Steps', 7, 3),
+            for family, file, index, field in [('Recovery', 'quarantine', 1, -1), ('Recovery', 'quarantine', 1, -2),
+                                               ('Retries', 'Retry1Steps', 0, 3), ('Combined', 'Retry5Steps', 7, 3),
                                                ('Assets', 'AssetsSteps', 2, 3), ('Tickets', 'TicketsSteps', 1, 3),
                                                ('MultiFile', 'MultiFile1Steps', -2, 1)]:
                 raw = dest/(file+'.json')
-                rows = json.loads(raw.read_text())
+                original = raw.read_text()
+                rows = json.loads(original)
                 rows[index][field] ^= 1
                 raw.write_text(json.dumps(rows))
                 with self.subTest(family=family), self.assertRaises(ValueError):
                     cli.plan(family, dest)
+                raw.write_text(original)
 
     @unittest.skipUnless(os.getenv('NRC_TEST_TLC') == '1', 'requires real TLC')
     def test_cli_archive(self):
@@ -216,8 +258,30 @@ class ClientEvidence(unittest.TestCase):
             actions = evidence.readings('cli_recovery', child, dest)
             self.assertEqual({a.split('.')[0] for a in actions}, set(cli.FAMILIES))
             self.assertIn('Recovery.Publish', actions)
-            self.assertNotIn('Recovery.Quarantine', actions)
-            self.assertNotIn('Retries.Remove', actions)
+            self.assertEqual(actions['Recovery.Discard']['traces'], ['offline.json[1]'])
+            for family, action, ref in [('Recovery', 'Quarantine', 'quarantine.json[2]'), ('Retries', 'Remove', 'Retry1Steps.json[5]')]:
+                reading = actions[family+'.'+action]
+                self.assertEqual(reading['traces'], [ref])
+                for field in ('blob', 'removed'):
+                    self.assertIn(field, reading['fields'])
+                    self.assertTrue(block[family][f'journal_{family}_{action}_{field}']['exhausted'])
+                stem = f'journal_{family}_{action}_removed'
+                saved = block[family].pop(stem)
+                with self.assertRaisesRegex(ValueError, 'changed CLI replay controls'):
+                    evidence.readings('cli_recovery', child, dest)
+                block[family][stem] = saved
+                filename, index = ref[:-1].split('[')
+                path = dest/filename
+                original = path.read_bytes()
+                rows = json.loads(original)
+                before, after = rows[int(index)][-1]
+                after[before['confirmed']] = before[before['confirmed']]
+                path.write_text(json.dumps(rows))
+                block[family]['sha256'][filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(ValueError, 'wrong GC movement'):
+                    evidence.readings('cli_recovery', child, dest)
+                path.write_bytes(original)
+                block[family]['sha256'][filename] = hashlib.sha256(original).hexdigest()
             self.assertEqual(actions['Recovery.Checkpoint']['traces'], ['journal.json[1]'])
             control = block['Combined']['journal_Combined_busy']
             control['distinct'] += 1

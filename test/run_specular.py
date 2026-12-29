@@ -256,8 +256,9 @@ def model_sources(name):
         modules = ('DurableUpload GCCrashes StorageRetry Staging ProxyGC' if name == 'proxy_gc'
                    else 'Recovery Assets Tickets MultiFile Retries Combined Records')
         sources += [f'test/model_check/cli_recovery/spec/{m}.tla' for m in modules.split()]
+        sources.append('test/model_check/cli_recovery/gc_probe.odin.in')
         if name == 'proxy_gc':
-            sources += ['test/model_check/cli_recovery/'+p for p in ('durable_test.go.in', 'gc_probe.odin.in', 'proxy_test.go.in')]
+            sources += ['test/model_check/cli_recovery/'+p for p in ('durable_test.go.in', 'proxy_test.go.in')]
             sources += ['test/durable_upload.py', 'test/gc_crashes.py', 'test/storage_retry.py',
                         'test/e2e/proxy_gc_test.go', 'test/e2e/cli_retries_test.go']
         else:
@@ -381,7 +382,8 @@ def app_configs(name, read):
             raise ValueError('Review tab checks')
         return dict(pairs)
     if name == 'maintenance':
-        if (calls != ["model.with_suffix('.cfg').read_text()", r"config + 'TRUE\n'", r"config + 'FALSE\n'"]
+        suffix = r'INVARIANT NoRefill\n' if 'INVARIANT NoRefill' in source else ''
+        if (calls != ["model.with_suffix('.cfg').read_text()", rf"config + 'TRUE\n{suffix}'", rf"config + 'FALSE\n{suffix}'"]
                 or positive_configs(read('test/maintenance_load.py')) != ['CFG + invariants']
                 or positive_configs(read('test/maintenance_mix.py')) != [r"CFG + 'INVARIANTS ' + invariants + '\n'"]
                 or r"common = 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nPROPERTY Progress\nCONSTANTS '" not in source
@@ -486,10 +488,13 @@ def property_changes(git, before, tree, paths, selected, scratch, required=None,
                 if (key in prior_cases or prefix+key+'.tla' in touched or prefix+'Records.tla' in touched
                         or len(configs) != 2 or configs[0].get(key) != configs[1].get(key)):
                     runs[key] = compare(*folders, key)
-            if name == 'maintenance' and ('Admission' in prior_cases or prefix+'Admission.tla' in touched):
+            if name == 'maintenance' and ('Admission' in prior_cases or prefix+'Admission.tla' in touched
+                                          or 'test/run_maintenance_model.py' in paths):
                 for key, pressure in [('Admission', 'FALSE'), ('Bytes', 'TRUE')]:
-                    for dest in folders:
-                        (dest/'Admission.cfg').write_text('SPECIFICATION Spec\nPROPERTY Progress\n'
+                    for dest, ref in zip(folders, (before, tree)):
+                        runner = git('show', f'{ref}:test/run_maintenance_model.py')
+                        invariant = 'INVARIANT NoRefill\n' if 'INVARIANT NoRefill' in runner else ''
+                        (dest/'Admission.cfg').write_text('SPECIFICATION Spec\nPROPERTY Progress\n'+invariant+
                             f'CONSTANT BytePressure = {pressure}\nCONSTANT FrameReserve = FALSE\nCONSTANT RetryOnRelease = TRUE\n')
                     runs[key] = compare(*folders, 'Admission')
             if runs:
